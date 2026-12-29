@@ -50,11 +50,12 @@ Keyvault site-login and teleport session-bundle deliveries are sealed to the
 destination machine's own key (an established construction over a vetted
 crate, never hand-rolled) so the relay forwards ciphertext for these two
 payload kinds specifically, once the machine's key is pinned. A machine
-whose image predates pinning has no such key: delivery over a `relay:` path
-is refused unless the caller explicitly opts in per delivery, with a clear
-warning that the relay could read the secret. Local and direct paths are
+whose image predates sealing cannot open them. A site login is then refused
+on every path, and nothing overrides that. A teleport bundle is refused over
+a `relay:` path unless the person explicitly opts in per delivery, with a
+clear warning that the relay could read it; local and direct paths are
 unaffected (no relay in the path). See `cua-machine-seal` and
-`cua_teleport::send`/`cua_spaces_ext::daemon::keyvault` for the current
+`cua_teleport::send`/`cua_spaces_ext::daemon::site_login` for the current
 state of this work.
 
 ## The mesh
@@ -187,6 +188,30 @@ without printing proxy credentials, relay URL queries or response bodies.
   30 days from then); a device unused for 30 days needs a fresh sign-in or
   one approval again. Per session the device signs a timestamp
   (`POST /v1/devices/session`) and sends the token as `x-cua-device-session`.
+  A refusal (403, `{"error", "code"}`) names what helps: `device_revoked`,
+  the key was revoked or replaced and the device needs a new one (said only
+  to a caller that proved the key); `reauth_required`, a fresh sign-in;
+  `device_denied`, someone denied its pairing request (registering again asks
+  anew); `device_forbidden`, neither. Another account's device is `not_found` (404),
+  like one that does not exist.
+  **Pairing requests.** An enrolled device (a browser included) decides a
+  waiting device in two calls. `POST /v1/devices/requests/lookup`
+  (`{"code"}`) shows what asks: its name, platform, class, key fingerprint
+  (the first 16 hex digits of its `dev_` id, in fours), when it asked and
+  until when (Unix seconds), the address it asked from, whether that is the
+  caller's (for IPv6, the same /64), and the account's enrolled computers
+  (`machines`; phones and web browsers are left out). It changes nothing.
+  `POST /v1/devices/requests/decide` (`{"code", "device_id",
+  "decision": "approve" | "deny"}`) needs a sign-in made in the last ten
+  minutes from every caller (else `reauth_required`), the code and device to
+  match, and another device than the one deciding
+  (`self_approval_forbidden`). A code is decided once. An unknown, decided or
+  other account's code is `request_not_found` (404), one past its ten minutes
+  `code_expired` (404); ten of those in a minute from one account, whatever
+  its address, get that account 429 with `Retry-After`; other accounts behind
+  the same address are not affected. A denied device is left out of
+  `GET /v1/devices`. Decisions are audited as `device_approved` and
+  `device_denied`, with the deciding device, its OAuth client and address.
   During a migration grace period (`CUA_RELAY_DEVICE_GRACE_DAYS`, none by
   default), devices signed in from before keep access, flagged and audited.
 - **Audit.** Every enrollment change, device session, machine access, share
@@ -258,6 +283,10 @@ spacesd credential (bearer, ticket or signed URL).
   `email_verified`. Stop sharing cuts every client at once.
 - **A stolen account session is not enough.** Listing or reaching machines
   also needs an enrolled device's session (`CUA_RELAY_DEVICE_ENROLLMENT=on`).
+- **A signed file link ends with its signer's access.** The machine names
+  the account in the link and signs that. The relay refuses the link once
+  the account was removed or lowered, or its device revoked, whoever
+  presents it, and refuses one of an account it never let in there.
 - **No URL logging.** Logs name machines, accounts and devices, never
   request paths or query strings (where tickets and signed URLs live).
   Machine `Set-Cookie` headers are dropped. Token comparisons are constant
@@ -325,7 +354,7 @@ cookies, no rendered HTML outside the viewer). The one exception is an old
 path-mode share link opened by a browser: a request for
 `/m/<id>/share/<key>/…` or `/m/<id>/share/pub/<token>/…` that carries no
 account credential header gets a `308` to the same path on the share's own
-origin (`<s|p><key>-<id prefix>.<host_domain>/…`). A tool that sends a
+origin (`<s|p><key>-<share label>.<host_domain>/...`). A tool that sends a
 bearer token keeps getting path mode. The hosted relay runs with this on
 while older clients are in use; turning it off is the full S6 setting.
 
@@ -400,9 +429,14 @@ the machine's own origin:
 | `s<16 hex>-<machine hex>.<domain>` | private or team (needs the account) | `/share/<id>/<path>` |
 | `p<40 hex>-<machine hex>.<domain>` | public (the 160-bit token is the credential) | `/share/pub/<token>/<path>` |
 
-`<machine hex>` is a prefix of at least 12 hex characters of the machine id
-(the whole id up to the 63-character label limit); it must name exactly one
-machine, else 404. On a share origin the relay serves none of its own routes
+`<machine hex>` is the machine's share label, which the relay assigns at
+registration and returns as `share_label` with the machine. Only the exact
+label resolves; any other is a 404. A label belongs to one machine: for an id
+that starts with 16 hex characters it is those characters (what older clients
+put in their links), and registering a second id that starts the same way is
+refused with 409. Any other id gets a label the relay issues.
+
+On a share origin the relay serves none of its own routes
 (`/healthz`, `/v1/...`): every path belongs to the app, except
 `/_cua/session`. The relay sets `x-forwarded-host` and `x-forwarded-proto`
 (replacing any client value) and removes `x-cua-share-caller`, the account
@@ -512,7 +546,7 @@ register machines: `CUA_RELAY_TOKENS`/`CUA_RELAY_TOKEN_FILE` or
 | `CUA_RELAY_HOST_DOMAIN` | unset | Host mode: `<machine-id>.<domain>` routes to that machine, and path mode (`/m/<id>/…`) refuses on the main origin (S6; see "Machine origin" below). |
 | `CUA_RELAY_ADMIN_TOKEN` | unset | Enables `GET /relay/v1/machines`. |
 | `CUA_RELAY_MAX_STREAMS` | `256` | Concurrent client streams per machine (app-level check; S7). |
-| `CUA_RELAY_MACHINE_MAX_STREAMS` | `256` | yamux's own per-machine stream cap (S7); keep `>=` the value above. |
+| `CUA_RELAY_MACHINE_MAX_STREAMS` | `256` | yamux's own per-machine stream cap (S7), the computer's heartbeats included. Clients get at most 15/16 of it (240 of 256), also when the value above is higher; one more is refused with `503`. |
 | `CUA_RELAY_MACHINE_WINDOW_BYTES` | `67108864` (64 MiB) | yamux's per-machine connection receive window (S7); must be `>=` `machine-max-streams * 256 KiB`. |
 | `CUA_RELAY_MAX_GLOBAL_STREAMS` | from the memory limit | Concurrent client streams across every machine at once: the relay-wide memory budget (S7). Unset, the relay derives it from its container's memory limit (cgroup): half the limit divided by 768 KiB, the worst case one slow-reading stream buffers, between 64 and 4096. Without a limit, 4096. `/metrics` shows it as `cua_relay_client_streams_budget`, next to `cua_relay_client_streams` and `cua_relay_client_streams_refused_total`. |
 | `CUA_RELAY_IDLE_SECS` | `90` | Seconds without a heartbeat before a machine is dropped (min 5). |
@@ -533,7 +567,7 @@ register machines: `CUA_RELAY_TOKENS`/`CUA_RELAY_TOKEN_FILE` or
 | `CUA_RELAY_MESH_STUN_LISTEN` | unset | UDP address to answer STUN on (`0.0.0.0:3478`). |
 | `CUA_RELAY_MESH_STUN` | the public host on the STUN port | STUN servers advertised to nodes (`host:port`, comma-separated). |
 | `CUA_RELAY_MESH_FILE` | `<state>.mesh.json` | The mesh registry. |
-| `CUA_RELAY_ANALYTICS_KEY_FILE` | `<state file>.analytics-key` | 32-byte secret behind the PostHog distinct id and the short tags log lines carry for an account (HMAC-SHA256; created 0600 on first use). Back it up with the state files; a new key only changes the ids. |
+| `CUA_RELAY_ANALYTICS_KEY_FILE` | `<state file>.analytics-key`, else next to the devices or mesh file | 32-byte secret behind the PostHog distinct id, the short tags log lines carry for an account and the names of static tokens in the mesh registry (HMAC-SHA256; created 0600 on first use). Back it up with the state files; a new key only changes the ids, and forgets which static token an offline machine joined with. |
 | `CUA_RELAY_AUDIT_RETENTION_DAYS` | `400` | Days audit entries (devices and teams) are kept, on top of the per-account count limit. `0`: count limit only. Expired entries leave the file at start and hourly; the hash chain of what is left still verifies. |
 | `CUA_RELAY_MESH_ENDPOINT_RETENTION_DAYS` | `7` | A mesh node offline longer than this loses its stored endpoints (its key registration stays). `0`: never. |
 | `CUA_RELAY_STATE_RESERVE_PERCENT` | `15` | Pool writes leave at least this share of the state volume free (device, session, directory and mesh writes may use it). |
@@ -664,6 +698,16 @@ load-balancer error page carries no marker at all. The values are fixed:
 `tests/probe_contract.rs` fails if one changes or disappears. Changing them
 means changing the probes in trycua/cloud in the same release.
 
+**Offline computer answer.** A request for a computer that is not connected
+is refused with HTTP 502, the `offline` marker and the `offline` connection
+outcome, whatever the caller. The body depends on the caller: a gRPC or
+gRPC-Web caller gets `grpc-status: 14` (HTTP 200, trailers only); a caller
+that sends or accepts JSON gets `{"code": "computer_offline", "machineId",
+"error", "message"}`; any other caller gets the plain-text message. Each
+refusal is logged at `warn` (`request refused: computer not connected`, with
+the machine id, the status and the protocol, never a credential).
+`tests/offline_refusal.rs` covers all three.
+
 **Boot identity.** `/healthz` also carries `x-cua-relay-boot` (a random
 id, new on every process start), `x-cua-relay-started` (Unix seconds) and
 `x-cua-relay-version`. Two answers with the same boot id come from the same
@@ -712,7 +756,7 @@ in PostHog.
 | Data | Kept |
 |---|---|
 | Machine directory (`<state>`) | Until the machine is removed or the account erased. A machine that is offline stays registered. |
-| Devices (`<state>.devices.json`) | Until removed or the account erased. A revoked device stays, as a revoked key, so it cannot enroll again. |
+| Devices (`<state>.devices.json`) | Until removed or the account erased. A revoked device stays, as a revoked key, so it cannot enroll again. The address a device asked to pair from is dropped when the request is decided, or within an hour of its code expiring. |
 | Device audit log | Last 5000 per account and at most `CUA_RELAY_AUDIT_RETENTION_DAYS` (400). |
 | Team audit log | Last 5000 per team and at most the same days. |
 | Device sessions | Until they expire (1 hour by default). |

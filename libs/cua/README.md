@@ -126,7 +126,7 @@ them and never written by hand.
 
 | Package | Files | Services |
 |---|---|---|
-| `cua.env.v1` | `common`, `system`, `process`, `filesystem`, `computer`, `windows`, `accessibility`, `driver`, `stream`, `presence`, `teleport`, `tunnel`, `volume` | `SystemService`, `ProcessService`, `FilesystemService`, `ComputerService`, `WindowsService`, `AccessibilityService`, `DriverService`, `StreamService`, `PresenceService`, `TeleportService`, `TunnelService`, `VolumeService` |
+| `cua.env.v1` | `common`, `system`, `process`, `agent_runs`, `filesystem`, `computer`, `windows`, `accessibility`, `driver`, `stream`, `presence`, `teleport`, `tunnel`, `volume` | `SystemService`, `ProcessService`, `AgentRunsService`, `FilesystemService`, `ComputerService`, `WindowsService`, `AccessibilityService`, `DriverService`, `StreamService`, `PresenceService`, `TeleportService`, `TunnelService`, `VolumeService` |
 | `cua.daemon.v1` | `sandboxes`, `checkpoints`, `pools`, `spaces`, `runtime`, `daemon` | `SandboxService`, `PoolService`, `SpaceService`, `RuntimeService`, `DaemonService` |
 
 Rules. `common.proto` has the full text of each.

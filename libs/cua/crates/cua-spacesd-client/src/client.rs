@@ -10,6 +10,7 @@ use crate::{
 };
 use cua_proto::env::v1::{
     self as pb, accessibility_service_client::AccessibilityServiceClient,
+    agent_runs_service_client::AgentRunsServiceClient,
     computer_service_client::ComputerServiceClient, driver_service_client::DriverServiceClient,
     filesystem_service_client::FilesystemServiceClient,
     host_snapshots_service_client::HostSnapshotsServiceClient,
@@ -29,6 +30,19 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Default chunk size for bulk transfer when the server does not advertise
 /// one (1 MiB).
 pub const DEFAULT_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Largest chunk the client moves at once, whatever the guest advertises: a
+/// chunk is a buffer on this machine.
+pub(crate) const MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Longest delay a rate-limited guest can ask for before the call fails
+/// instead of waiting.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// How much longer than [`ConnectOptions::call_timeout`] a call may take when
+/// its work grows with the data (a recursive removal, a commit of an upload,
+/// one chunk over a slow link, long typing).
+const LONG_CALL_FACTOR: u32 = 10;
 
 /// Exponential backoff for reconnects and idempotent retries.
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +87,17 @@ impl RetryPolicy {
         loop {
             match op(attempt).await {
                 Ok(v) => return Ok(v),
+                // The guest chooses this delay: one that is out of proportion
+                // is the caller's to decide about.
+                Err(Error::RateLimited {
+                    retry_after: Some(d),
+                    details,
+                }) if d > MAX_RETRY_AFTER => {
+                    return Err(Error::RateLimited {
+                        retry_after: Some(d),
+                        details,
+                    });
+                }
                 Err(e) if e.is_retryable() && attempt + 1 < self.max_attempts => {
                     attempt += 1;
                     let delay = match &e {
@@ -111,6 +136,17 @@ pub struct ConnectOptions {
     /// How long a process start waits for `ProcessStart`
     /// ([`crate::process::PROCESS_START_DEADLINE`] by default).
     pub start_timeout: Duration,
+    /// How long a unary call of a typed method may go unanswered (60 s by
+    /// default; calls whose work grows with the data get ten times as long).
+    /// Raw clients are not affected.
+    pub call_timeout: Duration,
+    /// How long a download may go without a message (120 s by default).
+    pub idle_timeout: Duration,
+    /// Most bytes kept in memory for one collected result: the output of
+    /// [`SpacesdClient::run`] and [`crate::ProcessHandle::wait`], and
+    /// [`SpacesdClient::download`] (1 GiB by default). More fails with
+    /// [`Error::LimitExceeded`]; stream it instead.
+    pub max_collected_bytes: u64,
     /// Connection keepalive.
     pub keepalive: Keepalive,
     /// Reconnect / retry policy.
@@ -135,6 +171,9 @@ impl ConnectOptions {
             connect_timeout: Duration::from_secs(10),
             probe_timeout: Duration::from_secs(15),
             start_timeout: crate::process::PROCESS_START_DEADLINE,
+            call_timeout: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(120),
+            max_collected_bytes: 1 << 30,
             keepalive: Keepalive::default(),
             retry: RetryPolicy::default(),
             probe: true,
@@ -193,6 +232,24 @@ impl ConnectOptions {
     /// Sets how long a process start waits for `ProcessStart`.
     pub fn start_timeout(mut self, timeout: Duration) -> Self {
         self.start_timeout = timeout;
+        self
+    }
+
+    /// Sets how long a unary call may go unanswered.
+    pub fn call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
+    /// Sets how long a download may go without a message.
+    pub fn idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// Sets the most bytes kept in memory for one collected result.
+    pub fn max_collected_bytes(mut self, bytes: u64) -> Self {
+        self.max_collected_bytes = bytes;
         self
     }
 
@@ -408,6 +465,46 @@ impl SpacesdClient {
         self.inner.options.retry
     }
 
+    /// One unary call: its answer, or [`Error::Timeout`] when the guest does
+    /// not give one within [`ConnectOptions::call_timeout`].
+    pub(crate) async fn call<T>(
+        &self,
+        call: impl Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
+    ) -> Result<T> {
+        answer_within(self.inner.options.call_timeout, call).await
+    }
+
+    /// [`Self::call`] for a call whose work grows with the data.
+    pub(crate) async fn long_call<T>(
+        &self,
+        call: impl Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
+    ) -> Result<T> {
+        answer_within(self.long_call_timeout(), call).await
+    }
+
+    pub(crate) fn long_call_timeout(&self) -> Duration {
+        self.inner
+            .options
+            .call_timeout
+            .saturating_mul(LONG_CALL_FACTOR)
+    }
+
+    /// Fails once a collected result would pass
+    /// [`ConnectOptions::max_collected_bytes`].
+    pub(crate) fn check_collected(&self, bytes: u64) -> Result<()> {
+        let max = self.inner.options.max_collected_bytes;
+        if bytes <= max {
+            return Ok(());
+        }
+        Err(Error::LimitExceeded(crate::error::ErrorDetails {
+            code: tonic::Code::ResourceExhausted as i32,
+            message: format!(
+                "the Space sent more than the {max} bytes kept in memory; stream it instead"
+            ),
+            metadata: Default::default(),
+        }))
+    }
+
     /// The underlying channel, for generated clients of other packages.
     pub fn channel(&self) -> GrpcChannel {
         self.inner.channel.clone()
@@ -417,6 +514,8 @@ impl SpacesdClient {
         system, SystemServiceClient);
     raw_client!(/// Raw `ProcessService` client.
         process, ProcessServiceClient);
+    raw_client!(/// Raw `AgentRunsService` client (the records of agent runs).
+        agent_runs, AgentRunsServiceClient);
     raw_client!(/// Raw `FilesystemService` client.
         filesystem, FilesystemServiceClient);
     raw_client!(/// Raw `ComputerService` client.
@@ -459,11 +558,11 @@ impl SpacesdClient {
         let caps = self
             .retry_policy()
             .run(|_| async {
-                Ok(self
-                    .system()
-                    .get_capabilities(pb::GetCapabilitiesRequest {})
-                    .await?
-                    .into_inner())
+                self.call(
+                    self.system()
+                        .get_capabilities(pb::GetCapabilitiesRequest {}),
+                )
+                .await
             })
             .await?;
         *self.inner.capabilities.write().await = Some(caps.clone());
@@ -472,12 +571,21 @@ impl SpacesdClient {
 
     /// This guest's long-term X25519 public key for sealed delivery (S1),
     /// if it reports one (`GetCapabilitiesResponse::machine_seal_public_key`,
-    /// empty from a guest image that predates this). `Ok(None)` for an
-    /// empty or wrong-length field rather than an error: an older guest is
-    /// an expected, common case, not a protocol failure.
+    /// empty from a guest image that predates this). `Ok(None)` only for an
+    /// empty field: an older guest is an expected, common case. A key of any
+    /// other length than 32 bytes is a protocol error, never "no key".
     pub async fn machine_seal_public_key(&self) -> Result<Option<[u8; 32]>> {
         let caps = self.capabilities().await?;
-        Ok(caps.machine_seal_public_key.as_slice().try_into().ok())
+        let key = caps.machine_seal_public_key.as_slice();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        key.try_into().map(Some).map_err(|_| {
+            Error::Protocol(format!(
+                "the Space reports a sealed-delivery key of {} bytes, not 32",
+                key.len()
+            ))
+        })
     }
 
     /// Whether the guest advertises `feature` as supported.
@@ -492,7 +600,7 @@ impl SpacesdClient {
 
     /// `SystemService.Init`.
     pub async fn init(&self, request: pb::InitRequest) -> Result<pb::InitResponse> {
-        let resp = self.system().init(request).await?.into_inner();
+        let resp = self.long_call(self.system().init(request)).await?;
         *self.inner.capabilities.write().await = None;
         Ok(resp)
     }
@@ -500,13 +608,7 @@ impl SpacesdClient {
     /// `SystemService.Health`.
     pub async fn health(&self) -> Result<pb::HealthResponse> {
         self.retry_policy()
-            .run(|_| async {
-                Ok(self
-                    .system()
-                    .health(pb::HealthRequest {})
-                    .await?
-                    .into_inner())
-            })
+            .run(|_| async { self.call(self.system().health(pb::HealthRequest {})).await })
             .await
     }
 
@@ -515,17 +617,15 @@ impl SpacesdClient {
     pub async fn metrics(&self) -> Result<pb::MetricsResponse> {
         self.retry_policy()
             .run(|_| async {
-                Ok(self
-                    .system()
-                    .metrics(pb::MetricsRequest::default())
-                    .await?
-                    .into_inner())
+                self.call(self.system().metrics(pb::MetricsRequest::default()))
+                    .await
             })
             .await
     }
 
     /// Recommended and maximum chunk sizes from the capabilities limits
-    /// (`(preferred, max)`; 1 MiB and 4 MiB when the guest does not say).
+    /// (`(preferred, max)`; 1 MiB and 4 MiB when the guest does not say, and
+    /// at most 16 MiB whatever it says).
     pub async fn chunk_limits(&self) -> (usize, usize) {
         let limits = self
             .capabilities()
@@ -536,7 +636,7 @@ impl SpacesdClient {
         let max = if limits.max_chunk_bytes == 0 {
             4 * 1024 * 1024
         } else {
-            limits.max_chunk_bytes as usize
+            (limits.max_chunk_bytes as usize).min(MAX_CHUNK_BYTES)
         };
         let preferred = if limits.preferred_chunk_bytes == 0 {
             DEFAULT_CHUNK_BYTES
@@ -544,6 +644,16 @@ impl SpacesdClient {
             limits.preferred_chunk_bytes as usize
         };
         (preferred.min(max), max)
+    }
+}
+
+async fn answer_within<T>(
+    limit: Duration,
+    call: impl Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(answer) => Ok(answer?.into_inner()),
+        Err(_) => Err(Error::Timeout(limit)),
     }
 }
 

@@ -3,7 +3,12 @@
 
 //! Window capture: the output region a niri window occupies, and its capture.
 
+use super::super::capture::{screencopy_output, surface_identity_unproven};
+use super::super::ext_screencopy;
+use super::super::geometry::{crop_to_rect, fit_window, logical_output_size, rotate};
 use super::*;
+use crate::capture::pixels;
+use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 
 // ── Window capture ───────────────────────────────────────────────────────────
 
@@ -28,10 +33,9 @@ pub struct CapturePlan {
 /// An oriented display capture, the output it copied and the transform the
 /// buffer was oriented with.
 pub struct DisplayCapture {
-    pub png: Vec<u8>,
+    pub pixels: image::RgbaImage,
     pub output: String,
     pub transform: u32,
-    pub size: (u32, u32),
 }
 
 /// Window `id`, refused when `pid` names a process other than its owner.
@@ -47,9 +51,9 @@ fn owned_window(scene: &Scene, id: u64, pid: Option<u32>) -> Result<Window, &'st
 
 /// The logical size of window `id` before its toplevel is copied, refused
 /// as [`capture_plan_in`] refuses a window `pid` does not own.
-pub fn toplevel_capture_size(id: u64, pid: Option<u32>) -> Result<Option<(u32, u32)>, String> {
+fn toplevel_capture_size(id: u64, pid: Option<u32>) -> Result<Option<(u32, u32)>, String> {
     let scene = ipc()
-        .scene_until(interaction::operation_deadline(QUERY_TIMEOUT))
+        .scene_until(operation_deadline(QUERY_TIMEOUT))
         .map_err(|error| format!("{error:#}"))?;
     owned_window(&scene, id, pid)
         .map(|window| window.size)
@@ -103,7 +107,7 @@ pub(super) fn capture_plan_in(
         area: placed.area,
         scale,
         transform,
-        image: super::super::logical_output_size((mode.width, mode.height), transform),
+        image: logical_output_size((mode.width, mode.height), transform),
     })
 }
 
@@ -111,11 +115,11 @@ pub(super) fn capture_plan_in(
 /// and its output must read the same before and after the capture; a move
 /// away and back between the two reads is not seen. Errors are refusal reasons for
 /// `surface_identity_unproven`.
-pub fn capture_window(
+fn capture_window(
     id: u64,
     pid: Option<u32>,
     capture_display: impl FnOnce(Option<&str>) -> Result<DisplayCapture>,
-) -> Result<(Vec<u8>, CapturePlan), String> {
+) -> Result<(image::RgbaImage, CapturePlan), String> {
     let mut ipc = ipc();
     capture_window_in(
         |deadline| ipc.scene_until(deadline),
@@ -130,7 +134,7 @@ fn capture_window_in(
     id: u64,
     pid: Option<u32>,
     capture_display: impl FnOnce(Option<&str>) -> Result<DisplayCapture>,
-) -> Result<(Vec<u8>, CapturePlan), String> {
+) -> Result<(image::RgbaImage, CapturePlan), String> {
     let mut plan_now = |deadline| -> Result<CapturePlan, String> {
         Ok(capture_plan_in(
             &scene(deadline).map_err(|e| format!("{e:#}"))?,
@@ -138,12 +142,15 @@ fn capture_window_in(
             pid,
         )?)
     };
-    let plan = settled(&mut plan_now, CapturePlan::clone, || {
-        "the niri window or its output is still changing".to_owned()
-    })?;
+    let plan = settled(
+        operation_deadline(SETTLE_CAP),
+        &mut plan_now,
+        CapturePlan::clone,
+        || "the niri window or its output is still changing".to_owned(),
+    )?;
     let capture = capture_display(Some(&plan.output)).map_err(|e| format!("{e:#}"))?;
-    let now = plan_now(interaction::operation_deadline(QUERY_TIMEOUT))?;
-    if !interaction::policy::fresh(&plan, &interaction::facts::Fact::Known(now)) {
+    let now = plan_now(operation_deadline(QUERY_TIMEOUT))?;
+    if now != plan {
         return Err("the niri window or its output changed during capture".into());
     }
     if capture.output != plan.output {
@@ -158,13 +165,96 @@ fn capture_window_in(
             capture.transform, plan.transform
         ));
     }
-    if capture.size != plan.image {
+    if capture.pixels.dimensions() != plan.image {
         return Err(format!(
             "the capture is {}x{} pixels, but niri reports {}x{} for output {:?}",
-            capture.size.0, capture.size.1, plan.image.0, plan.image.1, plan.output
+            capture.pixels.width(),
+            capture.pixels.height(),
+            plan.image.0,
+            plan.image.1,
+            plan.output
         ));
     }
-    Ok((capture.png, plan))
+    Ok((capture.pixels, plan))
+}
+
+/// A niri display capture: only the attested wlroots screencopy, oriented by
+/// the copied output's own transform. grim, ext-image-copy and the portal
+/// are not tied to the attested compositor or orient differently, so niri
+/// never falls back to them.
+pub(super) fn display_capture(wanted: Option<&str>) -> Result<DisplayCapture> {
+    // Read the transforms on both sides of the copy: a change in between
+    // would orient the buffer with a transform it was not taken in.
+    let before = output_transforms()?;
+    let (frame, output) = screencopy_output(wanted)?;
+    let output = output.ok_or_else(|| {
+        anyhow!("niri capture needs the wl_output name (wl_output v4) of the copied output")
+    })?;
+    let transform = output_transforms()?
+        .get(&output)
+        .copied()
+        .ok_or_else(|| anyhow!("niri reports no enabled output {output:?}"))?;
+    if before.get(&output) != Some(&transform) {
+        bail!("the transform of niri output {output:?} changed during capture");
+    }
+    let pixels = orient(pixels(CapturedImage::Rgba(frame))?, transform)?;
+    Ok(DisplayCapture {
+        pixels,
+        output,
+        transform,
+    })
+}
+
+/// Copy the window's own toplevel when niri offers that source. Otherwise
+/// crop a settled display capture to a placed, unoverlapped window and scale
+/// it to the window's logical size, the window-local coordinate frame input
+/// uses. A window niri reports no place for refuses.
+pub(super) fn window_capture(xid: u64, pid: Option<u32>) -> Result<RgbaFrame> {
+    // niri captures a toplevel directly once it ships
+    // ext_foreign_toplevel_image_capture_source_manager_v1 (niri #4599,
+    // merged for the release after 26.04). The toplevel identifier is the
+    // IPC window id, so this is exact: it needs no window position, works
+    // for tiled windows, and never changes focus.
+    let size = toplevel_capture_size(xid, pid)
+        .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    match super::attested_wayland_socket()
+        .and_then(|socket| Ok(wayland_client::Connection::from_socket(socket)?))
+        .and_then(|conn| {
+            ext_screencopy::screenshot_toplevel_on(conn, &xid.to_string(), Some(deadline))
+        }) {
+        Ok(frame) => {
+            tracing::debug!(
+                "niri: captured window {xid} through ext-image-copy-capture toplevel source"
+            );
+            return match size {
+                Some(size) => fit_window(frame, size, image::imageops::FilterType::Triangle),
+                None => Ok(frame),
+            };
+        }
+        Err(error) => {
+            tracing::debug!("niri toplevel capture unavailable; using geometry: {error:#}");
+        }
+    }
+    let (output, plan) = capture_window(xid, pid, display_capture)
+        .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
+    let crop = crop_to_rect(output, plan.pixels, &format!("niri window {xid}"))?;
+    fit_window(
+        crop,
+        (plan.width, plan.height),
+        image::imageops::FilterType::Triangle,
+    )
+}
+
+/// Orient output pixels to the logical layout. A nested niri also draws pure
+/// horizontal and vertical flips.
+fn orient(image: image::RgbaImage, transform: u32) -> Result<image::RgbaImage> {
+    match transform {
+        0..=3 => rotate(image, transform),
+        4 => Ok(image::imageops::flip_horizontal(&image)),
+        6 => Ok(image::imageops::flip_vertical(&image)),
+        other => bail!("niri output transform {other} is not supported for capture"),
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +519,32 @@ mod tests {
         assert_eq!(
             capture_plan_in(&past_edge, 7, None),
             Err("the window extends past its output's edge")
+        );
+    }
+
+    #[test]
+    fn niri_capture_undoes_flipped_output_transforms() {
+        // Native frame: red above blue, as a nested niri's Flipped180 winit
+        // output delivers an upright window with red at its top.
+        let mut img = image::RgbaImage::new(2, 2);
+        let (red, blue) = (image::Rgba([255, 0, 0, 255]), image::Rgba([0, 0, 255, 255]));
+        img.put_pixel(0, 0, red);
+        img.put_pixel(1, 1, blue);
+        let flip = |transform| orient(img.clone(), transform);
+        let flipped180 = flip(6).unwrap();
+        assert_eq!(
+            (*flipped180.get_pixel(0, 1), *flipped180.get_pixel(1, 0)),
+            (red, blue)
+        );
+        let flipped = flip(4).unwrap();
+        assert_eq!(
+            (*flipped.get_pixel(1, 0), *flipped.get_pixel(0, 1)),
+            (red, blue)
+        );
+        assert_eq!(flip(0).unwrap(), img);
+        assert_eq!(
+            flip(5).unwrap_err().to_string(),
+            "niri output transform 5 is not supported for capture"
         );
     }
 }

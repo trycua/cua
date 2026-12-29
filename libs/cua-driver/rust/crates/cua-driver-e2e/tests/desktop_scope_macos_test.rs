@@ -21,7 +21,11 @@
 
 #![cfg(target_os = "macos")]
 
-use std::process::{Command, Stdio};
+#[path = "support/desktop.rs"]
+mod desktop;
+use desktop::{launch, marker_value, snapshot, start_session};
+const TITLE: &str = "CuaTestHarness AppKit";
+
 use std::time::{Duration, Instant};
 
 use cua_driver_testkit::e2e::{
@@ -37,111 +41,6 @@ fn harness_exe() -> std::path::PathBuf {
         .filter(|p| p.exists())
         .unwrap_or_else(|| harness_app("harness-appkit", "CuaTestHarness.AppKit.app"))
         .join("Contents/MacOS/CuaTestHarness.AppKit")
-}
-
-/// Launch the AppKit harness under the driver's reaper; resolve its (pid,
-/// window_id) by title. Returns None (skip) if the harness isn't built.
-fn launch(driver: &mut McpDriver) -> Option<(u32, u64)> {
-    let exe = harness_exe();
-    if !exe.exists() {
-        if std::env::var_os("CUA_TEST_REQUIRE_FIXTURES").is_some() {
-            panic!("required AppKit harness is missing at {exe:?}");
-        }
-        eprintln!("[desktop-mac] AppKit harness not built ({exe:?}) — run tests/fixtures/build/macos.sh; skipping");
-        return None;
-    }
-    let child = match cua_driver_testkit::spawn_in_job(
-        Command::new(&exe)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null()),
-    ) {
-        Ok(child) => child,
-        Err(error) => {
-            if std::env::var_os("CUA_TEST_REQUIRE_FIXTURES").is_some() {
-                panic!("failed to launch required AppKit harness {exe:?}: {error}");
-            }
-            eprintln!("[desktop-mac] AppKit harness launch failed: {error}; skipping");
-            return None;
-        }
-    };
-    let launched_pid = child.id();
-    driver.reaper().push(child);
-    let deadline = Instant::now() + Duration::from_secs(14);
-    while Instant::now() < deadline {
-        let r = driver.call("list_windows", serde_json::json!({}));
-        if let Some(wins) = r.structured()["windows"].as_array() {
-            for w in wins {
-                if w["pid"].as_u64() != Some(launched_pid as u64) {
-                    continue;
-                }
-                if w["title"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("CuaTestHarness AppKit")
-                {
-                    let pid = w["pid"].as_u64().unwrap_or(0) as u32;
-                    let wid = w["window_id"].as_u64().unwrap_or(0);
-                    if pid != 0 && wid != 0 {
-                        return Some((pid, wid));
-                    }
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(400));
-    }
-    if std::env::var_os("CUA_TEST_REQUIRE_FIXTURES").is_some() {
-        panic!("required AppKit harness window never appeared");
-    }
-    eprintln!(
-        "[desktop-mac] harness window never appeared — graphical session available? skipping"
-    );
-    None
-}
-
-fn ax_snapshot(driver: &mut McpDriver, session: &str, pid: u32, wid: u64) -> serde_json::Value {
-    driver
-        .call(
-            "get_window_state",
-            serde_json::json!({ "session": session, "pid": pid as i64, "window_id": wid }),
-        )
-        .structured()
-        .clone()
-}
-
-/// Screen-absolute center (points) of the increment button, read from the AX
-/// snapshot's `elements[].frame`. The frame is screen-absolute on macOS (its x
-/// exceeds the window width), matching CGEvent click coordinates.
-fn increment_center(snap: &serde_json::Value) -> Option<(i64, i64)> {
-    let els = snap["elements"].as_array()?;
-    let btn = els.iter().find(|e| {
-        e["role"].as_str() == Some("AXButton")
-            && e["label"]
-                .as_str()
-                .map(|l| l.trim().eq_ignore_ascii_case("increment"))
-                .unwrap_or(false)
-    })?;
-    let f = &btn["frame"];
-    let (x, y, w, h) = (
-        f["x"].as_f64()?,
-        f["y"].as_f64()?,
-        f["w"].as_f64()?,
-        f["h"].as_f64()?,
-    );
-    Some(((x + w / 2.0) as i64, (y + h / 2.0) as i64))
-}
-
-fn element_center_labeled(snap: &serde_json::Value, label: &str) -> Option<(i64, i64)> {
-    let element = snap["elements"].as_array()?.iter().find(|element| {
-        element["label"]
-            .as_str()
-            .map(|candidate| candidate.contains(label))
-            .unwrap_or(false)
-    })?;
-    let frame = &element["frame"];
-    Some((
-        (frame["x"].as_f64()? + frame["w"].as_f64()? / 2.0) as i64,
-        (frame["y"].as_f64()? + frame["h"].as_f64()? / 2.0) as i64,
-    ))
 }
 
 /// The AppKit fixture exposes the scroll document as one tall AXTextArea.
@@ -160,29 +59,6 @@ fn visible_scroll_point(snap: &serde_json::Value, marker: &str) -> Option<(i64, 
         (frame["x"].as_f64()? + frame["w"].as_f64()? / 2.0) as i64,
         (frame["y"].as_f64()? + frame["h"].as_f64()?.min(60.0) / 2.0) as i64,
     ))
-}
-
-fn marker_value(snap: &serde_json::Value, marker: &str) -> Option<u64> {
-    let tree = snap["tree_markdown"].as_str()?;
-    let idx = tree.find(marker)? + marker.len();
-    let digits: String = tree[idx..]
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
-}
-
-/// The current counter value parsed from the snapshot's `tree_markdown`
-/// (`counter=N`). The AppKit AXStaticText label doesn't propagate to
-/// `elements[].label`, so the value lives in the rendered tree text.
-fn counter(snap: &serde_json::Value) -> Option<u64> {
-    let tree = snap["tree_markdown"].as_str()?;
-    let idx = tree.find("counter=")? + "counter=".len();
-    let digits: String = tree[idx..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
 }
 
 fn capture_desktop_point(
@@ -218,15 +94,6 @@ fn capture_desktop_point(
         x_pt as f64 * (shot_w / screen_w),
         y_pt as f64 * (shot_h / screen_h),
     )
-}
-
-fn start_session(driver: &mut McpDriver, session: &str) {
-    let started = driver.call("start_session", serde_json::json!({"session": session}));
-    assert!(
-        !started.is_error(),
-        "start_session {session} failed: {}",
-        started.text()
-    );
 }
 
 /// Bring the harness process to the foreground. Desktop scope is the
@@ -276,22 +143,9 @@ fn desktop_scope_windowless_click_lands_on_control() {
         let desktop_session = format!("{cell_id}-desktop");
         start_session(&mut driver, &window_session);
         start_session(&mut driver, &desktop_session);
-        let (pid, wid) = launch(&mut driver).expect("required AppKit harness did not launch");
+        let (pid, wid) = launch(&mut driver);
 
-        // Settle for the AppKit AX tree to register the button + its frame.
-        let mut snap = ax_snapshot(&mut driver, &window_session, pid, wid);
-        let mut center = increment_center(&snap);
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while center.is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(400));
-            snap = ax_snapshot(&mut driver, &window_session, pid, wid);
-            center = increment_center(&snap);
-        }
-        let Some((cx, cy)) = center else {
-            panic!("increment button frame not found in required AppKit AX tree");
-        };
-        let pre = counter(&snap).unwrap_or(0);
-        println!("[desktop-mac] increment button screen-center=({cx},{cy}) pre-counter={pre}");
+        let (cx, cy, pre) = desktop::increment(&mut driver, &window_session, pid, wid);
 
         // Desktop scope clicks the frontmost window at the point — put the harness there.
         activate_pid(pid);
@@ -308,18 +162,20 @@ fn desktop_scope_windowless_click_lands_on_control() {
             clicked.text()
         );
         assert!(
-            clicked.text().to_lowercase().contains("desktop scope"),
+            clicked.text().contains("on the desktop"),
             "click not reported as desktop-scope: {}",
             clicked.text()
         );
         println!("[desktop-mac] {}", clicked.text());
 
         std::thread::sleep(Duration::from_millis(600));
-        let post = counter(&ax_snapshot(&mut driver, &window_session, pid, wid)).unwrap_or(pre);
+        let post =
+            desktop::counter(&snapshot(&mut driver, &window_session, pid, wid)).unwrap_or(pre);
         assert!(
             post > pre,
             "desktop click did not advance AppKit counter at ({cx},{cy}): {pre} -> {post}"
         );
+        desktop::click_crop(&mut driver, &window_session, &desktop_session, pid, wid);
         Observation::delivered_with_fixture_state(Vec::new())
     });
 }
@@ -349,12 +205,12 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
         let desktop_session = format!("{cell_id}-desktop");
         start_session(&mut driver, &window_session);
         start_session(&mut driver, &desktop_session);
-        let (pid, wid) = launch(&mut driver).expect("required AppKit harness did not launch");
+        let (pid, wid) = launch(&mut driver);
 
-        let mut snap = ax_snapshot(&mut driver, &window_session, pid, wid);
+        let mut snap = snapshot(&mut driver, &window_session, pid, wid);
         let deadline = Instant::now() + Duration::from_secs(8);
         let (x, y) = loop {
-            if let Some(center) = visible_scroll_point(&snap, "SCROLL_TOP_MARKER_v1") {
+            if let Some(center) = visible_scroll_point(snap.structured(), "SCROLL_TOP_MARKER_v1") {
                 break center;
             }
             assert!(
@@ -362,7 +218,7 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
                 "visible AppKit scroll target was not exposed in the AX tree"
             );
             std::thread::sleep(Duration::from_millis(300));
-            snap = ax_snapshot(&mut driver, &window_session, pid, wid);
+            snap = snapshot(&mut driver, &window_session, pid, wid);
         };
         let before = marker_value(&snap, "scroll_offset=").unwrap_or(0);
 
@@ -385,7 +241,7 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let after = loop {
-            let state = ax_snapshot(&mut driver, &window_session, pid, wid);
+            let state = snapshot(&mut driver, &window_session, pid, wid);
             let offset = marker_value(&state, "scroll_offset=").unwrap_or(before);
             if offset > before || Instant::now() >= deadline {
                 break offset;
@@ -429,12 +285,16 @@ fn desktop_scope_hotkey_releases_modifiers() {
         let desktop_session = format!("{cell_id}-desktop");
         start_session(&mut driver, &window_session);
         start_session(&mut driver, &desktop_session);
-        let (pid, wid) = launch(&mut driver).expect("required AppKit harness did not launch");
+        let (pid, wid) = launch(&mut driver);
 
-        let mut snap = ax_snapshot(&mut driver, &window_session, pid, wid);
+        let mut snap = snapshot(&mut driver, &window_session, pid, wid);
         let deadline = Instant::now() + Duration::from_secs(8);
         let (click_x, click_y) = loop {
-            if let Some(center) = element_center_labeled(&snap, "Click target") {
+            if let Some(center) = desktop::center(&snap, |e| {
+                e["label"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Click target"))
+            }) {
                 break center;
             }
             assert!(
@@ -442,7 +302,7 @@ fn desktop_scope_hotkey_releases_modifiers() {
                 "AppKit click target was not exposed in the AX tree"
             );
             std::thread::sleep(Duration::from_millis(300));
-            snap = ax_snapshot(&mut driver, &window_session, pid, wid);
+            snap = snapshot(&mut driver, &window_session, pid, wid);
         };
 
         activate_pid(pid);
@@ -462,7 +322,7 @@ fn desktop_scope_hotkey_releases_modifiers() {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            snap = ax_snapshot(&mut driver, &window_session, pid, wid);
+            snap = snapshot(&mut driver, &window_session, pid, wid);
             if marker_value(&snap, "accel_fired=").unwrap_or(0) >= 1 {
                 break;
             }
@@ -487,8 +347,8 @@ fn desktop_scope_hotkey_releases_modifiers() {
             click.text()
         );
         std::thread::sleep(Duration::from_millis(300));
-        snap = ax_snapshot(&mut driver, &window_session, pid, wid);
-        let tree = snap["tree_markdown"].as_str().unwrap_or_default();
+        snap = snapshot(&mut driver, &window_session, pid, wid);
+        let tree = snap.tree_text();
         assert!(
             tree.contains("last_action=click") && !tree.contains("last_action=right_click"),
             "desktop hotkey leaked modifiers into the next ordinary click: {tree}"
@@ -507,7 +367,7 @@ fn desktop_scope_hotkey_releases_modifiers() {
         );
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            snap = ax_snapshot(&mut driver, &window_session, pid, wid);
+            snap = snapshot(&mut driver, &window_session, pid, wid);
             if marker_value(&snap, "accel_fired=").unwrap_or(0) >= 2 {
                 break;
             }

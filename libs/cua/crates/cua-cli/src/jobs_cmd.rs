@@ -21,9 +21,11 @@
 //!   gang is placed again, and saves rank 0's result in
 //!   `./cua-runs/<run>/`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -64,6 +66,17 @@ pub const MAX_BUNDLE: usize = 1 << 20;
 const RESULT_PATH: &str = "cua-result.tar.gz";
 /// The largest result a run returns (an adapter is a few MB).
 const MAX_RESULT: u64 = 16 << 20;
+/// What a result may unpack to on this machine.
+const RESULT_LIMITS: ResultLimits = ResultLimits {
+    file: 512 << 20,
+    total: 1 << 30,
+    entries: 20_000,
+};
+/// The archive bytes one result entry may take besides its data (its header,
+/// a long name, padding): the tar reader holds those in memory.
+const RESULT_ENTRY_OVERHEAD: u64 = 1 << 20;
+/// The same for a whole result.
+const RESULT_OVERHEAD: u64 = 64 << 20;
 
 /// `cua run`.
 #[derive(Args, Debug, Clone)]
@@ -363,6 +376,7 @@ pub fn bundle_files(dir: &Path) -> Result<Vec<String>, CuaError> {
 /// gzip tar of at most [`MAX_BUNDLE`].
 pub fn bundle(dir: &Path, files: &[String]) -> Result<Vec<u8>, CuaError> {
     let io = |e: std::io::Error| CuaError::Internal(format!("bundle: {e}"));
+    let root = project_root(dir)?;
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     let mut tar = tar::Builder::new(gz);
     tar.mode(tar::HeaderMode::Deterministic);
@@ -374,7 +388,7 @@ pub fn bundle(dir: &Path, files: &[String]) -> Result<Vec<u8>, CuaError> {
         tar.append_data(&mut h, name, data)
     };
     for f in files {
-        let data = std::fs::read(dir.join(f)).map_err(io)?;
+        let (data, _) = read_project_file(&root, f)?;
         add(f, &data).map_err(io)?;
     }
     for (name, data) in SHIM_FILES {
@@ -814,11 +828,58 @@ pub async fn run(a: RunArgs, json: bool, out: &mut dyn Write) -> Result<i32, Cua
     finish(&run_id, &summary, started.elapsed(), None, json, out).await
 }
 
+/// What a command run sends of its directory ([`project_files`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProjectFiles {
+    /// The files that go with the run (relative paths, sorted).
+    pub files: Vec<String>,
+    /// Hidden files and directories left out because git does not track them.
+    pub hidden: Vec<String>,
+    /// Symlinks left out because what they point to is not sent: a
+    /// directory, or a file left out itself.
+    pub links: Vec<String>,
+}
+
+impl ProjectFiles {
+    /// What to tell the user about what was left out.
+    pub fn notes(&self) -> Vec<String> {
+        let named = |names: &[String]| {
+            const SHOWN: usize = 10;
+            let mut s = names
+                .iter()
+                .take(SHOWN)
+                .map(|n| format!("{n:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if names.len() > SHOWN {
+                s.push_str(&format!(" and {} more", names.len() - SHOWN));
+            }
+            s
+        };
+        let mut notes = Vec::new();
+        if !self.hidden.is_empty() {
+            notes.push(format!(
+                "note: hidden files that git does not track are not sent: {}",
+                named(&self.hidden)
+            ));
+        }
+        if !self.links.is_empty() {
+            notes.push(format!(
+                "note: symlinks to a directory or to a file that is not sent are left out: {}",
+                named(&self.links)
+            ));
+        }
+        notes
+    }
+}
+
 /// The files of a command run's directory: with git, what git tracks or
-/// would track (`git ls-files -co --exclude-standard`); otherwise every
-/// file but hidden ones, virtual environments and caches. `.cuaignore`
-/// applies either way.
-pub fn project_files(dir: &Path) -> Result<Vec<String>, CuaError> {
+/// would track (`git ls-files --exclude-standard`); otherwise every file but
+/// virtual environments and caches. Either way `.cuaignore` applies, hidden
+/// files go only when git tracks them, and a symlink goes only when it leads
+/// to a file that goes itself. One that leads out of the directory, or
+/// nowhere, is an error.
+pub fn project_files(dir: &Path) -> Result<ProjectFiles, CuaError> {
     let patterns: Vec<String> = std::fs::read_to_string(dir.join(".cuaignore"))
         .unwrap_or_default()
         .lines()
@@ -826,86 +887,293 @@ pub fn project_files(dir: &Path) -> Result<Vec<String>, CuaError> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(str::to_string)
         .collect();
-    let git = std::process::Command::new("git")
-        .args(["ls-files", "-z", "-co", "--exclude-standard"])
+    let root = project_root(dir)?;
+    let (tracked, untracked) = match (
+        git_files(dir, &["-c"]),
+        git_files(dir, &["-o", "--exclude-standard"]),
+    ) {
+        (Some(t), Some(u)) => (t, u),
+        _ => (Vec::new(), walk_files(dir)?),
+    };
+    let wanted =
+        |f: &String| !ignored(f, &patterns) && f != "cua-runs" && !f.starts_with("cua-runs/");
+    let (hidden, visible): (Vec<String>, Vec<String>) = untracked
+        .into_iter()
+        .filter(wanted)
+        .partition(|f| f.split('/').any(|c| c.starts_with('.')));
+    let mut out = ProjectFiles {
+        hidden: hidden.into_iter().filter(|f| f != ".cuaignore").collect(),
+        ..Default::default()
+    };
+    let mut links = Vec::new();
+    for f in tracked.into_iter().filter(wanted).chain(visible) {
+        match resolve_entry(&root, &f)? {
+            Entry::File => out.files.push(f),
+            Entry::LinkToFile(target) => links.push((f, target)),
+            Entry::LinkToOther => out.links.push(f),
+            Entry::Other => {}
+        }
+    }
+    let sent: HashSet<String> = out.files.iter().cloned().collect();
+    for (f, target) in links {
+        if sent.contains(&target) {
+            out.files.push(f);
+        } else {
+            out.links.push(f);
+        }
+    }
+    for list in [&mut out.files, &mut out.hidden, &mut out.links] {
+        list.sort();
+        // git lists a file in a merge conflict once per side.
+        list.dedup();
+    }
+    Ok(out)
+}
+
+/// `git ls-files` of `dir` with `args`; `None` without git or a repository.
+fn git_files(dir: &Path, args: &[&str]) -> Option<Vec<String>> {
+    let o = std::process::Command::new("git")
+        .args(["ls-files", "-z"])
+        .args(args)
         .current_dir(dir)
         .output()
         .ok()
-        .filter(|o| o.status.success());
-    let mut files: Vec<String> = match git {
-        Some(o) => o
-            .stdout
+        .filter(|o| o.status.success())?;
+    Some(
+        o.stdout
             .split(|b| *b == 0)
             .filter(|f| !f.is_empty())
             .map(|f| String::from_utf8_lossy(f).to_string())
-            .filter(|f| dir.join(f).is_file())
             .collect(),
-        None => {
-            let mut out = Vec::new();
-            let mut stack = vec![PathBuf::new()];
-            while let Some(rel) = stack.pop() {
-                let rd = std::fs::read_dir(dir.join(&rel))
-                    .map_err(|e| CuaError::InvalidArgument(format!("{}: {e}", dir.display())))?;
-                for e in rd.flatten() {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    let r = if rel.as_os_str().is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{}/{name}", rel.to_string_lossy())
-                    };
-                    let Ok(ft) = e.file_type() else { continue };
-                    if name.starts_with('.') {
-                        continue;
-                    }
-                    if ft.is_dir() {
-                        if !matches!(
-                            name.as_str(),
-                            "__pycache__" | "cua-runs" | "node_modules" | "venv" | "target"
-                        ) {
-                            stack.push(PathBuf::from(&r));
-                        }
-                    } else if ft.is_file() {
-                        out.push(r);
-                    }
+    )
+}
+
+/// The files and symlinks under `dir`, without virtual environments and
+/// caches. A hidden directory is listed (with a final `/`), not entered.
+fn walk_files(dir: &Path) -> Result<Vec<String>, CuaError> {
+    let mut out = Vec::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let rd = std::fs::read_dir(dir.join(&rel))
+            .map_err(|e| CuaError::InvalidArgument(format!("{}: {e}", dir.display())))?;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let r = if rel.as_os_str().is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{name}", rel.to_string_lossy())
+            };
+            let Ok(ft) = e.file_type() else { continue };
+            let left_out = matches!(
+                name.as_str(),
+                "__pycache__" | "cua-runs" | "node_modules" | "venv" | "target"
+            );
+            if ft.is_dir() {
+                if name.starts_with('.') {
+                    out.push(format!("{r}/"));
+                } else if !left_out {
+                    stack.push(PathBuf::from(&r));
                 }
+            } else if ft.is_file() || (ft.is_symlink() && !left_out) {
+                out.push(r);
             }
-            out
         }
+    }
+    Ok(out)
+}
+
+/// `dir` with every symlink resolved: what the paths of its files are
+/// checked against.
+fn project_root(dir: &Path) -> Result<PathBuf, CuaError> {
+    dir.canonicalize()
+        .map_err(|e| CuaError::InvalidArgument(format!("{}: {e}", dir.display())))
+}
+
+/// What a path of a project is.
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    /// A regular file, reached without a symlink.
+    File,
+    /// Reached through a symlink: the regular file of the project at this
+    /// relative path.
+    LinkToFile(String),
+    /// Reached through a symlink: something else inside the project.
+    LinkToOther,
+    /// Not there, or neither a file nor a symlink.
+    Other,
+}
+
+/// What `rel` is in `root` (a [`project_root`]). A symlink on the way that
+/// leads out of `root`, or nowhere, is an error naming it.
+fn resolve_entry(root: &Path, rel: &str) -> Result<Entry, CuaError> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let missing = |e: &std::io::Error| matches!(e.kind(), NotFound | NotADirectory);
+    let refused = |link: &str, why: &str| {
+        CuaError::InvalidArgument(format!(
+            "the symlink {link:?} {why}: remove it or leave it out with .cuaignore"
+        ))
     };
-    files.retain(|f| !ignored(f, &patterns) && !f.starts_with("cua-runs/"));
-    files.sort();
-    Ok(files)
+    let inside = |link: &str| -> Result<PathBuf, CuaError> {
+        let target = root
+            .join(link)
+            .canonicalize()
+            .map_err(|e| refused(link, &format!("cannot be resolved ({e})")))?;
+        if !target.starts_with(root) {
+            return Err(refused(link, "points outside this directory"));
+        }
+        Ok(target)
+    };
+    let link = match first_symlink(root, rel) {
+        Ok(link) => link,
+        Err(e) if missing(&e) => return Ok(Entry::Other),
+        Err(e) => return Err(CuaError::InvalidArgument(format!("{rel:?}: {e}"))),
+    };
+    let path = root.join(rel);
+    let Some(link) = link else {
+        return Ok(match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => Entry::File,
+            _ => Entry::Other,
+        });
+    };
+    let mut target = inside(&link)?;
+    if link != rel {
+        // A tracked path whose directory is now a symlink.
+        if std::fs::symlink_metadata(&path).is_err_and(|e| missing(&e)) {
+            return Ok(Entry::Other);
+        }
+        target = inside(rel)?;
+    }
+    if !std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) {
+        return Ok(Entry::LinkToOther);
+    }
+    let target = target.strip_prefix(root).unwrap_or(&target);
+    Ok(Entry::LinkToFile(
+        target
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    ))
+}
+
+/// The first part of `rel` in `root` that is a symlink, if any.
+fn first_symlink(root: &Path, rel: &str) -> std::io::Result<Option<String>> {
+    let mut at = String::new();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        if !at.is_empty() {
+            at.push('/');
+        }
+        at.push_str(part);
+        if std::fs::symlink_metadata(root.join(&at))?.is_symlink() {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// The data of the regular file `rel` in `root`, and whether it is
+/// executable. No part of `rel` may be a symlink, whatever an earlier check
+/// saw: the opened file itself is what is checked and read.
+fn read_project_file(root: &Path, rel: &str) -> Result<(Vec<u8>, bool), CuaError> {
+    let read = || -> std::io::Result<(Vec<u8>, bool)> {
+        let mut f = open_beneath(root, rel)?;
+        let meta = f.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        let mut data = Vec::new();
+        f.read_to_end(&mut data)?;
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        };
+        // A Windows file has no mode to keep, and the node that runs it does:
+        // a script (it starts with `#!`) stays executable.
+        #[cfg(not(unix))]
+        let executable = data.starts_with(b"#!");
+        Ok((data, executable))
+    };
+    read().map_err(|e| CuaError::Internal(format!("bundle: {rel:?}: {e}")))
+}
+
+/// The parts of `rel`, which must be a plain relative path.
+fn plain_parts(rel: &str) -> std::io::Result<Vec<&std::ffi::OsStr>> {
+    let parts: Option<Vec<_>> = Path::new(rel)
+        .components()
+        .map(|c| match c {
+            Component::Normal(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    parts
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| std::io::Error::other("not a plain relative path"))
+}
+
+/// Opens `rel` in `root` for reading, one directory at a time from the one
+/// before it, following no symlink. A FIFO does not wait for its other end.
+#[cfg(unix)]
+fn open_beneath(root: &Path, rel: &str) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let parts = plain_parts(rel)?;
+    let mut at: OwnedFd = std::fs::File::open(root)?.into();
+    for (i, part) in parts.iter().enumerate() {
+        let name = std::ffi::CString::new(part.as_bytes())?;
+        let kind = if i + 1 == parts.len() {
+            libc::O_NONBLOCK
+        } else {
+            libc::O_DIRECTORY
+        };
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | kind;
+        // SAFETY: `at` is an open descriptor and `name` a NUL-terminated
+        // string, both alive for the call.
+        let fd = unsafe { libc::openat(at.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened and nothing else owns it.
+        at = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    Ok(at.into())
+}
+
+/// Opens `rel` in `root` for reading, following no symlink: the last part is
+/// opened as itself, and the parts before it are checked once it is open.
+#[cfg(not(unix))]
+fn open_beneath(root: &Path, rel: &str) -> std::io::Result<std::fs::File> {
+    plain_parts(rel)?;
+    let f = cua_home::open_no_follow(&root.join(rel), std::fs::OpenOptions::new().read(true))?;
+    if first_symlink(root, rel)?.is_some() {
+        return Err(std::io::Error::other("reached through a symlink"));
+    }
+    Ok(f)
 }
 
 /// A command run's bundle: `files` of `dir` with their modes (scripts stay
-/// executable), at most `cua_cluster::model::MAX_BUNDLE`.
+/// executable), at most `cua_cluster::model::MAX_BUNDLE`. A symlink goes as
+/// the file it leads to, which must be one of `files`: nodes unpack regular
+/// files only.
 pub fn project_bundle(dir: &Path, files: &[String]) -> Result<Vec<u8>, CuaError> {
     let io = |e: std::io::Error| CuaError::Internal(format!("bundle: {e}"));
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     let mut tar = tar::Builder::new(gz);
     tar.mode(tar::HeaderMode::Deterministic);
+    let root = project_root(dir)?;
+    let sent: HashSet<&str> = files.iter().map(String::as_str).collect();
     for f in files {
-        let p = dir.join(f);
-        let data = std::fs::read(&p).map_err(io)?;
-        let mut mode = 0o644;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if std::fs::metadata(&p)
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-            {
-                mode = 0o755;
+        let source = match resolve_entry(&root, f)? {
+            Entry::File => f.clone(),
+            Entry::LinkToFile(target) if sent.contains(target.as_str()) => target,
+            _ => {
+                return Err(CuaError::InvalidArgument(format!(
+                    "{f:?} is not a file of this directory that can be sent"
+                )));
             }
-        }
-        // A Windows file has no mode to keep, and the node that runs it does:
-        // a script (it starts with `#!`) stays executable.
-        #[cfg(not(unix))]
-        {
-            if data.starts_with(b"#!") {
-                mode = 0o755;
-            }
-        }
+        };
+        let (data, executable) = read_project_file(&root, &source)?;
+        let mode = if executable { 0o755 } else { 0o644 };
         let mut h = tar::Header::new_gnu();
         h.set_size(data.len() as u64);
         h.set_mode(mode);
@@ -1148,7 +1416,12 @@ async fn run_command(a: RunArgs, json: bool, out: &mut dyn Write) -> Result<i32,
         Some(p) => vec![compat_service(p)?],
         None => vec![],
     };
-    let files = project_files(Path::new("."))?;
+    let project = project_files(Path::new("."))?;
+    // On stderr, so `--json` output stays whole.
+    for note in project.notes() {
+        eprintln!("{note}");
+    }
+    let files = project.files;
     let bundle = project_bundle(Path::new("."), &files)?;
     let on = placement(&command_on(a.on.as_deref()))?;
     let (command, added) = match &a.compat {
@@ -1405,39 +1678,176 @@ pub async fn save_result(run_id: &str, to: Option<PathBuf>) -> Result<Vec<PathBu
     unpack_result(&bytes, &dir)
 }
 
-/// [`save_result`]'s unpacking: only regular files with plain relative
-/// paths (no `..`, no absolute paths, nothing hidden) are written.
+/// The most a result may unpack to.
+#[derive(Debug, Clone, Copy)]
+struct ResultLimits {
+    /// Bytes of one file.
+    file: u64,
+    /// Bytes of all files.
+    total: u64,
+    /// Files, directories and other entries.
+    entries: usize,
+}
+
+/// Reads at most `entry` bytes (set anew for each archive entry) and at most
+/// `stream` bytes in all; more is an error.
+struct Metered<R> {
+    inner: R,
+    entry: Rc<Cell<u64>>,
+    stream: u64,
+}
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let left = self.entry.get().min(self.stream);
+        if left == 0 {
+            return Err(std::io::Error::other("the archive is too large"));
+        }
+        let max = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
+        let n = self.inner.read(&mut buf[..max])?;
+        self.entry.set(self.entry.get() - n as u64);
+        self.stream -= n as u64;
+        Ok(n)
+    }
+}
+
+/// [`save_result`]'s unpacking, within [`RESULT_LIMITS`]: only regular files
+/// are written, and nothing hidden. An archive with an absolute path or a
+/// `..`, or over a limit, is refused whole: nothing of it is left in `dir`.
 pub fn unpack_result(bytes: &[u8], dir: &Path) -> Result<Vec<PathBuf>, CuaError> {
+    unpack_result_within(bytes, dir, RESULT_LIMITS)
+}
+
+fn unpack_result_within(
+    bytes: &[u8],
+    dir: &Path,
+    limits: ResultLimits,
+) -> Result<Vec<PathBuf>, CuaError> {
     let io = |e: std::io::Error| CuaError::Internal(format!("the result: {e}"));
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
-    let mut written = Vec::new();
+    let refused = |why: String| CuaError::Internal(format!("the result is refused: {why}"));
     std::fs::create_dir_all(dir).map_err(io)?;
-    for entry in tar.entries().map_err(io)? {
+    // Unpacked here first, on the same disk, and moved once all of it passed.
+    let staging = tempfile::Builder::new()
+        .prefix(".cua-result-")
+        .tempdir_in(dir)
+        .map_err(io)?;
+    let allowance = Rc::new(Cell::new(RESULT_ENTRY_OVERHEAD));
+    let mut tar = tar::Archive::new(Metered {
+        inner: flate2::read::GzDecoder::new(bytes),
+        entry: allowance.clone(),
+        stream: limits.total.saturating_add(RESULT_OVERHEAD),
+    });
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
+    let mut total = 0u64;
+    for (n, entry) in tar.entries().map_err(io)?.enumerate() {
+        if n >= limits.entries {
+            return Err(refused(format!("it has over {} files", limits.entries)));
+        }
         let mut e = entry.map_err(io)?;
-        if !e.header().entry_type().is_file() {
+        let path = e.path().map_err(io)?.into_owned();
+        let Some(rel) = result_path(&path) else {
+            return Err(refused(format!("{path:?} is outside its directory")));
+        };
+        // Counted whether the entry is written or passed over.
+        let size = e.size();
+        if size > limits.file {
+            return Err(refused(format!(
+                "{path:?} is {size} bytes, over the limit of {} for one file",
+                limits.file
+            )));
+        }
+        total = total.saturating_add(size);
+        if total > limits.total {
+            return Err(refused(format!(
+                "it unpacks to over {} bytes",
+                limits.total
+            )));
+        }
+        allowance.set(size.saturating_add(RESULT_ENTRY_OVERHEAD));
+        let kind = e.header().entry_type();
+        if kind.is_symlink() || kind.is_hard_link() {
+            links.push(format!("{path:?}"));
             continue;
         }
-        let rel = e.path().map_err(io)?.into_owned();
-        let plain = rel.components().all(|c| match c {
-            std::path::Component::Normal(p) => {
-                let p = p.to_string_lossy();
-                !p.starts_with('.') && !p.contains('\\')
-            }
-            _ => false,
+        let hidden = rel.iter().any(|p| {
+            let p = p.to_string_lossy();
+            p.starts_with('.') || p.contains('\\')
         });
-        if !plain || rel.as_os_str().is_empty() {
+        if !kind.is_file() || hidden || rel.as_os_str().is_empty() {
             continue;
         }
-        let mut data = Vec::new();
-        e.read_to_end(&mut data).map_err(io)?;
-        let p = dir.join(&rel);
+        let p = staging.path().join(&rel);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(io)?;
         }
-        std::fs::write(&p, data).map_err(io)?;
+        let mut f = std::fs::File::create(&p).map_err(io)?;
+        if std::io::copy(&mut e, &mut f).map_err(io)? != size {
+            return Err(refused(format!("{path:?} is cut short")));
+        }
+        files.push(rel);
+    }
+    let mut seen = HashSet::new();
+    files.retain(|f| seen.insert(f.clone()));
+    for rel in &files {
+        real_parents(dir, rel).map_err(io)?;
+    }
+    let mut written = Vec::new();
+    for rel in files {
+        let p = dir.join(&rel);
+        // Replaces what is at `p`, a symlink included, without following it.
+        std::fs::rename(staging.path().join(&rel), &p).map_err(io)?;
         written.push(p);
     }
+    if !links.is_empty() {
+        eprintln!(
+            "note: links in the result are not saved: {} (first: {})",
+            links.len(),
+            links[0]
+        );
+    }
     Ok(written)
+}
+
+/// A result entry's path without its `.` parts; `None` when it is absolute,
+/// has a `..`, or (on Windows) names a drive or a stream.
+fn result_path(path: &Path) -> Option<PathBuf> {
+    let mut rel = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(p) if cfg!(windows) && p.to_string_lossy().contains(':') => {
+                return None;
+            }
+            Component::Normal(p) => rel.push(p),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(rel)
+}
+
+/// Creates the directories above `rel` in `dir`; one that is there already
+/// must be a directory itself, not a symlink to one.
+fn real_parents(dir: &Path, rel: &Path) -> std::io::Result<()> {
+    let mut at = dir.to_path_buf();
+    for part in rel.parent().into_iter().flat_map(Path::iter) {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "{} is not a directory",
+                    at.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&at)?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Per-rank output state while following.
@@ -2256,7 +2666,9 @@ mod tests {
             )
             .unwrap();
         }
-        let files = project_files(d.path()).unwrap();
+        let got = project_files(d.path()).unwrap();
+        assert_eq!(got.hidden, [".venv/"]);
+        let files = got.files;
         assert_eq!(files, ["a.py", "run.sh"]);
         let b = project_bundle(d.path(), &files).unwrap();
         let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(&b[..]));
@@ -2328,20 +2740,12 @@ mod tests {
             ("adapters.safetensors", &b"weights"[..]),
             ("model/config.json", b"{}"),
             (".hidden", b"h"),
-            ("../evil", b"x"),
         ] {
             let mut h = tar::Header::new_gnu();
             h.set_size(d.len() as u64);
             h.set_mode(0o644);
             h.set_cksum();
-            // `append_data` refuses `..`; write the raw name like a hostile tar would.
-            if n.contains("..") {
-                h.as_gnu_mut().unwrap().name[..n.len()].copy_from_slice(n.as_bytes());
-                h.set_cksum();
-                t.append(&h, d).unwrap();
-            } else {
-                t.append_data(&mut h, n, d).unwrap();
-            }
+            t.append_data(&mut h, n, d).unwrap();
         }
         let bytes = t.into_inner().unwrap().finish().unwrap();
         let d = tempfile::tempdir().unwrap();
@@ -2354,7 +2758,330 @@ mod tests {
             ]
         );
         assert_eq!(std::fs::read(&got[0]).unwrap(), b"weights");
-        assert!(!d.path().join("evil").exists());
+        assert_eq!(
+            names_in(&d.path().join("p-1")),
+            ["adapters.safetensors", "model"]
+        );
+    }
+
+    /// The names in `dir`, hidden ones included, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A gzip tar of `entries` (name, type, data) with the names as given.
+    fn raw_result(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut t = tar::Builder::new(gz);
+        for (name, kind, data) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+            h.set_entry_type(*kind);
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            if kind.is_symlink() {
+                h.set_link_name("/etc").unwrap();
+            }
+            h.set_cksum();
+            t.append(&h, *data).unwrap();
+        }
+        t.into_inner().unwrap().finish().unwrap()
+    }
+
+    const FILE: tar::EntryType = tar::EntryType::Regular;
+
+    #[test]
+    fn results_with_paths_outside_their_directory_are_refused_whole() {
+        for name in ["../other", "a/../../other", "/other"] {
+            let d = tempfile::tempdir().unwrap();
+            let to = d.path().join("p-1");
+            let bytes = raw_result(&[("ok.txt", FILE, b"ok"), (name, FILE, b"x")]);
+            let e = unpack_result(&bytes, &to).unwrap_err().to_string();
+            assert!(e.contains("outside its directory"), "{name}: {e}");
+            assert!(names_in(&to).is_empty(), "{name}");
+            assert_eq!(names_in(d.path()), ["p-1"], "{name}");
+        }
+    }
+
+    #[test]
+    fn result_links_are_never_written() {
+        let d = tempfile::tempdir().unwrap();
+        let bytes = raw_result(&[
+            ("link", tar::EntryType::Symlink, b""),
+            ("./ok.txt", FILE, b"ok"),
+        ]);
+        let got = unpack_result(&bytes, d.path()).unwrap();
+        assert_eq!(got, [d.path().join("ok.txt")]);
+        assert_eq!(names_in(d.path()), ["ok.txt"]);
+        // A path below the link is a plain directory, not the link's target.
+        let d = tempfile::tempdir().unwrap();
+        let bytes = raw_result(&[
+            ("link", tar::EntryType::Symlink, b""),
+            ("link/x", FILE, b"x"),
+        ]);
+        unpack_result(&bytes, d.path()).unwrap();
+        assert!(!d.path().join("link").is_symlink());
+        assert_eq!(std::fs::read(d.path().join("link/x")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn results_over_a_limit_are_refused_whole() {
+        let limits = super::ResultLimits {
+            file: 1000,
+            total: 1500,
+            entries: 3,
+        };
+        let unpack = |entries: &[(&str, tar::EntryType, &[u8])]| {
+            let d = tempfile::tempdir().unwrap();
+            let r = super::unpack_result_within(&raw_result(entries), d.path(), limits);
+            if r.is_err() {
+                assert!(names_in(d.path()).is_empty());
+            }
+            r.map(|f| f.len()).map_err(|e| e.to_string())
+        };
+        let zeros = vec![0u8; 1001];
+        assert_eq!(
+            unpack(&[("a", FILE, &zeros[..1000]), ("b", FILE, &zeros[..500])]),
+            Ok(2)
+        );
+        let e = unpack(&[("a", FILE, b"ok"), ("b", FILE, &zeros)]).unwrap_err();
+        assert!(e.contains("for one file"), "{e}");
+        let e = unpack(&[("a", FILE, &zeros[..1000]), ("b", FILE, &zeros[..501])]).unwrap_err();
+        assert!(e.contains("unpacks to over 1500"), "{e}");
+        // What is passed over counts too.
+        let e = unpack(&[(".a", FILE, &zeros)]).unwrap_err();
+        assert!(e.contains("for one file"), "{e}");
+        let four = ["a", "b", "c", "d"].map(|n| (n, FILE, &b"x"[..]));
+        assert_eq!(unpack(&four[..3]), Ok(3));
+        let e = unpack(&four).unwrap_err();
+        assert!(e.contains("over 3 files"), "{e}");
+    }
+
+    #[test]
+    fn result_headers_are_bounded_too() {
+        // A long name is held in memory by the tar reader.
+        let name = vec![b'a'; 8 << 20];
+        let bytes = raw_result(&[
+            ("././@LongLink", tar::EntryType::GNULongName, &name),
+            ("a", FILE, b"x"),
+        ]);
+        assert!(bytes.len() < 1 << 20);
+        let d = tempfile::tempdir().unwrap();
+        let e = unpack_result(&bytes, d.path()).unwrap_err().to_string();
+        assert!(e.contains("too large"), "{e}");
+        assert!(names_in(d.path()).is_empty());
+    }
+
+    #[test]
+    fn truncated_results_are_refused_whole() {
+        let mut h = tar::Header::new_gnu();
+        h.set_path("a").unwrap();
+        h.set_size(5000);
+        h.set_mode(0o644);
+        h.set_cksum();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(h.as_bytes()).unwrap();
+        gz.write_all(b"short").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        assert!(unpack_result(&gz.finish().unwrap(), d.path()).is_err());
+        assert!(names_in(d.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn results_do_not_follow_symlinks_already_in_the_directory() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let (to, other) = (d.path().join("to"), d.path().join("other"));
+        std::fs::create_dir(&to).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("kept"), "kept").unwrap();
+        symlink(other.join("kept"), to.join("a")).unwrap();
+        symlink(&other, to.join("sub")).unwrap();
+        unpack_result(&raw_result(&[("a", FILE, b"new")]), &to).unwrap();
+        assert!(!to.join("a").is_symlink());
+        assert_eq!(std::fs::read(to.join("a")).unwrap(), b"new");
+        assert_eq!(std::fs::read(other.join("kept")).unwrap(), b"kept");
+        assert!(unpack_result(&raw_result(&[("sub/x", FILE, b"x")]), &to).is_err());
+        assert_eq!(names_in(&other), ["kept"]);
+    }
+
+    /// Runs git in `dir`.
+    fn git(dir: &Path, args: &[&str]) {
+        let o = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {o:?}");
+    }
+
+    #[test]
+    fn untracked_hidden_files_are_left_out_and_named() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |name: &str, data: &str| {
+            let p = d.path().join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        };
+        w("a.py", "x");
+        w("gone.py", "x");
+        w(".gitignore", "*.log\n");
+        w(".github/ci.yml", "x");
+        git(d.path(), &["init", "-q"]);
+        git(d.path(), &["add", "-A"]);
+        std::fs::remove_file(d.path().join("gone.py")).unwrap();
+        w("new.py", "x");
+        w("x.log", "x");
+        w(".env", "x");
+        w("sub/.npmrc", "x");
+        w(".private/key", "x");
+        w(".cuaignore", ".quiet\n");
+        w(".quiet", "x");
+        let got = project_files(d.path()).unwrap();
+        assert_eq!(
+            got.files,
+            [".github/ci.yml", ".gitignore", "a.py", "new.py"]
+        );
+        assert_eq!(got.hidden, [".env", ".private/key", "sub/.npmrc"]);
+        let notes = got.notes();
+        assert_eq!(notes.len(), 1);
+        for name in &got.hidden {
+            assert!(notes[0].contains(name.as_str()), "{notes:?}");
+        }
+        project_bundle(d.path(), &got.files).unwrap();
+    }
+
+    /// The files of a bundle with their data; every entry is a regular file.
+    #[cfg(unix)]
+    fn unbundled(b: &[u8]) -> BTreeMap<String, String> {
+        tar::Archive::new(flate2::read::GzDecoder::new(b))
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                assert!(e.header().entry_type().is_file());
+                let name = e.path().unwrap().to_string_lossy().to_string();
+                let mut data = String::new();
+                e.read_to_string(&mut data).unwrap();
+                (name, data)
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_out_of_the_project_are_refused() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("f"), "outside").unwrap();
+        for in_git in [false, true] {
+            for target in [
+                outside.path().join("f"),
+                outside.path().to_path_buf(),
+                outside.path().join("missing"),
+                PathBuf::from("missing"),
+                PathBuf::from("../.."),
+                PathBuf::from("link"),
+            ] {
+                let d = tempfile::tempdir().unwrap();
+                std::fs::create_dir(d.path().join("sub")).unwrap();
+                std::fs::write(d.path().join("a.py"), "x").unwrap();
+                symlink(&target, d.path().join("sub/link")).unwrap();
+                if in_git {
+                    git(d.path(), &["init", "-q"]);
+                    git(d.path(), &["add", "-A"]);
+                }
+                let e = project_files(d.path()).unwrap_err().to_string();
+                assert!(e.contains("\"sub/link\""), "{target:?}: {e}");
+                // The bundle checks for itself.
+                let files = ["a.py".to_string(), "sub/link".to_string()];
+                let e = project_bundle(d.path(), &files).unwrap_err().to_string();
+                assert!(e.contains("\"sub/link\""), "{target:?}: {e}");
+                // Leaving it out is the way on.
+                std::fs::write(d.path().join(".cuaignore"), "link\n").unwrap();
+                assert_eq!(project_files(d.path()).unwrap().files, ["a.py"]);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_directory_replaced_by_a_symlink_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("f"), "outside").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        std::fs::write(d.path().join("sub/f"), "x").unwrap();
+        git(d.path(), &["init", "-q"]);
+        git(d.path(), &["add", "-A"]);
+        std::fs::remove_dir_all(d.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join("sub")).unwrap();
+        let e = project_files(d.path()).unwrap_err().to_string();
+        assert!(e.contains("\"sub\""), "{e}");
+        // Also when the swap comes after every check.
+        let root = d.path().canonicalize().unwrap();
+        assert!(super::read_project_file(&root, "sub/f").is_err());
+        assert!(super::read_project_file(&root, "../f").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_files_are_read() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::write(root.join("f"), "x").unwrap();
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::os::unix::fs::symlink("f", root.join("link")).unwrap();
+        let fifo = std::ffi::CString::new(root.join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path, alive for the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            super::read_project_file(&root, "f").unwrap(),
+            (b"x".to_vec(), false)
+        );
+        for name in ["dir", "link", "fifo"] {
+            assert!(super::read_project_file(&root, name).is_err(), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_inside_the_project_send_only_files_that_go_themselves() {
+        use std::os::unix::fs::symlink;
+        for in_git in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir(d.path().join("sub")).unwrap();
+            std::fs::write(d.path().join("sub/a.py"), "a").unwrap();
+            std::fs::write(d.path().join("skipped"), "s").unwrap();
+            std::fs::write(d.path().join(".cuaignore"), "skipped\n").unwrap();
+            symlink("sub/a.py", d.path().join("rel")).unwrap();
+            symlink(d.path().join("sub/a.py"), d.path().join("abs")).unwrap();
+            symlink("rel", d.path().join("chain")).unwrap();
+            symlink(".env", d.path().join("env")).unwrap();
+            symlink("skipped", d.path().join("ignored")).unwrap();
+            symlink("sub", d.path().join("dir")).unwrap();
+            symlink("..", d.path().join("sub/up")).unwrap();
+            std::fs::write(d.path().join(".env"), "hidden").unwrap();
+            if in_git {
+                git(d.path(), &["init", "-q"]);
+            }
+            let got = project_files(d.path()).unwrap();
+            assert_eq!(got.files, ["abs", "chain", "rel", "sub/a.py"]);
+            assert_eq!(got.links, ["dir", "env", "ignored", "sub/up"]);
+            assert!(got.hidden.contains(&".env".to_string()));
+            assert_eq!(got.notes().len(), 2);
+            let b = unbundled(&project_bundle(d.path(), &got.files).unwrap());
+            assert!(b.keys().eq(got.files.iter()), "{b:?}");
+            assert!(b.values().all(|v| v == "a"), "{b:?}");
+            // A link to a file that does not go is refused by the bundle too.
+            assert!(project_bundle(d.path(), &["env".to_string()]).is_err());
+        }
     }
 
     #[test]

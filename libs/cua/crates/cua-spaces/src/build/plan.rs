@@ -7,7 +7,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::base::{Base, classify_base};
+use super::base::{Base, classify_base, python_script};
 use super::context::{CopyEntry, plan_copy};
 use super::recipe::{BuildRecipe, BuildStep, ImageConfig, RECIPE_VERSION};
 use crate::error::{Error, Result};
@@ -140,7 +140,12 @@ pub(super) fn plan(
         &RECIPE_VERSION.to_string(),
         &base.image,
         base_digest.unwrap_or(""),
-        base.python.as_deref().unwrap_or(""),
+        // The script, not only the version: a changed pin rebuilds the layer.
+        &base
+            .python
+            .as_deref()
+            .map(python_script)
+            .unwrap_or_default(),
         &shape.kind,
         &shape.cpus.to_string(),
         &shape.memory_mb.to_string(),

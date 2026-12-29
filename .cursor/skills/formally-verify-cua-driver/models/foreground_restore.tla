@@ -1,11 +1,11 @@
 \* SPDX-License-Identifier: MIT
 \* Copyright (c) 2026 Cua AI, Inc.
 ---- MODULE foreground_restore ----
-\* One macOS foreground turn: with_foreground_assist and
-\* with_foreground_hid_activation in platform-macos/src/input/skylight.rs. The same
+\* One macOS foreground turn: ForegroundHold, for an assisted or a
+\* global HID delivery, in platform-macos/src/input/skylight.rs. The same
 \* save-front, act, put-it-back shape is in type_text's browser path
-\* (platform-macos/src/tools/type_text.rs, reactivate_application) and the foreground
-\* invoke_menu restore (platform-macos/src/tools/invoke_menu.rs).
+\* (platform-macos/src/os/text.rs, reactivate_application) and the foreground
+\* invoke_menu restore (platform-macos/src/os/menu.rs).
 \* Apps: U (in front before the turn), T (the target), O (another app).
 \*
 \* One switch selects the code:
@@ -19,8 +19,8 @@
 \* in that gap is still overridden; and the HID route's second set_front(T)
 \* after a slow focus wait is one Front here. Both windows are milliseconds.
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config foreground_restore.cfg foreground_restore.tla
+\* Check with EveryState:
+\*   everystate -config foreground_restore.cfg foreground_restore.tla
 \*     main today: FR1 fails, the restore undoes your app switch
 \*   ... -config foreground_restore_fixed.cfg   every invariant holds
 EXTENDS Naturals

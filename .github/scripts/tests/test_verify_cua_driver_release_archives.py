@@ -106,7 +106,7 @@ def test_slim_cli_archives_reject_bundled_sdk_libraries(
         verify_release_archives(tmp_path, VERSION)
 
 
-def test_missing_cursor_theme_fails_with_archive_and_member(
+def test_missing_app_binary_fails_with_archive_and_member(
     tmp_path: Path,
 ) -> None:
     contracts = _write_valid_release(tmp_path)
@@ -114,7 +114,31 @@ def test_missing_cursor_theme_fails_with_archive_and_member(
         contract for contract in contracts if contract.filename.endswith("darwin-universal.tar.gz")
     )
     missing = (
-        f"cua-driver-rs-{VERSION}-darwin-universal/CuaDriver.app/Contents/MacOS/cua-cursor-theme"
+        f"cua-driver-rs-{VERSION}-darwin-universal/CuaDriver.app/Contents/MacOS/cua-driver"
+    )
+    broken = ArchiveContract(
+        target.filename,
+        tuple(member for member in target.members if member != missing),
+        tuple(member for member in target.executable_members if member != missing),
+        target.optional_members,
+        tuple(member for member in target.binary_members if member != missing),
+        target.binary_format,
+    )
+    _write_tar(tmp_path / target.filename, broken)
+
+    with pytest.raises(ContractError, match=rf"{target.filename} is missing {missing}"):
+        verify_release_archives(tmp_path, VERSION)
+
+
+def test_missing_launch_helper_fails_with_archive_and_member(
+    tmp_path: Path,
+) -> None:
+    contracts = _write_valid_release(tmp_path)
+    target = next(
+        contract for contract in contracts if contract.filename.endswith("darwin-arm64-cli.tar.gz")
+    )
+    missing = (
+        f"cua-driver-rs-{VERSION}-darwin-arm64-cli/CuaDriver.app/Contents/Helpers/cua-launch-helper"
     )
     broken = ArchiveContract(
         target.filename,

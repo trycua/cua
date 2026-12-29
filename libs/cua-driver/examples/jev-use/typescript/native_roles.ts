@@ -4,9 +4,8 @@
 // Cua Driver reports raw platform roles (macOS AX, Windows UIA
 // control_type_name, Linux AT-SPI role names) and does not normalize them, so
 // jev-use owns this closed mapping. Every table is keyed by the output of
-// normalizedRole, a port of Driver's private normalized_role in
-// cua-driver-core/src/expectation.rs, so raw roles that Driver's verify_state
-// treats as the same role can never map to different role classes here.
+// normalizedRole, so two spellings of one role can never map to different role
+// classes here.
 
 export type Platform = 'macos' | 'windows' | 'linux';
 export type RoleClass =

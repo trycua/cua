@@ -416,9 +416,11 @@ def main(argv: list[str] | None = None, registry: Registry | None = None) -> int
     summary["silent"] = [o.key for o in silent]
     print(json.dumps({"version": version, **summary}))
     for o in silent:
+        seen = ", ".join(sorted({t.floating_version or "no doctor report" for t in o.tags}))
+        builder = OSES.get(o.key, (o.key, o.key))[1] or o.key
         print(
-            f"::error::{OSES[o.key][1]} succeeded but {', '.join(t.ref for t in o.tags)} "
-            f"does not report cua-spacesd {version}: the run pushed nothing new",
+            f"::error::{builder} succeeded for cua-spacesd {version} but "
+            f"{', '.join(t.ref for t in o.tags)} reports {seen} instead of {version}",
             file=sys.stderr,
         )
     return 1 if silent else 0

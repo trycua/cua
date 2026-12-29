@@ -415,6 +415,11 @@ async def run_interactive(
     env.headless = headless
 
     # Reset and get initial state
-    screenshot, task_cfg = await env.reset(task_id=task_index)
+    try:
+        screenshot, task_cfg = await env.reset(task_id=task_index)
+    except BaseException:
+        # The caller never gets env, so nobody else can release its sandbox.
+        await env.close()
+        raise
 
     return env, screenshot, task_cfg

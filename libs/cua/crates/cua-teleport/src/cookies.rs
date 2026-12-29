@@ -22,9 +22,9 @@
 //!
 //! Registrable-domain grouping itself (deciding that `github.com` is the apex,
 //! not `com`) depends on a current Public Suffix List; [`registrable_domain`]
-//! is a conservative fallback that fails *safe* toward under-capture: an
-//! unrecognized multi-label suffix is treated as its own isolated origin rather
-//! than grouped with siblings.
+//! is a conservative stand-in that leans toward under-capture. It knows the
+//! common suffixes under which unrelated owners register names (`com.mx`,
+//! `github.io`), and a bare suffix is never a site with subdomains.
 
 /// Normalizes a cookie `host_key` or a host for comparison: trims surrounding
 /// whitespace, strips a single leading dot (the domain-cookie marker) and
@@ -39,14 +39,15 @@ pub fn normalize_host(host: &str) -> String {
 /// Whether a cookie with this `host_key` belongs to the site whose
 /// registrable-domain apex is `apex`. True for the apex itself, its leading-dot
 /// domain form, and any subdomain under it; false for a look-alike or a
-/// different registrable domain.
+/// different registrable domain. An `apex` that is itself a public suffix
+/// (`com.mx`) matches only itself: the names under it have different owners.
 pub fn host_key_in_site(host_key: &str, apex: &str) -> bool {
     let h = normalize_host(host_key);
     let a = normalize_host(apex);
     if a.is_empty() || h.is_empty() {
         return false;
     }
-    h == a || h.ends_with(&format!(".{a}"))
+    h == a || (!is_public_suffix(&a) && h.ends_with(&format!(".{a}")))
 }
 
 /// Splits `host_keys` into the rows kept for `apex` and the rows dropped. The
@@ -67,32 +68,82 @@ pub fn partition_host_keys<'a>(
     (kept, dropped)
 }
 
-/// A small, embedded set of multi-label public suffixes under which the
-/// registrable domain is the last *three* labels rather than the last two.
-/// This is not a full Public Suffix List; it exists only so the conservative
-/// fallback groups the common cases correctly and, for anything it does not
-/// know, fails safe toward treating a host as its own isolated origin.
-const MULTI_LABEL_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "gov.uk", "ac.uk", "co.jp", "com.au", "com.br", "co.nz", "co.in", "com.cn",
+/// Second-level labels that country registries sell names under
+/// (`example.co.uk`, `example.com.mx`).
+const REGISTRY_LABELS: &[&str] = &[
+    "ac", "co", "com", "edu", "go", "gob", "gouv", "gov", "gv", "mil", "ne", "net", "nom", "or",
+    "org",
 ];
 
-/// A conservative registrable domain for `host`. With a current Public Suffix
-/// List this is exact; here it recognizes a small set of two-label suffixes and
-/// otherwise takes the last two labels. When a host is a bare public-suffix-like
-/// token it returns the host unchanged, so an unknown suffix stays isolated
-/// (fail safe toward under-capture, red-team F8).
+/// Registry domains whose label is an ordinary name elsewhere (`id.me`).
+const REGISTRY_DOMAINS: &[&str] = &[
+    "asn.au", "id.au", "ltd.uk", "me.uk", "nhs.uk", "plc.uk", "sch.uk",
+];
+
+/// Hosting domains whose direct subdomains belong to different customers.
+const SHARED_HOSTS: &[&str] = &[
+    "a.run.app",
+    "appspot.com",
+    "azurestaticapps.net",
+    "azurewebsites.net",
+    "blogspot.com",
+    "cloudfront.net",
+    "firebaseapp.com",
+    "fly.dev",
+    "github.io",
+    "gitlab.io",
+    "glitch.me",
+    "herokuapp.com",
+    "myshopify.com",
+    "netlify.app",
+    "ngrok-free.app",
+    "ngrok.app",
+    "ngrok.io",
+    "onrender.com",
+    "pages.dev",
+    "s3.amazonaws.com",
+    "streamlit.app",
+    "surge.sh",
+    "trycloudflare.com",
+    "vercel.app",
+    "web.app",
+    "workers.dev",
+];
+
+/// Whether unrelated owners hold the names directly under `domain`
+/// (normalized): a top-level domain, a country's registry domain, or a shared
+/// hosting domain.
+fn is_public_suffix(domain: &str) -> bool {
+    match domain.split_once('.') {
+        None => true,
+        Some((second, tld)) => {
+            SHARED_HOSTS.contains(&domain)
+                || REGISTRY_DOMAINS.contains(&domain)
+                || (tld.len() == 2
+                    && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                    && REGISTRY_LABELS.contains(&second))
+        }
+    }
+}
+
+/// The registrable domain of `host`: its longest known public suffix plus one
+/// label. A suffix this does not know splits after the last label, so it
+/// groups names an exact Public Suffix List may keep apart; a host that is
+/// itself a public suffix is returned unchanged and has no siblings
+/// ([`host_key_in_site`], red-team F8).
 pub fn registrable_domain(host: &str) -> String {
     let host = normalize_host(host);
     let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() <= 2 {
-        return host;
+    let mut site = labels.join(".");
+    // From the longest candidate down, so `a.run.app` wins over `app`.
+    for i in 1..labels.len() {
+        let suffix = labels[i..].join(".");
+        if is_public_suffix(&site) || is_public_suffix(&suffix) {
+            break;
+        }
+        site = suffix;
     }
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if MULTI_LABEL_SUFFIXES.contains(&last_two.as_str()) && labels.len() >= 3 {
-        // Registrable domain is the last three labels (e.g. example.co.uk).
-        return format!("{}.{}", labels[labels.len() - 3], last_two);
-    }
-    last_two
+    site
 }
 
 #[cfg(test)]
@@ -212,9 +263,34 @@ mod tests {
         assert_eq!(registrable_domain("shop.example.co.uk"), "example.co.uk");
         // A single-label host is its own isolated origin.
         assert_eq!(registrable_domain("localhost"), "localhost");
-        // An unknown two-label suffix is treated as last-two labels, and a
-        // three-label host under an unknown suffix stays isolated to those two
-        // rather than being grouped too broadly.
+        // A host under an unknown suffix groups by its last two labels.
         assert_eq!(registrable_domain("a.b.internal"), "b.internal");
+    }
+
+    /// Choosing one bank, shop or hosted app must never take a neighbour's
+    /// sign-in with it.
+    #[test]
+    fn unrelated_owners_under_one_suffix_stay_apart() {
+        for (host, site, suffix) in [
+            ("www.bank.com.mx", "bank.com.mx", "com.mx"),
+            ("login.shop.com.sg", "shop.com.sg", "com.sg"),
+            ("a.example.co.kr", "example.co.kr", "co.kr"),
+            ("x.dept.gob.ar", "dept.gob.ar", "gob.ar"),
+            ("alice.github.io", "alice.github.io", "github.io"),
+            ("api.app-1.vercel.app", "app-1.vercel.app", "vercel.app"),
+            ("svc-uc.a.run.app", "svc-uc.a.run.app", "a.run.app"),
+        ] {
+            assert_eq!(registrable_domain(host), site);
+            assert!(host_key_in_site(host, site), "{host} in {site}");
+            // The suffix itself is a site of its own, without subdomains.
+            assert_eq!(registrable_domain(suffix), suffix);
+            assert!(host_key_in_site(suffix, suffix));
+            assert!(!host_key_in_site(host, suffix), "{host} in {suffix}");
+        }
+        assert!(!host_key_in_site("github.com", "com"));
+        // Two-label sites with a country domain are ordinary sites.
+        assert_eq!(registrable_domain("api.t.co"), "t.co");
+        assert_eq!(registrable_domain("api.id.me"), "id.me");
+        assert_eq!(registrable_domain("www.example.de"), "example.de");
     }
 }

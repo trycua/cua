@@ -117,9 +117,6 @@ import UniformTypeIdentifiers
     #expect(throws: SipError.self) { try Sip.requireVNCExecutable(nil) }
     #expect(throws: SipError.self) { try Sip.validateVNCPasswordCharacters("Uppercase") }
 
-    let vncPasswords = Swift.Set<String>((0..<8).map { _ in Sip.makeVNCPassword() })
-    #expect(vncPasswords.allSatisfy { $0.utf8.count == 8 })
-    #expect(vncPasswords.count > 1)
 }
 
 @MainActor @Test("recovery automation enters the requested csrutil command and verifies its result")
@@ -499,16 +496,16 @@ func sipRecoveryLanguageHelpers() {
         #expect(!SipRecoveryLanguage.isEnglishQWERTY(nonEnglish), "Expected \(nonEnglish) to require override")
     }
 
-    let setCmd = SipRecoveryLanguage.setCommand(value: "de'$(id)", password: "pa'ss")
+    let setCmd = SipRecoveryLanguage.setCommand(value: "de'$(id)")
     #expect(
         setCmd
-            == "printf '%s\\n' 'pa'\\''ss' | /usr/bin/sudo -S -p '' /usr/sbin/nvram 'prev-lang:kbd=de'\\''$(id)'")
+            == "/usr/bin/sudo -S -p '' /usr/sbin/nvram 'prev-lang:kbd=de'\\''$(id)'")
     #expect(
-        SipRecoveryLanguage.deleteCommand(password: "lume")
-            == "printf '%s\\n' 'lume' | /usr/bin/sudo -S -p '' /usr/sbin/nvram -d 'prev-lang:kbd'")
+        SipRecoveryLanguage.deleteCommand
+            == "/usr/bin/sudo -S -p '' /usr/sbin/nvram -d 'prev-lang:kbd'")
     #expect(
-        SipRecoveryLanguage.syncCommand(password: "lume")
-            == "printf '%s\\n' 'lume' | /usr/bin/sudo -S -p '' /usr/sbin/nvram -s")
+        SipRecoveryLanguage.syncCommand
+            == "/usr/bin/sudo -S -p '' /usr/sbin/nvram -s")
     #expect(RecoveryLanguageState.unset.manualRestoreHint == "sudo /usr/sbin/nvram -d prev-lang:kbd && sudo /usr/sbin/nvram -s")
     #expect(
         RecoveryLanguageState.value("de-DE:3").manualRestoreHint
@@ -521,7 +518,7 @@ func sipRecoveryLanguageLifecycle() async throws {
 
     // 1. Already English QWERTY: no writes.
     var commands: [String] = []
-    let skipped = try await SipRecoveryLanguage.ensureEnglish(password: "lume", timeout: passthroughTimeout) { cmd, _ in
+    let skipped = try await SipRecoveryLanguage.ensureEnglish(password: "lume", timeout: passthroughTimeout) { cmd, _, _ in
         commands.append(cmd)
         return SSHResult(exitCode: 0, output: "prev-lang:kbd\ten:0\n")
     }
@@ -530,37 +527,41 @@ func sipRecoveryLanguageLifecycle() async throws {
 
     // 2. Unset -> set en-US:0 + sync -> restore deletes + syncs.
     commands = []
+    var inputs: [Data?] = []
     let savedUnset = try await SipRecoveryLanguage.ensureEnglish(password: "lume", timeout: passthroughTimeout) {
-        cmd, _ in
+        cmd, input, _ in
         commands.append(cmd)
+        inputs.append(input)
         if commands.count == 1 {
             return SSHResult(exitCode: 1, output: "nvram: Error getting variable - 'prev-lang:kbd': (iokit/common) data was not found")
         }
         return SSHResult(exitCode: 0, output: "")
     }
     #expect(savedUnset == .unset)
+    // The password goes to sudo's input, never into a command.
+    #expect(inputs == [nil, Data("lume\n".utf8), Data("lume\n".utf8)])
     #expect(
         commands == [
             SipRecoveryLanguage.readCommand,
-            SipRecoveryLanguage.setCommand(value: "en-US:0", password: "lume"),
-            SipRecoveryLanguage.syncCommand(password: "lume"),
+            SipRecoveryLanguage.setCommand(value: "en-US:0"),
+            SipRecoveryLanguage.syncCommand,
         ])
 
     commands = []
-    await SipRecoveryLanguage.restore(.unset, password: "lume", timeout: passthroughTimeout) { cmd, _ in
+    await SipRecoveryLanguage.restore(.unset, password: "lume", timeout: passthroughTimeout) { cmd, _, _ in
         commands.append(cmd)
         return SSHResult(exitCode: 0, output: "")
     }
     #expect(
         commands == [
-            SipRecoveryLanguage.deleteCommand(password: "lume"),
-            SipRecoveryLanguage.syncCommand(password: "lume"),
+            SipRecoveryLanguage.deleteCommand,
+            SipRecoveryLanguage.syncCommand,
         ])
 
     // 3. Non-English -> set en-US:0 + sync -> restore original value + sync.
     commands = []
     let savedGerman = try await SipRecoveryLanguage.ensureEnglish(password: "lume", timeout: passthroughTimeout) {
-        cmd, _ in
+        cmd, _, _ in
         commands.append(cmd)
         if commands.count == 1 { return SSHResult(exitCode: 0, output: "prev-lang:kbd\tde-DE:3\n") }
         return SSHResult(exitCode: 0, output: "")
@@ -568,20 +569,20 @@ func sipRecoveryLanguageLifecycle() async throws {
     #expect(savedGerman == .value("de-DE:3"))
 
     commands = []
-    await SipRecoveryLanguage.restore(.value("de-DE:3"), password: "lume", timeout: passthroughTimeout) { cmd, _ in
+    await SipRecoveryLanguage.restore(.value("de-DE:3"), password: "lume", timeout: passthroughTimeout) { cmd, _, _ in
         commands.append(cmd)
         return SSHResult(exitCode: 0, output: "")
     }
     #expect(
         commands == [
-            SipRecoveryLanguage.setCommand(value: "de-DE:3", password: "lume"),
-            SipRecoveryLanguage.syncCommand(password: "lume"),
+            SipRecoveryLanguage.setCommand(value: "de-DE:3"),
+            SipRecoveryLanguage.syncCommand,
         ])
 
     // 4. Unreadable response never overwrites.
     commands = []
     let unreadable = try await SipRecoveryLanguage.ensureEnglish(password: "lume", timeout: passthroughTimeout) {
-        cmd, _ in
+        cmd, _, _ in
         commands.append(cmd)
         return SSHResult(exitCode: 1, output: "permission denied")
     }
@@ -591,7 +592,7 @@ func sipRecoveryLanguageLifecycle() async throws {
     // 5. Write failure returns nil and skips sync.
     commands = []
     let writeFailed = try await SipRecoveryLanguage.ensureEnglish(password: "lume", timeout: passthroughTimeout) {
-        cmd, _ in
+        cmd, _, _ in
         commands.append(cmd)
         if commands.count == 1 { return SSHResult(exitCode: 0, output: "prev-lang:kbd\tde-DE:3\n") }
         return SSHResult(exitCode: 1, output: "sudo failed")
@@ -602,7 +603,7 @@ func sipRecoveryLanguageLifecycle() async throws {
     // 6. Sync failure after a successful write still returns the previous state for restoration.
     commands = []
     let syncFailed = try await SipRecoveryLanguage.ensureEnglish(password: "lume", timeout: passthroughTimeout) {
-        cmd, _ in
+        cmd, _, _ in
         commands.append(cmd)
         switch commands.count {
         case 1: return SSHResult(exitCode: 0, output: "prev-lang:kbd\tfr:1\n")
@@ -614,7 +615,7 @@ func sipRecoveryLanguageLifecycle() async throws {
 
     // 7. Restore failure is best-effort and skips sync when the write itself fails.
     commands = []
-    await SipRecoveryLanguage.restore(.value("de-DE:3"), password: "lume", timeout: passthroughTimeout) { cmd, _ in
+    await SipRecoveryLanguage.restore(.value("de-DE:3"), password: "lume", timeout: passthroughTimeout) { cmd, _, _ in
         commands.append(cmd)
         return SSHResult(exitCode: 1, output: "sudo failed")
     }
@@ -625,7 +626,7 @@ func sipRecoveryLanguageLifecycle() async throws {
         _ = try await SipRecoveryLanguage.ensureEnglish(
             password: "lume",
             timeout: { _, op in throw SipError.timedOut(op) },
-            run: { _, _ in SSHResult(exitCode: 0, output: "") })
+            run: { _, _, _ in SSHResult(exitCode: 0, output: "") })
     }
 }
 

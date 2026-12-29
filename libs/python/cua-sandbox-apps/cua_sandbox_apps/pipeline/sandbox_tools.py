@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 # Global registry for cleanup_all_sandboxes() only
 _all_sandboxes: dict[str, Any] = {}
 
+# The most that is copied from a file of a sandbox into the memory of this process.
+MAX_FILE_BYTES = 10 * 1024 * 1024
+# The command has its own timeout in the sandbox; this much later the call itself is given up.
+_TIMEOUT_GRACE = 15
+
 
 def _is_windows(sb: Any) -> bool:
     info = getattr(sb, "_runtime_info", None)
@@ -171,8 +176,8 @@ def make_sandbox_tools(
         logger.info("[%s] $ %s", name, command[:120])
         try:
             result = await asyncio.wait_for(
-                sb.shell.run(command),
-                timeout=timeout,
+                sb.shell.run(command, timeout=timeout),
+                timeout=timeout + _TIMEOUT_GRACE,
             )
             status = "OK" if result.returncode == 0 else f"FAIL(exit={result.returncode})"
             logger.info("[%s] %s | stdout=%d bytes", name, status, len(result.stdout))
@@ -267,9 +272,13 @@ def make_sandbox_tools(
 
         try:
             try:
+                size = await sb.files.size(path)
+                if size > MAX_FILE_BYTES:
+                    raise ValueError(f"{size} bytes is too much to read whole")
                 text = await sb.files.read_text(path)
             except Exception as api_err:
-                # Image without the file API: fall back to a quoted shell command.
+                # Large file, or image without the file API: read the first lines with
+                # a quoted shell command.
                 logger.info("[%s] file API read failed (%s); using shell", name, api_err)
                 result = await sb.shell.run(_shell_read_command(path, max_lines, _is_windows(sb)))
                 if result.returncode != 0:
@@ -346,8 +355,7 @@ def make_sandbox_tools(
     async def delete_sandbox(args: dict[str, Any]) -> dict[str, Any]:
         name = args["name"]
 
-        sb = sandboxes.pop(name, None)
-        _all_sandboxes.pop(name, None)
+        sb = sandboxes.get(name)
         if not sb:
             return {
                 "content": [
@@ -357,11 +365,14 @@ def make_sandbox_tools(
 
         try:
             await sb.destroy()
-            logger.info("Deleted sandbox %s", name)
-            return {"content": [{"type": "text", "text": f"OK: sandbox '{name}' deleted."}]}
         except Exception as e:
+            # It may still run, so it stays registered for the cleanup.
             logger.warning("Error deleting sandbox %s: %s", name, e)
-            return {"content": [{"type": "text", "text": f"WARN: sandbox deleted with error: {e}"}]}
+            return _err(f"sandbox '{name}' was not deleted: {e}")
+        sandboxes.pop(name, None)
+        _all_sandboxes.pop(name, None)
+        logger.info("Deleted sandbox %s", name)
+        return {"content": [{"type": "text", "text": f"OK: sandbox '{name}' deleted."}]}
 
     return [
         create_sandbox,
@@ -373,13 +384,21 @@ def make_sandbox_tools(
     ]
 
 
+async def destroy_sandboxes(sandboxes: dict[str, Any]) -> None:
+    """Delete every sandbox of a registry. One that cannot be deleted stays in
+    the global registry, for :func:`cleanup_all_sandboxes`."""
+    for name, sb in list(sandboxes.items()):
+        sandboxes.pop(name, None)
+        try:
+            await sb.destroy()
+        except Exception as e:
+            _all_sandboxes[name] = sb
+            logger.warning("Cleanup failed for %s: %s", name, e)
+        else:
+            _all_sandboxes.pop(name, None)
+            logger.info("Cleanup: deleted sandbox %s", name)
+
+
 async def cleanup_all_sandboxes() -> None:
     """Force-delete all live sandboxes. Called by orchestrator on shutdown."""
-    for name in list(_all_sandboxes):
-        sb = _all_sandboxes.pop(name, None)
-        if sb:
-            try:
-                await sb.destroy()
-                logger.info("Cleanup: deleted sandbox %s", name)
-            except Exception as e:
-                logger.warning("Cleanup failed for %s: %s", name, e)
+    await destroy_sandboxes(dict(_all_sandboxes))

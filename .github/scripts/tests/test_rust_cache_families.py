@@ -263,7 +263,6 @@ def test_rust_cache_families_have_matching_cargo_env_and_main_writers():
     windows = {key[2]: jobs for key, jobs in readers.items() if key[:2] == ("Windows", "X64")}
     assert "libs-cua-driver-rust" not in windows  # retire the mixed archive
     assert "ci-cua-driver-contract-clients.yml/runtime-parity" in windows["windows-unit"]
-    assert "ci-driver-mcp-candidate.yml/candidate" in windows["cua-driver-e2e-shared"]
     assert windows["cua-driver-e2e-browser"] == {
         "e2e-rust-standalone-browser-build.yml/build",
         "e2e-rust-windows.yml/desktop-build",
@@ -352,7 +351,6 @@ def test_driver_cache_profiles_and_producers():
 
     for workflow, name, family in [
         ("ci-rust-linux", "unit", "linux-unit"),
-        ("ci-rust-linux", "pacman", "linux-pacman"),
         ("ci-rust-windows", "shard", "windows-unit"),
         ("ci-rust-windows", "clippy", "windows-clippy"),
         ("ci-swift-linker", "link", "macos-swift-linker"),

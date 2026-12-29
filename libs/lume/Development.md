@@ -55,9 +55,10 @@ This workspace is preconfigured with Swift language support, build tasks, and de
 | Files | `~/.local/share/lume` | `~/.local/share/lume-local` |
 | LaunchAgent | `com.trycua.lume_daemon` | `com.trycua.lume_daemon.local` |
 | Port | 7777 | 7787 |
+| API token | `~/.lume/server.token` | `~/.lume-local/server.token` |
 | Home and VMs | `~/.lume` | `~/.lume-local` |
 | Settings | `~/.config/lume/config.yaml` | `~/.lume-local/config.yaml` |
-| Daemon logs | `/tmp/lume_daemon.log` | `/tmp/lume_daemon.local.log` (or `$LUME_LOCAL_LOG_DIR`) |
+| Daemon logs | `~/Library/Logs/lume/lume_daemon.log` | `~/Library/Logs/lume-local/lume_daemon.local.log` (or `$LUME_LOCAL_LOG_DIR`) |
 | `run --detach` logs | `~/Library/Logs/lume/<vm>.log` | `~/Library/Logs/lume-local/<vm>.log` |
 
 ```bash
@@ -70,7 +71,7 @@ A binary named `lume-local` implies these defaults, like `cua-driver-local`. Exp
 
 `lume-local` uses `LUME_HOME` exactly as given, whitespace included (it is never trimmed into another path), and the scripts refuse a value with leading or trailing whitespace.
 
-The `lume-local` command is a small wrapper that sets `LUME_HOME` to the Local home and `LUME_LOCAL_LOG_DIR` to the daemon's log directory, overriding any values it inherits (often the released Lume's), so the command line and the daemon always agree. The LaunchAgent gets the same two variables, so `lume-local logs` and the logs API read where the daemon writes, also when `LUME_LOCAL_LOG_DIR` moved the logs away from `/tmp`. The installer reads a custom home from `LUME_LOCAL_HOME` (it ignores `LUME_HOME`, which may be the released Lume's) and refuses port 7777. Give `uninstall-local.sh` the same `LUME_LOCAL_HOME`, `LUME_LOCAL_INSTALL_DIR` and `LUME_LOCAL_LOG_DIR` you gave the installer.
+The `lume-local` command is a small wrapper that sets `LUME_HOME` to the Local home and `LUME_LOCAL_LOG_DIR` to the daemon's log directory, overriding any values it inherits (often the released Lume's), so the command line and the daemon always agree. The LaunchAgent gets the same two variables, so `lume-local logs` and the logs API read where the daemon writes, also when `LUME_LOCAL_LOG_DIR` moved the logs away from `~/Library/Logs/lume-local`. The installer reads a custom home from `LUME_LOCAL_HOME` (it ignores `LUME_HOME`, which may be the released Lume's) and refuses port 7777. Give `uninstall-local.sh` the same `LUME_LOCAL_HOME`, `LUME_LOCAL_INSTALL_DIR` and `LUME_LOCAL_LOG_DIR` you gave the installer.
 
 Both scripts canonicalise every path they write or delete (`.`, `..` and symlinks resolved) and refuse any that equals, sits inside, or contains a path the released Lume uses (`~/.lume`, `~/.config/lume`, `~/.local/bin/lume`, `~/.local/share/lume`, the stable plist, daemon logs and `~/Library/Logs/lume`). `$HOME/./.lume`, `$HOME/x/../.lume` and a symlink to `~/.lume` are all refused, so `uninstall-local.sh --yes` cannot delete the released Lume's VMs.
 
@@ -89,15 +90,36 @@ Older versions of `install-local.sh` installed over the released `lume`; those f
 
 ## Testing Offline Unattended Setup
 
-Use a local Apple restore image to exercise the vanilla macOS flow end to end:
+Use an unused VM name and a local Apple restore image. Replace the example
+IPSW path with your file. Record `lume --version`, the preset and the guest
+build so another contributor can repeat the test.
+
+In one terminal, create the guest and leave the viewer running:
 
 ```bash
-lume create macos-tahoe --ipsw ~/Downloads/macos-tahoe.ipsw --unattended tahoe
-lume run macos-tahoe
-lume ssh macos-tahoe 'id -un'
+lume create macos-test --ipsw ~/Downloads/macos-tahoe.ipsw --unattended tahoe
+lume run macos-test --display native --vnc disabled --no-clipboard-device --no-audio-device
 ```
 
-The guest should report `lume`, accept SSH with the default `lume` password,
-and boot without Setup Assistant. Tahoe is the currently verified preset;
-Sequoia's remaining Accessibility-step issue is tracked in
-[#2155](https://github.com/trycua/cua/issues/2155).
+Wait for the desktop without interacting with Setup Assistant. In a second
+terminal, check SSH, the boot time and the logged-in desktop:
+
+```bash
+lume ssh macos-test 'sw_vers; sysctl -n kern.boottime; id -un; stat -f "%Su" /dev/console; pgrep -x Finder; pgrep -x Dock'
+```
+
+Both users should be `lume`, Finder and Dock should each return a PID, and
+the viewer should show an unobstructed desktop. An SSH response alone can
+arrive before the GUI is ready.
+
+Run `lume restart macos-test` in the second terminal. Lume returns as soon
+as it requests the restart. When SSH is available again, rerun the `lume ssh`
+command above. Confirm that `kern.boottime` has changed and that the same
+user and desktop checks pass. Check the viewer again for Setup Assistant.
+
+Run `lume shutdown macos-test` and wait for `lume ls` to show the VM as
+stopped. Keep any credentials in the installer output private.
+
+The example uses the Tahoe preset. On Sequoia, a contributor reported
+that Setup Assistant opened the Accessibility step even though the
+offline checks passed (see [#2155](https://github.com/trycua/cua/issues/2155)).

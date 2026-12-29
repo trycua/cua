@@ -538,3 +538,56 @@ async fn a_connections_own_limits_refuse_a_machine_before_any_cloud_call() {
     assert_eq!(w.fake.calls().len(), before, "{:?}", w.fake.calls());
     assert!(store.resources().unwrap().is_empty());
 }
+
+/// The link moves to another region while a machine runs in the first: the
+/// machine is still found, stopped, started and deleted where it is, and is
+/// never forgotten while it runs.
+#[tokio::test]
+async fn a_machine_outlives_a_link_that_moved_to_another_region() {
+    let w = world(Tier::Vm).await;
+    guest_joins(&w);
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    w.sandboxes.create(create("research")).await.unwrap();
+    let id = inventory(&w).into_keys().next().unwrap();
+
+    let elsewhere = Target {
+        region: Some("eu-west-1".into()),
+        ..aws()
+    };
+    clouds.connect(&elsewhere, false, None).await.unwrap();
+
+    w.sandboxes.suspend("research").await.unwrap();
+    assert_eq!(inventory(&w)[&id].state, "stopped");
+    w.sandboxes.resume("research").await.unwrap();
+    assert_eq!(inventory(&w)[&id].state, "running");
+    w.sandboxes.delete("research").await.unwrap();
+    assert!(
+        inventory(&w).is_empty(),
+        "deleted where it runs, not only forgotten"
+    );
+    assert!(clouds.status(None).await.unwrap().resources.is_empty());
+}
+
+/// Linking a cloud again (another region, a renewed sign-in) does not lift
+/// the budget and the largest machine someone set.
+#[tokio::test]
+async fn linking_again_keeps_the_spending_limits() {
+    let w = world(Tier::Vm).await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = cua_byoc::Store::new(w.dir.path());
+    let mut conn = store.connection("aws").unwrap().unwrap();
+    conn.budget_usd_month = Some(25.0);
+    conn.max_size = Some(model::MaxSize {
+        vcpu: 2,
+        mem_gib: 4,
+    });
+    let max_size = conn.max_size;
+    store.connect(conn).unwrap();
+
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let conn = store.connection("aws").unwrap().unwrap();
+    assert_eq!(conn.budget_usd_month, Some(25.0));
+    assert_eq!(conn.max_size, max_size);
+}

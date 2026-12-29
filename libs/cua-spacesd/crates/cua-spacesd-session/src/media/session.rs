@@ -10,9 +10,16 @@
 //! because its queue drops to the next keyframe instead of growing.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// Tokio's clock, so maintenance ticks and session timestamps share paused
+// (virtual) time in tests. Outside a paused runtime (including native capture
+// threads) it reads the system monotonic clock.
+use tokio::time::Instant;
 
 use cua_media_protocol::v2::{
     self, AudioCodecName, AudioConfig, AudioDirection, AudioSourceRef, AudioTrackState,
@@ -51,6 +58,8 @@ const MAX_GOP_REPLAY_BYTES: usize = 8 * 1024 * 1024;
 /// How long `open` waits for the first frame so the response carries the
 /// authoritative geometry.
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1_500);
+/// The capture generation of a session that captures nothing.
+const NO_CAPTURE: u64 = 0;
 /// Session maintenance cadence (correlation deadlines, stall probes, reaping).
 const TICK: Duration = Duration::from_millis(100);
 /// Default idle refresh: a video session that sent no frame for this long
@@ -154,7 +163,7 @@ pub struct OpenMediaParams {
     pub quic: bool,
     /// New attaches are refused after this instant. A session with no viewer
     /// past it is reaped.
-    pub attach_deadline: Instant,
+    pub attach_deadline: std::time::Instant,
 }
 
 /// A negotiated downlink track.
@@ -267,6 +276,22 @@ impl MediaRuntime {
             .cloned()
     }
 
+    /// The open inputs of `principal`'s sessions on one window.
+    fn inputs_of(&self, target_key: &str, principal: &str) -> Vec<Arc<dyn InteractiveInputLease>> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|session| session.target_key == target_key && session.principal.id == principal)
+            .cloned()
+            .collect::<Vec<_>>();
+        sessions
+            .iter()
+            .filter_map(|session| session.input.lock().unwrap().clone())
+            .collect()
+    }
+
     pub fn session_count(&self) -> usize {
         self.sessions
             .lock()
@@ -313,6 +338,32 @@ impl MediaRuntime {
             .retain(|_, owner| owner != &session.id);
     }
 
+    /// Adds a session, if there is room for it and its window's geometry is
+    /// free when it asks to control it.
+    fn register(&self, session: &Arc<MediaSession>) -> Result<(), MediaError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions.len() >= MAX_MEDIA_SESSIONS {
+            return Err(too_many_sessions());
+        }
+        if session.geometry_control == WindowGeometryControl::Bidirectional {
+            let mut owners = self
+                .geometry_owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if owners.contains_key(&session.target_key) {
+                return Err(MediaError::FailedPrecondition(
+                    "another session already controls this window's geometry".into(),
+                ));
+            }
+            owners.insert(session.target_key.clone(), session.id.clone());
+        }
+        sessions.insert(session.id.clone(), session.clone());
+        Ok(())
+    }
+
     fn resolve_target(&self, spec: &MediaTargetSpec) -> Result<ResolvedTarget, MediaError> {
         match spec {
             MediaTargetSpec::Window { handle, epoch } => {
@@ -353,10 +404,9 @@ impl MediaRuntime {
 
     /// Create a media session and start capturing.
     pub fn open(self: &Arc<Self>, params: OpenMediaParams) -> Result<OpenedMedia, MediaError> {
+        // Checked again when the session is registered; this spares the work.
         if self.session_count() >= MAX_MEDIA_SESSIONS {
-            return Err(MediaError::ResourceExhausted(format!(
-                "at most {MAX_MEDIA_SESSIONS} media sessions per driver"
-            )));
+            return Err(too_many_sessions());
         }
         let (target, target_ref, logical_bounds) = self.resolve_target(&params.target)?;
         if target_ref.is_display()
@@ -366,25 +416,17 @@ impl MediaRuntime {
                 "bidirectional geometry control applies to window targets only".into(),
             ));
         }
+        // Resizing the window is control: a view-only session watches it.
+        let geometry_control = match params.policy {
+            SessionPolicy::ViewOnly => WindowGeometryControl::ObserveOnly,
+            _ => params.geometry_control,
+        };
         let id = format!(
             "media-{}-{:016x}",
             self.next_session.fetch_add(1, Ordering::Relaxed),
             random_u64()
         );
         let target_key = target_key(&target_ref);
-        if params.geometry_control == WindowGeometryControl::Bidirectional {
-            let mut owners = self
-                .geometry_owners
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if owners.contains_key(&target_key) {
-                return Err(MediaError::FailedPrecondition(
-                    "another session already controls this window's geometry".into(),
-                ));
-            }
-            owners.insert(target_key.clone(), id.clone());
-        }
-
         let formats = if params.disable_video {
             Vec::new()
         } else {
@@ -426,7 +468,7 @@ impl MediaRuntime {
             target_key,
             principal: params.principal.clone(),
             policy: params.policy,
-            geometry_control: params.geometry_control,
+            geometry_control,
             codec: codec.clone(),
             video_enabled: !params.disable_video,
             attach_deadline: params.attach_deadline,
@@ -455,9 +497,12 @@ impl MediaRuntime {
                 suspended: None,
             }),
             capture: Mutex::new(None),
-            capture_generation: Arc::new(AtomicU64::new(0)),
+            capture_generation: Arc::new(AtomicU64::new(NO_CAPTURE)),
+            next_generation: AtomicU64::new(NO_CAPTURE + 1),
+            preferences_turn: Mutex::new(()),
             viewers: Mutex::new(Vec::new()),
             next_viewer: AtomicU64::new(1),
+            input_workers: Arc::new(AtomicUsize::new(0)),
             input: Mutex::new(None),
             rate: Mutex::new(RateController::new(bitrate_kbps, max_fps)),
             audio_tracks: Mutex::new(Vec::new()),
@@ -465,7 +510,7 @@ impl MediaRuntime {
             first_frame_signal: (Mutex::new(false), std::sync::Condvar::new()),
             last_keyframe_request: Mutex::new(None),
             geometry_revision: AtomicU64::new(0),
-            capture_paused: std::sync::atomic::AtomicBool::new(false),
+            capture_paused: Mutex::new(false),
             idle_keyframe: *self
                 .idle_keyframe
                 .lock()
@@ -473,22 +518,24 @@ impl MediaRuntime {
             last_idle_keyframe: Mutex::new(None),
         });
 
-        if session.video_enabled {
-            session.start_capture(&formats)?;
-        } else {
-            *session.first_frame_signal.0.lock().unwrap() = true;
-        }
-        let audio = match params.audio.as_ref() {
-            Some(request) => session.start_audio(request, params.quic, &target)?,
-            None => None,
+        // Registered before anything starts, so whatever closes sessions (a
+        // rotated token, a window that went away) finds this one too, and a
+        // failed start leaves nothing behind.
+        self.register(&session)?;
+        let audio = match session.start_media(&formats, &params, &target) {
+            Ok(audio) => audio,
+            Err(error) => {
+                self.close(&id, v2::close_code::SESSION_CLOSED);
+                return Err(error);
+            }
         };
         // Authoritative geometry: wait briefly for the first frame.
         session.wait_first_frame(FIRST_FRAME_WAIT);
-
-        self.sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone(), session.clone());
+        if session.is_closed() {
+            return Err(MediaError::Unavailable(
+                "the session was closed while it opened".into(),
+            ));
+        }
         session.spawn_maintenance();
         let opened = session.session_opened();
         Ok(OpenedMedia {
@@ -506,6 +553,12 @@ impl MediaRuntime {
             audio,
         })
     }
+}
+
+fn too_many_sessions() -> MediaError {
+    MediaError::ResourceExhausted(format!(
+        "at most {MAX_MEDIA_SESSIONS} media sessions per driver"
+    ))
 }
 
 pub(crate) fn target_key(target: &MediaTargetRef) -> String {
@@ -626,7 +679,7 @@ pub struct MediaSession {
     pub(crate) geometry_control: WindowGeometryControl,
     pub(crate) codec: VideoCodec,
     pub(crate) video_enabled: bool,
-    attach_deadline: Instant,
+    attach_deadline: std::time::Instant,
     pub(crate) action_capabilities: Vec<ActionCapability>,
     closed: AtomicBool,
     pub(crate) max_fps: AtomicU16,
@@ -634,9 +687,16 @@ pub struct MediaSession {
     pub(crate) bitrate_kbps: AtomicU32,
     pub(crate) video: Mutex<VideoState>,
     capture: Mutex<Option<Arc<dyn CaptureLease>>>,
+    /// The capture whose events count ([`NO_CAPTURE`]: none).
     capture_generation: Arc<AtomicU64>,
+    next_generation: AtomicU64,
+    /// Preference changes apply one at a time: two captures starting at once
+    /// could leave the one whose events are ignored installed.
+    preferences_turn: Mutex<()>,
     pub(crate) viewers: Mutex<Vec<Arc<ViewerShared>>>,
     next_viewer: AtomicU64,
+    /// Sockets that sent input and have not released it yet.
+    pub(crate) input_workers: Arc<AtomicUsize>,
     pub(crate) input: Mutex<Option<Arc<dyn InteractiveInputLease>>>,
     rate: Mutex<RateController>,
     pub(crate) audio_tracks: Mutex<Vec<Arc<AudioTrackRuntime>>>,
@@ -646,8 +706,9 @@ pub struct MediaSession {
     pub(crate) geometry_revision: AtomicU64,
     /// Idle refresh interval (None: off).
     idle_keyframe: Option<Duration>,
-    /// Capture paused because the last socket detached.
-    capture_paused: std::sync::atomic::AtomicBool,
+    /// Capture paused because the last socket detached. Locked before
+    /// `viewers` and `capture`, and held until the capture has been told.
+    capture_paused: Mutex<bool>,
     last_idle_keyframe: Mutex<Option<Instant>>,
 }
 
@@ -735,7 +796,7 @@ impl MediaSession {
         self.closed.load(Ordering::Acquire)
     }
 
-    pub fn attach_deadline(&self) -> Instant {
+    pub fn attach_deadline(&self) -> std::time::Instant {
         self.attach_deadline
     }
 
@@ -783,7 +844,8 @@ impl MediaSession {
         let providers = self
             .providers()
             .ok_or_else(|| MediaError::Unavailable("driver is shutting down".into()))?;
-        let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let previous_generation = self.capture_generation.swap(generation, Ordering::AcqRel);
         self.video
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -793,19 +855,73 @@ impl MediaSession {
             generation,
             active_generation: self.capture_generation.clone(),
         });
-        let lease =
+        let started =
             providers
                 .captures
-                .start(&self.target.id, &self.capture_config(formats), sink)?;
-        let previous = self
-            .capture
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(lease);
+                .start(&self.target.id, &self.capture_config(formats), sink);
+        let lease = match started {
+            Ok(lease) => lease,
+            Err(error) => {
+                // The capture that runs, if any, goes on.
+                self.video
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .capture_generation = previous_generation;
+                let _ = self.capture_generation.compare_exchange(
+                    generation,
+                    previous_generation,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                return Err(error.into());
+            }
+        };
+        let previous = {
+            let paused = self
+                .capture_paused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut capture = self
+                .capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Nobody is watching: `attach` resumes whatever is installed.
+            if *paused {
+                lease.set_paused(true);
+            }
+            capture.replace(lease)
+        };
         if let Some(previous) = previous {
             previous.stop();
         }
+        // Closed meanwhile: `shutdown` may have looked before it was stored.
+        if self.is_closed() {
+            self.stop_media();
+        }
         Ok(())
+    }
+
+    /// Starts what an opening session was asked for.
+    fn start_media(
+        self: &Arc<Self>,
+        formats: &[PixelFormat],
+        params: &OpenMediaParams,
+        target: &ProviderTarget,
+    ) -> Result<Option<NegotiatedAudioInfo>, MediaError> {
+        if self.video_enabled {
+            self.start_capture(formats)?;
+        } else {
+            *self.first_frame_signal.0.lock().unwrap() = true;
+        }
+        let audio = match params.audio.as_ref() {
+            Some(request) => self.start_audio(request, params.quic, target),
+            None => Ok(None),
+        };
+        // As in `start_capture`.
+        if self.is_closed() {
+            self.stop_media();
+        }
+        audio
     }
 
     fn wait_first_frame(&self, timeout: Duration) {
@@ -893,14 +1009,15 @@ impl MediaSession {
 
     /// Attach a new socket. Fails with the close code the socket should use.
     pub fn attach(self: &Arc<Self>) -> Result<Viewer, u16> {
-        if self.is_closed() {
-            return Err(v2::close_code::SESSION_CLOSED);
-        }
         let shared = {
             let mut viewers = self
                 .viewers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Again under the lock: `shutdown` closes the sockets it finds.
+            if self.is_closed() {
+                return Err(v2::close_code::SESSION_CLOSED);
+            }
             if viewers.len() >= MAX_SOCKETS_PER_SESSION {
                 return Err(v2::close_code::TOO_MANY_SOCKETS);
             }
@@ -924,10 +1041,7 @@ impl MediaSession {
         }
         // The first socket after an idle spell resumes a paused capture; the
         // GOP from before the pause is stale, so it asks for a fresh IDR.
-        let was_idle = self.capture_paused.swap(false, Ordering::AcqRel);
-        if was_idle {
-            self.set_capture_paused(false);
-        }
+        let was_idle = self.sync_capture_paused();
         // Keyframe on attach: replay the current GOP when it is short, else
         // force a fresh IDR. Either way the first video packet is a keyframe.
         if self.video_enabled {
@@ -963,30 +1077,41 @@ impl MediaSession {
     }
 
     pub(crate) fn detach(&self, viewer_id: u64) {
-        let now_idle = {
-            let mut viewers = self
-                .viewers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            viewers.retain(|viewer| viewer.id != viewer_id);
-            viewers.is_empty()
-        };
-        // Nobody is watching: stop capturing and encoding until a socket
-        // attaches again (the session itself lives until its ticket expires).
-        if now_idle && !self.capture_paused.swap(true, Ordering::AcqRel) {
-            self.set_capture_paused(true);
-        }
-    }
-
-    fn set_capture_paused(&self, paused: bool) {
-        if let Some(lease) = self
-            .capture
+        self.viewers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            lease.set_paused(paused);
+            .retain(|viewer| viewer.id != viewer_id);
+        // Nobody is watching: stop capturing and encoding until a socket
+        // attaches again (the session itself lives until its ticket expires).
+        self.sync_capture_paused();
+    }
+
+    /// Pauses the capture when no socket is attached and resumes it when one
+    /// is; returns whether it was paused. The sockets are counted under the
+    /// lock, so an attach and a detach at the same time cannot leave a
+    /// watched capture paused.
+    fn sync_capture_paused(&self) -> bool {
+        let mut paused = self
+            .capture_paused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idle = self
+            .viewers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        let was_paused = std::mem::replace(&mut *paused, idle);
+        if was_paused != idle {
+            if let Some(lease) = self
+                .capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                lease.set_paused(idle);
+            }
         }
+        was_paused
     }
 
     /// Ask the encoder for an IDR (used by `RequestKeyframe`, attach and
@@ -1206,6 +1331,7 @@ impl MediaSession {
                 PixelFormat::Png => VideoCodec::Png,
                 PixelFormat::Bgra8 => VideoCodec::Bgra,
             };
+            let captured_at = Instant::now();
             let packet = Arc::new(VideoPacket {
                 descriptor: VideoFrameDescriptor {
                     session_id: WindowSessionId(self.id.clone()),
@@ -1221,11 +1347,11 @@ impl MediaSession {
                 },
                 payload: frame.bytes.clone(),
                 keyframe: frame.keyframe,
-                captured_at: Instant::now(),
+                captured_at,
             });
             video.frames_emitted += 1;
             video.bytes_emitted += frame.bytes.len() as u64;
-            video.last_frame_at = Some(Instant::now());
+            video.last_frame_at = Some(captured_at);
             if packet.keyframe {
                 video.gop.clear();
                 video.gop_bytes = 0;
@@ -1288,6 +1414,10 @@ impl MediaSession {
         max_dimension: u32,
         bitrate_kbps: u32,
     ) -> Result<(u16, u32, u32), MediaError> {
+        let _turn = self
+            .preferences_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old_dimension = self.max_dimension.load(Ordering::Relaxed);
         if max_fps > 0 {
             self.max_fps.store(max_fps.min(240), Ordering::Relaxed);
@@ -1317,7 +1447,12 @@ impl MediaSession {
                     .providers()
                     .and_then(|providers| providers.captures.formats(&self.target.id).ok())
                     .unwrap_or_default();
-                self.start_capture(&formats)?;
+                if let Err(error) = self.start_capture(&formats) {
+                    // The size that is still captured, so that asking for
+                    // this one again tries again.
+                    self.max_dimension.store(old_dimension, Ordering::Relaxed);
+                    return Err(error);
+                }
             } else if let Some(lease) = self
                 .capture
                 .lock()
@@ -1352,7 +1487,7 @@ impl MediaSession {
             config.bitrate_kbps = config.bitrate_kbps.min(quic_bitrate_cap(config.frame_ms));
         }
         let sources = provider.sources();
-        let mut selected = Vec::new();
+        let mut selected: Vec<AudioSourceInfo> = Vec::new();
         if !request.downlink {
             // Uplink only.
         } else if request.source_ids.is_empty() {
@@ -1365,6 +1500,10 @@ impl MediaSession {
             }
         } else {
             for source_id in &request.source_ids {
+                // One capture per source, however often it is named.
+                if selected.iter().any(|source| &source.source_id == source_id) {
+                    continue;
+                }
                 let source = sources
                     .iter()
                     .find(|source| &source.source_id == source_id)
@@ -1630,7 +1769,27 @@ impl MediaSession {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.capture_generation.fetch_add(1, Ordering::AcqRel);
+        self.stop_media();
+        let viewers = std::mem::take(
+            &mut *self
+                .viewers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for viewer in viewers {
+            viewer.close(code);
+        }
+        let (lock, signal) = &self.first_frame_signal;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        signal.notify_all();
+    }
+
+    /// Stops everything a closed session runs. Called again by a start that
+    /// was still going on when the session closed.
+    fn stop_media(&self) {
+        self.capture_generation.store(NO_CAPTURE, Ordering::Release);
         // Stop each lease after its lock is released: a native stop waits for
         // in-flight callbacks, and a callback can take that lock (#5376).
         let capture = self
@@ -1657,20 +1816,6 @@ impl MediaSession {
         if let Some(input) = self.input.lock().unwrap().take() {
             input.release_all();
         }
-        let viewers = std::mem::take(
-            &mut *self
-                .viewers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for viewer in viewers {
-            viewer.close(code);
-        }
-        let (lock, signal) = &self.first_frame_signal;
-        *lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        signal.notify_all();
     }
 
     fn spawn_maintenance(self: &Arc<Self>) {
@@ -1705,7 +1850,7 @@ impl MediaSession {
                 } else if !viewers.is_empty() {
                     session.refresh_if_idle();
                 }
-                if viewers.is_empty() && Instant::now() > session.attach_deadline {
+                if viewers.is_empty() && Instant::now().into_std() > session.attach_deadline {
                     tracing::debug!(target: "cua_spacesd_client::media", session = %session.id, "reaping unattached session");
                     if let Some(runtime) = session.runtime.upgrade() {
                         runtime.close(&session.id, v2::close_code::SESSION_CLOSED);
@@ -1749,6 +1894,19 @@ impl MediaSession {
         self.rate.lock().unwrap().current()
     }
 
+    /// Whether this session may send input at all.
+    pub(crate) fn accepts_input(&self) -> bool {
+        self.policy != SessionPolicy::ViewOnly && !self.is_closed()
+    }
+
+    /// The open inputs through which `principal` drove this session's window.
+    pub(crate) fn inputs_of(&self, principal: &str) -> Vec<Arc<dyn InteractiveInputLease>> {
+        self.runtime
+            .upgrade()
+            .map(|runtime| runtime.inputs_of(&self.target_key, principal))
+            .unwrap_or_default()
+    }
+
     /// Open (once) the native interactive input lease for this session.
     pub(crate) fn input_lease(
         &self,
@@ -1757,7 +1915,7 @@ impl MediaSession {
         if let Some(lease) = input.as_ref() {
             return Ok(Some(lease.clone()));
         }
-        if self.policy == SessionPolicy::ViewOnly {
+        if !self.accepts_input() {
             return Ok(None);
         }
         let providers = self.providers().ok_or_else(|| {

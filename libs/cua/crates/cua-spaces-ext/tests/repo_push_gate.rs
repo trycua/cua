@@ -13,6 +13,16 @@ use serde_json::{Value, json};
 const TOKEN: &str = "repo-push-gate-token-0123456789";
 
 async fn bridge_for_ada() -> (MockServer, tempfile::TempDir, cua_spaces::mcp::McpServer) {
+    let (srv, home, server, _) = bridge_and_spaces().await;
+    (srv, home, server)
+}
+
+async fn bridge_and_spaces() -> (
+    MockServer,
+    tempfile::TempDir,
+    cua_spaces::mcp::McpServer,
+    Spaces,
+) {
     let srv = MockServer::start(MockAuth {
         token: Some(TOKEN.into()),
         ..Default::default()
@@ -43,7 +53,7 @@ async fn bridge_for_ada() -> (MockServer, tempfile::TempDir, cua_spaces::mcp::Mc
         })
         .unwrap();
     let server = bridge::server(&spaces, p.clone(), &rec, "run-00000001");
-    (srv, home, server)
+    (srv, home, server, spaces)
 }
 
 async fn rpc(server: &cua_spaces::mcp::McpServer, method: &str, params: Value) -> Value {
@@ -77,4 +87,56 @@ async fn the_agent_is_offered_repo_push() {
         .unwrap();
     let d = t["description"].as_str().unwrap();
     assert!(d.contains("you hold no GitHub access"), "{d}");
+}
+
+/// The repository is read before the person is asked, so an agent names only
+/// its own Space or one it made: nothing runs in any other.
+#[tokio::test]
+async fn repo_push_does_not_read_another_space() {
+    let (_srv, _home, server, spaces) = bridge_and_spaces().await;
+    let other = MockServer::start(MockAuth {
+        token: Some(TOKEN.into()),
+        ..Default::default()
+    })
+    .await;
+    let ran: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let seen = ran.clone();
+    *other.state.script_handler.lock().unwrap() =
+        Some(std::sync::Arc::new(move |_: &_, line: &str| {
+            seen.lock().unwrap().push(line.to_string());
+            None
+        }));
+    let info = spaces
+        .add(
+            &format!("http://{}", other.addr),
+            Some(TOKEN.into()),
+            Some("private".into()),
+        )
+        .await
+        .unwrap();
+    for from in ["private", info.id.as_str()] {
+        ran.lock().unwrap().clear();
+        let out = rpc(
+            &server,
+            "tools/call",
+            json!({"name": "repo_push", "arguments": {
+                "repo": "acme/shop", "branch": "fix", "path": "/home/cua/shop",
+                "from_space": from}}),
+        )
+        .await;
+        assert_eq!(out["result"]["isError"], true, "{out}");
+        assert_eq!(
+            ran.lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains("/home/cua/shop"))
+                .count(),
+            0,
+            "the repository of another Space was read"
+        );
+        assert!(
+            out.to_string().contains("is not a child Space of yours"),
+            "{out}"
+        );
+    }
 }

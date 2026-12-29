@@ -144,10 +144,17 @@ if (durable) {
   } catch {}
 }
 
-const secretValues = [
-  ...Object.values(secrets),
-  ...(cfg.secretEnv ?? []).map((n) => process.env[n]),
-].filter((v) => typeof v === "string" && v.length >= 8);
+// Longest first, so a secret that starts another never leaves its rest behind.
+const longestFirst = (a) => [...new Set(a)].sort((x, y) => y.length - x.length);
+const secretValues = longestFirst(
+  [...Object.values(secrets), ...(cfg.secretEnv ?? []).map((n) => process.env[n])].filter(
+    (v) => typeof v === "string" && v.length >= 8,
+  ),
+);
+// The same as they read inside a JSON line: a key file (quotes, line breaks)
+// is escaped there, and twice when an error's data was already JSON text.
+const jsonInner = (s) => JSON.stringify(s).slice(1, -1);
+const secretJson = longestFirst(secretValues.flatMap((v) => [jsonInner(v), jsonInner(jsonInner(v))]));
 
 // ---- the epoch fence -----------------------------------------------------------
 
@@ -250,7 +257,7 @@ function appendJournal(file, line, sync) {
   checkFence();
   const fd = fs.openSync(J(file), "a", 0o600);
   try {
-    fs.writeSync(fd, line + "\n");
+    fs.appendFileSync(fd, line + "\n");
     if (sync) fs.fsyncSync(fd);
     return fs.fstatSync(fd).size;
   } finally {
@@ -271,21 +278,53 @@ function readLines(file) {
   for (const l of text.split("\n")) {
     if (!l) continue;
     try {
-      out.push(JSON.parse(l));
-    } catch {} // a torn last line
+      const v = JSON.parse(l);
+      if (v && typeof v === "object") out.push(v);
+    } catch {} // a line cut by a crash
   }
   return out;
 }
 
+// A crash or a full disk can leave the last line unfinished. End it, or the
+// next record would be joined to it and lost with it (in tools.jsonl, the
+// intent that keeps a tool call from running twice).
+function endTornLine(file) {
+  let fd;
+  try {
+    fd = fs.openSync(J(file), "r");
+  } catch {
+    return;
+  }
+  const last = Buffer.alloc(1);
+  try {
+    const { size } = fs.fstatSync(fd);
+    if (size === 0 || fs.readSync(fd, last, 0, 1, size - 1) !== 1) return;
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (last[0] !== 10) appendJournal(file, "", Boolean(durable));
+}
+endTornLine("events.jsonl");
+if (durable) endTornLine("tools.jsonl");
+
 let seq = 0;
+let prev = {};
+try {
+  prev = JSON.parse(fs.readFileSync(J("state.json"), "utf8")) ?? {};
+} catch {}
 {
   const evs = readLines("events.jsonl");
   seq = evs.length ? (evs[evs.length - 1].seq ?? 0) : 0;
+  // The launcher replaces state.json when it cannot start the run again (a
+  // failed install or clone), and knows nothing of the session. The log
+  // does: without it the next start would open a new session and send the
+  // run's first prompt a second time.
+  if (!prev.sessionId) {
+    prev.sessionId = evs.findLast((e) => e.type === "session" && typeof e.sessionId === "string")?.sessionId;
+    prev.turn = evs.reduce((n, e) => Math.max(n, Number(e.turn) || 0), prev.turn ?? 0);
+    prev.modeId ??= evs.findLast((e) => e.type === "mode")?.modeId;
+  }
 }
-let prev = {};
-try {
-  prev = JSON.parse(fs.readFileSync(J("state.json"), "utf8"));
-} catch {}
 const state = {
   status: "starting",
   turn: prev.turn ?? 0,
@@ -303,11 +342,13 @@ const state = {
   ...(durable ? { epoch: durable.epoch, degraded: false, agentRestarts: 0 } : {}),
 };
 
-function redact(s) {
+function redact(s, values = secretValues) {
   let out = s;
-  for (const v of secretValues) out = out.split(v).join("[redacted]");
+  for (const v of values) out = out.split(v).join("[redacted]");
   return out;
 }
+// A record's JSON line.
+const redactLine = (line) => redact(line, secretJson);
 
 // A journal line stays small. A tool that reads an image returns it as base64 (hundreds of
 // KB, twice in one event); a command can print megabytes. The transcript keeps what the
@@ -331,12 +372,14 @@ export function shrink(v, depth = 0) {
   return out;
 }
 
-const SYNC_EVENTS = new Set(["turn_started", "turn_ended", "session", "run_exited", "driver_start", "degraded"]);
+const SYNC_EVENTS = new Set(["prompt_queued", "turn_started", "turn_ended", "session", "run_exited", "driver_start", "degraded"]);
 function emit(type, fields = {}) {
   checkFence();
   seq += 1;
-  const line = redact(
-    JSON.stringify({ seq, ts: Date.now(), turn: state.turn, ...(durable ? { epoch: durable.epoch } : {}), type, ...shrink(fields) }),
+  // A queued prompt is journaled whole: after a crash it is sent from here.
+  const kept = type === "prompt_queued" ? fields : shrink(fields);
+  const line = redactLine(
+    JSON.stringify({ seq, ts: Date.now(), turn: state.turn, ...(durable ? { epoch: durable.epoch } : {}), type, ...kept }),
   );
   appendJournal("events.jsonl", line, Boolean(durable) && SYNC_EVENTS.has(type));
   if (durable) logActivity({ turn: state.turn, epoch: durable.epoch, type, ...fields });
@@ -468,7 +511,7 @@ for (const r of readLines("tools.jsonl")) {
 function ledger(kind, toolCallId, fields = {}) {
   lseq += 1;
   const rec = { seq: lseq, ts: Date.now(), epoch: durable.epoch, turn: state.turn, kind, toolCallId, ...fields };
-  const end = appendJournal("tools.jsonl", redact(JSON.stringify(rec)), true);
+  const end = appendJournal("tools.jsonl", redactLine(JSON.stringify(rec)), true);
   applyRecord(rec);
   return { rec, end };
 }
@@ -642,7 +685,7 @@ function planFromJournal() {
     }
   }
   const unstarted = [...queued.values()].filter((q) => !started.has(q.msgId));
-  return { open, unstarted, sawStart, lastEpoch, prevEpoch, history: { prompts, lastAssistant }, hadJournal: evs.length > 0 };
+  return { open, unstarted, taken: new Set(queued.keys()), sawStart, lastEpoch, prevEpoch, history: { prompts, lastAssistant }, hadJournal: evs.length > 0 };
 }
 
 // ---- update journaling ---------------------------------------------------------
@@ -736,7 +779,7 @@ async function checkKey(spec) {
 }
 const keyCheck = checkKey(cfg.keyCheck).catch(() => null);
 
-const agentLog = fs.openSync(P("agent.log"), "a");
+const agentLog = fs.openSync(P("agent.log"), "a", 0o600);
 const logStart = fs.fstatSync(agentLog).size;
 
 // Node reports a missing working folder, a missing program and a missing
@@ -885,12 +928,31 @@ function finish(code, why, message = null) {
   const failed = code !== 0;
   emit("run_exited", { code, reason: why, resumable: Boolean(state.sessionId && state.loadSession) });
   save({ status: failed ? "failed" : "exited", error: failed ? redact(message ?? why) : null, exitCode: code });
-  try {
-    child?.kill("SIGTERM");
-  } catch {}
   const exit = () => process.exit(code);
-  setTimeout(exit, 1200).unref();
-  endAgentSessions().finally(() => setTimeout(exit, 300).unref());
+  setTimeout(exit, AGENT_STOP_MS + 1200).unref();
+  Promise.allSettled([stopAgent(), endAgentSessions()]).finally(() => setTimeout(exit, 300).unref());
+}
+
+// Ends the agent process: asked to first, killed when it does not go, so a
+// finished run never leaves an agent (with its credentials) running.
+const AGENT_STOP_MS = 3000;
+function stopAgent() {
+  const c = child;
+  if (!c?.pid || c.exitCode !== null || c.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      try {
+        c.kill("SIGKILL");
+      } catch {}
+    }, AGENT_STOP_MS);
+    c.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try {
+      c.kill("SIGTERM");
+    } catch {}
+  });
 }
 // A stopped durable runner is a crash to the re-driver (it never reports
 // "done" because something killed it).
@@ -985,7 +1047,8 @@ function makeClient(myGen) {
     .client({ name: "cua-agent-runner" })
     .onRequest(acp.methods.client.session.requestPermission, (ctx) => answerPermission(ctx.params))
     .onNotification(acp.methods.client.session.update, (ctx) => {
-      // History replayed by session/load is already in events.jsonl.
+      // History replayed by session/load (or Hermes's session/resume) is
+      // already in events.jsonl. Drop it before text chunks are buffered.
       if (!replaying && myGen === gen) onUpdate(ctx.params.update);
     });
 }
@@ -1002,7 +1065,7 @@ if (durable) {
   // taken just before a crash) is queued again; one that started is not.
   const first = [];
   if (cfg.prompt && !plan.sawStart) first.push({ op: "prompt", text: cfg.prompt, files: cfg.files ?? [], msgId: "initial" });
-  for (const q of plan.unstarted) first.push({ op: "prompt", text: q.text, files: q.files ?? [], msgId: q.msgId });
+  for (const q of plan.unstarted) first.push({ op: "prompt", text: q.text, files: q.files ?? [], msgId: q.msgId, model: q.model });
   queue.push(...first);
 } else if (cfg.prompt && !prev.sessionId) {
   queue.push({ op: "prompt", text: cfg.prompt, files: cfg.files ?? [], first: true });
@@ -1031,10 +1094,14 @@ function drainInbox() {
     }
     if (durable && msg.op === "prompt") {
       msg.msgId = `inbox-${n}`;
-      emit("prompt_queued", { msgId: msg.msgId, text: msg.text, files: msg.files ?? [] });
+      // Journaled by a runner that died before it moved the file away: the
+      // journal has queued it already, or its turn has started.
+      if (!plan.taken.has(msg.msgId)) {
+        emit("prompt_queued", { msgId: msg.msgId, text: msg.text, files: msg.files ?? [], ...(msg.model ? { model: msg.model } : {}) });
+      } else msg = null;
     }
     fs.renameSync(f, path.join(inbox, "done", n));
-    queue.push(msg);
+    if (msg) queue.push(msg);
   }
 }
 
@@ -1164,12 +1231,12 @@ async function drive(a) {
     };
     let degraded = false;
     if (wantSession && loadSession) {
+      replaying = true;
       try {
         let res;
         if (canResume) {
           res = await requestStartup(acp.methods.agent.session.resume, { sessionId: wantSession, ...request }, "session resume");
         } else {
-          replaying = true;
           res = await requestStartup(acp.methods.agent.session.load, { sessionId: wantSession, ...request }, "session load");
         }
         sessionId = wantSession;
@@ -1384,8 +1451,13 @@ async function drive(a) {
       if (stale()) return;
       if (failure) throw failure;
       drainInbox();
-      while (queue.length && queue[0].op !== "prompt") {
-        const m = queue.shift();
+      for (;;) {
+        // A cancel or a stop is for now, whatever prompts wait for the turn
+        // in flight. A cancel with no turn in flight is for the turn of the
+        // prompt sent before it, so it waits for that one to start.
+        const i = queue.findIndex((q) => q.op !== "prompt");
+        if (i < 0 || (i > 0 && !running && queue[i].op !== "stop")) break;
+        const [m] = queue.splice(i, 1);
         if (m.op === "cancel") {
           if (running) {
             emit("cancel_requested", {});

@@ -18,6 +18,8 @@ import pytest
 from cua_sandbox.builder import pwa2apk
 from cua_sandbox.runtime import qemu_installer
 
+TOOL = Path("tool") / "tool.exe"
+
 
 def _zip_bytes() -> bytes:
     buf = io.BytesIO()
@@ -82,7 +84,7 @@ def test_download_stages_in_private_dir_outside_shared_tmp(monkeypatch, tmp_path
     _fake_httpx(monkeypatch, payload, dest.parent, seen)
 
     qemu_installer._download_zip(
-        "https://example.invalid/t.zip", dest, "tool", hashlib.sha256(payload).hexdigest()
+        "https://example.invalid/t.zip", dest, "tool", hashlib.sha256(payload).hexdigest(), TOOL
     )
 
     assert (dest / "tool" / "tool.exe").read_bytes() == b"binary"
@@ -101,10 +103,31 @@ def test_download_rejects_wrong_hash_and_installs_nothing(monkeypatch, tmp_path,
     _fake_httpx(monkeypatch, payload, dest.parent, [])
 
     with pytest.raises(RuntimeError, match="integrity check"):
-        qemu_installer._download_zip("https://example.invalid/t.zip", dest, "tool", "0" * 64)
+        qemu_installer._download_zip("https://example.invalid/t.zip", dest, "tool", "0" * 64, TOOL)
 
-    assert list(dest.iterdir()) == []
+    assert not dest.exists()
     assert list(dest.parent.glob(".download-*")) == []
+
+
+def test_an_interrupted_extraction_is_not_taken_for_an_install(monkeypatch, tmp_path, no_mktemp):
+    payload = _zip_bytes()
+    dest = tmp_path / "home" / "cua-sandbox" / "tool"
+    _fake_httpx(monkeypatch, payload, dest.parent, [])
+    args = ("https://example.invalid/t.zip", dest, "tool", hashlib.sha256(payload).hexdigest())
+
+    def interrupted(self, path):
+        self.extract("tool/tool.exe", path)
+        raise KeyboardInterrupt  # before the libraries that the program needs
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zipfile.ZipFile, "extractall", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            qemu_installer._download_zip(*args, TOOL)
+    assert not (dest / TOOL).exists()
+    assert list(dest.parent.iterdir()) == []
+
+    qemu_installer._download_zip(*args, TOOL)
+    assert (dest / TOOL).read_bytes() == b"binary"
 
 
 def test_installers_pin_sha256():
@@ -129,11 +152,12 @@ def test_pwa2apk_only_probes_cua_home(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "exists", recording_exists)
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/node" if name == "node" else None)
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("JAVA_HOME", str(tmp_path))
 
     with pytest.raises(Stop) as exc:
         asyncio.run(pwa2apk.build_pwa2apk("https://example.invalid/manifest.json"))
 
     home = str(pwa2apk.cua_home())
-    clone_cmd = exc.value.args[0]
-    assert clone_cmd[-1] == str(Path(home) / "pwa2apk")
+    git_init = exc.value.args[0]
+    assert Path(git_init[git_init.index("-C") + 1]).is_relative_to(home)
     assert all(p.startswith(home) for p in probed if "pwa2apk" in p), probed

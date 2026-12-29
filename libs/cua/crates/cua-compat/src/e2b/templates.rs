@@ -17,6 +17,7 @@ use super::E2b;
 use super::api::{api_error, authed, body_json, rfc3339};
 use crate::auth::KeyEntry;
 use crate::backend::{CreateSpec, Identity, Placement, Source};
+use crate::spool::{Budget, Spool, SpoolError};
 use crate::state::now_ms;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -28,7 +29,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +54,9 @@ pub struct Build {
     pub reason: Option<(String, Option<String>)>,
     #[serde(default)]
     pub logs: Vec<LogLine>,
+    /// The size of the messages in `logs`.
+    #[serde(default)]
+    pub log_bytes: usize,
     /// The Cua checkpoint a ready build left.
     #[serde(default)]
     pub checkpoint: Option<String>,
@@ -86,6 +89,13 @@ struct File {
     templates: Vec<Tpl>,
 }
 
+/// Most build output kept per build.
+const MAX_LOG: usize = 16 << 20;
+/// A line of build output longer than this is logged in pieces.
+const MAX_LINE: usize = 64 << 10;
+/// Largest `COPY` context.
+const MAX_CONTEXT: u64 = 4 << 30;
+
 /// The templates the gateway built.
 pub struct Templates {
     path: Option<PathBuf>,
@@ -117,11 +127,7 @@ fn uuid() -> String {
 impl Templates {
     pub fn open(path: Option<PathBuf>, uploads: PathBuf) -> std::io::Result<Arc<Self>> {
         let file: File = match &path {
-            Some(p) => match std::fs::read(p) {
-                Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::default(),
-                Err(e) => return Err(e),
-            },
+            Some(p) => crate::tls::read_json(p)?,
             None => File::default(),
         };
         let mut map: BTreeMap<String, Tpl> = file
@@ -195,10 +201,18 @@ impl Templates {
             .get_mut(tid)
             .and_then(|t| t.builds.iter_mut().find(|b| b.id == bid))
         {
+            if b.log_bytes > MAX_LOG {
+                return;
+            }
+            let mut message = message.into();
+            b.log_bytes += message.len() + std::mem::size_of::<LogLine>();
+            if b.log_bytes > MAX_LOG {
+                message = "the rest of the build's output is not kept".into();
+            }
             b.logs.push(LogLine {
                 ts_ms: now_ms(),
                 level: level.into(),
-                message: message.into(),
+                message,
                 step: step.map(str::to_string),
             });
         }
@@ -346,6 +360,7 @@ pub async fn request_build(
         finished_ms: None,
         reason: None,
         logs: vec![],
+        log_bytes: 0,
         checkpoint: None,
         workdir: None,
         user: None,
@@ -422,39 +437,31 @@ pub async fn upload_context(
         return not_found(&tid);
     }
     let final_path = upload_path(&e, &tid, &hash);
-    if let Some(d) = final_path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let tmp = final_path.with_extension(format!("part{}", std::process::id()));
-    let mut f = match tokio::fs::File::create(&tmp).await {
-        Ok(f) => f,
-        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    let internal =
+        |err: std::io::Error| api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    let dir = final_path.parent().unwrap_or(&e.templates.uploads);
+    let mut spool = match Spool::create(dir, MAX_CONTEXT, Budget::new(MAX_CONTEXT, 0)) {
+        Ok(s) => s,
+        Err(err) => return internal(err),
     };
     let mut data = body.into_data_stream();
-    let mut total: u64 = 0;
     while let Some(chunk) = data.next().await {
         let chunk: Bytes = match chunk {
             Ok(c) => c,
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return api_error(StatusCode::BAD_REQUEST, err.to_string());
-            }
+            Err(err) => return api_error(StatusCode::BAD_REQUEST, err.to_string()),
         };
-        total += chunk.len() as u64;
-        if total > (4u64 << 30) {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return api_error(StatusCode::PAYLOAD_TOO_LARGE, "build context over 4 GiB");
-        }
-        if let Err(err) = f.write_all(&chunk).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+        match spool.write(&chunk).await {
+            Ok(()) => {}
+            Err(SpoolError::Io(err)) => return internal(err),
+            Err(_) => {
+                return api_error(StatusCode::PAYLOAD_TOO_LARGE, "build context over 4 GiB");
+            }
         }
     }
-    drop(f);
-    if let Err(err) = tokio::fs::rename(&tmp, &final_path).await {
-        return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    match spool.finish().await.and_then(|s| s.persist(&final_path)) {
+        Ok(()) => empty(StatusCode::OK),
+        Err(err) => internal(err),
     }
-    empty(StatusCode::OK)
 }
 
 /// What `POST /v2/templates/{id}/builds/{build}` carries.
@@ -501,25 +508,21 @@ pub async fn start_build(
             );
         }
     };
-    let status = {
-        let g = e.templates.inner.lock().await;
-        match g.get(&tid) {
-            Some(t) if t.key_id == key.id() => t
-                .builds
-                .iter()
-                .find(|b| b.id == bid)
-                .map(|b| b.status.clone()),
-            _ => None,
+    {
+        // Checked and set under one lock: a retried request must not run the
+        // build twice.
+        let mut g = e.templates.inner.lock().await;
+        let build = g
+            .get_mut(&tid)
+            .filter(|t| t.key_id == key.id())
+            .and_then(|t| t.builds.iter_mut().find(|b| b.id == bid));
+        match build {
+            None => return not_found(&tid),
+            Some(b) if b.status == "waiting" => b.status = "building".into(),
+            Some(_) => return api_error(StatusCode::CONFLICT, "the build was already started"),
         }
-    };
-    match status.as_deref() {
-        None => return not_found(&tid),
-        Some("waiting") => {}
-        Some(_) => return api_error(StatusCode::CONFLICT, "the build was already started"),
+        e.templates.persist(&g);
     }
-    e.templates
-        .update_build(&tid, &bid, |b| b.status = "building".into())
-        .await;
     let ee = e.clone();
     tokio::spawn(async move {
         let started = std::time::Instant::now();
@@ -666,6 +669,7 @@ async fn run_build(
         token: key.token.clone(),
     };
     let name = format!("e2b-tb-{}", &bid[..8]);
+    let _held = e.store.hold_space(&name);
     t.log(
         tid,
         bid,
@@ -709,7 +713,7 @@ async fn run_build(
 #[allow(clippy::too_many_arguments)]
 async fn build_steps(
     e: &Arc<E2b>,
-    _key: &KeyEntry,
+    key: &KeyEntry,
     who: &Identity,
     name: &str,
     tid: &str,
@@ -912,6 +916,7 @@ async fn build_steps(
         }
     }
     let cp = format!("tpl-{tid}-{}", &bid[..8]);
+    e.store.claim_snapshot(&cp, &key.id()).await;
     e.backend
         .checkpoint(who, name, &cp)
         .await
@@ -921,6 +926,18 @@ async fn build_steps(
         workdir: Some(workdir),
         user: Some(user),
     })
+}
+
+/// Takes the first line off `pending`: a complete one, or [`MAX_LINE`] of a
+/// longer one.
+fn take_line(pending: &mut String) -> Option<String> {
+    let end = match pending.find('\n') {
+        Some(i) if i <= MAX_LINE => i + 1,
+        _ if pending.len() > MAX_LINE => pending.floor_char_boundary(MAX_LINE),
+        _ => return None,
+    };
+    let rest = pending.split_off(end);
+    Some(std::mem::replace(pending, rest))
 }
 
 /// Runs `cmd` and logs its output as it comes; the exit code.
@@ -976,8 +993,7 @@ async fn run_logged(
                     _ => continue,
                 };
                 pending[idx].push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(i) = pending[idx].find('\n') {
-                    let line: String = pending[idx].drain(..=i).collect();
+                while let Some(line) = take_line(&mut pending[idx]) {
                     e.templates
                         .log(
                             tid,
@@ -1304,6 +1320,7 @@ pub async fn delete_template(e: &E2b, key: &KeyEntry, tid: &str) -> Option<Respo
                 && !e.store.is_held(&cp).await
             {
                 let _ = e.backend.delete_checkpoint(&who, &cp).await;
+                e.store.forget_snapshot(&cp).await;
             }
         }
         let _ = std::fs::remove_dir_all(e.templates.uploads.join(tid));
@@ -1454,4 +1471,24 @@ pub async fn remove_tags(
     }
     e.templates.persist(&g);
     empty(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build output without line ends does not pile up unlogged.
+    #[test]
+    fn a_line_without_end_is_logged_in_pieces() {
+        let mut pending = format!("one\n{}", "\u{20ac}".repeat(MAX_LINE));
+        let mut got = Vec::new();
+        while let Some(l) = take_line(&mut pending) {
+            got.push(l);
+        }
+        assert_eq!(got[0], "one\n");
+        assert!(got.len() > 2 && got.iter().all(|l| l.len() <= MAX_LINE));
+        assert!(pending.len() <= MAX_LINE);
+        let all = got.concat().len() + pending.len();
+        assert_eq!(all, 4 + 3 * MAX_LINE, "nothing is lost");
+    }
 }

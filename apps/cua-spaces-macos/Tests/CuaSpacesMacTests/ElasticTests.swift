@@ -68,7 +68,7 @@ struct ElasticTests {
 
     func model(ledger: String? = ElasticTests.ledger) throws -> (ElasticModel, Tools) {
         let tools = Tools(hosts: try json(Self.hostsJson), budget: try json(Self.budgetJson))
-        return (ElasticModel(tools: tools, ledger: { ledger }), tools)
+        return (ElasticModel(tools: tools, ledger: { ledger }).withTestDeadline(), tools)
     }
 
     @Test func hostsDecodeAndGoneOnesAreLeftOut() async throws {
@@ -106,7 +106,7 @@ struct ElasticTests {
     }
 
     @Test func noToolsOrNoHostsShowsNothing() async throws {
-        let none = ElasticModel(tools: nil)
+        let none = ElasticModel(tools: nil).withTestDeadline()
         await none.refresh()
         #expect(!none.visible && none.events.isEmpty)
 

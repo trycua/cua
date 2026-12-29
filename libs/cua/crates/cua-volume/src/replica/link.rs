@@ -231,24 +231,31 @@ impl Link {
 
     /// Answers request `id`.
     pub fn reply(&self, id: u64, msg: Msg, data: &[u8]) -> bool {
-        self.send_frame(
-            Frame {
-                id: self.next.fetch_add(1, Ordering::Relaxed),
-                re: Some(id),
-                msg,
-            },
-            data,
-        )
+        let frame = |msg| Frame {
+            id: self.next.fetch_add(1, Ordering::Relaxed),
+            re: Some(id),
+            msg,
+        };
+        match wire::encode(&frame(msg), data) {
+            Ok(b) => self.send_bytes(b),
+            // Said, or the other side waits for an answer until it takes the
+            // link for dead.
+            Err(e) => self.send_frame(
+                frame(Msg::Error {
+                    kind: "backend".into(),
+                    message: format!("the answer cannot be sent: {e}"),
+                }),
+                &[],
+            ),
+        }
     }
 
     fn send_frame(&self, f: Frame, data: &[u8]) -> bool {
-        if self.is_closed() {
-            return false;
-        }
-        match wire::encode(&f, data) {
-            Ok(b) => self.out.send(Out::Bytes(b)).is_ok(),
-            Err(_) => false,
-        }
+        wire::encode(&f, data).is_ok_and(|b| self.send_bytes(b))
+    }
+
+    fn send_bytes(&self, b: Vec<u8>) -> bool {
+        !self.is_closed() && self.out.send(Out::Bytes(b)).is_ok()
     }
 
     /// Like [`Link::call`], and a timeout closes the link: a bulk request

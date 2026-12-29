@@ -20,6 +20,8 @@ public partial class MainWindow : Window
     private int _counter;
     private int _accelCount;
     private int _clickCount;
+    private int _sliderPeak;
+    private int _sliderStarts;
     private int _rightClickCount;
     private bool _targetPointerSeen;
     private readonly ScenariosManifest _manifest;
@@ -34,6 +36,7 @@ public partial class MainWindow : Window
         _manifest = ScenariosManifest.Load();
         _fixtureStatePath = Environment.GetEnvironmentVariable("CUA_E2E_FIXTURE_STATE_PATH");
         InitializeComponent();
+        SldValue.PreviewMouseLeftButtonDown += (_, _) => _sliderStarts++;
 
         Title = _manifest.Wpf.MainWindow.Title;
         AutomationProperties.SetAutomationId(this, _manifest.Wpf.MainWindow.AutomationId);
@@ -187,6 +190,11 @@ public partial class MainWindow : Window
         ScheduleFixtureStatePublish();
     }
 
+    private void OnUnreadableInputChanged(object sender, TextChangedEventArgs e)
+    {
+        ScheduleFixtureStatePublish();
+    }
+
     private void OnTargetLeftDown(object sender, MouseButtonEventArgs e)
     {
         _targetPointerSeen = true;
@@ -254,6 +262,7 @@ public partial class MainWindow : Window
             ["lbl-accel-count"] = new { text = LblAccelCount?.Text ?? "accel_fired=0" },
             ["txt-input"] = new { text = TxtInput?.Text ?? "" },
             ["txt-deferred-input"] = new { text = TxtDeferredInput?.Text ?? "" },
+            ["txt-unreadable-input"] = new { text = TxtUnreadableInput?.Text ?? "" },
             ["txt-multiline-input"] = new { text = TxtMultilineInput?.Text ?? "" },
         };
         try
@@ -280,7 +289,8 @@ public partial class MainWindow : Window
     {
         // Keyboard.Modifiers reads live GetKeyState, so a thumb drag with held
         // keys reports them for each move.
-        LblSliderValue.Text = $"slider_value={(int)e.NewValue} modifiers={Keyboard.Modifiers}";
+        _sliderPeak = Math.Max(_sliderPeak, (int)e.NewValue);
+        LblSliderValue.Text = $"slider_value={(int)e.NewValue} modifiers={Keyboard.Modifiers} peak={_sliderPeak} starts={_sliderStarts}";
     }
 
     private void UpdateChkState()

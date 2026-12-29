@@ -15,14 +15,15 @@ frozen to `0.12.6`, because a compatible later release must change them.
 - `python-package.json` locks package-root exports and callable signatures.
 - `typescript-package.json` locks package subpath exports, declaration exports,
   and the generated `CuaDriver` declaration methods.
-- `cli.json` locks the CLI help header/catalog and selected manifest fields.
+- `cli.json` lists the invocations that other programs in this repository depend
+  on. Every one must parse.
 - `mcp.json` locks initialize, tools-list envelope/tool fields, and the
   method-not-found error category.
 - `apps/` contains unchanged Rust, Python, and TypeScript applications written
   against that baseline. CI compiles or executes them against candidate
   packages.
 
-Additive manifest fields, tools, and package metadata are permitted. Removing
+Additive tools and package metadata are permitted. Removing
 or changing an item recorded here requires an explicit compatibility decision
 and an intentional fixture update.
 
@@ -35,8 +36,8 @@ freeze that method. Current language tests cover the new signatures and typed
 native-window discovery and observation.
 
 Contract 0.10 replaces the screen-size and pointer reads with
-`get_desktop_state(metadata_only="display" | "pointer")`, pointer motion with
-`click(button="none")`, and shortcut chords with `press_key` and `modifiers`.
+`get_desktop_state(metadata_only="display" | "pointer")` and shortcut chords
+with `press_key` and `modifiers`. Contract 0.12 moves the pointer with `hover`.
 Use `set_agent_cursor` to patch settings on a named session and
 `get_agent_cursor_state` to read them. The package fixtures track the
 replacement methods and types. The baseline applications are unchanged.
@@ -47,8 +48,18 @@ appended as ordinal 3. `GetWindowStateInput.max_image_dimension` is appended to
 the existing record fields. Future UniFFI enum variants and record fields must
 remain append-only unless an explicit compatibility decision says otherwise.
 
+The agent cursor has one built-in look and one glide. The `motion` and `theme`
+fields of `SetAgentCursorInput`, `cursor_motion` and `cursor_theme` of
+`StartSessionInput`, the matching output fields and types, and the cursor motion
+planner (`CursorTrajectory`, `plan_cursor_move` and related items) are removed
+from the contract and both SDKs. Their records are encoded without the removed
+fields, so upgrade the bindings and the native library together. The TypeScript
+fixture drops `CursorTrajectoryLike`; no baseline application used these items.
+
 RFC 2549 independently accepts one additive CLI change: `cua-driver mcp
 --direct`. Bare MCP behavior remains platform-defined (direct on Windows and
 Linux, signed app service on macOS), while `--socket` continues to select an
-explicit service. The semantic compatibility test permits that additive flag
-without rewriting the frozen `cli.json` baseline.
+explicit service. Release 0.88 is an accepted breaking change of the CLI: it removes the
+`connect`, `mcp-config`, `skills`, `update`, `check-update`, `channel`,
+`manifest`, `test`, `diagnose` and `permissions vnc` commands, and options must
+follow the command.

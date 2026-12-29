@@ -32,10 +32,15 @@ pub(crate) trait PlatformMainHooks {
 
     /// Run `work` for the rest of the process and return the exit code.
     ///
-    /// `work` runs on its own thread. On macOS the process exits with its
-    /// code, while the main thread runs `on_main` and then, when `on_main`
-    /// returns `true`, the AppKit overlay. Elsewhere the main thread joins
-    /// `work` and `on_main` never runs. A panic in `work` exits 101.
+    /// `work` runs on its own thread. On macOS the main thread runs `on_main`,
+    /// then the AppKit overlay when `on_main` returns `true` (preserving direct
+    /// process exit when `work` finishes during `on_main` or AppKit's loop).
+    /// When `on_main` returns `false` (or after an early return), the main
+    /// thread pumps `CFRunLoopGetMain()` and `_dispatch_main_q` via
+    /// `platform_macos::run_main_runloop()`, stops it when `work` finishes,
+    /// joins `work`, and returns its exit code so `main` can finish CLI and
+    /// telemetry cleanup. Elsewhere the main thread joins `work` and `on_main`
+    /// never runs. A panic in `work` exits 101.
     fn run_long_lived(
         work: impl FnOnce() -> i32 + Send + 'static,
         on_main: impl FnOnce() -> bool,
@@ -43,17 +48,56 @@ pub(crate) trait PlatformMainHooks {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MainLoopMode {
+    PendingOrAppKit,
+    RunLoop,
+}
+
+#[cfg(target_os = "macos")]
+fn pump_main_runloop_until(
+    done: &std::sync::atomic::AtomicBool,
+    worker: std::thread::JoinHandle<i32>,
+) -> i32 {
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        platform_macos::run_main_runloop();
+    }
+    worker.join().unwrap_or(101)
+}
+
+#[cfg(target_os = "macos")]
+impl Platform {
+    /// Run `work` on a background thread while the OS main thread pumps
+    /// `CFRunLoopGetMain()` and `_dispatch_main_q` without initializing AppKit.
+    ///
+    /// When `work` finishes (or panics), it stops the main run loop and
+    /// returns the exit code cleanly so `main` executes `cli::complete` and
+    /// `telemetry::flush_pending` instead of bypassing them with
+    /// `std::process::exit`.
+    pub(crate) fn run_with_main_runloop(work: impl FnOnce() -> i32 + Send + 'static) -> i32 {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::clone(&done);
+        let worker = std::thread::Builder::new()
+            .name("cua-serve".into())
+            .spawn(move || {
+                let code =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(101);
+                worker_done.store(true, Ordering::Release);
+                platform_macos::stop_main_runloop();
+                code
+            })
+            .expect("spawn long-lived worker thread");
+        pump_main_runloop_until(&done, worker)
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl PlatformMainHooks for Platform {
     const STARTUP_AUTHORIZATION_EXIT: i32 = 64;
 
     fn early_exit() -> Option<i32> {
-        // `launch_app` makes its LaunchServices call from a copy of this
-        // executable started with only the launch environment, so launched
-        // apps never inherit the driver's own variables (#9299). It must run
-        // before anything else reads configuration or starts telemetry.
-        if let Some(code) = platform_macos::apps::launch_helper::run_launch_helper_if_requested() {
-            return Some(code);
-        }
         if let Some(code) = platform_macos::permissions::gate::run_permission_probe_if_requested() {
             return Some(code);
         }
@@ -67,22 +111,12 @@ impl PlatformMainHooks for Platform {
                 eprintln!("cua-driver: could not reopen after the permission guide: {error}");
             }
         }
-        crate::cli::run_permissions_host_request_if_requested()
+        crate::cli::permissions::run_permissions_host_request_if_requested()
     }
 
     fn serve_preflight(no_permissions_gate: bool, no_automation_prompts: bool) -> ServeGate {
         platform_macos::apple_events::refuse_ungranted_automation(no_automation_prompts);
         let opts = platform_macos::permissions::GateOpts::from_env_and_flag(no_permissions_gate);
-        if let Some((progress, context)) =
-            platform_macos::permissions::gate::prepare_telemetry_context(opts.opt_out)
-        {
-            if progress == platform_macos::permissions::GateProgress::Started {
-                crate::telemetry::capture_permissions_gate_started(
-                    context.missing_accessibility,
-                    context.missing_screen_recording,
-                );
-            }
-        }
         ServeGate { opts }
     }
 
@@ -90,20 +124,38 @@ impl PlatformMainHooks for Platform {
         work: impl FnOnce() -> i32 + Send + 'static,
         on_main: impl FnOnce() -> bool,
     ) -> i32 {
-        // AppKit's event loop is process-long, so `work` finishing, or
-        // panicking, is what ends the process.
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        };
+
+        let mode = Arc::new(Mutex::new(MainLoopMode::PendingOrAppKit));
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_mode = Arc::clone(&mode);
+        let worker_done = Arc::clone(&done);
         let worker = std::thread::Builder::new()
             .name("cua-serve".into())
             .spawn(move || {
-                let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-                std::process::exit(code.unwrap_or(101))
+                let code =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(101);
+                if *worker_mode.lock().unwrap_or_else(|e| e.into_inner())
+                    == MainLoopMode::PendingOrAppKit
+                {
+                    // AppKit's event loop (and blocking `on_main` prompts such
+                    // as the permissions gate) do not unwind on `CFRunLoopStop`,
+                    // so `work` finishing or panicking ends the process there.
+                    std::process::exit(code);
+                }
+                worker_done.store(true, Ordering::Release);
+                platform_macos::stop_main_runloop();
+                code
             })
             .expect("spawn long-lived worker thread");
         if on_main() {
             platform_macos::cursor::overlay::run_on_main_thread();
         }
-        let _ = worker.join();
-        101
+        *mode.lock().unwrap_or_else(|e| e.into_inner()) = MainLoopMode::RunLoop;
+        pump_main_runloop_until(&done, worker)
     }
 }
 
@@ -128,44 +180,20 @@ impl ServeGate {
     /// `CUA_DRIVER_RS_PERMISSIONS_GATE=0`. The gate's NSPanel needs the main
     /// thread; short-lived helper processes own the prompt and status APIs.
     pub(crate) fn settle(self, driver: Arc<cua_driver_sdk::CuaDriver>) {
-        use crate::telemetry;
-        use platform_macos::permissions::{gate, GateProgress};
+        use platform_macos::permissions::gate;
 
         let slow_opts = self.opts.after_timeout();
-        let gate_result = platform_macos::permissions::run_if_needed_with_observer(
-            self.opts,
-            |progress, context| match progress {
-                GateProgress::Started => {
-                    telemetry::capture_permissions_gate_started(
-                        context.missing_accessibility,
-                        context.missing_screen_recording,
-                    );
-                }
-                GateProgress::Dismissed => {
-                    telemetry::capture_permissions_gate_dismissed(
-                        context.missing_accessibility,
-                        context.missing_screen_recording,
-                        context.elapsed,
-                    );
-                }
-            },
-        );
-        crate::serve::settle_permission_gate(driver, gate_result.is_ok(), move || {
-            gate::wait_for_grants(&slow_opts)
+        let gate_result = gate::run_if_needed(self.opts);
+        let gate_passed = gate_result.is_ok();
+        crate::serve::settle_permission_gate(driver, gate_passed, move || {
+            let result = gate::wait_for_grants(&slow_opts);
+            if result.is_ok() {
+                platform_macos::capture::start_capture_warmup();
+            }
+            result
         });
-        let gate_context = gate::telemetry_context();
-        if gate_context.engaged {
-            telemetry::capture_permissions_gate_completed(
-                gate_context.missing_accessibility,
-                gate_context.missing_screen_recording,
-                gate_context.panel_shown,
-                gate_context.dismissed,
-                telemetry::permissions_gate_resolution(
-                    gate_result.is_err(),
-                    gate_context.dismissed,
-                ),
-                gate_context.elapsed,
-            );
+        if gate_passed {
+            platform_macos::capture::start_capture_warmup();
         }
         if let Err(e) = gate_result {
             eprintln!("[cua-driver] permissions gate: {e}");

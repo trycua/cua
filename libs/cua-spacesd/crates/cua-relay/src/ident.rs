@@ -9,9 +9,10 @@
 //! two relays do not share them. The two are derived with different labels,
 //! so one does not give the other away. The key is a 32-byte file next to
 //! the state files (`<state>.analytics-key`, created 0600 on first use, or
-//! `--analytics-key-file`); without a state file it lives in memory for the
-//! process. Losing it only changes the ids: analytics continuity breaks once
-//! and log tags stop matching older logs.
+//! `--analytics-key-file`); without a state, devices or mesh file it lives in
+//! memory for the process. Losing it only changes the ids: analytics
+//! continuity breaks once, log tags stop matching older logs, and the mesh
+//! registry forgets which static token claimed an offline machine.
 //!
 //! The key is process-wide ([`install`]): log lines are written from places
 //! with no relay handle. The first relay to install wins (one relay per
@@ -55,6 +56,12 @@ pub fn tag(sub: &str) -> String {
     hex::encode(&mac("log", sub)[..4])
 }
 
+/// The name a static relay token goes by in the mesh registry (32 hex): tells
+/// tokens apart across restarts without storing them.
+pub(crate) fn static_token_tag(token: &str) -> String {
+    hex::encode(&mac("static-token", token)[..16])
+}
+
 /// Installs the process-wide key read from (or created at) `path`; `None`
 /// keeps the in-memory one. Returns whether this call set the key.
 pub fn install(path: Option<&Path>) -> std::io::Result<bool> {
@@ -65,15 +72,21 @@ pub fn install(path: Option<&Path>) -> std::io::Result<bool> {
     Ok(KEY.set(key).is_ok())
 }
 
-/// Where the key lives by default: next to the state file.
-pub fn default_path(state_file: Option<&Path>, devices_file: Option<&Path>) -> Option<PathBuf> {
+/// Where the key lives by default: next to the state file, else the devices
+/// file, else the mesh registry (which names static tokens by it).
+pub fn default_path(
+    state_file: Option<&Path>,
+    devices_file: Option<&Path>,
+    mesh_file: Option<&Path>,
+) -> Option<PathBuf> {
     state_file
         .or(devices_file)
+        .or(mesh_file)
         .map(|p| PathBuf::from(format!("{}.analytics-key", p.display())))
 }
 
 /// Reads the 32-byte key at `path`, creating it (0600, exclusively, so two
-/// relays starting together agree) when missing.
+/// relays starting together agree) and its directory when missing.
 pub fn load_or_create(path: &Path) -> std::io::Result<[u8; 32]> {
     use std::io::Write as _;
     loop {
@@ -88,6 +101,9 @@ pub fn load_or_create(path: &Path) -> std::io::Result<[u8; 32]> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
         }
         let key = random_key();
         let mut options = std::fs::OpenOptions::new();
@@ -151,8 +167,36 @@ mod tests {
 
     #[test]
     fn default_path_sits_next_to_the_state_files() {
-        let p = default_path(Some(Path::new("/v/machines.json")), None).unwrap();
+        let (state, devices, mesh) = (
+            Path::new("/v/machines.json"),
+            Path::new("/v/devices.json"),
+            Path::new("/v/mesh.json"),
+        );
+        let p = default_path(Some(state), Some(devices), Some(mesh)).unwrap();
         assert_eq!(p, Path::new("/v/machines.json.analytics-key"));
-        assert!(default_path(None, None).is_none());
+        let p = default_path(None, Some(devices), Some(mesh)).unwrap();
+        assert_eq!(p, Path::new("/v/devices.json.analytics-key"));
+        let p = default_path(None, None, Some(mesh)).unwrap();
+        assert_eq!(p, Path::new("/v/mesh.json.analytics-key"));
+        assert!(default_path(None, None, None).is_none());
+    }
+
+    #[test]
+    fn a_mesh_only_relay_keeps_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        // The registry's directory need not exist yet.
+        let mesh = dir.path().join("state").join("mesh.json");
+        let relay = || {
+            crate::server::Relay::new(crate::server::RelayConfig {
+                mesh_file: Some(mesh.clone()),
+                ..Default::default()
+            })
+        };
+        relay();
+        let key = default_path(None, None, Some(&mesh)).unwrap();
+        let first = std::fs::read(&key).unwrap();
+        assert_eq!(first.len(), 32);
+        relay();
+        assert_eq!(std::fs::read(&key).unwrap(), first);
     }
 }

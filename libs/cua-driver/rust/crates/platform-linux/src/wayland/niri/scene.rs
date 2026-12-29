@@ -8,52 +8,6 @@ use super::*;
 
 // ── Geometry ─────────────────────────────────────────────────────────────────
 
-/// A rectangle in niri's global logical layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl Rect {
-    fn right(&self) -> i64 {
-        i64::from(self.x) + i64::from(self.width)
-    }
-
-    fn bottom(&self) -> i64 {
-        i64::from(self.y) + i64::from(self.height)
-    }
-
-    pub fn contains(&self, x: i32, y: i32) -> bool {
-        i64::from(x) >= i64::from(self.x)
-            && i64::from(y) >= i64::from(self.y)
-            && i64::from(x) < self.right()
-            && i64::from(y) < self.bottom()
-    }
-
-    pub(super) fn inside(&self, outer: &Rect) -> bool {
-        self.x >= outer.x
-            && self.y >= outer.y
-            && self.right() <= outer.right()
-            && self.bottom() <= outer.bottom()
-    }
-
-    pub(super) fn from_f64(x: f64, y: f64, width: f64, height: f64) -> Option<Self> {
-        let (x, y, width, height) = (x.round(), y.round(), width.round(), height.round());
-        let in_i32 = |v: f64| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&v);
-        (in_i32(x) && in_i32(y) && width >= 1.0 && height >= 1.0 && in_i32(width) && in_i32(height))
-            .then_some(Self {
-                x: x as i32,
-                y: y as i32,
-                width: width as u32,
-                height: height as u32,
-            })
-            .filter(|rect| valid_dimensions(rect.width, rect.height))
-    }
-}
-
 /// What a tiled window's window capture and window-coordinate pointer input
 /// refuse with when this niri release reports no position for tiled windows:
 /// no pixel can be proven to be the window's.

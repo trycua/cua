@@ -724,13 +724,14 @@ fn invocation_path(argv0: Option<&OsStr>, path_var: Option<&OsStr>) -> Option<Pa
     Some(found.unwrap_or_else(|| arg.to_path_buf()))
 }
 
-/// The user's home directory (`$HOME`, else `%USERPROFILE%`), the same
-/// lookup [`crate::cua_home`] uses.
+/// The user's home directory (`$HOME`, else `%USERPROFILE%`, else the one in
+/// the account database), the same lookup [`crate::cua_home`] uses.
 fn user_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
         .map(PathBuf::from)
+        .or_else(crate::real_home)
         .unwrap_or_else(|| PathBuf::from("."))
 }
 

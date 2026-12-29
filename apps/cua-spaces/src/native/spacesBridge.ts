@@ -259,6 +259,10 @@ export interface SpacesBridge {
   screenshot(spaceId: string, maxDimension?: number): Promise<string>;
   openStream(spaceId: string, target: StreamTarget, options?: StreamOpts): Promise<StreamTicketInfo>;
   closeStream(spaceId: string, mediaSessionId: string): Promise<void>;
+  /** The Space's current clipboard policy (`viewing`, `ask`, or `off`). */
+  clipboardSetting?(spaceId: string): Promise<string>;
+  /** Sends text to the Space's clipboard (`ComputerService.SetClipboard`). */
+  setClipboard?(spaceId: string, text: string): Promise<boolean>;
   /**
    * Start sharing THIS Mac's network with `spaceId` (the Mac becomes the
    * egress "hotspot"). Replaces any previous hotspot.
@@ -290,6 +294,10 @@ export interface SpacesBridge {
   setWindowStream(space: ViewerWindowRequest, enabled: boolean): Promise<void>;
   /** Resize the CURRENT stream window's inner area (single mode). */
   resizeStreamWindow(width: number, height: number): Promise<void>;
+  /** Close the CURRENT stream window (single mode only). */
+  closeOwnStreamWindow(): Promise<void>;
+  /** Title the CURRENT stream window (single mode only). */
+  setOwnStreamWindowTitle(title: string): Promise<void>;
   /** Open a URL in the user's default browser. */
   openExternal(url: string): Promise<void>;
   /**
@@ -345,6 +353,8 @@ export function createFallbackSpacesBridge(): SpacesBridge {
     setPipAspect: async () => {},
     setWindowStream: async () => {},
     resizeStreamWindow: async () => {},
+    closeOwnStreamWindow: async () => {},
+    setOwnStreamWindowTitle: async () => {},
     openExternal: async () => {},
     beginSignIn: unavailable,
     signOut: async () => {},
@@ -389,6 +399,8 @@ export function createTauriSpacesBridge(): SpacesBridge {
     openStream: (spaceId, target, options) =>
       invoke<StreamTicketInfo>("open_space_stream", { spaceId, target, options: options ?? null }),
     closeStream: (spaceId, mediaSessionId) => invoke<void>("close_space_stream", { spaceId, mediaSessionId }),
+    clipboardSetting: (spaceId) => invoke<string>("space_clipboard_setting", { spaceId }),
+    setClipboard: (spaceId, text) => invoke<boolean>("set_space_clipboard", { spaceId, text }),
     startHotspot: (spaceId) => invoke<HotspotStatus>("start_hotspot", { spaceId }),
     stopHotspot: () => invoke<HotspotStatus>("stop_hotspot"),
     hotspotStatus: () => invoke<HotspotStatus>("hotspot_status"),
@@ -415,6 +427,8 @@ export function createTauriSpacesBridge(): SpacesBridge {
     setPipAspect: (spaceId, width, height) => invoke<void>("set_pip_aspect", { spaceId, width, height }),
     setWindowStream: (space, enabled) => invoke<void>("set_window_stream", { space, enabled }),
     resizeStreamWindow: (width, height) => invoke<void>("resize_stream_window", { width, height }),
+    closeOwnStreamWindow: () => invoke<void>("close_own_stream_window"),
+    setOwnStreamWindowTitle: (title) => invoke<void>("set_own_stream_window_title", { title }),
     openExternal: (url) => invoke<void>("open_external", { url }),
     beginSignIn: () => invoke<SignInStart>("begin_sign_in"),
     signOut: () => invoke<void>("sign_out"),

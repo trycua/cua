@@ -99,14 +99,13 @@ where
     T: Serialize + for<'de> Deserialize<'de>,
 {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        cua_home::create_private_dir(dir)?;
     }
     cua_home::guard_write(path)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
+    let lock = cua_home::open_private(
+        &path.with_extension("lock"),
+        OpenOptions::new().create(true).truncate(false).write(true),
+    )?;
     lock.lock()?;
     let mut items: Vec<T> = read_json(path)?;
     let r = f(&mut items);
@@ -201,6 +200,11 @@ pub struct AgentRecord {
     /// the home. Cleared by the next start that has the volume.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub home_offline: bool,
+    /// How session 1's current run keeps the home, set when it starts.
+    /// Absent: it never had one, it is offline, or it was started before
+    /// this was recorded ([`Persistent::home_route`] reads the run then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_route: Option<home::HomeRoute>,
     /// The failed turn last notified (`<run>#<turn>`): one notification
     /// per failed turn, however many passes see its events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -517,7 +521,7 @@ pub(crate) struct Live {
     agents: HashMap<String, Agents>,
     /// Spaces whose runs did not answer a status read, and when: not asked again for a while.
     unreachable: HashMap<String, std::time::Instant>,
-    bridges: HashMap<String, bridge::BridgeState>,
+    bridges: HashMap<String, Arc<tokio::sync::Mutex<bridge::BridgeState>>>,
     routines: Option<Arc<tokio::sync::Mutex<RoutineStore>>>,
     routines_mtime: Option<std::time::SystemTime>,
     supervising: Option<std::fs::File>,
@@ -771,6 +775,7 @@ impl Persistent {
             saved_ms: 0,
             last_error: None,
             home_offline: false,
+            home_route: None,
             notified_error: None,
             sessions: 1,
             policy: Policy::default(),
@@ -790,6 +795,12 @@ impl Persistent {
             session_k: 0,
             extra: Default::default(),
         };
+        // A new agent starts with nothing allowed, also after an older Cua
+        // removed one of this name and left what it was allowed.
+        if !self.list()?.iter().any(|a| a.name == rec.name) {
+            self.access().forget(&rec.name)?;
+            crate::thread::grants::revoke_agent(&self.thread_store(&rec.space), &rec.name)?;
+        }
         let out = rec.clone();
         locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
             if all.iter().any(|a| a.name == rec.name) {
@@ -814,9 +825,7 @@ impl Persistent {
             if let Err(e) = self.fail_open_tasks(&rec, &format!("{name} was removed")) {
                 tracing::warn!(agent = name, "open tasks not closed: {e}");
             }
-            locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-                all.retain(|a| a.name != name)
-            })?;
+            self.forget_record(&rec)?;
             return Ok(rec);
         }
         if !rec.paused {
@@ -836,17 +845,34 @@ impl Persistent {
         // Its home stays, but without the drive's bookkeeping (the reserved
         // sync manifest, the lease), so the user can delete it entirely.
         let _ = self.drive.forget_agent_home(name).await;
+        let _ = home::Restored::forget(&self.dir, name);
         let store = self.routine_store().await?;
         {
             let mut s = store.lock().await;
             for r in s.routines_for(name) {
-                s.delete(&r.id);
+                s.delete(&r.id)?;
             }
         }
-        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-            all.retain(|a| a.name != name)
-        })?;
+        self.forget_record(&rec)?;
         Ok(rec)
+    }
+
+    /// Drops `rec`'s record, and first everything a person allowed that agent
+    /// by name: the computers it may use, its Cua Volume grants and its
+    /// standing answers. A later agent of the same name asks again. When one
+    /// cannot be taken back the record stays, so removing it can be retried.
+    pub(super) fn forget_record(&self, rec: &AgentRecord) -> Result<()> {
+        self.access().forget(&rec.name)?;
+        let me = cua_volume::Principal::Agent(rec.name.clone()).id();
+        for g in self.drive.grants().map_err(crate::drive_err)? {
+            if g.principal == me && !g.revoked {
+                self.drive.revoke(&g.id).map_err(crate::drive_err)?;
+            }
+        }
+        crate::thread::grants::revoke_agent(&self.thread_store(&rec.space), &rec.name)?;
+        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
+            all.retain(|a| a.name != rec.name)
+        })
     }
 
     /// A Space was deleted: the persistent agents that lived in it go with
@@ -924,11 +950,16 @@ impl Persistent {
                 tracing::warn!(agent = %name, "open tasks not closed: {e}");
             }
             self.release_lease(&name).await;
-            if let Ok(store) = self.routine_store().await {
-                let mut s = store.lock().await;
-                for r in s.routines_for(&name) {
-                    s.delete(&r.id);
+            match self.routine_store().await {
+                Ok(store) => {
+                    let mut s = store.lock().await;
+                    for r in s.routines_for(&name) {
+                        if let Err(e) = s.delete(&r.id) {
+                            tracing::warn!(agent = %name, "routine not removed: {e}");
+                        }
+                    }
                 }
+                Err(e) => tracing::warn!(agent = %name, "routines not removed: {e}"),
             }
             let why = format!(
                 "its Space {} was deleted; its home stays in the Cua Volume (`agent rm {name}` forgets the agent)",
@@ -1149,7 +1180,7 @@ impl Persistent {
             }
             Ok(None) => {}
             Err(e) => {
-                tracing::warn!(agent = %rec.name, "copying the home: the volume is unavailable: {e}")
+                tracing::warn!(agent = %rec.name, "the volume is unavailable: {e}")
             }
         }
         None
@@ -1161,16 +1192,142 @@ impl Persistent {
         let rec = self.get(name)?;
         self.not_external(&rec)?;
         let t0 = Instant::now();
-        if self.mounted_home(&rec).await.is_some() {
-            return Ok(home::Transfer::mounted(t0.elapsed().as_millis() as u64));
-        }
-        let agents = self.agents_for(&rec.space).await?;
-        let dir = agents.agent_home_dir(&rec.name);
-        home::restore(agents.guest(), &self.session(&rec), &rec.name, &dir).await
+        let (t, route) = if self.mounted_home(&rec).await.is_some() {
+            let millis = t0.elapsed().as_millis() as u64;
+            (home::Transfer::mounted(millis), home::HomeRoute::Volume)
+        } else {
+            let agents = self.agents_for(&rec.space).await?;
+            let dir = agents.agent_home_dir(&rec.name);
+            self.restore_copy(&rec, &agents, &dir).await?
+        };
+        self.update(name, |r| {
+            // A run keeps the route it started on: only a copy it already
+            // works in was restored again.
+            let same = matches!(
+                (&r.home_route, &route),
+                (
+                    Some(home::HomeRoute::Copy { .. }),
+                    home::HomeRoute::Copy { .. }
+                )
+            );
+            if r.run_id.is_none() || same {
+                r.home_offline = false;
+                r.home_route = Some(route);
+            }
+        })?;
+        Ok(t)
     }
 
-    /// Saves the agent's home from its Space into the drive now (on the
-    /// mounted volume: lands the writes still pending).
+    /// Copies the home into `dir`, the one session 1 works in, and records
+    /// which files it holds.
+    async fn restore_copy(
+        &self,
+        rec: &AgentRecord,
+        agents: &Agents,
+        dir: &str,
+    ) -> Result<(home::Transfer, home::HomeRoute)> {
+        // The restore makes and changes the folder: until it is complete,
+        // no list says what the folder should hold.
+        home::Restored::forget(&self.dir, &rec.name)?;
+        let (t, files) = home::restore(agents.guest(), &self.session(rec), &rec.name, dir).await?;
+        let id = cua_volume::new_id();
+        home::Restored::write(&self.dir, &rec.name, &id, files)?;
+        Ok((t, home::HomeRoute::Copy { restored: id }))
+    }
+
+    /// How session 1's run keeps the home. A run started before the route
+    /// was recorded is asked where it works; it has no list of restored
+    /// files, so its first save deletes nothing. `None`: no run had a home.
+    async fn home_route(&self, rec: &AgentRecord) -> Result<Option<home::HomeRoute>> {
+        if rec.home_route.is_some() {
+            return Ok(rec.home_route.clone());
+        }
+        let Some(run) = &rec.run_id else {
+            return Ok(None);
+        };
+        let agents = self.agents_for(&rec.space).await?;
+        let cwd = agents.status(run).await?.meta.map(|m| m.cwd);
+        match cwd.as_deref() {
+            Some(cwd) if ag::runs::on_volume(cwd) => Ok(Some(home::HomeRoute::Volume)),
+            Some(cwd) if Self::in_home(cwd, &agents.agent_home_dir(&rec.name)) => {
+                Ok(Some(home::HomeRoute::Copy {
+                    restored: cua_volume::new_id(),
+                }))
+            }
+            _ => Err(Error::Agent(format!(
+                "{}'s home was not saved: its run does not say where it keeps it",
+                rec.name
+            ))),
+        }
+    }
+
+    /// Lands what `rec` wrote to its home on the mounted volume, taking the
+    /// volume again when this daemon does not hold it for the agent (it
+    /// restarted, or the Space was attached again).
+    async fn flush_mounted(&self, rec: &AgentRecord) -> Result<()> {
+        let flush = || self.spaces.volume_flush_agent(&rec.space, &rec.name);
+        if flush().await? || (self.mounted_home(rec).await.is_some() && flush().await?) {
+            return Ok(());
+        }
+        Err(Error::Agent(format!(
+            "{name}'s home was not saved: it is on Cua Volume, which {name} does not hold right \
+             now (it is unavailable, or another agent works on it). The files already saved are \
+             unchanged",
+            name = rec.name
+        )))
+    }
+
+    /// Saves the home of a run that is over, before its Space stops, and
+    /// gives the volume back. A home on the volume needs no save of its own:
+    /// giving it back lands its writes. When the hold is already gone, they
+    /// were landed (or kept in the volume's spool) as it went, so an
+    /// unavailable volume does not keep a Space from stopping.
+    async fn save_and_let_go(&self, name: &str) -> Result<home::Transfer> {
+        let rec = self.get(name)?;
+        let t0 = Instant::now();
+        let on_volume =
+            !rec.home_offline && self.home_route(&rec).await? == Some(home::HomeRoute::Volume);
+        let t = if on_volume {
+            None
+        } else {
+            Some(self.save(name).await?)
+        };
+        self.spaces.volume_release_agent(&rec.space, name).await?;
+        self.release_lease(name).await;
+        if on_volume {
+            self.update(name, |r| r.saved_ms = cua_volume::now_ms())?;
+        }
+        Ok(t.unwrap_or_else(|| home::Transfer::mounted(t0.elapsed().as_millis() as u64)))
+    }
+
+    /// Forgets the runs `rec` shows and how they kept the home: they are
+    /// saved and over, and their Space's copy of the home may be gone when
+    /// it wakes. A run started since is left alone.
+    fn forget_runs(&self, rec: &AgentRecord) -> Result<()> {
+        let ended = self.update(&rec.name, |r| {
+            for s in &mut r.session_runs {
+                if rec.session(s.k).run_id == s.run_id {
+                    s.run_id = None;
+                    s.activity = None;
+                }
+            }
+            let ended = r.run_id == rec.run_id;
+            if ended {
+                r.run_id = None;
+                r.activity = None;
+                r.home_route = None;
+            }
+            ended
+        })?;
+        if ended {
+            home::Restored::forget(&self.dir, &rec.name)?;
+        }
+        Ok(())
+    }
+
+    /// Saves the agent's home from its Space into the drive now, the way its
+    /// run keeps it: on the mounted volume, lands the writes still pending;
+    /// a copied home is copied back. One never stands in for the other.
     pub async fn save(&self, name: &str) -> Result<home::Transfer> {
         let rec = self.get(name)?;
         self.not_external(&rec)?;
@@ -1180,20 +1337,31 @@ impl Persistent {
         if rec.home_offline {
             return Ok(home::Transfer::offline(t0.elapsed().as_millis() as u64));
         }
-        let flushed = self
-            .spaces
-            .volume_flush_agent(&rec.space, &rec.name)
-            .await?;
-        let t = if flushed {
-            home::Transfer::mounted(t0.elapsed().as_millis() as u64)
-        } else {
-            let agents = self.agents_for(&rec.space).await?;
-            let dir = agents.agent_home_dir(&rec.name);
-            home::save(agents.guest(), &self.session(&rec), &rec.name, &dir).await?
+        let Some(route) = self.home_route(&rec).await? else {
+            return Ok(home::Transfer::default());
+        };
+        let t = match &route {
+            home::HomeRoute::Volume => {
+                self.flush_mounted(&rec).await?;
+                home::Transfer::mounted(t0.elapsed().as_millis() as u64)
+            }
+            home::HomeRoute::Copy { restored } => {
+                let agents = self.agents_for(&rec.space).await?;
+                let dir = agents.agent_home_dir(&rec.name);
+                let held = home::Restored::files(&self.dir, name, restored);
+                let session = self.session(&rec);
+                let (t, held) =
+                    home::save(agents.guest(), &session, &rec.name, &dir, &held).await?;
+                home::Restored::write(&self.dir, name, restored, held)?;
+                t
+            }
         };
         self.update(name, |r| {
             r.saved_ms = cua_volume::now_ms();
             r.last_error = None;
+            if r.run_id == rec.run_id && r.home_route.is_none() {
+                r.home_route = Some(route);
+            }
         })?;
         Ok(t)
     }
@@ -1310,19 +1478,36 @@ impl Persistent {
             None if k > 1 => Some(session_home_dir(&agents, name, k)),
             None => None,
         };
+        // What a start without the volume restored: nothing, and no route.
+        let went_offline = || {
+            let millis = t0.elapsed().as_millis() as u64;
+            (home::Transfer::offline(millis), None)
+        };
         let restored = if mounted.is_some() {
-            Ok(home::Transfer::mounted(t0.elapsed().as_millis() as u64))
+            let millis = t0.elapsed().as_millis() as u64;
+            Ok((
+                home::Transfer::mounted(millis),
+                Some(home::HomeRoute::Volume),
+            ))
         } else if offline.is_some() {
-            Ok(home::Transfer::offline(t0.elapsed().as_millis() as u64))
+            Ok(went_offline())
         } else {
             let dir = home_dir
                 .clone()
                 .unwrap_or_else(|| agents.agent_home_dir(&rec.name));
-            let session = self.session(&rec);
             // The home comes back while the files every start shares
             // (bridge, runner, skills) go in: they do not depend on it.
             let copy = futures_util::future::join(
-                home::restore(agents.guest(), &session, &rec.name, &dir),
+                async {
+                    if k == 1 {
+                        let (t, route) = self.restore_copy(&rec, &agents, &dir).await?;
+                        return Ok((t, Some(route)));
+                    }
+                    let session = self.session(&rec);
+                    home::restore(agents.guest(), &session, &rec.name, &dir)
+                        .await
+                        .map(|(t, _)| (t, None))
+                },
                 async {
                     if let Some(h) = cua_agents::harness::harness(&rec.harness) {
                         let _ = agents.prewarm(h, true).await;
@@ -1338,7 +1523,7 @@ impl Persistent {
                     Ok((Ok(t), _)) => Ok(t),
                     Ok((Err(e), _)) => {
                         offline = Some(not_ready.take().unwrap_or_else(|| e.to_string()));
-                        Ok(home::Transfer::offline(t0.elapsed().as_millis() as u64))
+                        Ok(went_offline())
                     }
                     Err(_) => {
                         offline = Some(not_ready.take().unwrap_or_else(|| {
@@ -1347,7 +1532,7 @@ impl Persistent {
                                 COPY_FALLBACK_TIMEOUT.as_secs()
                             )
                         }));
-                        Ok(home::Transfer::offline(t0.elapsed().as_millis() as u64))
+                        Ok(went_offline())
                     }
                 }
             } else {
@@ -1355,8 +1540,8 @@ impl Persistent {
             }
         };
         let prepared_ms = phases::now_ms();
-        let restored = match restored {
-            Ok(t) => t,
+        let (restored, home_route) = match restored {
+            Ok(r) => r,
             Err(e) => {
                 self.release_writer(&rec).await;
                 return Err(e);
@@ -1447,11 +1632,13 @@ impl Persistent {
             r.last_error = None;
             r.redrive = redrive;
             r.activity = None;
+            // With the run they describe, so a save never pairs one run
+            // with another's home.
+            if k == 1 {
+                r.home_offline = offline.is_some();
+                r.home_route = home_route;
+            }
         })?;
-        if k == 1 {
-            let offline = offline.is_some();
-            self.update(&rec.name, |r| r.home_offline = offline)?;
-        }
         let notice = offline.as_deref().map(|why| offline_notice(name, why));
         if let Some(text) = &notice {
             let _ = self
@@ -1527,8 +1714,10 @@ impl Persistent {
                         agent = name,
                         "credentials changed or rejected: starting a fresh run"
                     );
-                    if rec.k() == 1 {
-                        let _ = self.save(name).await;
+                    if rec.k() == 1
+                        && let Err(e) = self.save(name).await
+                    {
+                        tracing::warn!(agent = name, "the old run's home was not saved: {e}");
                     }
                     if let Err(e) = agents.stop(run).await {
                         tracing::warn!(agent = name, "the old run did not stop: {e}");
@@ -1548,7 +1737,9 @@ impl Persistent {
                         && self.home_moved(&rec, &st).await =>
                 {
                     tracing::info!(agent = name, "the run's home moved: starting a fresh run");
-                    let _ = self.save(name).await;
+                    if let Err(e) = self.save(name).await {
+                        tracing::warn!(agent = name, "the old run's home was not saved: {e}");
+                    }
                     if let Err(e) = agents.stop(run).await {
                         tracing::warn!(agent = name, "the old run did not stop: {e}");
                     }
@@ -1692,11 +1883,7 @@ impl Persistent {
                 }
             }
             report.stopped_run = self.stop_run(&rec).await?;
-            report.saved = Some(self.save(name).await?);
-            self.release_lease(name).await;
-            self.spaces
-                .volume_release_agent(&rec.space, name)
-                .await?;
+            report.saved = Some(self.save_and_let_go(name).await?);
             let id = self.spaces.resolve(&rec.space)?;
             match &id {
                 SpaceId::Local { name: sandbox } => {
@@ -1747,8 +1934,13 @@ impl Persistent {
         }
         .await;
         let state = report.space_state;
+        // A home that was not saved keeps its route, so it still can be.
+        let saved = report.saved.is_some();
         self.update(name, |r| {
             r.space_state = state;
+            if saved {
+                r.home_route = None;
+            }
             r.run_id = None;
             r.activity = None;
             for s in &mut r.session_runs {
@@ -1757,6 +1949,9 @@ impl Persistent {
             }
             r.last_error = result.as_ref().err().map(|e| e.to_string());
         })?;
+        if saved {
+            home::Restored::forget(&self.dir, name)?;
+        }
         result?;
         report.millis = t0.elapsed().as_millis() as u64;
         Ok(report)
@@ -1853,14 +2048,14 @@ impl Persistent {
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if let Some(store) = live.routines.clone() {
             if live.routines_mtime != mtime {
-                store.lock().await.load();
+                store.lock().await.load()?;
                 live.routines_mtime = mtime;
             }
             return Ok(store);
         }
-        std::fs::create_dir_all(&self.dir)?;
+        cua_home::create_private_dir(&self.dir)?;
         let mut store = RoutineStore::new(Box::new(FileStorage(path)));
-        store.load();
+        store.load()?;
         store.attach(Arc::new(Runner(self.clone())));
         let store = Arc::new(tokio::sync::Mutex::new(store));
         live.routines = Some(store.clone());
@@ -1892,7 +2087,7 @@ impl Persistent {
         let r = store
             .lock()
             .await
-            .create(agent, title, prompt, schedule, enabled, Utc::now());
+            .create(agent, title, prompt, schedule, enabled, Utc::now())?;
         self.after_routine_write().await;
         Ok(r)
     }
@@ -1922,7 +2117,7 @@ impl Persistent {
         if s.routine(id).is_none() {
             return Err(Error::NotFound(format!("routine {id}")));
         }
-        s.delete(id);
+        s.delete(id)?;
         drop(s);
         self.after_routine_write().await;
         Ok(())
@@ -1935,7 +2130,7 @@ impl Persistent {
         if s.routine(id).is_none() {
             return Err(Error::NotFound(format!("routine {id}")));
         }
-        s.set_enabled(id, enabled);
+        s.set_enabled(id, enabled)?;
         let r = s.routine(id).cloned().expect("present");
         drop(s);
         self.after_routine_write().await;
@@ -2085,14 +2280,13 @@ impl Persistent {
         if live.supervising.is_some() {
             return Ok(true);
         }
-        std::fs::create_dir_all(&self.dir)?;
+        cua_home::create_private_dir(&self.dir)?;
         let path = self.dir.join("supervisor.lock");
         cua_home::guard_write(&path)?;
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
+        let f = cua_home::open_private(
+            &path,
+            OpenOptions::new().create(true).truncate(false).write(true),
+        )?;
         match f.try_lock() {
             Ok(()) => {
                 live.supervising = Some(f);
@@ -2798,16 +2992,18 @@ impl Persistent {
         // The bridge first: an agent may be waiting on it mid-turn.
         let run_dir = agents.run_dir(&run);
         let server = bridge::server(&self.spaces, self.clone(), &rec, &run);
-        let mut state = self
+        // Shared, not taken out: a pass that times out here must leave what it
+        // read behind, or the next one runs the same calls again.
+        let state = self
             .live
             .lock()
             .await
             .bridges
-            .remove(&run)
-            .unwrap_or_default();
-        let bridged = bridge::pump(agents.guest(), &run_dir, &mut state, &server).await;
-        self.live.lock().await.bridges.insert(run.clone(), state);
-        report.bridged += bridged?;
+            .entry(run.clone())
+            .or_default()
+            .clone();
+        report.bridged +=
+            bridge::pump(agents.guest(), &run_dir, &mut *state.lock().await, &server).await?;
         // A durable run: ship its journal, re-drive it after a crash.
         if rec.policy.durable && !rec.relaunch && !self.tick_durable(&rec, &agents, report).await? {
             return Ok(());
@@ -3213,8 +3409,14 @@ impl RoutineRunner for Runner {
             }
         }
         // A task in the agent's Space thread, delivered at once (a busy
-        // agent skips the slot).
-        match self.0.fire_schedule(routine).await {
+        // agent skips the slot). On a task of its own: past the routine's time
+        // limit the scheduler stops waiting, but a delivery must not stop
+        // between posting the task and recording who has it.
+        let (agents, routine) = (self.0.clone(), routine.clone());
+        let fired = tokio::spawn(async move { agents.fire_schedule(&routine).await })
+            .await
+            .unwrap_or_else(|e| Err(Error::Agent(format!("the delivery stopped: {e}"))));
+        match fired {
             Ok(Ok(d)) => RoutineFiring::Started { run_id: d.run_id },
             Ok(Err(reason)) => RoutineFiring::Refused { reason },
             Err(Error::Agent(m)) if m.contains("middle of a turn") => {

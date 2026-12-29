@@ -53,6 +53,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use crate::api::error;
 use crate::assertion::{now_secs, remove_stale_temps};
 use crate::auth_log::{self, Reason, Route};
 use crate::clock::Clock;
@@ -663,15 +664,12 @@ impl Meter {
     /// Replaces where plans and teams come from (a team directory).
     pub fn set_plan_source(&self, source: Arc<dyn PlanSource>) {
         *self.source.write().expect("plan source") = source;
-        let users: Vec<_> = {
+        let users: Vec<String> = {
             let st = self.state.lock().expect("meter");
-            st.users
-                .iter()
-                .map(|(u, x)| (u.clone(), x.email.clone()))
-                .collect()
+            st.users.keys().cloned().collect()
         };
-        for (user, email) in users {
-            self.resolve(&user, email.as_deref());
+        for user in users {
+            self.refresh_user(&user);
         }
     }
 
@@ -718,7 +716,12 @@ impl Meter {
                 None => return,
             }
         };
-        self.resolve(user, email.as_deref());
+        let a = self.assignment(user, email.as_deref());
+        let mut st = self.state.lock().expect("meter");
+        // Not put back when they were erased meanwhile.
+        if st.users.contains_key(user) {
+            apply(&mut st, user, email.as_deref(), a);
+        }
     }
 
     /// Where relay teams come from, so a paying team pools its members.
@@ -1430,10 +1433,6 @@ pub(crate) fn routes() -> Router<Relay> {
         .route("/relay/v1/usage", get(admin_usage))
 }
 
-fn error(status: StatusCode, message: impl Into<String>) -> Response {
-    (status, Json(serde_json::json!({"error": message.into()}))).into_response()
-}
-
 /// `GET /v1/usage`: the caller's computers in use at once and relay hours against its
 /// allowance. Needs the account token only (no enrolled device): it shows
 /// nothing but the caller's own counts.
@@ -1453,7 +1452,7 @@ async fn usage(Extract(relay): Extract<Relay>, headers: HeaderMap) -> Response {
         auth_log::rejected(&headers, Route::Machines, Reason::MissingToken, None);
         return error(StatusCode::UNAUTHORIZED, "missing account token");
     };
-    match oidc.validate(token).await {
+    match relay.account_for_token(oidc, token).await {
         Ok(who) => {
             // The first read after a purchase or a restart asks the Spaces
             // API before answering, so the app shows the real plan.
@@ -1499,6 +1498,7 @@ mod tests {
             email: Some(email.into()),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),
@@ -1518,6 +1518,29 @@ mod tests {
 
     const OCT: u64 = 1_791_000_000; // 2026-10-03
     const NOV: u64 = 1_793_800_000; // 2026-11-04
+
+    /// Everybody is erased while their plan is looked up.
+    struct ErasesMeanwhile(std::sync::Weak<Meter>);
+
+    impl PlanSource for ErasesMeanwhile {
+        fn assignment(&self, _: &str, _: Option<&str>, _: &[Membership]) -> Assignment {
+            let meter = self.0.upgrade().unwrap();
+            meter.state.lock().unwrap().users.clear();
+            Assignment::default()
+        }
+    }
+
+    #[test]
+    fn new_plans_do_not_bring_an_erased_user_back() {
+        let m = meter(fast());
+        for user in ["ada", "bob"] {
+            drop(m.enter(&who(user, "someone@example.com"), "m0"));
+        }
+        assert_eq!(m.all().len(), 2);
+        m.set_plan_source(Arc::new(ErasesMeanwhile(Arc::downgrade(&m))));
+        assert!(m.all().is_empty());
+        assert!(m.state.lock().unwrap().teams.is_empty());
+    }
 
     #[test]
     fn pro_is_refused_at_the_sixth_session_and_teams_is_not() {

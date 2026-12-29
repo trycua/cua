@@ -21,7 +21,7 @@ APT = re.compile(r"\bapt(?:-get)?\b(?: +(?:-o +\S+|-\S+|\$\w+))* +install\b|\bap
 ALLOWED = {
     ".github/workflows/bench-streaming.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/cd-bench-images.yml": (4, "step also runs other commands; split the step and use the action (follow-up)"),
-    ".github/workflows/cd-cua-sdk.yml": (3, "debian:11 containers; own bounded retry with snapshot fallback"),
+    ".github/workflows/cd-cua-sdk.yml": (2, "debian:11 containers; own bounded retry with snapshot fallback"),
     ".github/workflows/cd-image-linux.yml": (3, "package name computed in shell ($fw)"),
     ".github/workflows/cd-image-runtime-gvisor.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/cd-image-windows.yml": (2, "step also runs other commands; split the step and use the action (follow-up)"),
@@ -93,7 +93,7 @@ class AptPolicy(unittest.TestCase):
             ("ci-hyprland-plugin", "unit", None, "clang-18 ninja-build python3-venv libxkbcommon-dev xkb-data"),
             ("ci-cua-driver-installer-compat", "install", linux, runtime),
             ("monitor-branded-installers", "canary", linux, runtime),
-            ("cd-cua-perception", "input", f"needs.resolve.outputs.publish != 'true' && {linux}", runtime),
+            ("cd-cua-perception", "input", f"needs.resolve.outputs.publish != 'true' && {linux}", build),
             ("cd-cua-perception", "verify", linux, runtime),
         ):
             with self.subTest(workflow=name, job=job):

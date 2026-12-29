@@ -15,8 +15,7 @@ use std::sync::Arc;
 use cua_teleport_bundle::bundle::{BundleReader, DEFAULT_MAX_TOTAL_BYTES};
 use cua_teleport_bundle::cookies::COOKIES_ENTRY;
 use cua_teleport_bundle::layout::electron::{
-    launch_spec_for, process_pattern, profile_dir, remap, ElectronApp, DISCORD, NOTION, SLACK,
-    UNITY_HUB, VSCODE,
+    launch_spec_for, profile_dir, remap, ElectronApp, DISCORD, NOTION, SLACK, UNITY_HUB, VSCODE,
 };
 use cua_teleport_bundle::local_storage::LOCAL_STORAGE_ENTRY;
 use cua_teleport_bundle::{LaunchSpec, Platform};
@@ -75,6 +74,17 @@ impl ElectronImporter {
     }
 }
 
+/// Whether `executable`, as `ps` names it, is `app` itself: the program inside
+/// its bundle on macOS; on Linux its binary, which has the name of the app's
+/// profile directory in lower case (`code`, `unityhub`).
+fn is_app_process(app: &ElectronApp, platform: Platform, executable: &str) -> bool {
+    match platform {
+        Platform::MacOS => executable.contains(&format!("/{}.app/Contents/MacOS/", app.display)),
+        Platform::Linux => executable.eq_ignore_ascii_case(app.support_dir),
+        Platform::Windows => false,
+    }
+}
+
 impl ImportProvider for ElectronImporter {
     fn id(&self) -> &str {
         self.app.id
@@ -101,9 +111,9 @@ impl ImportProvider for ElectronImporter {
         //  * the launch below is `open -a`, which merely focuses an app that is
         //    already running. The destination then keeps the signed-out session
         //    it started with.
-        if let Some(pattern) = process_pattern(platform, self.app.display) {
-            super::terminate_running(&*self.host, &pattern);
-        }
+        super::terminate_running(&*self.host, dest_home, &|p| {
+            is_app_process(&self.app, platform, p.executable)
+        });
 
         let user_data = dest_home.join(profile_dir(&self.app, platform));
         record.create_dir_all(&user_data)?;
@@ -125,7 +135,7 @@ impl ImportProvider for ElectronImporter {
                 continue;
             }
             if let Some(rel) = remap(&self.app, &entry.rel_path, platform) {
-                write_entry(&dest_home.join(rel), &entry, false, record)?;
+                write_entry(&dest_home.join(rel), &entry, record)?;
             }
         }
         // Electron keeps its Chromium profile at the root of userData: the
@@ -164,6 +174,7 @@ mod tests {
     use crate::host::{EffectKind, FakeHost, HostOutput};
     use crate::importers::fixtures::bundle;
     use std::io::Cursor;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn slack_bundle() -> Vec<u8> {
@@ -251,19 +262,35 @@ mod tests {
         assert!(!prof.join(".plastic4").exists());
     }
 
-    /// Importing a Slack bundle stops a running Slack first. That must go
-    /// through the injected host: the fake reports Slack running once, then
-    /// gone, and records the TERM — the real `pkill -f slack` never runs.
+    /// Importing a Slack bundle stops a running Slack first, through the
+    /// injected host, by the PIDs of Slack's own processes. A process that
+    /// merely mentions Slack, another user's Slack, a zombie, PID 1 and
+    /// spacesd itself are left alone.
+    #[cfg(unix)]
     #[test]
-    fn import_stops_the_running_app_only_through_the_injected_host() {
+    fn import_stops_only_the_apps_own_processes() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let listing = [
+            format!("    1 {me} Ss slack"),
+            format!("{} {me} S slack", std::process::id()),
+            format!(" 4001 {me} Sl slack"),
+            format!(" 4002 {me} S slack-notes"),
+            format!(" 4003 {} S slack", me + 1),
+            format!(" 4004 {me} Z slack"),
+            format!(" 4005 {me} S vim"),
+            format!(" 4006 {me} S slack"),
+        ]
+        .join("\n");
         let lookups = Arc::new(AtomicUsize::new(0));
         let seen = lookups.clone();
         let host = Arc::new(FakeHost::new().with_responder(move |command| {
             Ok(match command.kind {
                 // Running on the first lookup, exited after the TERM.
                 EffectKind::ProcessLookup if seen.fetch_add(1, Ordering::SeqCst) == 0 => {
-                    HostOutput::ok("")
+                    HostOutput::ok(listing.clone())
                 }
+                EffectKind::ProcessLookup => HostOutput::ok(""),
                 _ => HostOutput::failed(),
             })
         }));
@@ -278,9 +305,21 @@ mod tests {
             .unwrap();
         let terminations = host.calls_of(EffectKind::ProcessTerminate);
         assert_eq!(terminations.len(), 1, "{:?}", host.calls());
-        assert_eq!(terminations[0].program, "pkill");
-        assert_eq!(terminations[0].args, ["-TERM", "-f", "slack"]);
+        assert_eq!(terminations[0].program, "kill");
+        assert_eq!(terminations[0].args, ["-TERM", "4001", "4006"]);
         assert_eq!(lookups.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_app_is_told_by_its_executable() {
+        let slack = "/Applications/Slack.app/Contents/MacOS/Slack";
+        assert!(is_app_process(&SLACK, Platform::MacOS, slack));
+        let other = "/Applications/NotSlack.app/Contents/MacOS/NotSlack";
+        assert!(!is_app_process(&SLACK, Platform::MacOS, other));
+        assert!(!is_app_process(&SLACK, Platform::MacOS, "Slack"));
+        assert!(is_app_process(&VSCODE, Platform::Linux, "code"));
+        assert!(is_app_process(&UNITY_HUB, Platform::Linux, "unityhub"));
+        assert!(!is_app_process(&VSCODE, Platform::Linux, "codex"));
     }
 
     /// A carried keychain entry is installed through the host (a no-op off

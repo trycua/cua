@@ -1,8 +1,9 @@
 import logging
-import signal
-from contextlib import contextmanager
-from pathlib import Path
-from typing import Any, Dict, List, Tuple, Union
+import threading
+import time
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from typing import Any, Callable, Dict, List, TypeVar
 
 import easyocr
 import numpy as np
@@ -16,33 +17,43 @@ class TimeoutException(Exception):
     pass
 
 
-@contextmanager
-def timeout(seconds: int):
-    import threading
+_T = TypeVar("_T")
 
-    # Check if we're in the main thread
-    if threading.current_thread() is threading.main_thread():
+# EasyOCR readers are shared, so only one call runs at a time.
+_ocr_slot = threading.Lock()
 
-        def timeout_handler(signum, frame):
-            raise TimeoutException("OCR process timed out")
 
-        original_handler = signal.signal(signal.SIGALRM, timeout_handler)
-        signal.alarm(seconds)
+def run_with_timeout(func: Callable[[], _T], seconds: float) -> _T:
+    """Return ``func()``; ``TimeoutException`` when it takes longer than ``seconds``.
 
+    Works in every thread and on every platform, unlike ``SIGALRM``. Python
+    cannot stop a running call: it ends in the background, and calls made until
+    then wait for it within their own time limit. 0 means no limit.
+    """
+    deadline = time.monotonic() + seconds
+    if not _ocr_slot.acquire(timeout=seconds if seconds else -1):
+        raise TimeoutException("OCR process timed out")
+    future: "Future[_T]" = Future()
+
+    def work() -> None:
         try:
-            yield
-        finally:
-            signal.alarm(0)
-            signal.signal(signal.SIGALRM, original_handler)
-    else:
-        # In a non-main thread, we can't use signal
-        logger.warning(
-            "Timeout function called from non-main thread; signal-based timeout disabled"
-        )
-        try:
-            yield
-        finally:
-            pass
+            result = func()
+        except BaseException as e:
+            _ocr_slot.release()
+            future.set_exception(e)
+        else:
+            _ocr_slot.release()
+            future.set_result(result)
+
+    try:
+        threading.Thread(target=work, name="som-ocr", daemon=True).start()
+    except RuntimeError:  # No more threads
+        _ocr_slot.release()
+        raise
+    try:
+        return future.result(max(0.0, deadline - time.monotonic()) if seconds else None)
+    except FutureTimeoutError as e:
+        raise TimeoutException("OCR process timed out") from e
 
 
 class OCRProcessor:
@@ -107,7 +118,7 @@ class OCRProcessor:
         Args:
             image: PIL Image to process
             confidence_threshold: Minimum confidence for text detection
-            timeout_seconds: Maximum time to wait for OCR
+            timeout_seconds: Maximum time to wait for OCR, in every thread (0: no limit)
 
         Returns:
             List of text detection dictionaries
@@ -129,10 +140,13 @@ class OCRProcessor:
             image_np = np.array(image)
 
             try:
-                with timeout(timeout_seconds):
-                    results = self.reader.readtext(
+                reader = self.reader
+                results = run_with_timeout(
+                    lambda: reader.readtext(
                         image_np, paragraph=False, text_threshold=confidence_threshold
-                    )
+                    ),
+                    timeout_seconds,
+                )
             except TimeoutException:
                 logger.warning("OCR timed out")
                 return []

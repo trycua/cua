@@ -10,13 +10,14 @@ import type {
   ComputerInfo,
   InferenceConfig,
 } from './types';
-import type { AgentMessage, Chat, ModelProvider } from '../types';
+import type { AgentMessage, Chat, Model, ModelProvider } from '../types';
 import {
   loadItemsFromLocalStorage,
   saveItemsToLocalStorage,
   loadItemFromLocalStorage,
   saveItemToLocalStorage,
 } from '../utils/localStorage';
+import { parseHttpUrl, requireSecureAgentUrl } from '../utils/endpointUrl';
 
 // =============================================================================
 // Storage Keys
@@ -32,13 +33,19 @@ const STORAGE_KEYS = {
 // Local Persistence Adapter
 // =============================================================================
 
+// Each change reads and writes storage without awaiting in between, so changes made at the same time
+// cannot overwrite each other with an older copy.
 class LocalPersistenceAdapter implements PersistenceAdapter {
-  async loadChats(): Promise<Chat[]> {
+  private readChats(): Chat[] {
     return loadItemsFromLocalStorage<Chat>({ storageKey: STORAGE_KEYS.CHATS });
   }
 
+  async loadChats(): Promise<Chat[]> {
+    return this.readChats();
+  }
+
   async saveChat(chat: Chat): Promise<Chat> {
-    const chats = await this.loadChats();
+    const chats = this.readChats();
     const index = chats.findIndex((c) => c.id === chat.id);
     if (index >= 0) {
       chats[index] = chat;
@@ -50,7 +57,7 @@ class LocalPersistenceAdapter implements PersistenceAdapter {
   }
 
   async deleteChat(chatId: string): Promise<void> {
-    const chats = await this.loadChats();
+    const chats = this.readChats();
     saveItemsToLocalStorage(
       chats.filter((c) => c.id !== chatId),
       { storageKey: STORAGE_KEYS.CHATS }
@@ -58,11 +65,11 @@ class LocalPersistenceAdapter implements PersistenceAdapter {
   }
 
   async saveMessages(chatId: string, messages: AgentMessage[]): Promise<void> {
-    const chats = await this.loadChats();
+    const chats = this.readChats();
     const chat = chats.find((c) => c.id === chatId);
     if (chat) {
       chat.messages = messages;
-      await this.saveChat(chat);
+      saveItemsToLocalStorage(chats, { storageKey: STORAGE_KEYS.CHATS });
     }
   }
 
@@ -117,8 +124,13 @@ class LocalComputerAdapter implements ComputerAdapter {
   }
 
   async addCustomComputer(computer: Omit<ComputerInfo, 'id'>): Promise<ComputerInfo> {
+    const agentUrl = requireSecureAgentUrl(computer.agentUrl);
+    if (computer.vncUrl && !parseHttpUrl(computer.vncUrl)) {
+      throw new Error('Invalid VNC URL. Use an http:// or https:// URL.');
+    }
     const newComputer: ComputerInfo = {
       ...computer,
+      agentUrl,
       id: crypto.randomUUID(),
       isCustom: true,
     };
@@ -148,9 +160,10 @@ class LocalComputerAdapter implements ComputerAdapter {
     if (!computer) return false;
 
     try {
-      const response = await fetch(`${computer.agentUrl}/health`, {
+      const response = await fetch(`${requireSecureAgentUrl(computer.agentUrl)}/health`, {
         method: 'GET',
         signal: AbortSignal.timeout(5000),
+        redirect: 'error',
       });
       return response.ok;
     } catch {
@@ -163,49 +176,77 @@ class LocalComputerAdapter implements ComputerAdapter {
 // Local Inference Adapter
 // =============================================================================
 
+type ProviderId = keyof NonNullable<LocalAdapterConfig['providerApiKeys']>;
+
+interface LocalProvider {
+  id: ProviderId;
+  name: string;
+  envVar: string;
+  /** Matches the provider's own model ids, including ones no longer offered below. */
+  modelPattern: RegExp;
+  models: Model[];
+}
+
+const PROVIDERS: LocalProvider[] = [
+  {
+    id: 'anthropic',
+    name: 'Anthropic',
+    envVar: 'ANTHROPIC_API_KEY',
+    modelPattern: /^claude-/,
+    models: [
+      { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4' },
+      { id: 'claude-3-5-sonnet-20241022', name: 'Claude 3.5 Sonnet' },
+    ],
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    envVar: 'OPENAI_API_KEY',
+    modelPattern: /^(gpt-|chatgpt-|computer-use-|o\d)/,
+    models: [
+      { id: 'gpt-4o', name: 'GPT-4o' },
+      { id: 'gpt-4o-mini', name: 'GPT-4o Mini' },
+    ],
+  },
+];
+
+/**
+ * The provider whose key a model needs. Accepts ids such as `gpt-4o`, `openai/gpt-4o` and
+ * `cua/openai/gpt-4o`. Returns undefined for anything else, including the same models served by a
+ * third party (`azure/gpt-4o`), which must not receive these keys.
+ */
+function findProvider(modelId: string): LocalProvider | undefined {
+  const id = modelId.replace(/^cua\//, '');
+  return PROVIDERS.find(
+    (provider) => id.startsWith(`${provider.id}/`) || provider.modelPattern.test(id)
+  );
+}
+
 class LocalInferenceAdapter implements InferenceAdapter {
   constructor(private config: LocalAdapterConfig) {}
 
-  async getConfig(computer: ComputerInfo): Promise<InferenceConfig> {
+  async getConfig(computer: ComputerInfo, model: Model): Promise<InferenceConfig> {
+    // Check the destination before handing out any key.
+    const baseUrl = requireSecureAgentUrl(computer.agentUrl);
     const env: Record<string, string> = {};
 
-    if (this.config.providerApiKeys?.anthropic) {
-      env.ANTHROPIC_API_KEY = this.config.providerApiKeys.anthropic;
-    }
-    if (this.config.providerApiKeys?.openai) {
-      env.OPENAI_API_KEY = this.config.providerApiKeys.openai;
+    // Only the selected model's provider key: the computer has no use for the others.
+    const provider = findProvider(model.id);
+    const apiKey = provider && this.config.providerApiKeys?.[provider.id];
+    if (apiKey) {
+      env[provider.envVar] = apiKey;
     }
 
     return {
-      baseUrl: computer.agentUrl,
+      baseUrl,
       env,
     };
   }
 
   async getAvailableModels(): Promise<ModelProvider[]> {
-    const providers: ModelProvider[] = [];
-
-    if (this.config.providerApiKeys?.anthropic) {
-      providers.push({
-        name: 'Anthropic',
-        models: [
-          { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4' },
-          { id: 'claude-3-5-sonnet-20241022', name: 'Claude 3.5 Sonnet' },
-        ],
-      });
-    }
-
-    if (this.config.providerApiKeys?.openai) {
-      providers.push({
-        name: 'OpenAI',
-        models: [
-          { id: 'gpt-4o', name: 'GPT-4o' },
-          { id: 'gpt-4o-mini', name: 'GPT-4o Mini' },
-        ],
-      });
-    }
-
-    return providers;
+    return PROVIDERS.filter(({ id }) => this.config.providerApiKeys?.[id]).map(
+      ({ name, models }) => ({ name, models })
+    );
   }
 }
 

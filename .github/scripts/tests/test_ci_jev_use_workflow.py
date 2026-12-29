@@ -35,9 +35,9 @@ def test_workflow_is_read_only_and_never_reads_secrets() -> None:
 def test_released_driver_jobs_use_the_canonical_installers() -> None:
     macos = job_text("released-driver-macos")
     windows = job_text("released-driver-windows")
-    assert "https://cua.ai/driver/install.sh" in macos
+    assert "/bin/bash libs/cua-driver/scripts/install.sh" in macos
     assert "cargo build" not in macos
-    assert "https://cua.ai/driver/install.ps1" in windows
+    assert r"libs\cua-driver\scripts\install.ps1" in windows
     assert "cargo build" not in windows
 
 

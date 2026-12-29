@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import stat
 import sys
+import tarfile
 import textwrap
 from pathlib import Path
 
@@ -43,27 +45,14 @@ FAKE_DRIVER = textwrap.dedent(
         print(json.dumps(value))
         raise SystemExit(code)
 
-    def source_trust():
-        if "--catalog" in args:
-            if mode == "signed-reports-developer":
-                return "developer-unsigned-local", "developer-local-not-publisher-evidence"
-            return "publisher-verified", "production-publisher-verified"
-        assert "--allow-unsigned-local" in args
-        return "developer-unsigned-local", "developer-local-not-publisher-evidence"
-
     if args == ["--version"]:
         print("cua-driver 0.29.1")
         raise SystemExit(0)
-    if args[:2] == ["extension", "status"]:
-        if state.exists():
-            record = json.loads(state.read_text())
-            emit({{"id": "cua-perception", "installed": True, "healthy": mode != "unhealthy",
-                  "active_version": record["version"], "trust": record["trust"],
-                  "evidence_class": record["evidence"], "detail": "ok"}})
-        emit({{"id": "cua-perception", "installed": False, "healthy": True, "detail": "not installed"}})
+    if args == ["perception", "status", "--json"]:
+        emit(json.loads(state.read_text()) if state.exists() else {{"installed": False}})
     if args[:2] == ["perception", "parse"]:
         if not state.exists():
-            if mode == "parse-without-extension-succeeds":
+            if mode == "parse-without-bundle-succeeds":
                 emit({{"schema": "cua.visual_regions_v1"}})
             emit({{"ok": False, "error": {{"code": "not_installed", "message": "absent"}}}}, 1)
         image = pathlib.Path(args[args.index("--image") + 1])
@@ -78,30 +67,16 @@ FAKE_DRIVER = textwrap.dedent(
                          "extension_version": json.loads(state.read_text())["version"]}},
               "local_input": {{"action_eligible": False, "action_authority": "none", "sha256": digest}},
               "regions": regions, "timing": {{"duration_ms": 12}}}})
-    if args[:2] == ["extension", "inspect"]:
-        trust, evidence = source_trust()
-        payload = {{}}
-        if "--catalog" in args:
-            payload = json.loads(pathlib.Path(args[args.index("--catalog") + 1]).read_text())["payload"]
-        emit({{"id": "cua-perception", "version": os.environ["FAKE_VERSION"],
-              "target": os.environ["FAKE_TARGET"], "installed": False,
-              "mutation_performed": mode == "inspect-mutates", "ran": False,
-              "corresponding_source_revision": os.environ["FAKE_SOURCE_SHA"],
-              "models": [{{"path": "models/a.onnx"}}], "license_notices": [{{"component": "a"}}],
-              "corresponding_source": {{"uri": "source/cua-perception-source.tar.gz"}},
-              "trust": trust, "evidence_class": evidence,
-              "publisher_signature_verified": "--catalog" in args,
-              "publisher_id": "cua" if "--catalog" in args else None,
-              "publisher_key_id": payload.get("key_id"),
-              "catalog_version": payload.get("catalog_version"),
-              "archive_sha256": payload.get("archive_sha256")}})
-    if args[:2] == ["extension", "install"]:
-        trust, evidence = source_trust()
-        state.write_text(json.dumps({{"version": os.environ["FAKE_VERSION"], "trust": trust,
-                                     "evidence": evidence}}))
+    if args[:3] == ["perception", "install", "--local"]:
+        import hashlib
+        digest = hashlib.sha256(pathlib.Path(args[3]).read_bytes()).hexdigest()
+        state.write_text(json.dumps({{
+            "installed": True, "version": os.environ["FAKE_VERSION"],
+            "target": os.environ["FAKE_TARGET"], "source": "local",
+            "archive_sha256": "0" * 64 if mode == "installs-other-bytes" else digest}}))
         print("Installed")
         raise SystemExit(0)
-    if args[:2] == ["extension", "remove"]:
+    if args == ["perception", "remove"]:
         if mode != "remove-noop":
             state.unlink()
         print("Removed")
@@ -110,6 +85,26 @@ FAKE_DRIVER = textwrap.dedent(
     raise SystemExit(2)
     """
 )
+
+
+def write_archive(path: Path, **overrides: object) -> None:
+    notice = {"path": "notices/NOTICE.md"}
+    manifest = {
+        "id": "cua-perception",
+        "version": VERSION,
+        "target": TARGET,
+        "corresponding_source_revision": SOURCE_SHA,
+        "corresponding_source_file": {"path": "source/source.tar.gz"},
+        "models": [{"path": "models/a.onnx", "license_file": notice}],
+        "components": [{"name": "a", "notice_file": notice}],
+        "files": [notice, {"path": "source/source.tar.gz"}],
+        **overrides,
+    }
+    body = json.dumps(manifest).encode()
+    with tarfile.open(path, "w:gz") as package:
+        member = tarfile.TarInfo("extension.json")
+        member.size = len(body)
+        package.addfile(member, io.BytesIO(body))
 
 
 @pytest.fixture
@@ -121,7 +116,7 @@ def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     release = tmp_path / "release"
     release.mkdir()
     archive = release / f"cua-perception-{VERSION}-{TARGET}.tar.gz"
-    archive.write_bytes(b"archive bytes")
+    write_archive(archive)
     catalog = release / "signed-catalog.json"
     catalog.write_text(json.dumps({
         "payload": {
@@ -140,7 +135,6 @@ def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     image.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
     monkeypatch.setenv("FAKE_VERSION", VERSION)
     monkeypatch.setenv("FAKE_TARGET", TARGET)
-    monkeypatch.setenv("FAKE_SOURCE_SHA", SOURCE_SHA)
     monkeypatch.delenv("FAKE_MODE", raising=False)
     return {"driver": driver, "catalog": catalog, "archive": archive, "image": image, "root": tmp_path}
 
@@ -161,45 +155,28 @@ def arguments(layout: dict[str, Path], *, signed: bool = True, version: str = VE
     ]
 
 
-def test_signed_catalog_passes_the_full_lifecycle(layout: dict[str, Path]) -> None:
-    assert check.main(arguments(layout)) == 0
+@pytest.mark.parametrize(("signed", "catalog_version"), [(True, 2609260612), (False, None)])
+def test_the_full_lifecycle_passes(
+    layout: dict[str, Path], signed: bool, catalog_version: int | None,
+) -> None:
+    assert check.main(arguments(layout, signed=signed)) == 0
     evidence = json.loads((layout["root"] / "evidence.json").read_text())
-    assert evidence["trust"] == "publisher-verified"
-    assert evidence["evidence_class"] == "production-publisher-verified"
-    assert evidence["catalog_version"] == 2609260612
+    assert evidence["catalog_version"] == catalog_version
+    assert evidence["archive_sha256"] == hashlib.sha256(layout["archive"].read_bytes()).hexdigest()
     assert evidence["driver_version"] == "cua-driver 0.29.1"
-    assert evidence["checks"] == [
-        "absent-not-installed",
-        "inspect-without-mutation",
-        "install",
-        "status-self-test-healthy",
-        "real-parse",
-        "remove",
-    ]
+    assert evidence["checks"] == ["absent-not-installed", "install", "real-parse", "remove"]
     calls = [
         json.loads(line)
         for line in (layout["root"] / "home-calls.jsonl").read_text().splitlines()
     ]
-    commands = [call[:2] for call in calls]
-    assert commands.index(["extension", "inspect"]) < commands.index(["extension", "install"])
-    assert ["extension", "status", "cua-perception", "--self-test", "--json"] in calls
-    assert all("--allow-unsigned-local" not in call for call in calls)
-
-
-def test_unsigned_dry_run_reports_developer_trust_only(layout: dict[str, Path]) -> None:
-    assert check.main(arguments(layout, signed=False)) == 0
-    evidence = json.loads((layout["root"] / "evidence.json").read_text())
-    assert evidence["trust"] == "developer-unsigned-local"
-    assert evidence["evidence_class"] == "developer-local-not-publisher-evidence"
+    assert ["perception", "install", "--local", str(layout["archive"])] in calls
 
 
 @pytest.mark.parametrize(
     "mode",
     [
-        "signed-reports-developer",
-        "parse-without-extension-succeeds",
-        "inspect-mutates",
-        "unhealthy",
+        "parse-without-bundle-succeeds",
+        "installs-other-bytes",
         "no-regions",
         "remove-noop",
     ],
@@ -214,6 +191,25 @@ def test_contract_violations_fail_closed(
 
 def test_catalog_must_match_the_release_identity(layout: dict[str, Path]) -> None:
     assert check.main(arguments(layout, version="0.2.2")) == 1
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"version": "0.2.2"},
+        {"target": "aarch64-apple-darwin"},
+        {"corresponding_source_revision": "b" * 40},
+        {"models": []},
+        {"components": []},
+        {"files": []},
+    ],
+)
+def test_archive_manifest_must_match_the_release(
+    layout: dict[str, Path], overrides: dict[str, object],
+) -> None:
+    write_archive(layout["archive"], **overrides)
+    assert check.main(arguments(layout, signed=False)) == 1
+    assert not (layout["root"] / "home-calls.jsonl").exists()
 
 
 def test_catalog_archive_digest_is_checked_before_the_driver_runs(layout: dict[str, Path]) -> None:

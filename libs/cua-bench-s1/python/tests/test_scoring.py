@@ -2,6 +2,8 @@
 scoring must produce the expected accuracy/ECE/validity."""
 from __future__ import annotations
 
+import pytest
+
 from cua_bench_s1.eval.adapter import OracleAdapter, RandomAdapter, option_key
 from cua_bench_s1.eval.runner import run, summarize
 from cua_bench_s1.eval.scoring import (accuracy, element_accuracy,
@@ -84,3 +86,13 @@ def test_random_adapter_produces_valid_distributions():
     tasks = [_make_task("t1", "click")]
     results = run(tasks, RandomAdapter(seed=0), "text")
     assert results[0].valid
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_non_finite_probability_is_invalid_not_a_lucky_answer(bad):
+    task = _make_task("t1", "click")
+    result = score_task(task, {option_key("el_0", "click"): bad, option_key("el_0", "skip"): 0.0})
+    assert not result.valid
+    assert not result.correct
+    assert result.reason == "non-finite probability"
+    assert expected_calibration_error([result]) == 0.0

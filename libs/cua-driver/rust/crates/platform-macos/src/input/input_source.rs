@@ -24,19 +24,20 @@
 //!
 //! A main queue that is not serviced (the main thread is blocked) costs one
 //! caller [`MAIN_QUEUE_TIMEOUT`]; later callers get `None` at once until the
-//! queued work has run, so a stalled main thread never makes every key press
-//! wait.
+//! queue drains, so a stalled main thread never makes every key press wait.
 //!
 //! [`generation`] changes whenever the selected or enabled keyboard input
 //! sources change, so callers can cache what they read (the keyboard layout)
 //! and re-read only after a switch. Change notifications only arrive on the
-//! main run loop, so [`can_cache`] is false in a process without one.
+//! main run loop, so it is `None` in a process without one.
 
+use crate::ax::main_thread;
+use objc2_foundation::MainThreadMarker;
 use std::{
     ffi::c_void,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Mutex, Once,
+        atomic::{AtomicU64, Ordering},
+        Mutex, Once,
     },
     time::Duration,
 };
@@ -45,139 +46,59 @@ use std::{
 pub const MAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Serializes TIS calls made off the main queue (non-UI processes), and the
-/// switch to main-thread ownership against calls already in flight.
-static INLINE_LOCK: Mutex<()> = Mutex::new(());
-/// Set once this process's main thread runs (or is about to run) AppKit.
-static MAIN_THREAD_OWNS_TIS: AtomicBool = AtomicBool::new(false);
-/// Set while a queued main-queue job has outlived a caller's wait.
-static MAIN_QUEUE_STALLED: AtomicBool = AtomicBool::new(false);
-/// Bumped by input-source change notifications.
+/// switch to main-thread ownership against calls already in flight. Holds
+/// whether this process's main thread runs (or is about to run) AppKit.
+static MAIN_THREAD_OWNS_TIS: Mutex<bool> = Mutex::new(false);
+/// Counts input-source change notifications, from 1 once they are observed.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-/// Set once the change observer is registered on the main run loop.
-static OBSERVING: AtomicBool = AtomicBool::new(false);
-
-#[link(name = "System", kind = "framework")]
-extern "C" {
-    static _dispatch_main_q: u8;
-    fn dispatch_async_f(
-        queue: *const c_void,
-        context: *mut c_void,
-        work: unsafe extern "C" fn(*mut c_void),
-    );
-    fn pthread_main_np() -> i32;
-}
-
-#[link(name = "AppKit", kind = "framework")]
-extern "C" {
-    /// `NSApp`: non-nil once `+[NSApplication sharedApplication]` ran.
-    static NSApp: *const c_void;
-}
-
-fn on_main_thread() -> bool {
-    // SAFETY: no arguments, no preconditions.
-    unsafe { pthread_main_np() != 0 }
-}
 
 /// Declare that the calling (main) thread is about to run an AppKit event
 /// loop, so every later TIS call is sent to the main queue. Call it before
 /// `+[NSApplication sharedApplication]`: it waits for TIS calls already
 /// running on workers, so AppKit's own TSM setup cannot overlap them.
 pub fn main_thread_runs_event_loop() {
-    if MAIN_THREAD_OWNS_TIS.load(Ordering::Acquire) {
-        return;
-    }
-    let _guard = INLINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    MAIN_THREAD_OWNS_TIS.store(true, Ordering::Release);
-    if on_main_thread() {
+    main_thread::claim_driver_nsapp();
+    *MAIN_THREAD_OWNS_TIS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = true;
+    if MainThreadMarker::new().is_some() {
         observe_changes();
     }
 }
 
-/// Whether TIS calls belong on the main queue in this process: it said so
-/// with [`main_thread_runs_event_loop`], or an embedding app created `NSApp`.
-fn main_thread_owns_tis() -> bool {
-    // SAFETY: reading AppKit's `NSApp` pointer; a racy read only delays the
-    // switch by one call.
-    MAIN_THREAD_OWNS_TIS.load(Ordering::Acquire) || unsafe { !NSApp.is_null() }
-}
-
 /// Changes whenever the selected or enabled keyboard input sources change.
-pub fn generation() -> u64 {
-    GENERATION.load(Ordering::Acquire)
-}
-
-/// Whether a value read through [`run`] may be cached and keyed by
-/// [`generation`]: true once change notifications are observed.
-pub fn can_cache() -> bool {
-    OBSERVING.load(Ordering::Acquire)
+/// `None` until change notifications are observed: a value read through
+/// [`run`] may only be cached under a generation.
+pub fn generation() -> Option<u64> {
+    Some(GENERATION.load(Ordering::Acquire)).filter(|&generation| generation > 0)
 }
 
 /// Run TIS/TSM `work` with the thread affinity HIToolbox requires: on the
 /// main queue in a UI process, else on this thread under the process-wide
 /// lock. `None` when the main queue did not run it within
-/// [`MAIN_QUEUE_TIMEOUT`] or is still stalled from an earlier call; the
-/// queued work still runs when the main thread gets to it.
+/// [`MAIN_QUEUE_TIMEOUT`] or is still stalled from an earlier call.
 pub fn run<T, F>(work: F) -> Option<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    run_with_timeout(work, MAIN_QUEUE_TIMEOUT)
-}
-
-fn run_with_timeout<T, F>(work: F, timeout: Duration) -> Option<T>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    if on_main_thread() {
-        if main_thread_owns_tis() {
-            observe_changes();
+    // An embedding app that created `NSApp` owns TIS without saying so.
+    if !main_thread::ns_app_initialized() {
+        let owned = MAIN_THREAD_OWNS_TIS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !*owned {
             return Some(work());
         }
-        let _guard = INLINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    let work = || {
+        observe_changes();
+        work()
+    };
+    if MainThreadMarker::new().is_some() {
         return Some(work());
     }
-    if !main_thread_owns_tis() {
-        let _guard = INLINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Re-check under the lock: the main thread may have claimed TIS
-        // while this caller waited for it.
-        if !MAIN_THREAD_OWNS_TIS.load(Ordering::Acquire) {
-            return Some(work());
-        }
-    }
-    if MAIN_QUEUE_STALLED.load(Ordering::Acquire) {
-        return None;
-    }
-    let (tx, rx) = mpsc::sync_channel(1);
-    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
-        observe_changes();
-        let _ = tx.send(work());
-        MAIN_QUEUE_STALLED.store(false, Ordering::Release);
-    });
-    let context = Box::into_raw(Box::new(job));
-    // SAFETY: `_dispatch_main_q` is libdispatch's main queue; `run_job`
-    // takes ownership of `context` and runs exactly once.
-    unsafe {
-        dispatch_async_f(
-            &raw const _dispatch_main_q as *const c_void,
-            context.cast::<c_void>(),
-            run_job,
-        );
-    }
-    match rx.recv_timeout(timeout) {
-        Ok(value) => Some(value),
-        Err(_) => {
-            MAIN_QUEUE_STALLED.store(true, Ordering::Release);
-            None
-        }
-    }
-}
-
-unsafe extern "C" fn run_job(context: *mut c_void) {
-    // SAFETY: `context` is the `Box<Box<dyn FnOnce()>>` leaked in `run`.
-    let job = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce() + Send>>()) };
-    job();
+    main_thread::run_on_main_queue(MAIN_QUEUE_TIMEOUT, true, work).ok()
 }
 
 /// Register for input-source change notifications. Main thread only: the
@@ -241,7 +162,7 @@ fn observe_changes() {
                 );
             }
         }
-        OBSERVING.store(true, Ordering::Release);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
     });
 }
 
@@ -287,6 +208,6 @@ mod tests {
 
     #[test]
     fn nothing_is_cached_without_change_notifications() {
-        assert!(!can_cache());
+        assert_eq!(generation(), None);
     }
 }

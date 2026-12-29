@@ -2,50 +2,28 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Recording captures a turn's before and after state with synchronous
-//! platform hooks (screenshot, accessibility walk) that can take seconds. A
+//! platform calls (screenshot, accessibility walk) that can take seconds. A
 //! recorded action must not park the async worker that dispatches it, or every
 //! socket and timer of the daemon stalls with it (CUA-4943).
-//!
-//! The hooks are process-global, so this file runs in its own test binary.
+
+mod support;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use cua_driver_core::protocol::ToolResult;
-use cua_driver_core::recording::set_screenshot_fn;
-use cua_driver_core::tool::{Tool, ToolDef, ToolRegistry};
-use serde_json::{json, Value};
+use cua_driver_core::wire::{ToolDef, Wire};
+use serde_json::json;
 
 const SLOW_CAPTURE: Duration = Duration::from_millis(800);
-
-struct FakeClick {
-    def: ToolDef,
-}
-
-#[async_trait]
-impl Tool for FakeClick {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn invoke(&self, _args: Value) -> ToolResult {
-        ToolResult::text("✅ Posted click (background CGEvent; not driver-verified).")
-    }
-}
 
 /// Longest gap between ticks of a 10 ms timer task while one recorded action
 /// runs on the runtime's only worker.
 async fn longest_timer_gap_during_recorded_action() -> Duration {
-    let png = cua_driver_core::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
-    set_screenshot_fn(move |_, _| {
-        std::thread::sleep(SLOW_CAPTURE);
-        Some(png.clone())
-    });
     let directory = tempfile::tempdir().unwrap();
-    let mut registry = ToolRegistry::new();
-    registry.register(Box::new(FakeClick {
-        def: ToolDef {
+    let mut registry = Wire::new();
+    registry.register_handler(
+        ToolDef {
             name: "click".into(),
             description: "fake click".into(),
             input_schema: json!({"type": "object"}),
@@ -54,7 +32,11 @@ async fn longest_timer_gap_during_recorded_action() -> Duration {
             idempotent: false,
             open_world: false,
         },
-    }));
+        |_args| async move {
+            ToolResult::text("✅ Posted click (background CGEvent; not driver-verified).")
+        },
+    );
+    support::observe_white_window(&registry.recording, SLOW_CAPTURE, |_, _, _| None);
     registry
         .recording
         .start_with_state_budget(directory.path().to_str().unwrap(), false, None, None)

@@ -655,16 +655,18 @@ class Policy:
             return F.log_softmax(selected, dim=-1)
 
 
-async def rollout_once(policy: Policy, env_name: str, task_index: int, args, *, sample: bool):
+async def rollout_once(
+    policy: Policy, env_name: str, task_index: int, args, *, sample: bool, shot_dir: str
+):
     """One real episode. Returns `(reward, steps)`, where each step is
     `(task, letter_ids, chosen_index)` -- the task, not its tensors, so the
-    buffer stays small and multimodal states stay on disk."""
+    buffer stays small and multimodal states stay on disk. Those states live
+    in `shot_dir`, which the caller keeps until it is done with `steps`."""
     from cua_bench.types import WaitAction
     from cua_bench_s1.agentic import CuaBenchBasicEnv
 
     torch = policy.torch
     steps: list[tuple] = []
-    tmpdir = tempfile.mkdtemp(prefix="cua_s1_rl_")
     async with CuaBenchBasicEnv(
         env_name,
         dataset_dir=args.dataset_dir,
@@ -678,7 +680,7 @@ async def rollout_once(policy: Policy, env_name: str, task_index: int, args, *, 
             values_state = await live_values(env)
             kept = prune_elements(elements, obs.instruction or "")
             if args.modality == "multimodal":
-                shot = f"{tmpdir}/{env_name}_{task_index}_{len(steps)}.png"
+                shot = f"{shot_dir}/{env_name}_{task_index}_{len(steps)}.png"
                 marks = render_marked_screenshot(obs.screenshot, kept, shot)
                 if not marks:
                     break
@@ -839,11 +841,17 @@ async def train_async(args: argparse.Namespace) -> None:
         n_batches = 0
         for env_name, task_index in instances:
             group = []
-            for _ in range(args.samples):
-                reward, steps = await rollout_once(policy, env_name, task_index, args, sample=True)
-                group.append((reward, steps))
-            optim.zero_grad()
-            ok, stats = accumulate_batch_grads(policy, group, args)
+            with tempfile.TemporaryDirectory(prefix="cua_s1_rl_") as group_dir:
+                for episode in range(args.samples):
+                    shot_dir = Path(group_dir) / str(episode)
+                    shot_dir.mkdir()
+                    reward, steps = await rollout_once(
+                        policy, env_name, task_index, args, sample=True, shot_dir=str(shot_dir)
+                    )
+                    group.append((reward, steps))
+                optim.zero_grad()
+                # Re-reads the screenshots, so it runs before they are removed.
+                ok, stats = accumulate_batch_grads(policy, group, args)
             if not ok:
                 continue
             torch.nn.utils.clip_grad_norm_(trainable, args.max_grad_norm)

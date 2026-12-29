@@ -89,9 +89,9 @@ async fn create(State(d): State<Arc<Daytona>>, h: HeaderMap, body: Body) -> Resp
         Ok(k) => k,
         Err(r) => return r,
     };
-    let b: Value = match http_body_util::BodyExt::collect(body).await {
-        Ok(c) => serde_json::from_slice(&c.to_bytes()).unwrap_or(Value::Null),
-        Err(_) => Value::Null,
+    let b = match super::api::body_json(body).await {
+        Ok(b) => b,
+        Err(r) => return r,
     };
     let Some(name) = b.get("name").and_then(Value::as_str) else {
         return error(StatusCode::BAD_REQUEST, "name should not be empty");

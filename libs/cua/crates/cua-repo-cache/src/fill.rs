@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::git::{self, GitError};
 use crate::store::{self, Entry, Pack, now_ms};
 use crate::url::{self, RepoUrl};
-use crate::{EVICTION_GRACE, RepoCache, shim, state};
+use crate::{EVICTION_GRACE, Policy, RepoCache, shim, state};
 
 const LS_REMOTE_LIMIT: Duration = Duration::from_secs(25);
 const FILL_LIMIT: Duration = Duration::from_secs(20 * 60);
@@ -20,7 +20,9 @@ const CONFIRMED_FOR_SECS: u64 = 5;
 /// Packs a mirror may hold before it is repacked into one.
 const MAX_PACKS: usize = 8;
 /// Free disk the cache leaves alone.
-const KEEP_FREE_BYTES: u64 = 1 << 30;
+pub(crate) const KEEP_FREE_BYTES: u64 = 1 << 30;
+/// A partial download not written to for this long belongs to no running git.
+const ABANDONED_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// What [`RepoCache::ensure`] did.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,6 +75,13 @@ impl Reason {
     }
 }
 
+/// What a remote has, and the URL to download it from: another than was asked
+/// when the remote moved.
+struct Remote {
+    refs: Refs,
+    from: String,
+}
+
 /// The refs of a remote, as `ls-remote` lists them.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Refs {
@@ -88,6 +97,8 @@ fn parse_ls_remote(out: &str) -> Refs {
         if let Some(rest) = l.strip_prefix("ref: ") {
             if let Some((target, name)) = rest.split_once('\t')
                 && name == "HEAD"
+                // The remote's word, given to git as an argument later.
+                && target.starts_with("refs/heads/")
             {
                 r.head = Some(target.to_string());
             }
@@ -128,15 +139,23 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
         return skip(c, Reason::CacheFull);
     }
     let neg_key = (c.root.clone(), repo.key.clone());
-    if let Ok(n) = state().negative.lock()
-        && n.get(&neg_key).is_some_and(|until| *until > Instant::now())
-    {
+    let known_private = || {
+        state()
+            .negative
+            .lock()
+            .is_ok_and(|n| n.get(&neg_key).is_some_and(|until| *until > Instant::now()))
+    };
+    if known_private() {
         return skip(c, Reason::Private);
     }
     if c.prepare().is_err() {
         return skip(c, Reason::DiskFull);
     }
     let _gate = state().gate.lock().await;
+    // Found so by the one that had the gate before.
+    if known_private() {
+        return skip(c, Reason::Private);
+    }
 
     // Confirmed a moment ago (another clone of the same repository).
     if store::entry(&c.root, &repo.key).is_some()
@@ -152,7 +171,7 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
         return skip(c, Reason::HostNotPublic);
     }
     let home = store::home_dir(&c.root);
-    let remote = match ls_remote(&bin, &home, c.policy.allow, repo).await {
+    let remote = match ls_remote(&bin, &home, c.policy, repo).await {
         Ok(r) => r,
         Err(reason) => {
             let for_ = if reason == Reason::Private {
@@ -161,7 +180,9 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
                 UNREACHABLE_FOR
             };
             if let Ok(mut n) = state().negative.lock() {
-                n.insert(neg_key, Instant::now() + for_);
+                let now = Instant::now();
+                n.retain(|_, until| *until > now);
+                n.insert(neg_key.clone(), now + for_);
             }
             // A mirror of a repository that turned private is not served.
             if reason == Reason::Private && store::entry(&c.root, &repo.key).is_some() {
@@ -171,20 +192,34 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
             return skip(c, reason);
         }
     };
-    if remote.refs.is_empty() {
+    if remote.refs.refs.is_empty() {
         // An empty repository: nothing to mirror.
         return skip(c, Reason::FillFailed);
     }
 
     match store::entry(&c.root, &repo.key) {
         Some(e) => refresh(c, &bin, repo, e, &remote).await,
-        None => fill(c, &bin, repo, &remote, cap).await,
+        None => fill(c, &bin, repo, &remote.from, cap).await,
     }
 }
 
-async fn ls_remote(bin: &Path, home: &Path, allow: &str, repo: &RepoUrl) -> Result<Refs, Reason> {
-    let mut cmd = git::command(bin, home, allow);
-    cmd.args([
+/// Where git said a redirect led it.
+fn redirected_to(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("warning: redirecting to "))
+        .next_back()
+        .map(str::trim)
+}
+
+async fn ls_remote(
+    bin: &Path,
+    home: &Path,
+    policy: Policy,
+    repo: &RepoUrl,
+) -> Result<Remote, Reason> {
+    let mut cmd = git::command(bin, home, policy.allow);
+    cmd.args(git::FIRST_REDIRECT).args([
         "ls-remote",
         "--symref",
         "--",
@@ -194,7 +229,21 @@ async fn ls_remote(bin: &Path, home: &Path, allow: &str, repo: &RepoUrl) -> Resu
         "refs/tags/*",
     ]);
     match git::run(cmd, LS_REMOTE_LIMIT).await {
-        Ok(r) if r.ok => Ok(parse_ls_remote(&r.stdout)),
+        Ok(r) if r.ok => {
+            // A public host can send git to one that is not. The download
+            // follows no redirect, so it only ever comes from `from`.
+            let from = match redirected_to(&r.stderr) {
+                None => repo.url.clone(),
+                Some(to) if !policy.check_host => to.to_string(),
+                Some(to) => url::public_redirect(to)
+                    .await
+                    .ok_or(Reason::HostNotPublic)?,
+            };
+            Ok(Remote {
+                refs: parse_ls_remote(&r.stdout),
+                from,
+            })
+        }
         Ok(r) => {
             let e = r.stderr.to_ascii_lowercase();
             let needs_credentials = [
@@ -218,13 +267,13 @@ async fn ls_remote(bin: &Path, home: &Path, allow: &str, repo: &RepoUrl) -> Resu
             tracing::debug!(%why, "repo cache: git could not be started");
             Err(Reason::Unreachable)
         }
-        Err(GitError::TimedOut) => Err(Reason::Unreachable),
+        Err(GitError::TimedOut | GitError::TooMuchOutput) => Err(Reason::Unreachable),
     }
 }
 
 async fn local_refs(bin: &Path, home: &Path, allow: &str, dir: &Path) -> Option<Refs> {
-    let mut cmd = git::command(bin, home, allow);
-    cmd.arg("-C").arg(dir).args([
+    let mut cmd = git::in_mirror(bin, home, allow, dir).ok()?;
+    cmd.args([
         "for-each-ref",
         "--format=%(objectname)\t%(refname)",
         "refs/heads",
@@ -248,72 +297,46 @@ async fn local_refs(bin: &Path, home: &Path, allow: &str, dir: &Path) -> Option<
     Some(Refs { refs, head: None })
 }
 
-fn random_name() -> String {
-    format!("{:016x}", rand_u64())
-}
-
-fn rand_u64() -> u64 {
-    // No `rand` dependency for one unpredictable-enough directory name.
-    use std::hash::{BuildHasher as _, Hasher as _};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(u128::from(now_ms()) << 32 | u128::from(std::process::id()));
-    h.finish()
-}
-
-async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, remote: &Refs, cap: u64) -> Outcome {
+async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, from: &str, cap: u64) -> Outcome {
     let home = store::home_dir(&c.root);
-    if store::free_bytes(&c.root).is_some_and(|f| f < KEEP_FREE_BYTES) {
+    // A new directory with a random name, removed unless it is kept below.
+    let Ok(work) = tempfile::Builder::new()
+        .prefix("")
+        .suffix(".git")
+        .tempdir_in(store::tmp_dir(&c.root))
+    else {
         return skip(c, Reason::DiskFull);
-    }
-    let tmp_root = store::tmp_dir(&c.root);
-    if std::fs::create_dir_all(&tmp_root).is_err() {
-        return skip(c, Reason::DiskFull);
-    }
-    let tmp = tmp_root.join(format!("{}.git", random_name()));
+    };
+    let tmp = work.path();
+    let room = match room(c, tmp, &repo.key, cap) {
+        Ok(r) => r,
+        Err(r) => return skip(c, r),
+    };
     let started = Instant::now();
     let mut cmd = git::command(bin, &home, c.policy.allow);
     // Packs only: a Space copies packs, never loose objects.
     cmd.args(["-c", "transfer.unpackLimit=1", "-c", "fetch.unpackLimit=1"])
-        .args(["clone", "--bare", "--quiet", "--"])
-        .arg(&repo.url)
-        .arg(&tmp);
-    // The cache's cap is the most one repository may take.
-    let budget = cap.saturating_sub(held_by_others(c, &repo.key));
-    let ran = run_bounded(cmd, &tmp, budget, FILL_LIMIT).await;
+        // No template: a mirror has no hooks.
+        .args(["clone", "--bare", "--progress", "--template=", "--"])
+        .arg(from)
+        .arg(tmp);
+    let ran = run_bounded(cmd, tmp, room, FILL_LIMIT).await;
     let secs = started.elapsed().as_secs_f64();
     match ran {
         Ok(true) => {}
-        Ok(false) => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return skip(c, Reason::FillFailed);
-        }
-        Err(r) => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return skip(c, r);
-        }
+        Ok(false) => return skip(c, Reason::FillFailed),
+        Err(r) => return skip(c, r),
     }
-    // Later refreshes fetch heads and tags only.
-    for (k, v) in [
-        ("remote.origin.fetch", "+refs/heads/*:refs/heads/*"),
-        ("transfer.unpackLimit", "1"),
-        ("fetch.unpackLimit", "1"),
-        ("gc.auto", "0"),
-    ] {
-        let mut cmd = git::command(bin, &home, c.policy.allow);
-        cmd.arg("-C").arg(&tmp).args(["config", k, v]);
-        let _ = git::run(cmd, Duration::from_secs(30)).await;
+    // One that ended between two looks at its size.
+    if store::dir_size(tmp) > room.bytes {
+        return skip(c, room.over);
     }
-    let verified = verify(c, bin, &tmp, true).await;
-    let (head, packs) = match verified {
+    let (head, packs) = match verify(c, bin, tmp, true).await {
         Ok(v) => v,
-        Err(r) => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return skip(c, r);
-        }
+        Err(r) => return skip(c, r),
     };
-    let bytes = store::dir_size(&tmp);
+    let bytes = store::dir_size(tmp);
     if !make_room(c, bytes, &repo.key, cap) {
-        let _ = std::fs::remove_dir_all(&tmp);
         return skip(c, Reason::CacheFull);
     }
     let dest = store::mirror_dir(&c.root, &repo.key);
@@ -321,11 +344,11 @@ async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, remote: &Refs, cap: u64
     if dest.exists() {
         store::drop_entry(&c.root, &repo.key);
     }
-    if std::fs::rename(&tmp, &dest).is_err() {
-        let _ = std::fs::remove_dir_all(&tmp);
+    // A Space reads it as another user.
+    if store::set_mode(tmp, 0o755).is_err() || std::fs::rename(tmp, &dest).is_err() {
         return skip(c, Reason::DiskFull);
     }
-    let _ = remote;
+    let _ = work.keep();
     let now = now_ms();
     let entry = Entry {
         url: repo.url.clone(),
@@ -354,41 +377,119 @@ fn held_by_others(c: &RepoCache, key: &str) -> u64 {
         .sum()
 }
 
+/// Whether `e` was used so recently that it is not evicted.
+fn in_use(e: &Entry) -> bool {
+    now_ms().saturating_sub(e.used_ms) < EVICTION_GRACE.as_millis() as u64
+}
+
+/// The most a directory may grow to, and what it means to pass that.
+#[derive(Clone, Copy, Debug)]
+struct Room {
+    bytes: u64,
+    over: Reason,
+}
+
+/// How large the download into `dir` (the mirror `key`) may get: what the
+/// cache's cap leaves beside the mirrors that [`make_room`] would not evict,
+/// while the disk keeps [`KEEP_FREE_BYTES`]. An error when the disk has less
+/// than that already.
+fn room(c: &RepoCache, dir: &Path, key: &str, cap: u64) -> Result<Room, Reason> {
+    let kept: u64 = store::entries(&c.root)
+        .iter()
+        .filter(|e| e.key != key && in_use(e))
+        .map(|e| e.bytes)
+        .sum();
+    let by_cap = cap.saturating_sub(kept);
+    let by_disk = match (c.policy.free_bytes)(&c.root) {
+        None => u64::MAX,
+        Some(free) => free
+            .checked_sub(KEEP_FREE_BYTES)
+            .ok_or(Reason::DiskFull)?
+            .saturating_add(store::dir_size(dir)),
+    };
+    Ok(if by_disk < by_cap {
+        Room {
+            bytes: by_disk,
+            over: Reason::DiskFull,
+        }
+    } else {
+        Room {
+            bytes: by_cap,
+            over: if kept > 0 {
+                Reason::CacheFull
+            } else {
+                Reason::TooBig
+            },
+        }
+    })
+}
+
+/// Removes the partial packs a stopped download left in the mirror `dir`
+/// that were not written to for `idle`: git never does.
+fn sweep_partial_packs(dir: &Path, idle: Duration) {
+    let Ok(rd) = std::fs::read_dir(dir.join("objects/pack")) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let partial = e.file_name().to_string_lossy().starts_with("tmp_");
+        let abandoned = idle.is_zero()
+            || e.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > idle));
+        if partial && abandoned {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Runs `cmd` (which writes `dir`) until it ends, stopping it when `dir`
-/// grows past `budget` or `limit` passes. `Ok(true)`: it succeeded.
+/// grows past `room` or `limit` passes. `Ok(true)`: it succeeded.
+///
+/// `cmd` reports its progress, which is read and dropped: with no reader left
+/// git ends by itself, so a download does not go on after this process.
 async fn run_bounded(
     mut cmd: tokio::process::Command,
     dir: &Path,
-    budget: u64,
+    room: Room,
     limit: Duration,
 ) -> Result<bool, Reason> {
     use std::process::Stdio;
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| {
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut git = git::Running::spawn(&mut cmd).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Reason::NoGit
         } else {
             Reason::FillFailed
         }
     })?;
+    let (_, progress) = git.output();
     let deadline = Instant::now() + limit;
-    loop {
-        tokio::select! {
-            status = child.wait() => {
-                return Ok(status.is_ok_and(|s| s.success()));
+    let stopped_for = {
+        let ended = async {
+            if let Some(mut progress) = progress {
+                let _ = tokio::io::copy(&mut progress, &mut tokio::io::sink()).await;
             }
-            () = tokio::time::sleep(Duration::from_millis(400)) => {
-                if store::dir_size(dir) > budget {
-                    let _ = child.kill().await;
-                    return Err(Reason::TooBig);
+            git.wait().await
+        };
+        tokio::pin!(ended);
+        loop {
+            tokio::select! {
+                status = &mut ended => {
+                    return Ok(status.is_ok_and(|s| s.success()));
                 }
-                if Instant::now() > deadline {
-                    let _ = child.kill().await;
-                    return Err(Reason::FillFailed);
+                () = tokio::time::sleep(Duration::from_millis(400)) => {
+                    if store::dir_size(dir) > room.bytes {
+                        break room.over;
+                    }
+                    if Instant::now() > deadline {
+                        break Reason::FillFailed;
+                    }
                 }
             }
         }
-    }
+    };
+    git.stop().await;
+    Err(stopped_for)
 }
 
 /// Frees what `needed` bytes more (for `key`) take beyond `cap` by dropping
@@ -403,12 +504,11 @@ fn make_room(c: &RepoCache, needed: u64, key: &str, cap: u64) -> bool {
         return true;
     }
     let mut held = others;
-    let now = now_ms();
     for e in store::entries(&c.root) {
         if held + needed <= cap {
             break;
         }
-        if e.key == key || now.saturating_sub(e.used_ms) < EVICTION_GRACE.as_millis() as u64 {
+        if e.key == key || in_use(&e) {
             continue;
         }
         store::drop_entry(&c.root, &e.key);
@@ -419,11 +519,11 @@ fn make_room(c: &RepoCache, needed: u64, key: &str, cap: u64) -> bool {
 }
 
 /// Drops least recently used mirrors until the cache fits its cap.
-pub(crate) fn enforce_cap(c: &RepoCache, keep: Option<&str>) {
+pub(crate) fn enforce_cap(c: &RepoCache) {
     let cap = c.cap_bytes();
     let total: u64 = store::entries(&c.root).iter().map(|e| e.bytes).sum();
     if total > cap {
-        let _ = make_room(c, 0, keep.unwrap_or(""), cap);
+        let _ = make_room(c, 0, "", cap);
     }
 }
 
@@ -432,10 +532,12 @@ async fn refresh(
     bin: &Path,
     repo: &RepoUrl,
     mut entry: Entry,
-    remote: &Refs,
+    remote: &Remote,
 ) -> Outcome {
+    let Remote { refs: remote, from } = remote;
     let home = store::home_dir(&c.root);
     let dir = store::mirror_dir(&c.root, &repo.key);
+    sweep_partial_packs(&dir, ABANDONED_AFTER);
     let local = local_refs(bin, &home, c.policy.allow, &dir).await;
     let head_now = current_head(bin, &home, c.policy.allow, &dir).await;
     let same = local.as_ref().is_some_and(|l| l.refs == remote.refs)
@@ -444,51 +546,90 @@ async fn refresh(
             .as_ref()
             .is_none_or(|h| head_now.as_deref() == Some(h.as_str()));
     if same && local.is_some() {
-        let _ = store::stamp_fresh(&c.root, &repo.key);
+        // A refresh that was cut short after its fetch left packs that are
+        // not on the record: the refs may need them.
+        if packs_of(&dir) != entry.packs {
+            return settle(c, bin, repo, entry, true, false).await;
+        }
         entry.refreshed_ms = now_ms();
-        entry.used_ms = now_ms();
-        let _ = store::publish(&c.root, &entry, false);
+        entry.bytes = store::dir_size(&dir);
+        let _ = record(c, &mut entry, true);
         return Outcome::Refreshed { changed: false };
     }
 
+    let cap = c.cap_bytes();
+    let room = match room(c, &dir, &repo.key, cap) {
+        Ok(r) => r,
+        Err(r) => return skip(c, r),
+    };
+
     // Fetch what changed. Packs only, so a Space can copy them.
-    let mut cmd = git::command(bin, &home, c.policy.allow);
-    cmd.arg("-C").arg(&dir).args([
+    let Ok(mut cmd) = git::in_mirror(bin, &home, c.policy.allow, &dir) else {
+        return drop_mirror(c, &repo.key, Reason::VerifyFailed);
+    };
+    cmd.args([
         "-c",
         "transfer.unpackLimit=1",
         "-c",
         "fetch.unpackLimit=1",
         "fetch",
-        "--quiet",
+        "--progress",
         "--prune",
         "--no-write-fetch-head",
         "--force",
         "--no-auto-gc",
         "--",
-        &repo.url,
+        from,
         "+refs/heads/*:refs/heads/*",
         "+refs/tags/*:refs/tags/*",
     ]);
-    let cap = c.cap_bytes();
-    let budget = cap.saturating_sub(held_by_others(c, &repo.key));
-    match run_bounded(cmd, &dir, budget, FILL_LIMIT).await {
-        Ok(true) => {}
-        Ok(false) => return skip(c, Reason::Unreachable),
-        Err(r) => {
-            // The mirror may hold a partial fetch past the cap: what is
-            // not verified is not kept.
-            if r == Reason::TooBig {
-                store::drop_entry(&c.root, &repo.key);
-                let _ = shim::write_config(&c.root);
-            }
-            return skip(c, r);
+    let failed = match run_bounded(cmd, &dir, room, FILL_LIMIT).await {
+        Ok(true) => None,
+        Ok(false) => Some(Reason::Unreachable),
+        // The mirror may hold a partial fetch past the cap: what is
+        // not verified is not kept.
+        Err(r @ (Reason::TooBig | Reason::CacheFull)) => return drop_mirror(c, &repo.key, r),
+        Err(r) => Some(r),
+    };
+    if let Some(r) = failed {
+        sweep_partial_packs(&dir, Duration::ZERO);
+        // It may have moved some refs before it failed: the record must
+        // cover the packs they need.
+        if packs_of(&dir) != entry.packs {
+            settle(c, bin, repo, entry, false, false).await;
         }
+        return skip(c, r);
     }
-    if let Some(h) = &remote.head {
-        let mut cmd = git::command(bin, &home, c.policy.allow);
-        cmd.arg("-C").arg(&dir).args(["symbolic-ref", "HEAD", h]);
+    if let Some(h) = &remote.head
+        && let Ok(mut cmd) = git::in_mirror(bin, &home, c.policy.allow, &dir)
+    {
+        cmd.args(["symbolic-ref", "HEAD", h]);
         let _ = git::run(cmd, Duration::from_secs(30)).await;
     }
+    settle(c, bin, repo, entry, true, true).await
+}
+
+/// Writes the record of a refreshed mirror. A use noted while the refresh
+/// ran is kept, and a refresh is no use itself: one the daemon does by itself
+/// would keep a mirror nobody clones from ever being dropped.
+fn record(c: &RepoCache, entry: &mut Entry, fresh: bool) -> std::io::Result<()> {
+    if let Some(now) = store::entry(&c.root, &entry.key) {
+        entry.used_ms = entry.used_ms.max(now.used_ms);
+    }
+    store::publish(&c.root, entry, fresh)
+}
+
+/// Verifies a mirror whose packs changed and records what it has now, or
+/// drops it. `confirmed`: its refs are the remote's.
+async fn settle(
+    c: &RepoCache,
+    bin: &Path,
+    repo: &RepoUrl,
+    mut entry: Entry,
+    confirmed: bool,
+    changed: bool,
+) -> Outcome {
+    let dir = store::mirror_dir(&c.root, &repo.key);
     // Idle mirrors are tidied; one a Space may be reading is left as it is
     // (a new pack beside the old ones is safe, removing the old is not).
     let idle = now_ms().saturating_sub(entry.used_ms) > EVICTION_GRACE.as_millis() as u64;
@@ -497,30 +638,33 @@ async fn refresh(
             entry.head = head;
             entry.packs = packs;
             entry.bytes = store::dir_size(&dir);
-            entry.refreshed_ms = now_ms();
-            entry.used_ms = now_ms();
-            if store::publish(&c.root, &entry, true).is_err() {
-                store::drop_entry(&c.root, &repo.key);
-                let _ = shim::write_config(&c.root);
-                return skip(c, Reason::DiskFull);
+            if confirmed {
+                entry.refreshed_ms = now_ms();
             }
-            if entry.bytes > cap {
-                enforce_cap(c, Some(&repo.key));
+            if record(c, &mut entry, confirmed).is_err() {
+                return drop_mirror(c, &repo.key, Reason::DiskFull);
+            }
+            // It may have grown into the room of mirrors nobody uses.
+            if !make_room(c, entry.bytes, &repo.key, c.cap_bytes()) {
+                return drop_mirror(c, &repo.key, Reason::CacheFull);
             }
             let _ = shim::write_config(&c.root);
-            Outcome::Refreshed { changed: true }
+            Outcome::Refreshed { changed }
         }
-        Err(r) => {
-            store::drop_entry(&c.root, &repo.key);
-            let _ = shim::write_config(&c.root);
-            skip(c, r)
-        }
+        Err(r) => drop_mirror(c, &repo.key, r),
     }
 }
 
+/// Removes a mirror that may not be served any more.
+fn drop_mirror(c: &RepoCache, key: &str, r: Reason) -> Outcome {
+    store::drop_entry(&c.root, key);
+    let _ = shim::write_config(&c.root);
+    skip(c, r)
+}
+
 async fn current_head(bin: &Path, home: &Path, allow: &str, dir: &Path) -> Option<String> {
-    let mut cmd = git::command(bin, home, allow);
-    cmd.arg("-C").arg(dir).args(["symbolic-ref", "HEAD"]);
+    let mut cmd = git::in_mirror(bin, home, allow, dir).ok()?;
+    cmd.args(["symbolic-ref", "HEAD"]);
     let r = git::run(cmd, Duration::from_secs(30)).await.ok()?;
     r.ok.then(|| r.stdout.trim().to_string())
 }
@@ -538,9 +682,10 @@ pub(crate) async fn verify(
 ) -> Result<(String, Vec<Pack>), Reason> {
     let home = store::home_dir(&c.root);
     let git_in = |args: &[&str]| {
-        let mut cmd = git::command(bin, &home, c.policy.allow);
-        cmd.arg("-C").arg(dir).args(args);
-        cmd
+        let mut cmd =
+            git::in_mirror(bin, &home, c.policy.allow, dir).map_err(|_| Reason::VerifyFailed)?;
+        cmd.args(args);
+        Ok::<_, Reason>(cmd)
     };
     let loose = || -> bool {
         std::fs::read_dir(dir.join("objects"))
@@ -557,10 +702,10 @@ pub(crate) async fn verify(
         if !may_repack && loose() {
             return Err(Reason::VerifyFailed);
         }
-        let r = git::run(git_in(&["repack", "-a", "-d", "-q"]), VERIFY_LIMIT).await;
+        let r = git::run(git_in(&["repack", "-a", "-d", "-q"])?, VERIFY_LIMIT).await;
         if !r.is_ok_and(|r| r.ok) || loose() {
             // `repack -a -d` leaves loose objects that are unreachable.
-            let _ = git::run(git_in(&["prune-packed"]), VERIFY_LIMIT).await;
+            let _ = git::run(git_in(&["prune-packed"])?, VERIFY_LIMIT).await;
             if loose() {
                 return Err(Reason::VerifyFailed);
             }
@@ -572,7 +717,7 @@ pub(crate) async fn verify(
             "--connectivity-only",
             "--no-dangling",
             "--no-progress",
-        ]),
+        ])?,
         VERIFY_LIMIT,
     )
     .await;
@@ -580,7 +725,7 @@ pub(crate) async fn verify(
         return Err(Reason::VerifyFailed);
     }
     let head = git::run(
-        git_in(&["rev-parse", "--verify", "HEAD"]),
+        git_in(&["rev-parse", "--verify", "HEAD"])?,
         Duration::from_secs(30),
     )
     .await
@@ -657,5 +802,40 @@ mod tests {
                 ("refs/tags/v1".to_string(), oid('b')),
             ]
         );
+    }
+
+    #[test]
+    fn a_remote_cannot_name_an_option_as_its_head() {
+        for target in ["--delete", "-d", "refs/tags/v1", "HEAD", ""] {
+            let r = parse_ls_remote(&format!("ref: {target}\tHEAD\n"));
+            assert_eq!(r.head, None, "{target:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_that_is_stopped_or_given_up_leaves_no_helper_running() {
+        use crate::git::tests::{helper_ends, with_a_helper};
+        let t = tempfile::tempdir().unwrap();
+        let second = Duration::from_secs(1);
+
+        let pid = t.path().join("late");
+        let room = |bytes| Room {
+            bytes,
+            over: Reason::TooBig,
+        };
+        let r = run_bounded(with_a_helper(&pid), t.path(), room(u64::MAX), second).await;
+        assert_eq!(r, Err(Reason::FillFailed));
+        assert!(helper_ends(&pid).await, "past the limit");
+
+        let pid = t.path().join("big");
+        let r = run_bounded(with_a_helper(&pid), t.path(), room(0), FILL_LIMIT).await;
+        assert_eq!(r, Err(Reason::TooBig));
+        assert!(helper_ends(&pid).await, "past the budget");
+
+        let pid = t.path().join("dropped");
+        let download = run_bounded(with_a_helper(&pid), t.path(), room(u64::MAX), FILL_LIMIT);
+        assert!(tokio::time::timeout(second, download).await.is_err());
+        assert!(helper_ends(&pid).await, "nobody waits for it");
     }
 }

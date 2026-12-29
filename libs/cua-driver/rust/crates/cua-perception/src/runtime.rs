@@ -349,12 +349,12 @@ fn parse_dictionary(source: &str, format: DictionaryFormat) -> Result<Vec<String
             .map(str::to_owned)
             .collect(),
         DictionaryFormat::PaddleInferenceYaml => {
-            let yaml: serde_yaml::Value = serde_yaml::from_str(source)
+            let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(source)
                 .map_err(|error| InferenceError::Dictionary(error.to_string()))?;
             let sequence = yaml
                 .get("PostProcess")
                 .and_then(|value| value.get("character_dict"))
-                .and_then(serde_yaml::Value::as_sequence)
+                .and_then(serde_yaml_ng::Value::as_sequence)
                 .ok_or_else(|| {
                     InferenceError::Dictionary(
                         "missing or invalid PostProcess.character_dict".to_owned(),

@@ -104,6 +104,7 @@ enum MachinesFixture {
                          host: hostSetUp ? FixtureHost(status: hostStatus ?? relayHost) : FixtureHost(),
                          account: FixtureAccount(), telemetry: FixtureTelemetry(),
                          devices: fixture, presence: FixturePresence())
+            .withTestDeadline()
         m.onboarding.finish()
         await m.choose(row: "auto-connect", option: "off")
         m.devices.signedIn = true

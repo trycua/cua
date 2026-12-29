@@ -10,9 +10,15 @@
 // after a backoff, up to max_attempts), state kept in $CUA_HOME/fake-lab.json so a killed
 // stand-in restarts where it was. It is not the product: the Rust sessions tests and the
 // real lab runs are. CRASH_FAKE_BACKOFF_MS shortens the backoff (default 400, doubling).
+//
+// Two things a test needs that the real coordinator does not offer. Every job's output is
+// kept in a file of its own, and `session_output` takes a `job`, so a reader that polls
+// slowly still gets all of it. And a session started with `x_hold_retry` stays in its first
+// backoff until `x_release_retry`, so the runner can act during the backoff without racing it;
+// the hold is part of the saved state and survives a restart.
 
 import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { join } from "node:path"
 
@@ -57,6 +63,9 @@ function release(s) {
     saveDurables()
   }
 }
+/** The output of one job of a session, complete once the next job has started. */
+const outputPath = (s, job) => join(home, "outputs", s.name, `${job}.log`)
+const outputOf = (s, job) => (existsSync(outputPath(s, job)) ? readFileSync(outputPath(s, job)) : Buffer.alloc(0))
 const save = () => {
   writeFileSync(`${statePath}.tmp`, JSON.stringify(sessions))
   renameSync(`${statePath}.tmp`, statePath)
@@ -96,7 +105,8 @@ function drive(s) {
   s.job += 1
   s.state = "running"
   hist(s, "started")
-  s.outputs[s.job] = ""
+  mkdirSync(join(home, "outputs", s.name), { recursive: true })
+  writeFileSync(outputPath(s, s.job), "")
   const jobData = join(home, "jobs", s.name)
   mkdirSync(jobData, { recursive: true })
   const env = {
@@ -117,15 +127,19 @@ function drive(s) {
   const [program, ...args] = s.spec.argv
   const child = spawn(program, args, { env, stdio: ["ignore", "pipe", "pipe"], detached: true })
   const job = s.job
+  const driver = { child, job, size: 0, grew: Date.now(), stalled: false }
   const append = (d) => {
-    s.outputs[job] += d.toString("utf8")
+    appendFileSync(outputPath(s, job), d)
+    driver.size += d.length
+    driver.grew = Date.now()
   }
   child.stdout.on("data", append)
   child.stderr.on("data", append)
-  drivers.set(s.name, { child, job, size: 0, grew: Date.now(), stalled: false })
+  drivers.set(s.name, driver)
   let timer
   if (s.spec.timeout_secs) timer = setTimeout(() => { try { process.kill(-child.pid, "SIGKILL") } catch {} }, s.spec.timeout_secs * 1000)
-  child.on("exit", (code, signal) => {
+  // "close", not "exit": the last output of a killed driver can arrive after its exit.
+  child.on("close", (code, signal) => {
     clearTimeout(timer)
     if (drivers.get(s.name)?.child !== child || s.job !== job) return
     const stalled = drivers.get(s.name).stalled
@@ -163,17 +177,13 @@ setInterval(() => {
   for (const s of Object.values(sessions)) {
     const d = drivers.get(s.name)
     if (s.state === "running" && d && stallSecs(s) > 0) {
-      const size = Buffer.byteLength(s.outputs[d.job] ?? "")
-      if (size > d.size) {
-        d.size = size
-        d.grew = Date.now()
-      } else if (!d.stalled && Date.now() - d.grew >= (d.size === 0 ? Math.max(stallSecs(s), 600) : stallSecs(s)) * 1000) {
+      if (!d.stalled && Date.now() - d.grew >= (d.size === 0 ? Math.max(stallSecs(s), 600) : stallSecs(s)) * 1000) {
         d.stalled = true
         // A frozen (SIGSTOP) group needs SIGCONT to take the kill.
         for (const sig of ["SIGKILL", "SIGCONT"]) try { process.kill(-d.child.pid, sig) } catch {}
       }
     }
-    if (s.state === "backoff" && Date.now() >= s.next_ms) drive(s)
+    if (s.state === "backoff" && !s.hold && Date.now() >= s.next_ms) drive(s)
     else if (s.state === "pending" && s.job === 0 && s.attempts === 0) drive(s)
     // After a restart of this stand-in a driver that was running is gone: treat it as crashed.
     if (s.state === "running" && !drivers.has(s.name)) {
@@ -221,7 +231,7 @@ function handle(method, p) {
       return { generation: d.generation }
     }
     case "session_start": {
-      const s = { name: p.name, spec: p.spec, max_attempts: p.max_attempts || 5, state: "pending", reason: "", epoch: 0, attempts: 0, job: 0, error: "", history: [], outputs: {}, next_ms: 0 }
+      const s = { name: p.name, spec: p.spec, max_attempts: p.max_attempts || 5, state: "pending", reason: "", epoch: 0, attempts: 0, job: 0, error: "", history: [], next_ms: 0, hold: p.x_hold_retry === true }
       sessions[p.name] = s
       drive(s)
       return view(s)
@@ -230,10 +240,19 @@ function handle(method, p) {
       return view(sessions[p.name])
     case "session_output": {
       const s = sessions[p.name]
-      const text = s.outputs[s.job] ?? ""
-      const from = Math.min(p.from ?? 0, Buffer.byteLength(text))
-      const chunk = Buffer.from(text).subarray(from).toString("utf8")
-      return { name: p.name, epoch: s.epoch, job: s.job, from, next: from + Buffer.byteLength(chunk), text: chunk, done: ["done", "failed", "stopped"].includes(s.state) }
+      const job = Math.min(p.job ?? s.job, s.job)
+      const output = outputOf(s, job)
+      const from = Math.min(p.from ?? 0, output.length)
+      // Whole lines only (all of an ended job): a chunk never ends inside a character.
+      const end = job < s.job ? output.length : Math.max(from, output.lastIndexOf(0x0a) + 1)
+      return { name: p.name, epoch: s.epoch, job, latest_job: s.job, from, next: end, text: output.subarray(from, end).toString("utf8"), done: ["done", "failed", "stopped"].includes(s.state) }
+    }
+    case "x_release_retry": {
+      const s = sessions[p.name]
+      s.hold = false
+      s.next_ms = Date.now()
+      save()
+      return view(s)
     }
     case "session_stop": {
       const s = sessions[p.name]

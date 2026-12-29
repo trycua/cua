@@ -52,7 +52,7 @@ impl ImportProvider for WhatsAppImporter {
         let mut reader = BundleReader::open_with_limit(bundle, self.max_total_bytes)?;
         while let Some(entry) = reader.next_entry()? {
             if let Some(rel) = remap(&entry.rel_path) {
-                write_entry(&dest_home.join(rel), &entry, false, record)?;
+                write_entry(&dest_home.join(rel), &entry, record)?;
             }
         }
         Ok(launch_spec())

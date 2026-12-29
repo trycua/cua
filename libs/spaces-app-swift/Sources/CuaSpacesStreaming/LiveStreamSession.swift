@@ -114,7 +114,9 @@ public final class LiveStreamSession: ObservableObject {
     private var currentTargetHandle: TargetHandle?
     private var presence: SpacePresence?
     private var presenceTask: Task<Void, Never>?
-    private var presenceJoining = false
+    /// The generation whose presence join is in flight. A join left behind by
+    /// a stop must not keep the next open from joining.
+    private var presenceJoining: UInt64?
     private var roster = PresenceRoster()
     private var nextInputSequence: UInt64 = 1
     /// Recent batches by first sequence, so the ones the Space refused as
@@ -203,9 +205,12 @@ public final class LiveStreamSession: ObservableObject {
     private var openReported = false
 
     public func refreshWindows() async {
+        let generation = generation
         do {
             windows = try await provider.availableWindows()
         } catch {
+            // Stopped or switched meanwhile: not this stream's failure.
+            guard self.generation == generation else { return }
             status = .failed("could not list windows: \(error)")
         }
     }
@@ -215,10 +220,19 @@ public final class LiveStreamSession: ObservableObject {
         guard newSource != source || status == .idle else { return }
         cancelReconnect()
         dropHeldInput()
-        await teardownTransport()
+        let old = detachTransport()
         if newSource != source { activatesOnInput = false }
         source = newSource
         title = newSource.label
+        status = .connecting
+        let generation = generation
+        await old.close()
+        // Stopped, started or switched again while the old one closed: that
+        // call decides what is open now.
+        guard self.generation == generation else {
+            await opening?.value
+            return
+        }
         await begin()
     }
 
@@ -239,17 +253,22 @@ public final class LiveStreamSession: ObservableObject {
     public func stop() async {
         cancelReconnect()
         dropHeldInput()
-        await teardownTransport()
+        // Idle at once: a start that arrives while the old transport closes
+        // opens a new one, which nothing below may touch.
+        let old = detachTransport()
         activatesOnInput = false
         status = .idle
         frame = nil
         decodedFrameCount = 0
         droppedBeforeKeyframeCount = 0
         decodeFailureCount = 0
+        await old.close()
     }
 
-    /// A fresh open of the current source, superseding any in flight.
-    private func begin() async {
+    /// A fresh open of the current source, superseding any in flight. False
+    /// when it was itself superseded.
+    @discardableResult
+    private func begin() async -> Bool {
         generation &+= 1
         let generation = generation
         status = .connecting
@@ -266,7 +285,9 @@ public final class LiveStreamSession: ObservableObject {
         }
         opening = task
         await task.value
-        if self.generation == generation { opening = nil }
+        guard self.generation == generation else { return false }
+        opening = nil
+        return true
     }
 
     /// The stream dropped while it was up: open it again, backing off, with
@@ -289,8 +310,11 @@ public final class LiveStreamSession: ObservableObject {
     private func reconnect(after lost: String) async {
         var why = lost
         for delay in reconnectDelays {
-            await teardownTransport()
+            // Cancelled: the session belongs to whoever cancelled this.
+            if Task.isCancelled { return }
+            let old = detachTransport()
             status = .connecting
+            await old.close()
             try? await Task.sleep(for: delay)
             if Task.isCancelled { return }
             lastOpenFailure = nil
@@ -315,24 +339,32 @@ public final class LiveStreamSession: ObservableObject {
         lastOpenFailure = nil
     }
 
-    private func teardownTransport() async {
+    /// What `detachTransport` took out of the session, still to be closed.
+    private struct Detached {
+        var presence: SpacePresence?
+        var media: SpaceStreamSession?
+
+        func close() async {
+            if let presence { try? await presence.leave() }
+            if let media { _ = try? await media.close() }
+        }
+    }
+
+    /// Takes the transport out of the session and resets its state, all before
+    /// the first await: closing takes a round trip to the Space, and a start,
+    /// stop or switch that arrives during it must find nothing half torn down.
+    private func detachTransport() -> Detached {
         // Anything opening now is superseded; it closes its own transport.
         generation &+= 1
+        let detached = Detached(presence: presence, media: media)
         opening = nil
         presenceTask?.cancel()
-        presenceTask = nil
-        if let presence { try? await presence.leave() }
-        presence = nil
-        presenceView = nil
-        roster = PresenceRoster()
+        clearPresence()
         relay?.detach()
         relay = nil
-        if let media { _ = try? await media.close() }
         media = nil
         sessionID = nil
         currentTargetHandle = nil
-        participants = []
-        localParticipant = nil
         nextInputSequence = 1
         sentBatches = []
         inputFailure = nil
@@ -341,6 +373,7 @@ public final class LiveStreamSession: ObservableObject {
         // A frame still waiting for the main actor is let go now.
         mailbox?.clear()
         mailbox = nil
+        return detached
     }
 
     // MARK: - Source
@@ -520,15 +553,28 @@ public final class LiveStreamSession: ObservableObject {
 
     private func startPresence(_ name: String, color: String?) async {
         // One join at a time: the stream's open and the view may both ask.
-        guard presence == nil, !presenceJoining else { return }
-        presenceJoining = true
-        defer { presenceJoining = false }
+        let generation = generation
+        guard presence == nil, presenceJoining != generation else { return }
+        presenceJoining = generation
+        defer { if presenceJoining == generation { presenceJoining = nil } }
         do {
             let session = try await provider.joinPresence(name: name, color: color, source: source)
+            // Stopped or switched during the join: nothing would ever leave it.
+            guard self.generation == generation, presence == nil else {
+                try? await session.leave()
+                return
+            }
             presence = session
             presenceView = session.view()
-            let me = try await session.me()
-            let members = try await session.roster()
+            let me: PresenceParticipant, members: [PresenceMember]
+            do {
+                me = try await session.me()
+                members = try await session.roster()
+            } catch {
+                return presenceEnded(session)
+            }
+            // Torn down during those reads: teardown left it already.
+            guard presence === session else { return }
             publish(roster.apply(me: me, members: members, surfaceSize: surfaceSize))
             presenceTask = Task { [weak self] in
                 // Bounded per call; ends with the task (teardown cancels it),
@@ -540,7 +586,7 @@ public final class LiveStreamSession: ObservableObject {
                 // next call, spinning the main actor on SDK calls for as
                 // long as the stream stayed open.
                 var failures = 0
-                while !Task.isCancelled {
+                while !Task.isCancelled, self != nil {
                     let event: CuaSDK.PresenceEvent?
                     do {
                         event = try await session.nextEvent(timeoutMs: 1_000)
@@ -557,7 +603,10 @@ public final class LiveStreamSession: ObservableObject {
                     guard let event else { break }
                     self?.apply(event)
                 }
-                if !Task.isCancelled { self?.presenceEnded(session) }
+                guard !Task.isCancelled else { return }
+                // A session released without `stop()` still leaves.
+                guard let self else { return _ = try? await session.leave() }
+                self.presenceEnded(session)
             }
         } catch {
             // Presence is optional: a Space without it still streams.
@@ -575,13 +624,17 @@ public final class LiveStreamSession: ObservableObject {
     /// reconnect or a source switch) joins again.
     private func presenceEnded(_ session: SpacePresence) {
         guard presence === session else { return }
+        clearPresence()
+        Task { try? await session.leave() }
+    }
+
+    private func clearPresence() {
         presenceTask = nil
         presence = nil
         presenceView = nil
         roster = PresenceRoster()
         participants = []
         localParticipant = nil
-        Task { try? await session.leave() }
     }
 
     private func apply(_ event: CuaSDK.PresenceEvent) {
@@ -787,11 +840,15 @@ public final class LiveStreamSession: ObservableObject {
         let refused = sentBatches
             .filter { $0.first + UInt64($0.events.count) > through }
             .map(\.events)
+        let old = detachTransport()
+        status = .connecting
+        let generation = generation
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.teardownTransport()
-            await self.begin()
-            guard self.media != nil else { return }
+            await old.close()
+            // Stopped or switched meanwhile: that stays, and the refused
+            // input was not meant for whatever is open now.
+            guard let self, self.generation == generation else { return }
+            guard await self.begin(), self.media != nil else { return }
             for events in refused { self.send(events) }
         }
     }

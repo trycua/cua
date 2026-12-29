@@ -54,7 +54,6 @@ fn numeric_set_value_reaches_the_same_handler_directly_and_in_a_batch() {
             direct["result"]["structuredContent"]["code"], "invalid_arguments",
             "{direct}"
         );
-        // Refusals append a `Next:` recovery hint; the reason comes first.
         let text = direct["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or_default();

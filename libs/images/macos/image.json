@@ -78,7 +78,8 @@
       "fs.xattr",
       "process.exec_ledger",
       "process.run_as",
-      "volume.binds"
+      "volume.binds",
+      "driver.sealed_call"
     ],
     "feature_attributes": {
       "volume.mount": {

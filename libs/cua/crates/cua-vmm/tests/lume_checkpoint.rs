@@ -61,7 +61,6 @@ fn fast_runtime(url: String, ip_timeout: Duration) -> LumeRuntime {
         channel: cua_home::channel::CuaChannel::Stable,
         url,
         spawn_serve: false,
-        allow_install: false,
         root: home.join("lume-root"),
         ip_timeout,
         pull_timeout: Duration::from_secs(5),
@@ -124,6 +123,7 @@ async fn checkpoint_replaces_gateway_and_waits_for_stop_and_restore() {
     let name = "cua-ckpt-replace";
     let ckpt = "cua-ckpt-replace-snap";
     let dir = prepare_protected_vm(name);
+    fake_lume::own(name);
 
     let mut st = FakeLume {
         suspend_running_polls: 2,
@@ -168,6 +168,7 @@ async fn checkpoint_retries_once_when_first_async_run_leaves_saved_state() {
     let name = "cua-ckpt-retry";
     let ckpt = "cua-ckpt-retry-snap";
     let dir = prepare_protected_vm(name);
+    fake_lume::own(name);
 
     let mut st = FakeLume {
         run_stays_stopped: 1,
@@ -207,6 +208,7 @@ async fn checkpoint_fails_and_cleans_up_when_source_never_resumes() {
     let name = "cua-ckpt-stuck";
     let ckpt = "cua-ckpt-stuck-snap";
     let dir = prepare_protected_vm(name);
+    fake_lume::own(name);
 
     let mut st = FakeLume {
         run_stays_stopped: 10,
@@ -242,6 +244,7 @@ async fn checkpoint_fails_and_cleans_up_when_source_never_resumes() {
 async fn suspend_delete_and_capacity_refused_resume_do_not_leak_gateways() {
     let name = "cua-ckpt-lifecycle";
     let dir = prepare_protected_vm(name);
+    fake_lume::own(name);
 
     let mut st = FakeLume::default();
     st.vms.insert(name.into(), mac_vm(name, "running"));

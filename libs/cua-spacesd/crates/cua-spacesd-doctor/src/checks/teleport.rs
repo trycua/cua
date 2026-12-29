@@ -111,11 +111,11 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
         )
         .await;
     }
-    rec.run_effectful(
+    rec.run_undoing(
         "teleport.receive_files",
         &[FILES_CLAIM],
         Duration::from_secs(60),
-        receive_files(&ctx.client, &ctx.nonce),
+        |work| receive_files(&ctx.client, &ctx.nonce, work),
     )
     .await;
 }
@@ -382,7 +382,13 @@ pub fn import_fixture(home: &std::path::Path) -> Check {
     };
     let host = std::sync::Arc::new(cua_spacesd_teleport::FakeHost::new());
     let receiver = cua_spacesd_teleport::Receiver::with_host(home.to_path_buf(), host.clone());
-    let outcome = match receiver.import_bundle(Cursor::new(bundle), "firefox", false) {
+    let ledgers = cua_spacesd_teleport::LedgerStore::new(home.join(".cua-doctor-ledgers"));
+    let delivery = cua_spacesd_teleport::Delivery {
+        ledgers: &ledgers,
+        import_id: "doctor",
+        expires_at_ms: 0,
+    };
+    let outcome = match receiver.import_bundle(Cursor::new(bundle), "firefox", false, &delivery) {
         Ok(o) => o,
         Err(e) => return Check::new(id, Status::Fail, format!("import: {e}")),
     };
@@ -497,8 +503,16 @@ fn entry(rel: &str, bytes: Option<&[u8]>) -> pb::TransferEntry {
     }
 }
 
-/// A file transfer into `Downloads/cua-doctor-<nonce>`, removed afterwards.
-pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
+/// Whether `destination` (a guest path, with `/` or `\`) is the run's own directory
+/// `subdir`. Only that one is removed afterwards: a service that did not make
+/// it answers with the user's Downloads.
+fn is_own_destination(destination: &str, subdir: &str) -> bool {
+    destination.rsplit(['/', '\\']).next() == Some(subdir)
+}
+
+/// A file transfer into `Downloads/cua-doctor-<nonce>`. Works for at most
+/// `work`, then removes what landed.
+pub async fn receive_files(client: &SpacesdClient, nonce: &str, work: Duration) -> Check {
     let id = "teleport.receive_files";
     let subdir = format!("cua-doctor-{nonce}");
     let mut teleport = client.teleport();
@@ -539,7 +553,7 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
             }),
         };
     let mut destination = String::new();
-    let result = async {
+    let transfer = async {
         // 1. The transfer, with ignore rules and a resent chunk.
         let t1 = format!("cua-doctor-{nonce}-1");
         let begun = teleport
@@ -566,12 +580,13 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
             .await
             .map_err(|s| format!("CommitReceiveFiles: {}", s.message()))?
             .into_inner();
-        destination = committed.destination.clone();
-        if !destination.ends_with(&subdir) {
+        if !is_own_destination(&committed.destination, &subdir) {
             return Err(format!(
-                "destination {destination:?} is not the {subdir} subdirectory"
+                "destination {:?} is not the {subdir} subdirectory",
+                committed.destination
             ));
         }
+        destination = committed.destination.clone();
         if committed.files.len() != 3 {
             return Err(format!("{} files committed, want 3", committed.files.len()));
         }
@@ -637,13 +652,20 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
             return Err("an aborted transfer was committed".into());
         }
         Ok((duplicate, renamed_path))
-    }
-    .await;
-    // Remove what landed, whatever happened.
+    };
+    let result = tokio::time::timeout(work, transfer)
+        .await
+        .unwrap_or_else(|_| Err(format!("timed out after {} ms", work.as_millis())));
+    // Remove what landed, whatever happened. An unfinished transfer is
+    // staging the service drops with its TTL.
     let cleaned = if destination.is_empty() {
         true
     } else {
-        client.remove(&destination, true).await.is_ok()
+        let remove = client.remove(&destination, true);
+        matches!(
+            tokio::time::timeout(crate::TIDY_TIME, remove).await,
+            Ok(Ok(_))
+        )
     };
     match result {
         Ok((duplicate, renamed)) => Check::new(
@@ -656,6 +678,37 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
                 if cleaned { "ok" } else { "FAILED" }
             ),
         ),
+        Err(message) if !cleaned => Check::new(
+            id,
+            Status::Fail,
+            format!("{message}; {destination} could not be removed"),
+        ),
         Err(message) => Check::new(id, Status::Fail, message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_directory_of_this_run_is_cleaned_up() {
+        let own = "cua-doctor-n1";
+        for destination in [
+            "/home/cua/Downloads/cua-doctor-n1",
+            r"C:\Users\cua\Downloads\cua-doctor-n1",
+        ] {
+            assert!(is_own_destination(destination, own), "{destination}");
+        }
+        for destination in [
+            "",
+            "/home/cua/Downloads",
+            "/home/cua/Downloads/",
+            "/home/cua/Downloads/not-cua-doctor-n1",
+            "/home/cua/Downloads/cua-doctor-n1/..",
+            r"C:\Users\cua\Downloads",
+        ] {
+            assert!(!is_own_destination(destination, own), "{destination}");
+        }
     }
 }

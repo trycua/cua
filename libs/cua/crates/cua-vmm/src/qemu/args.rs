@@ -158,6 +158,14 @@ impl LaunchConfig {
     }
 }
 
+/// `p` as the value of one `key=value` in a QEMU option list (`-drive`,
+/// `-object`, `--image-opts`, ...). QEMU ends a value at a comma and reads a
+/// doubled one as part of it, so a comma in a file name must never reach it
+/// single: the rest of the name would be read as further options.
+pub fn escape_qemu_opt(p: &Path) -> String {
+    p.to_string_lossy().replace(',', ",,")
+}
+
 /// Build the argv (excluding the binary itself).
 pub fn build(cfg: &LaunchConfig) -> Vec<String> {
     let windows_arm = cfg.os == GuestOs::Windows && cfg.arch == Arch::Aarch64;
@@ -207,7 +215,7 @@ pub fn build(cfg: &LaunchConfig) -> Vec<String> {
             "-object",
             &format!(
                 "memory-backend-file,id=mem0,{size},mem-path={},share={},prealloc=off",
-                path.display(),
+                escape_qemu_opt(path),
                 if *shared { "on" } else { "off" }
             ),
         ]),
@@ -225,7 +233,7 @@ pub fn build(cfg: &LaunchConfig) -> Vec<String> {
                 "-drive",
                 &format!(
                     "if=pflash,format=raw,unit=0,readonly=on,file={}",
-                    code.display()
+                    escape_qemu_opt(code)
                 ),
             ]);
             // After an incoming migration (a restore, a fork) QEMU's pflash
@@ -235,14 +243,15 @@ pub fn build(cfg: &LaunchConfig) -> Vec<String> {
             // holds about 1 MiB). `detect-zeroes` only sees whole requests,
             // so a pass-through `blkdebug` node (no rules) splits writes
             // into 64 KiB pieces, one qcow2 cluster each, and the format
-            // node records the all-zero pieces as zero clusters.
+            // node records the all-zero pieces as zero clusters. The file
+            // driver is named, so the path is never read as a protocol.
             push(&[
                 "-drive",
                 &format!(
                     "if=pflash,unit=1,driver=blkdebug,max-transfer={VARS_PIECE},\
                      image.driver={vars_format},image.detect-zeroes=on,\
-                     image.file.filename={}",
-                    vars.display()
+                     image.file.driver=file,image.file.filename={}",
+                    escape_qemu_opt(vars)
                 ),
             ]);
         }
@@ -254,7 +263,7 @@ pub fn build(cfg: &LaunchConfig) -> Vec<String> {
         "-drive",
         &format!(
             "file={},if=none,id=disk0,format={},cache=writeback,discard=unmap",
-            cfg.disk.display(),
+            escape_qemu_opt(&cfg.disk),
             cfg.disk_format
         ),
     ]);
@@ -280,20 +289,29 @@ pub fn build(cfg: &LaunchConfig) -> Vec<String> {
             "-drive",
             &format!(
                 "file={},if=none,id=cidata,format=raw,readonly=on",
-                seed.display()
+                escape_qemu_opt(seed)
             ),
         ]);
         push(&["-device", "virtio-blk-pci,drive=cidata"]);
     }
     if let Some(iso) = &cfg.install_iso {
         match cfg.arch {
-            Arch::X86_64 => push(&["-cdrom", &iso.display().to_string(), "-boot", "d"]),
+            // `-cdrom`, but with the format given instead of probed.
+            Arch::X86_64 => push(&[
+                "-drive",
+                &format!(
+                    "file={},index=2,format=raw,readonly=on,media=cdrom",
+                    escape_qemu_opt(iso)
+                ),
+                "-boot",
+                "d",
+            ]),
             Arch::Aarch64 => {
                 push(&[
                     "-drive",
                     &format!(
                         "file={},if=none,id=cd0,format=raw,readonly=on,media=cdrom",
-                        iso.display()
+                        escape_qemu_opt(iso)
                     ),
                 ]);
                 if windows_arm {
@@ -312,7 +330,7 @@ pub fn build(cfg: &LaunchConfig) -> Vec<String> {
     let net = match (&cfg.gateway, cfg.restrict_network) {
         (Some(NetStream::Unix(p)), false) => format!(
             "stream,id=net0,server=off,addr.type=unix,addr.path={}",
-            p.display()
+            escape_qemu_opt(p)
         ),
         (Some(NetStream::Tcp(port)), false) => {
             format!("stream,id=net0,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port={port}")
@@ -352,7 +370,7 @@ pub fn build(cfg: &LaunchConfig) -> Vec<String> {
             "-drive",
             &format!(
                 "file={},if=none,id=cuabulk,format=raw,cache=writeback,aio=threads",
-                bulk.display()
+                escape_qemu_opt(bulk)
             ),
         ]);
         push(&[
@@ -379,7 +397,7 @@ pub fn build(cfg: &LaunchConfig) -> Vec<String> {
     if let Some(socket) = &cfg.tpm_socket {
         a.extend([
             "-chardev".to_string(),
-            format!("socket,id=chrtpm,path={}", socket.display()),
+            format!("socket,id=chrtpm,path={}", escape_qemu_opt(socket)),
             "-tpmdev".into(),
             "emulator,id=tpm0,chardev=chrtpm".into(),
             "-device".into(),
@@ -439,7 +457,7 @@ fn display(a: &mut Vec<String>, cfg: &LaunchConfig) {
     match &cfg.virgl_render_node {
         Some(node) => push(&[
             "-display",
-            &format!("egl-headless,rendernode={}", node.display()),
+            &format!("egl-headless,rendernode={}", escape_qemu_opt(node)),
         ]),
         None => push(&["-display", "none"]),
     }
@@ -447,22 +465,6 @@ fn display(a: &mut Vec<String>, cfg: &LaunchConfig) {
         Some(d) if cfg.vnc_password => push(&["-vnc", &format!("127.0.0.1:{d},password=on")]),
         Some(d) => push(&["-vnc", &format!("127.0.0.1:{d}")]),
         None => push(&["-vnc", "none"]),
-    }
-}
-
-/// Disk format inferred from the file extension (for boot disks that are not
-/// our own overlays).
-pub fn disk_format_for(path: &std::path::Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("qcow2") => "qcow2",
-        Some("vhdx") => "vhdx",
-        Some("vmdk") => "vmdk",
-        _ => "raw",
     }
 }
 
@@ -770,7 +772,8 @@ mod tests {
             [
                 "-drive",
                 "if=pflash,unit=1,driver=blkdebug,max-transfer=65536,image.driver=qcow2,\
-                 image.detect-zeroes=on,image.file.filename=/s/vm1/vars.qcow2"
+                 image.detect-zeroes=on,image.file.driver=file,\
+                 image.file.filename=/s/vm1/vars.qcow2"
             ]
         ));
         assert!(has(&a, ["-device", "virtio-gpu-pci"]));
@@ -805,7 +808,8 @@ mod tests {
                 [
                     "if=pflash,format=raw,unit=0,readonly=on,file=/fw/code.fd",
                     "if=pflash,unit=1,driver=blkdebug,max-transfer=65536,image.driver=qcow2,\
-                     image.detect-zeroes=on,image.file.filename=/s/vm1/efivars.qcow2",
+                     image.detect-zeroes=on,image.file.driver=file,\
+                     image.file.filename=/s/vm1/efivars.qcow2",
                 ],
                 "{arch:?} {accel}"
             );
@@ -968,6 +972,78 @@ mod tests {
         assert!(a.join(" ").contains("file=/images/base.qcow2,"), "{a:?}");
     }
 
+    /// The options of `arg` as QEMU splits them: at single commas, a doubled
+    /// one being part of the value.
+    fn options(arg: &str) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut chars = arg.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == ',' && chars.next_if_eq(&',').is_none() {
+                out.push(String::new());
+            } else {
+                out.last_mut().unwrap().push(c);
+            }
+        }
+        out
+    }
+
+    /// A comma in a file name stays in the name, whichever argument carries
+    /// it: it never starts an option of its own.
+    #[test]
+    fn a_comma_in_a_path_never_starts_an_option() {
+        let evil = |f: &str| PathBuf::from(format!("/s/a,readonly=off,file=/etc/{f}"));
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            for os in [GuestOs::Linux, GuestOs::Windows] {
+                let mut c = cfg(arch, "kvm");
+                c.os = os;
+                c.disk = evil("disk");
+                c.seed_iso = Some(evil("seed"));
+                c.install_iso = Some(evil("iso"));
+                c.bulk = Some(evil("bulk"));
+                c.firmware = Firmware::UefiPflash {
+                    code: evil("code"),
+                    vars: evil("vars"),
+                    vars_format: "qcow2".into(),
+                };
+                c.memory = Memory::File {
+                    path: evil("ram"),
+                    shared: false,
+                };
+                c.gateway = Some(NetStream::Unix(evil("net")));
+                c.tpm_socket = Some(evil("tpm"));
+                let a = build(&c);
+                for (flag, id, key, file) in [
+                    ("-drive", "id=disk0", "file", "disk"),
+                    ("-drive", "id=cidata", "file", "seed"),
+                    ("-drive", "media=cdrom", "file", "iso"),
+                    ("-drive", "id=cuabulk", "file", "bulk"),
+                    ("-drive", "unit=0", "file", "code"),
+                    ("-drive", "unit=1", "image.file.filename", "vars"),
+                    ("-object", "id=mem0", "mem-path", "ram"),
+                    ("-netdev", "id=net0", "addr.path", "net"),
+                    ("-chardev", "id=chrtpm", "path", "tpm"),
+                ] {
+                    let found: Vec<Vec<String>> = a
+                        .windows(2)
+                        .filter(|w| w[0] == flag)
+                        .map(|w| options(&w[1]))
+                        .filter(|o| o.iter().any(|x| x == id))
+                        .collect();
+                    let [o] = found.as_slice() else {
+                        panic!("{arch:?} {os:?} {id}: {found:?}");
+                    };
+                    let want = format!("{key}={}", evil(file).display());
+                    assert!(o.contains(&want), "{arch:?} {os:?} {want}: {o:?}");
+                    for injected in ["readonly=off".to_string(), format!("file=/etc/{file}")] {
+                        assert!(!o.contains(&injected), "{arch:?} {os:?} {id}: {o:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(escape_qemu_opt(Path::new("/a,b,,c")), "/a,,b,,,,c");
+        assert_eq!(escape_qemu_opt(Path::new("/plain")), "/plain");
+    }
+
     #[test]
     fn loadvm_and_install_iso() {
         let mut c = cfg(Arch::X86_64, "kvm");
@@ -975,7 +1051,13 @@ mod tests {
         c.install_iso = Some("/iso/win.iso".into());
         let a = build(&c);
         assert!(has(&a, ["-loadvm", "ck1"]));
-        assert!(has(&a, ["-cdrom", "/iso/win.iso"]));
+        assert!(has(
+            &a,
+            [
+                "-drive",
+                "file=/iso/win.iso,index=2,format=raw,readonly=on,media=cdrom"
+            ]
+        ));
         let mut c = cfg(Arch::Aarch64, "hvf");
         c.install_iso = Some("/iso/deb.iso".into());
         let a = build(&c);
@@ -1006,12 +1088,5 @@ mod tests {
             ["-device", "virtio-blk-pci,drive=disk0,bootindex=1"]
         ));
         assert!(!a.iter().any(|x| x.starts_with("ahci")));
-    }
-
-    #[test]
-    fn disk_format_from_extension() {
-        assert_eq!(disk_format_for("a/b.QCOW2".as_ref()), "qcow2");
-        assert_eq!(disk_format_for("a/b.img".as_ref()), "raw");
-        assert_eq!(disk_format_for("a/b.vhdx".as_ref()), "vhdx");
     }
 }

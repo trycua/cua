@@ -26,7 +26,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
@@ -54,6 +55,10 @@ pub const MAX_TTL_SECS: u64 = 24 * 60 * 60;
 pub const MAX_ACTIVE_PER_ACCOUNT: usize = 10;
 /// Spent, revoked and expired codes stay listed this long.
 const KEEP_SECS: u64 = 24 * 60 * 60;
+/// Spent, revoked and expired codes an account keeps at most, the newest ones.
+/// Every change copies and writes all codes of the relay, so one account that
+/// mints and revokes in a loop must not grow them.
+pub const MAX_ENDED_PER_ACCOUNT: usize = 50;
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -166,7 +171,8 @@ impl PairingRecord {
         }
     }
 
-    /// The identity the machine registers as.
+    /// The identity the machine registers as. Issued when the code was, so a
+    /// code from before the account's erasure is refused after it.
     pub fn identity(&self) -> Identity {
         Identity {
             user: self.user.clone(),
@@ -174,6 +180,7 @@ impl PairingRecord {
             email: self.email.clone(),
             name: self.owner_name.clone(),
             auth_time: None,
+            issued_at: Some(self.created_at),
             mfa: false,
             azp: None,
             orgs: Vec::new(),
@@ -306,6 +313,20 @@ fn clean_text(s: Option<String>, max: usize, what: &str) -> Result<Option<String
     Ok(Some(s))
 }
 
+/// Drops `account`'s oldest ended codes beyond [`MAX_ENDED_PER_ACCOUNT`].
+fn forget_oldest_ended(records: &mut BTreeMap<String, PairingRecord>, account: &str, now: u64) {
+    let mut ended: Vec<(u64, String)> = records
+        .values()
+        .filter(|r| r.account == account && r.state(now) != "active")
+        .map(|r| (r.created_at, r.id.clone()))
+        .collect();
+    let excess = ended.len().saturating_sub(MAX_ENDED_PER_ACCOUNT);
+    ended.sort_unstable();
+    for (_, id) in ended.into_iter().take(excess) {
+        records.remove(&id);
+    }
+}
+
 impl PairingStore {
     /// In memory only.
     pub fn in_memory() -> Self {
@@ -413,6 +434,7 @@ impl PairingStore {
             };
             let mut next = records.clone();
             next.insert(record.id.clone(), record.clone());
+            forget_oldest_ended(&mut next, &record.account, now);
             (self.commit(&mut records, next, now), (record, code))
         };
         self.settle(pending).await?;
@@ -456,7 +478,8 @@ impl PairingStore {
     }
 
     /// Undoes [`PairingStore::spend`] when the registration then failed, so
-    /// the person can try again with the same code.
+    /// the person can try again with the same code (unless its owner revoked
+    /// it meanwhile).
     pub fn unspend(&self, id: &str) {
         let now = now_secs();
         let mut records = self.records.lock().expect("pairing");
@@ -509,9 +532,14 @@ impl PairingStore {
         Ok(out)
     }
 
-    /// Revokes the account's code `id` (a no-op for one already used,
-    /// revoked or expired).
-    pub async fn revoke(&self, account: &str, id: &str) -> Result<PairingRecord, PairingError> {
+    /// Revokes the account's code `id`, and says whether this call did (not
+    /// for one already revoked or expired). A used one is marked too: its
+    /// registration may still fail and [`PairingStore::unspend`] it.
+    pub async fn revoke(
+        &self,
+        account: &str,
+        id: &str,
+    ) -> Result<(PairingRecord, bool), PairingError> {
         let now = now_secs();
         let (pending, out) = {
             let mut records = self.records.lock().expect("pairing");
@@ -520,10 +548,11 @@ impl PairingStore {
                 .get_mut(id)
                 .filter(|r| r.account == account)
                 .ok_or(PairingError::NotFound)?;
-            if r.state(now) == "active" {
+            let revokes = r.revoked_at.is_none() && now < r.expires_at;
+            if revokes {
                 r.revoked_at = Some(now);
             }
-            let out = r.clone();
+            let out = (r.clone(), revokes);
             (self.commit(&mut records, next, now), out)
         };
         self.settle(pending).await?;
@@ -536,11 +565,7 @@ pub const PHONE_NO_PAIRING: &str =
     "a phone cannot add a computer: do it from a computer already in your account";
 
 fn error(e: PairingError) -> Response {
-    (
-        e.status(),
-        Json(serde_json::json!({"error": e.to_string()})),
-    )
-        .into_response()
+    crate::api::error(e.status(), e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -565,9 +590,7 @@ async fn account(
     headers: &HeaderMap,
 ) -> Result<(Identity, Option<String>, bool), Response> {
     let (who, gate) = crate::api::account_caller(relay, headers).await?;
-    let gate = gate.map_err(|m| {
-        (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": m}))).into_response()
-    })?;
+    let gate = gate.map_err(|m| crate::api::error(StatusCode::FORBIDDEN, m))?;
     let proven = matches!(
         gate,
         crate::device_api::Gate::Device(_) | crate::device_api::Gate::Off
@@ -575,15 +598,34 @@ async fn account(
     Ok((who, gate.device().map(str::to_owned), proven))
 }
 
+struct PairingCaller {
+    who: Identity,
+    device: Option<String>,
+    proven: bool,
+}
+
+impl FromRequestParts<Relay> for PairingCaller {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let (who, device, proven) = account(state, &parts.headers).await?;
+        Ok(Self {
+            who,
+            device,
+            proven,
+        })
+    }
+}
+
 async fn mint(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PairingCaller {
+        who,
+        device,
+        proven,
+    }: PairingCaller,
     Json(body): Json<MintBody>,
 ) -> Response {
-    let (who, device, proven) = match account(&relay, &headers).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
     // A code adds a computer to the account as proven. A phone adds none: a
     // computer is added from a computer already in the account (a stolen phone,
     // on any sign-in, must not be able to plant one).
@@ -645,11 +687,7 @@ async fn mint(
     }
 }
 
-async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let (who, _, _) = match account(&relay, &headers).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+async fn list(State(relay): State<Relay>, PairingCaller { who, .. }: PairingCaller) -> Response {
     let now = now_secs();
     let codes: Vec<_> = relay
         .pairing
@@ -662,21 +700,20 @@ async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
 
 async fn revoke(
     State(relay): State<Relay>,
+    PairingCaller { who, device, .. }: PairingCaller,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> Response {
-    let (who, device, _) = match account(&relay, &headers).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
     match relay.pairing.revoke(&who.account, &id).await {
-        Ok(record) => {
-            if record.revoked_at.is_some() {
+        Ok((record, revoked)) => {
+            if revoked {
                 relay.devices.audit(
                     &who.account,
                     AuditEvent::new("pairing_code_revoked")
                         .device(device.as_deref())
-                        .detail(record.id.clone()),
+                        .detail(match &record.machine {
+                            Some(m) => format!("{} (already used by {m})", record.id),
+                            None => record.id.clone(),
+                        }),
                 );
             }
             StatusCode::NO_CONTENT.into_response()
@@ -696,6 +733,7 @@ mod tests {
             email: Some("ada@example.com".into()),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),
@@ -792,6 +830,36 @@ mod tests {
         );
         store.unspend(&record.id);
         assert!(store.peek(&code).is_ok());
+    }
+
+    /// Its owner revokes a code while a machine registers with it, and that
+    /// registration then fails: the code must not come back to life.
+    #[tokio::test]
+    async fn a_code_revoked_during_a_failed_registration_stays_revoked() {
+        let store = PairingStore::in_memory();
+        let (record, code) = mint(&store, None).await;
+        store.spend(&record.id, "machine-1").await.unwrap();
+        store.revoke("ada", &record.id).await.unwrap();
+        assert_eq!(store.list("ada")[0].state(now_secs()), "used");
+        store.unspend(&record.id);
+        assert_eq!(store.peek(&code), Err(PairingError::Invalid));
+        assert_eq!(store.list("ada")[0].state(now_secs()), "revoked");
+        // Only the call that revoked it says so.
+        assert!(!store.revoke("ada", &record.id).await.unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn minting_and_revoking_in_a_loop_keeps_a_bounded_history() {
+        let store = PairingStore::in_memory();
+        let (active, code) = mint(&store, None).await;
+        for _ in 0..MAX_ENDED_PER_ACCOUNT * 3 {
+            let (r, _) = mint(&store, None).await;
+            assert!(store.revoke("ada", &r.id).await.unwrap().1);
+        }
+        let kept = store.list("ada");
+        // The last one was revoked after the last mint tidied up.
+        assert!(kept.len() <= MAX_ENDED_PER_ACCOUNT + 2, "{}", kept.len());
+        assert_eq!(store.peek(&code).unwrap().id, active.id, "still active");
     }
 
     #[tokio::test]

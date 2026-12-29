@@ -1,0 +1,103 @@
+"""Tests for the converters of external data that need no extra packages."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+from cua_bench_s1.datagen.gui360 import convert_episode
+from cua_bench_s1.datagen.vizdoom_gym import _pick_target
+
+
+def _label(name: str, x: float, width: float = 10) -> SimpleNamespace:
+    return SimpleNamespace(object_name=name, x=x, width=width)
+
+
+def test_pick_target_is_the_hostile_nearest_the_crosshair_not_the_leftmost():
+    labels = [
+        _label("Demon", 5),
+        _label("DoomPlayer", 155),
+        _label("Demon", 170),
+        _label("Demon", 300),
+    ]
+    assert _pick_target(labels, None, 160.0) == 175.0
+    assert _pick_target([_label("DoomPlayer", 155)], None, 160.0) is None
+
+
+def _episode(path, **overrides):
+    record = {
+        "execution_id": "excel_1_2",
+        "app_domain": "excel",
+        "request": "Save the file",
+        "step_id": 1,
+        "step": {
+            "action": {"function": "click", "control_label": "1"},
+            "control_infos": {
+                "uia_controls_info": [
+                    {
+                        "label": 1,
+                        "control_type": "Button",
+                        "control_text": "Save",
+                        "control_rect": [0, 0, 10, 10],
+                    },
+                ]
+            },
+            "screenshot_clean": "success/excel_1_2/action_step1.png",
+        },
+    }
+    record["step"]["screenshot_clean"] = overrides.pop(
+        "screenshot_clean", record["step"]["screenshot_clean"]
+    )
+    path.write_text(json.dumps({**record, **overrides}) + "\n", encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def dataset(tmp_path):
+    shots = tmp_path / "images" / "excel" / "in_app" / "success" / "excel_1_2"
+    shots.mkdir(parents=True)
+    (shots / "action_step1.png").write_bytes(b"screenshot")
+    (tmp_path / "secret").write_bytes(b"secret")
+    return tmp_path
+
+
+def _convert(dataset, **overrides):
+    out_dir = dataset / "nested" / "out"
+    # Makes "out/gui360_x/../../escaped" resolvable, as an earlier run could.
+    (out_dir / "gui360_x").mkdir(parents=True)
+    return convert_episode(
+        _episode(dataset / "episode.jsonl", **overrides),
+        images_root=dataset / "images",
+        out_dir=out_dir,
+    )
+
+
+def test_gui360_copies_the_screenshot_a_record_names(dataset):
+    (task,) = _convert(dataset)
+    copied = dataset / "nested" / "out" / "gui360_excel_1_2_1.png"
+    assert task.screenshot == str(copied)
+    assert copied.read_bytes() == b"screenshot"
+
+
+def test_gui360_never_reads_outside_the_images_root(dataset):
+    outside = dataset / "secret"
+    for overrides in (
+        {"screenshot_clean": f"success/{outside}"},
+        {"screenshot_clean": "success/../../../../secret"},
+        {"app_domain": "../..", "screenshot_clean": "../../secret"},
+    ):
+        case = dataset / f"case_{len(list(dataset.glob('case_*')))}"
+        case.mkdir()
+        tasks = convert_episode(
+            _episode(case / "episode.jsonl", **overrides),
+            images_root=dataset / "images",
+            out_dir=case / "out",
+        )
+        assert tasks == []
+        assert not (case / "out").exists()
+
+
+def test_gui360_never_writes_outside_the_output_directory(dataset):
+    assert _convert(dataset, execution_id="x/../../escaped") == []
+    assert not list(dataset.glob("nested/escaped*"))

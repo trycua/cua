@@ -1411,6 +1411,7 @@ fn activation_builders_keep_vocabulary_and_coarsen_the_rest() {
         // The cause words the app core sends as they are.
         ("image_pull_not_found", "image_pull_not_found"),
         ("image_pull_auth", "image_pull_auth"),
+        ("image_pull_tls", "image_pull_tls"),
         ("image_pull_network", "image_pull_network"),
         ("image_pull_rate_limited", "image_pull_rate_limited"),
         ("vm_boot_timeout", "vm_boot_timeout"),
@@ -2299,4 +2300,295 @@ fn connection_events_use_the_registrys_words_only() {
         text.contains("openrouter") && text.contains("api_key") && text.contains("connect"),
         "{text}"
     );
+}
+
+/// The config file may hold an opt-out: when it cannot be read or
+/// understood, usage data stays off.
+#[test]
+fn an_unreadable_opt_out_stays_an_opt_out() {
+    for text in [
+        "[telemetry]\nenabled = \"off\"\n[default\n",
+        "[telemetry]\nenabled = \"nope\"\n",
+        "telemetry = \"off\"\n",
+        "telemetry = { enabled = false }\n",
+    ] {
+        let h = tempfile::tempdir().unwrap();
+        std::fs::write(h.path().join("config.toml"), text).unwrap();
+        sends_nothing(h.path(), &[]);
+    }
+    // Not valid UTF-8.
+    let h = tempfile::tempdir().unwrap();
+    std::fs::write(
+        h.path().join("config.toml"),
+        b"# \xff\n[telemetry]\nenabled = \"off\"\n",
+    )
+    .unwrap();
+    sends_nothing(h.path(), &[]);
+    // The switch set to a word it does not know is not a yes.
+    let h = tempfile::tempdir().unwrap();
+    sends_nothing(h.path(), &[("CUA_TELEMETRY", "never")]);
+    let (t, _) = ready(h.path(), &[("CUA_TELEMETRY", " ")]);
+    assert!(t.is_enabled(), "empty means not set");
+}
+
+/// Writing the switch keeps what else an inline table holds.
+#[test]
+fn writing_the_switch_keeps_an_inline_table() {
+    let h = tempfile::tempdir().unwrap();
+    let path = h.path().join("config.toml");
+    std::fs::write(&path, "telemetry = { enabled = \"on\", other = 1 }\n").unwrap();
+    cua_telemetry::config::write_config_value(h.path(), false).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("other = 1"), "{text}");
+    assert_eq!(cua_telemetry::config::config_value(h.path()), Some(false));
+}
+
+/// Turns telemetry off (in another process) while a send is under way, then
+/// fails that send.
+struct OffDuringSend {
+    config: std::path::PathBuf,
+    sends: std::sync::atomic::AtomicUsize,
+}
+
+impl Sink for OffDuringSend {
+    fn send(&self, _: &Value) -> Result<(), SendError> {
+        self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::fs::write(&self.config, "[telemetry]\nenabled = \"off\"\n").unwrap();
+        Err(SendError::Failed("offline".into()))
+    }
+    fn endpoint(&self) -> String {
+        "test".into()
+    }
+}
+
+/// Off means nothing is sent and nothing is kept for later, also when the
+/// switch was flipped while a batch was on its way.
+#[test]
+fn turning_off_during_a_send_keeps_and_sends_nothing_more() {
+    let h = tempfile::tempdir().unwrap();
+    let sink = Arc::new(OffDuringSend {
+        config: h.path().join("config.toml"),
+        sends: Default::default(),
+    });
+    // A full spool, so the send has more than one batch.
+    let (offline, down) = ready(h.path(), &[]);
+    down.set_failing(true);
+    for _ in 0..80 {
+        offline.capture(events::sandbox_deleted("local", Outcome::Ok, None));
+        if offline.queued() >= 50 {
+            offline.send_once();
+        }
+    }
+    offline.shutdown(Duration::from_secs(1));
+    assert!(offline.spooled() > 50);
+
+    let t = Telemetry::builder()
+        .env(env_of(&[]))
+        .home(h.path())
+        .sink(sink.clone())
+        .product("cli", "1.2.3")
+        .foreground()
+        .build();
+    assert_eq!(
+        t.capture(events::sandbox_deleted("local", Outcome::Ok, None)),
+        Captured::Queued
+    );
+    t.send_once();
+    assert_eq!(
+        sink.sends.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a batch was sent after the switch was off"
+    );
+    assert_eq!(t.spooled(), 0, "events were kept after the switch was off");
+}
+
+/// The spool is a plain file: what comes back from it passes the same
+/// allowlist as a fresh event, or stays on the machine.
+#[test]
+fn a_changed_spool_never_leaks_through() {
+    let h = tempfile::tempdir().unwrap();
+    let (t, sink) = ready(h.path(), &[]);
+    sink.set_failing(true);
+    t.capture(events::sandbox_deleted("local", Outcome::Ok, None));
+    t.flush(Duration::from_secs(1));
+    let path = h.path().join("telemetry").join("spool.jsonl");
+    let good: Vec<Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut lines: Vec<String> = good.iter().map(Value::to_string).collect();
+    type Edit = fn(&mut Value);
+    let edits: [Edit; 7] = [
+        |v| v["properties"]["path"] = "/Users/alice/leak".into(),
+        |v| v["properties"]["outcome"] = "/Users/alice/leak".into(),
+        |v| v["distinct_id"] = "alice-leak@example.com".into(),
+        |v| v["uuid"] = "leak".into(),
+        |v| v["timestamp"] = "9999 leak".into(),
+        |v| v["note"] = "leak".into(),
+        |v| {
+            v["event"] = "$identify".into();
+            v["properties"]["$set"] = serde_json::json!({"email": "leak"});
+        },
+    ];
+    for edit in edits {
+        let mut v = good.last().unwrap().clone();
+        edit(&mut v);
+        lines.push(v.to_string());
+    }
+    std::fs::write(&path, lines.join("\n")).unwrap();
+
+    let (t2, sink2) = ready(h.path(), &[]);
+    t2.capture(events::sandbox_deleted("local", Outcome::Ok, None));
+    t2.flush(Duration::from_secs(1));
+    let sent = sink2.events();
+    assert_eq!(sent.len(), good.len() + 1, "{sent:?}");
+    assert!(!format!("{sent:?}").contains("leak"));
+}
+
+/// Events the sender thread and other threads log or spool at the same time
+/// all stay.
+#[test]
+fn concurrent_captures_lose_no_log_lines() {
+    let h = tempfile::tempdir().unwrap();
+    let (t, _) = ready(h.path(), &[]);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..10 {
+                    t.capture(events::sandbox_deleted("local", Outcome::Ok, None));
+                }
+            });
+        }
+    });
+    let deleted = t
+        .show_last(1000)
+        .into_iter()
+        .filter(|e| e["payload"]["event"] == "cua_sandbox_deleted")
+        .count();
+    assert_eq!(deleted, 80);
+}
+
+/// A redirect is a failed send: the payload goes to the configured endpoint
+/// and nowhere else, and is never counted as delivered.
+#[test]
+fn a_redirect_is_not_followed() {
+    use std::io::{Read, Write};
+    let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let to = elsewhere.local_addr().unwrap();
+    for status in ["302 Found", "307 Temporary Redirect"] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\nlocation: http://{to}/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        });
+        let sink = HttpSink::new(format!("http://{addr}/batch/"), true);
+        let sent = sink.send(&serde_json::json!({"batch": []}));
+        assert!(matches!(sent, Err(SendError::Failed(_))), "{sent:?}");
+        assert!(elsewhere.accept().is_err(), "{status} was followed");
+    }
+}
+
+/// With stderr a pipe nobody reads (`cua ... 2>&1 | head`), printing the
+/// notice must not panic the product call. The child is this same test.
+#[test]
+fn a_closed_stderr_never_panics_the_caller() {
+    const CHILD: &str = "CUA_TELEMETRY_TEST_CLOSED_STDERR";
+    if let Some(home) = std::env::var_os(CHILD) {
+        let t = client(
+            Path::new(&home),
+            &[("CUA_TELEMETRY_DEBUG", "1")],
+            Arc::new(MemorySink::new()),
+        );
+        let first = t.capture(events::sandbox_deleted("local", Outcome::Ok, None));
+        // Nobody saw the notice, so it is still due and nothing is sent.
+        let ok = first == Captured::NoticePending && !t.notice_shown();
+        t.acknowledge_notice();
+        t.capture(events::sandbox_deleted("local", Outcome::Ok, None));
+        std::process::exit(if ok { 42 } else { 43 });
+    }
+    let h = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_closed_stderr_never_panics_the_caller",
+            "--nocapture",
+        ])
+        .env(CHILD, h.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42));
+}
+
+/// A send that is under way until the test lets it end.
+struct HeldSend {
+    started: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<Result<(), SendError>>>,
+}
+
+impl Sink for HeldSend {
+    fn send(&self, _: &Value) -> Result<(), SendError> {
+        let _ = self.started.send(());
+        self.release.lock().unwrap().recv().unwrap()
+    }
+    fn endpoint(&self) -> String {
+        "test".into()
+    }
+}
+
+/// A process that exits while a batch is on its way (a slow network) keeps
+/// the batch, and what an earlier process left, for the next one. A send
+/// that still succeeds takes its events back out, so none is sent twice.
+#[test]
+fn an_exit_during_a_send_loses_nothing() {
+    for (end, kept) in [
+        (Err(SendError::Failed("slow".into())), true),
+        (Ok(()), false),
+        (Err(SendError::Forbidden), false),
+    ] {
+        let h = tempfile::tempdir().unwrap();
+        let (earlier, down) = ready(h.path(), &[]);
+        down.set_failing(true);
+        earlier.capture(events::app_active());
+        earlier.shutdown(Duration::from_secs(1));
+        let spooled = earlier.spooled();
+        assert!(spooled > 0);
+
+        let (started, on_its_way) = std::sync::mpsc::sync_channel(4);
+        let (release, held) = std::sync::mpsc::channel();
+        let t = Telemetry::builder()
+            .env(env_of(&[]))
+            .home(h.path())
+            .sink(Arc::new(HeldSend {
+                started,
+                release: std::sync::Mutex::new(held),
+            }))
+            .product("cli", "1.2.3")
+            .foreground()
+            .build();
+        assert_eq!(t.capture(events::app_active()), Captured::Queued);
+        let sender = {
+            let t = t.clone();
+            std::thread::spawn(move || t.send_once())
+        };
+        on_its_way.recv_timeout(Duration::from_secs(10)).unwrap();
+        t.shutdown(Duration::ZERO);
+        assert_eq!(t.spooled(), spooled + 1, "events on their way were lost");
+
+        release.send(end).unwrap();
+        sender.join().unwrap();
+        let expect = if kept { spooled + 1 } else { 0 };
+        assert_eq!(t.spooled(), expect, "after the send ended");
+    }
 }

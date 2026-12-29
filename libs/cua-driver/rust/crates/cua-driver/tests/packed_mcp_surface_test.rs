@@ -134,10 +134,12 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
                 "image",
                 "max_width",
                 "pid",
+                "profile",
                 "quality",
                 "query",
                 "steps",
-                "tab"
+                "tab",
+                "window_id"
             ]
         );
         assert_eq!(props["max_width"]["maximum"], 1920);
@@ -153,7 +155,10 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         for valid in [
             json!({}),
             json!({"pid":7,"steps":[{"eval":"document.title"}]}),
-            json!({"app":"Google Chrome","query":"Save"}),
+            json!({"pid":7,"window_id":42,"profile":"existing"}),
+            json!({"app":"Google Chrome","window_id":42,"query":"Save"}),
+            json!({"profile":"isolated","steps":[{"navigate":"https://example.org/"}]}),
+            json!({"profile":"isolated:work_1-test","steps":[{"click":{"selector":"#save"}},{"click":{"x":10,"y":20}},{"type":{"text":"hi","selector":"#in","replace":true}},{"scroll":{"direction":"down","amount":300,"x":100,"y":100}}]}),
             json!({"steps":[{"cdp":"Page.reload"},{"tab":"t2"},{"eval":"document.title"}]}),
             json!({"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}}],"tab":"t2","query":"Contact|Team"}),
             json!({"image":true,"format":"jpeg","quality":60,"max_width":600}),
@@ -166,6 +171,14 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
             json!({"pid":1.5}),
             json!({"pid":"7"}),
             json!({"pid":4294967296_u64}),
+            json!({"window_id":0}),
+            json!({"window_id":"42"}),
+            json!({"profile":""}),
+            json!({"profile":"default"}),
+            json!({"profile":"isolated:"}),
+            json!({"profile":"isolated:../escape"}),
+            json!({"profile":"isolated:bad/name"}),
+            json!({"profile": format!("isolated:{}", "a".repeat(65))}),
             json!({"app":""}),
             json!({"app":7}),
             json!({"action":"get_browser_state","arguments":{}}),
@@ -177,6 +190,13 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
             json!({"steps":[{"sleep_ms":100}]}),
             json!({"steps":[{"cdp":"Page.reload","params":42}]}),
             json!({"steps":[{"eval":"x", "tab":"t2"}]}),
+            json!({"steps":[{"navigate":""}]}),
+            json!({"steps":[{"click":{"selector":""}}]}),
+            json!({"steps":[{"click":{"x":-1,"y":0}}]}),
+            json!({"steps":[{"click":{"selector":"#a","x":1,"y":2}}]}),
+            json!({"steps":[{"type":{}}]}),
+            json!({"steps":[{"scroll":{"direction":"sideways"}}]}),
+            json!({"steps":[{"scroll":{"direction":"down","amount":0}}]}),
             json!({"steps":[{"eval":"1"}],"session":"other"}),
             json!({"tab":""}),
             json!({"query":"x".repeat(257)}),
@@ -339,94 +359,49 @@ fn packed_inventory_is_identical_across_session_preferences() {
 }
 
 #[test]
-fn browser_steps_are_validated_before_window_discovery_and_separate_from_legacy_scripts() {
-    let Some(mut client) = Client::start(&["--direct", "--foreground"]) else {
-        return;
-    };
-    let tools = client.tools();
-    assert_eq!(
-        tools[0]["inputSchema"]["properties"]["focus"]["type"],
-        "boolean"
-    );
-    for args in [json!({"pid":7,"app":"Chrome"}), json!({"app":"  "})] {
-        let reply = client.call("browser", args);
-        assert_eq!(refusal(&reply).0, -32602);
-        assert!(refusal(&reply).1.contains("app"), "{reply}");
-    }
-    // The second invalid step rejects the whole request without contacting
-    // a browser, even when a desktop is present.
-    for bad in [
-        json!({"eval":" "}),
-        json!({"cdp":"invalid"}),
-        json!({"sleep_ms":100}),
-        json!({"tab":null}),
-        json!({"eval":"1","params":{}}),
-    ] {
-        let reply = client.call("browser", json!({"pid":7,"steps":[{"eval":"1"},bad]}));
-        assert_eq!(refusal(&reply).0, -32602);
-        assert!(refusal(&reply).1.contains("step 2"), "{reply}");
-    }
-    assert_eq!(
-        refusal(&client.call("browser", json!({"script":"return 1"}))).0,
-        -32602
-    );
-    let legacy = client.call(
-        "run_script",
-        json!({"script":"return [typeof browser,typeof cua.call,typeof cdp]"}),
-    );
-    assert_eq!(
-        legacy["result"]["structuredContent"]["value"],
-        json!(["undefined", "function", "undefined"]),
-        "{legacy}"
-    );
-    assert_eq!(
-        refusal(&client.call("computer", json!({"script":"return 1"}))).0,
-        -32602
-    );
-}
-
-#[test]
 fn pid_serves_only_the_live_computer_tool() {
     let pid = std::process::id().to_string();
-    for args in [&["--pid", &pid][..], &["--live", "--pid", &pid][..]] {
-        let Some(mut live) = Client::start(args) else {
-            return;
-        };
-        assert_eq!(names(&live.tools()), ["computer"], "{args:?}");
-        for tool in [
-            "browser",
-            "browser_cdp",
-            "browser_prepare",
-            "get_browser_state",
-            "page",
-        ] {
-            assert_eq!(
-                refusal(&live.call(tool, json!({}))),
-                (-32602, "unknown tool")
-            );
-        }
+    let Some(mut live) = Client::start(&["--pid", &pid]) else {
+        return;
+    };
+    assert_eq!(names(&live.tools()), ["computer"]);
+    for tool in [
+        "browser",
+        "browser_cdp",
+        "browser_prepare",
+        "get_browser_state",
+        "page",
+    ] {
         assert_eq!(
-            refusal(&live.call("apps", json!({}))),
-            (-32602, "unknown tool")
-        );
-        assert_eq!(
-            refusal(&live.call("get_config", json!({}))),
+            refusal(&live.call(tool, json!({}))),
             (-32602, "unknown tool")
         );
     }
+    assert_eq!(
+        refusal(&live.call("apps", json!({}))),
+        (-32602, "unknown tool")
+    );
+    assert_eq!(
+        refusal(&live.call("get_config", json!({}))),
+        (-32602, "unknown tool")
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect() {
+fn mcp_with_explicit_socket_serves_packed_surface_by_default_and_legacy_when_opted_out() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let socket = tmp.path().join("packed-daemon.sock");
+    let tmp = tempfile::Builder::new()
+        .prefix("cua-sock-packed-")
+        .tempdir_in("/tmp")
+        .expect("tempdir");
+    let socket = tmp.path().join("daemon.sock");
     let home = tmp.path().join("home");
+    let driver_home = tmp.path().join("driver-home");
     std::fs::create_dir_all(&home).unwrap();
     let driver = env!("CARGO_BIN_EXE_cua-driver");
 
@@ -439,7 +414,7 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
             "--no-overlay",
         ])
         .env("HOME", &home)
-        .env("CUA_DRIVER_RS_HOME", tmp.path().join("driver-home"))
+        .env("CUA_DRIVER_RS_HOME", &driver_home)
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
         .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
         .stdin(Stdio::null())
@@ -449,92 +424,216 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
         .expect("spawn serve");
 
     let deadline = Instant::now() + Duration::from_secs(15);
-    let stream = loop {
-        match UnixStream::connect(&socket) {
-            Ok(s) => break s,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => {
-                let _ = daemon.kill();
-                panic!("daemon socket never came up: {e}");
-            }
+    loop {
+        if UnixStream::connect(&socket).is_ok() {
+            break;
         }
+        assert!(Instant::now() < deadline, "daemon socket never came up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let list_tools = |extra_args: &[&str]| -> Vec<String> {
+        let mut child = Command::new(driver)
+            .args(["mcp", "--socket", socket.to_str().unwrap()])
+            .args(extra_args)
+            .env("HOME", &home)
+            .env("CUA_DRIVER_RS_HOME", &driver_home)
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+            .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp --socket");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut send_recv = |req: Value| -> Value {
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "EOF waiting for MCP reply");
+            serde_json::from_str(&line).expect("mcp json")
+        };
+        let init = send_recv(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "socket-packed-test", "version": "0"}
+            }
+        }));
+        assert_eq!(init["result"]["serverInfo"]["name"], "cua-driver", "{init}");
+        if extra_args.is_empty() {
+            let instructions = init["result"]["instructions"].as_str().unwrap();
+            assert!(
+                instructions.contains("grant_required")
+                    && instructions.contains("--grant existing-profile"),
+                "{instructions}"
+            );
+        }
+        let listed = send_recv(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }));
+        drop(stdin);
+        let output = child.wait_with_output().expect("wait mcp");
+        assert!(
+            output.status.success(),
+            "mcp {extra_args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        listed["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect()
     };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let mut writer = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(stream);
 
-    // Upgrade the peer-authenticated daemon socket to `packed_mcp_stream`
-    // (the exact path used by default `cua-driver mcp` -> CuaDriver.app on macOS).
-    writeln!(writer, r#"{{"method":"packed_mcp_stream","args":{{}}}}"#).unwrap();
-    writer.flush().unwrap();
-    let mut ack_line = String::new();
-    reader.read_line(&mut ack_line).unwrap();
-    let ack: Value = serde_json::from_str(&ack_line).expect("ack json");
-    assert_eq!(ack["ok"], true, "{ack}");
-    assert_eq!(ack["result"]["packed_mcp_stream"], 1, "{ack}");
-
-    // Speak MCP initialize + tools/list + computer refusal over the upgraded stream.
-    let mut send_recv = |req: Value| -> Value {
-        writeln!(writer, "{req}").unwrap();
-        writer.flush().unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).expect("mcp json")
-    };
-    let init = send_recv(json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "daemon-packed-test", "version": "0"}}
-    }));
-    assert_eq!(init["result"]["serverInfo"]["name"], "cua-driver", "{init}");
-    let instructions = init["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.contains("apps") && instructions.contains("computer"));
+    assert_eq!(list_tools(&[]), ["apps", "computer", "browser"]);
+    let legacy = list_tools(&["--legacy-mcp"]);
     assert!(
-        instructions.contains("grant_required")
-            && instructions.contains("--grant existing-profile")
+        legacy.iter().any(|name| name == "list_windows"),
+        "{legacy:?}"
     );
-    let listed =
-        send_recv(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
-    let tool_names: Vec<&str> = listed["result"]["tools"]
-        .as_array()
-        .expect("tools array")
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert_eq!(tool_names, ["apps", "computer", "browser"]);
+    assert!(!legacy.iter().any(|name| name == "computer"), "{legacy:?}");
 
-    let unselected = send_recv(json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {"name": "computer", "arguments": {}}
-    }));
-    assert!(
-        text(&unselected).contains("No app is selected") || unselected["result"]["isError"] == true,
-        "{unselected}"
-    );
-
-    // Disconnecting the client stream must NOT shut down the shared daemon.
-    drop(writer);
-    drop(reader);
-    std::thread::sleep(Duration::from_millis(200));
     assert!(
         daemon.try_wait().unwrap().is_none(),
-        "daemon exited when packed_mcp_stream client disconnected"
+        "explicit --socket clients must not stop the daemon"
     );
 
     let stop = Command::new(driver)
         .args(["stop", "--socket", socket.to_str().unwrap()])
         .env("HOME", &home)
-        .env("CUA_DRIVER_RS_HOME", tmp.path().join("driver-home"))
+        .env("CUA_DRIVER_RS_HOME", &driver_home)
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
         .output()
         .expect("stop daemon");
     assert!(stop.status.success(), "{stop:?}");
     let _ = daemon.wait();
+}
+
+#[test]
+fn packed_browser_denies_isolated_profiles_outside_capability_manifest() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let driver = env!("CARGO_BIN_EXE_cua-driver");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    for (label, browser_yaml, denied_profiles) in [
+        (
+            "existing-only",
+            "    existing_profiles: [{pid: 42, window_id: 7}]",
+            vec!["isolated", "isolated:work"],
+        ),
+        (
+            "existing-kind-only",
+            "    profiles:\n      - kind: existing_profile",
+            vec!["isolated", "isolated:work"],
+        ),
+        (
+            "isolated-new-only",
+            "    profiles:\n      - kind: isolated_new",
+            vec!["isolated:work"],
+        ),
+        (
+            "isolated-named-only",
+            "    profiles:\n      - kind: isolated_named",
+            vec!["isolated"],
+        ),
+    ] {
+        let manifest_path = tmp.path().join(format!("{label}.yaml"));
+        std::fs::write(
+            &manifest_path,
+            format!(
+                r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+resources:
+  browser:
+{browser_yaml}
+allow:
+  tools: [browser_prepare, get_browser_state, browser_cdp]
+"#
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new(driver)
+            .args(["mcp", "--direct"])
+            .env("HOME", &home)
+            .env(
+                "CUA_DRIVER_RS_HOME",
+                tmp.path().join(format!("home-{label}")),
+            )
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
+            .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
+            .env("CUA_DRIVER_PERMISSION_MODE", "bounded")
+            .env("CUA_DRIVER_CAPABILITY_MANIFEST_FILE", &manifest_path)
+            .env("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn direct packed mcp");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut send_recv = |id: u64, method: &str, params: Value| -> Value {
+            let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "{label}: EOF waiting for {method}");
+            serde_json::from_str(&line).expect("mcp json")
+        };
+        let init = send_recv(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "manifest-isolated-test", "version": "0"}
+            }),
+        );
+        assert_eq!(
+            init["result"]["serverInfo"]["name"], "cua-driver",
+            "{label}: {init}"
+        );
+        for (idx, profile) in denied_profiles.into_iter().enumerate() {
+            let reply = send_recv(
+                idx as u64 + 2,
+                "tools/call",
+                json!({"name": "browser", "arguments": {"profile": profile}}),
+            );
+            assert_eq!(
+                reply["result"]["isError"], true,
+                "{label} / {profile}: {reply}"
+            );
+            let body = text(&reply);
+            assert!(
+                body.contains("outside the capability manifest")
+                    || body.contains("permission_denied"),
+                "{label} / {profile}: {reply}"
+            );
+        }
+        drop(stdin);
+        let output = child.wait_with_output().expect("wait child");
+        assert!(
+            output.status.success(),
+            "{label}: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

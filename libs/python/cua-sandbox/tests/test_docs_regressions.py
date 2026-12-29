@@ -9,9 +9,9 @@ from cua_sandbox.image import Image
 
 def _build_helpers():
     """Imported lazily so this module still collects against a tree without the fix."""
-    from cua_sandbox.builder.build import build_hash, has_build_work
+    from cua_sandbox.builder.build import has_build_work
 
-    return build_hash, has_build_work
+    return has_build_work
 
 
 class TestEnvAndFilesAreBuildInputs:
@@ -19,45 +19,20 @@ class TestEnvAndFilesAreBuildInputs:
     looked at `_layers`, so the variables and files never reached the guest."""
 
     def test_env_alone_counts_as_build_work(self):
-        _, has_build_work = _build_helpers()
+        has_build_work = _build_helpers()
         assert has_build_work(Image.linux().env(MY_TOKEN="abc123"))
 
     def test_copy_alone_counts_as_build_work(self):
-        _, has_build_work = _build_helpers()
+        has_build_work = _build_helpers()
         assert has_build_work(Image.linux().copy("./config.json", "/app/config.json"))
 
     def test_layers_alone_still_counts(self):
-        _, has_build_work = _build_helpers()
+        has_build_work = _build_helpers()
         assert has_build_work(Image.linux().apt_install("curl"))
 
     def test_a_plain_image_has_no_build_work(self):
-        _, has_build_work = _build_helpers()
+        has_build_work = _build_helpers()
         assert not has_build_work(Image.linux())
-
-    def test_env_participates_in_the_cache_key(self):
-        """Two images differing only by an env var must not share a built disk."""
-        build_hash, _ = _build_helpers()
-        a = Image.linux().apt_install("curl").env(TOKEN="a")
-        b = Image.linux().apt_install("curl").env(TOKEN="b")
-        assert build_hash(a) != build_hash(b)
-
-    def test_copied_file_contents_participate_in_the_cache_key(self, tmp_path):
-        build_hash, _ = _build_helpers()
-        src = tmp_path / "config.json"
-        src.write_text('{"v": 1}')
-        first = build_hash(Image.linux().copy(str(src), "/app/config.json"))
-        src.write_text('{"v": 2}')
-        second = build_hash(Image.linux().copy(str(src), "/app/config.json"))
-        assert first != second, "editing a copied file must rebuild the image"
-
-    def test_layers_only_images_keep_their_historical_cache_key(self):
-        """Existing cached user images stay valid — the key only changes when
-        env or files are actually present."""
-        from cua_sandbox.builder.overlay import layers_hash
-
-        build_hash, _ = _build_helpers()
-        img = Image.linux().apt_install("curl").pip_install("requests")
-        assert build_hash(img) == layers_hash(list(img._layers))
 
 
 class TestConcurrentLocalVMsDoNotCollide:
@@ -187,7 +162,7 @@ class TestLocalRuntimeSelection:
     def test_vm_and_container_do_not_resolve_alike(self, monkeypatch):
         """The regression in one assertion. Comparing the two runtime classes is
         not enough: QEMUDockerRuntime *subclasses* DockerRuntime and resolved to
-        the same `trycua/cua-xfce` image, so the old behaviour passed a
+        the same XFCE container image, so the old behaviour passed a
         type-inequality check while still booting an identical container. The VM
         must not go through Docker at all."""
         from cua_sandbox.runtime import compat

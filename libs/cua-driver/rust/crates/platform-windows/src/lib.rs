@@ -20,35 +20,42 @@
 // shared helpers and parameters it uses. They are live on Windows, where these
 // lints stay enforced.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_variables))]
-// Tool helpers return `Result<_, ToolResult>`: the error arm is the finished
-// tool reply (see the note in cua-driver-core), not a propagated error.
+// Tool helpers return `Result<_, Refusal>`: the error arm is the whole answer,
+// built once per call and handed to core, not an error that propagates through
+// a hot path.
 #![allow(clippy::result_large_err)]
 
-use cua_driver_core::tool::ToolRegistry;
+use cua_driver_core::wire::Wire;
 
 #[cfg(any(target_os = "windows", test))]
 mod cmdline_quote;
 pub mod diagnostics;
 #[cfg(target_os = "windows")]
 pub mod dpi;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 mod events;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 mod focus;
-pub mod health_report;
+mod health_report;
+#[cfg(target_os = "windows")]
+mod os;
 pub mod overlay;
-pub mod recording_hooks;
-pub mod terminal;
-pub mod tools;
+#[cfg(target_os = "windows")]
+mod recording_hooks;
+mod registry;
+mod terminal;
 
 // Cross-platform: pure math for MOUSEEVENTF_VIRTUALDESK absolute-coord
 // normalization. Lives outside the Windows-only `input` module so its
 // unit tests run on any host (no Win32 runtime needed) — see issue #1979,
 // where the multi-monitor normalization bug was diagnosable by pure math.
-pub mod virtualdesk;
+mod virtualdesk;
 
 #[cfg(any(target_os = "windows", test))]
 mod keycodes;
+
+#[cfg(any(target_os = "windows", test))]
+mod keyboard_turn;
 
 // Cross-platform: pure math for packing `(x, y)` into the `LPARAM` payload
 // every `WM_MOUSE*` / `WM_*BUTTON*` message carries. Lives outside the
@@ -56,10 +63,15 @@ mod keycodes;
 // receiver-side `GET_X_LPARAM` sign-extension contract is a pure-math
 // property we want to pin with cross-platform unit tests (the #1979 audit
 // pass that lives in this commit).
-pub mod lparam;
+mod lparam;
+
+// Pure point-ownership decision for coordinate-routed foreground clicks;
+// cfg-independent so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod foreground_hit;
 
 #[cfg(target_os = "windows")]
-pub mod pointer_shape;
+mod pointer_shape;
 
 /// Install the Windows presence pointer-shape backend (UIA hit-test,
 /// `GetCursorInfo` readout, `SetCursorPos` warp) into
@@ -79,20 +91,21 @@ pub fn install_pointer_shape_backend() -> bool {
 #[cfg(any(target_os = "windows", test))]
 mod process_selection;
 
-// Pure restore rule for foreground input turns; runs its table test on any host.
-#[cfg(any(target_os = "windows", test))]
-mod typing_turn;
-
 // Pure target-aware Chromium classification for hybrid native windows (e.g.
 // Win32/WPF/Office frames embedding CEF/WebView2 children); cfg-independent so
 // its unit tests run on any host.
 #[cfg(any(target_os = "windows", test))]
 mod hybrid_chromium;
 
-// Pure routing and refusal contract for untargeted background `type_text` on an
-// unfocused window; cfg-independent so its unit tests run on any host.
+// Where text that names no field goes in a window without the focus;
+// cfg-independent so its tests run on any host.
 #[cfg(any(target_os = "windows", test))]
 mod unfocused_text;
+
+// Pure foreground-shield and post-write focus decisions for `set_value`;
+// cfg-independent so its tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod value_focus;
 
 #[cfg(target_os = "windows")]
 pub mod win32;
@@ -100,22 +113,10 @@ pub mod win32;
 #[cfg(target_os = "windows")]
 pub mod browser_platform;
 
-// Pure isolated-browser selection decision; cfg-independent so its unit
+// Pure comparison of absolute local drive paths; cfg-independent so its unit
 // tests run on any host.
 #[cfg(any(target_os = "windows", test))]
-mod browser_isolated_selection;
-
-// Machine policy that forces extensions on an isolated browser; the key
-// choice and policy assembly are cfg-independent so their unit tests run on
-// any host.
-#[cfg(any(target_os = "windows", test))]
-mod browser_managed_policy;
-
-// Pure path normalization and reparse-point resolution for the isolated
-// browser installation check; cfg-independent so its unit tests run on any
-// host.
-#[cfg(any(target_os = "windows", test))]
-mod browser_installation_path;
+mod drive_path;
 
 // Pure executable-path and owner verification for delegating File Explorer
 // (`CabinetWClass`) window handoffs; cfg-independent so its unit tests run on
@@ -128,46 +129,37 @@ mod explorer_handoff;
 #[cfg(any(target_os = "windows", test))]
 mod packaged_launch;
 
-// Pure launch-token decision and command-line quoting for isolated browsers;
-// cfg-independent so its unit tests run on any host.
+// Pure launch-token rules and command-line quoting; cfg-independent so its
+// unit tests run on any host.
 #[cfg(any(target_os = "windows", test))]
-mod browser_launch_token;
-
-// Pure foreground-guard state machine for isolated browser launches;
-// cfg-independent so its unit tests run on any host.
-#[cfg(any(target_os = "windows", test))]
-mod browser_launch_focus;
+mod launch_token;
 
 #[cfg(target_os = "windows")]
-mod browser_standard_user;
+mod standard_user_token;
 
 // De-elevated `launch_app` for an elevated Driver (#3607).
 #[cfg(target_os = "windows")]
 pub mod standard_user_launch;
 
 #[cfg(target_os = "windows")]
-mod browser_consent_ui;
-#[cfg(target_os = "windows")]
-mod browser_setup_ui;
+mod uia;
 
 #[cfg(target_os = "windows")]
-pub mod uia;
-
-#[cfg(target_os = "windows")]
-pub mod msaa;
+mod msaa;
 
 #[cfg(target_os = "windows")]
 pub mod input;
 
 #[cfg(target_os = "windows")]
 pub mod capture;
-mod capture_admission;
 #[cfg(any(target_os = "windows", test))]
 mod capture_scale;
 #[cfg(any(target_os = "windows", test))]
 mod capture_source;
 #[cfg(target_os = "windows")]
 mod clipboard;
+#[cfg(any(target_os = "windows", test))]
+mod print_window_hint;
 
 #[cfg(target_os = "windows")]
 pub mod wgc;
@@ -178,7 +170,7 @@ pub mod wgc;
 mod dxgi_duplication;
 
 #[cfg(target_os = "windows")]
-pub mod launch_uwp;
+mod launch_uwp;
 
 #[cfg(any(target_os = "windows", test))]
 struct RetryablePin {
@@ -233,26 +225,25 @@ pub(crate) fn pin_mta_or_warn() {
     }
 }
 
-pub fn register_tools() -> ToolRegistry {
-    tools::build_registry()
+pub fn register_tools() -> Wire {
+    registry::build_registry(None, false, None, false)
 }
 
-pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
+pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> Wire {
     register_tools_with_cursor_and_provider(None, cfg, false, None)
 }
 
 pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
-) -> ToolRegistry {
+) -> Wire {
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);
-        overlay::run_on_thread();
     }
-    tools::build_registry_with_provider_and_overlay(
+    registry::build_registry(
         provider,
         host_owns_permission_ux,
         host_bundle_id,

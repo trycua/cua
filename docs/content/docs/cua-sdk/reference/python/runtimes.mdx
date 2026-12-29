@@ -107,6 +107,9 @@ async def stop(name: str) -> None
 
 Stop and clean up a VM/container.
 
+This may delete it (an ephemeral one, for example). Code that needs the
+sandbox afterwards, such as `checkpoint`, must not call it.
+
 #### Runtime.is_ready
 
 ```python
@@ -173,6 +176,8 @@ async def checkpoint(name: str, checkpoint_name: str, **opts) -> CheckpointInfo
 
 Capture the current state of a running sandbox as a named checkpoint.
 
+Never deletes the sandbox, ephemeral or not.
+
 #### Runtime.list_checkpoints
 
 ```python
@@ -206,6 +211,7 @@ RuntimeInfo(
     ssh_username: Optional[str] = None,
     ssh_password: Optional[str] = None,
     ssh_key_filename: Optional[str] = None,
+    ssh_host_key_file: Optional[str] = None,
     vnc_host: Optional[str] = None,
     vnc_password: Optional[str] = None,
     grpc_port: Optional[int] = None,
@@ -234,6 +240,7 @@ Connection info returned after a runtime spins up.
 | `ssh_username` | `Optional[str]` |  |
 | `ssh_password` | `Optional[str]` |  |
 | `ssh_key_filename` | `Optional[str]` |  |
+| `ssh_host_key_file` | `Optional[str]` |  |
 | `vnc_host` | `Optional[str]` |  |
 | `vnc_password` | `Optional[str]` |  |
 | `grpc_port` | `Optional[int]` |  |
@@ -353,12 +360,15 @@ QEMUBaremetalRuntime(
 Bare-metal QEMU: launches qemu-system-* directly on the host.
 
 Requires: - qemu-system-x86_64 (or qemu-system-aarch64) on PATH
-- A disk image (qcow2/vhdx/raw) with computer-server pre-installed,
+- A disk image (self-contained qcow2, or raw) with computer-server pre-installed,
   provided via Image.from_file('/path/to/disk.qcow2')
 
 `use_sdk=False` keeps the legacy in-process launcher, which boots
 the given disk in place (the image builder needs that: the SDK always
 puts an instance overlay on top of the disk).
+
+`qmp_port` is unused and kept for compatibility: QMP listens on a
+private UNIX socket, never on TCP, where the guest could reach it.
 
 | Attribute | Type | Description |
 | --- | --- | --- |
@@ -539,8 +549,14 @@ async def checkpoint(name: str, checkpoint_name: str, **opts)
 
 Stop *name*, clone it into a checkpoint, then restart *name*.
 
-Stops, clones and restarts, so clones are always taken from a clean
-stopped state.
+Stops, clones and restarts, so clones are always taken from a stopped
+VM. *name* is never deleted, ephemeral or not. Raises `RuntimeError`
+without cloning when *name* does not exist or cannot be stopped.
+
+Local SDK-managed VMs are suspended and resumed through the SDK so they
+keep their setup share, published ports and network settings, unless
+`opts` passes non-default run options (anything other than
+`no_display=True` and an empty `shared_directories`).
 
 #### LumeRuntime.list_checkpoints
 
@@ -599,9 +615,9 @@ Each sandbox session gets its own ephemeral differencing disk on top.
 | `memory_mb` | `int` |  |
 | `cpu_count` | `int` |  |
 | `disk_size_gb` | `int` |  |
-| `cache_dir` | `Optional[Path]` |  |
 | `windows_iso` | `Optional[str]` |  |
 | `product_key` | `Optional[str]` |  |
+| `cache_dir` | `Path` |  |
 
 #### HyperVRuntime.start
 
@@ -616,6 +632,8 @@ async def stop(name: str) -> None
 ```
 
 Stop the VM, remove it, and delete the ephemeral session disk.
+
+Raises `RuntimeError` for a VM that Cua did not create.
 
 #### HyperVRuntime.is_ready
 
@@ -650,6 +668,10 @@ Apple Virtualization.framework runtime via Tart CLI.
 
 Uses VNC (host-side, random port) for screenshots and SSH for shell commands.
 
+`start()` always creates a new VM and refuses a name that is taken.
+`stop()` deletes an ephemeral VM and only stops a persistent one. The VM
+is persistent when either this runtime or the sandbox is not ephemeral.
+
 | Attribute | Type | Description |
 | --- | --- | --- |
 | `ephemeral` | `bool` |  |
@@ -683,6 +705,20 @@ Wait until SSH is reachable.
 async def stop(name: str) -> None
 ```
 
+Stop the VM, and delete it when it is ephemeral.
+
+Raises `RuntimeError` for a VM that Cua did not create.
+
+#### TartRuntime.remove
+
+```python
+async def remove(name: str) -> None
+```
+
+Stop and delete the VM, ephemeral or not.
+
+Raises `RuntimeError` for a VM that Cua did not create.
+
 ### AndroidEmulatorRuntime
 
 ```python
@@ -708,6 +744,14 @@ Android emulator runtime using the official Android SDK.
 Creates an AVD and launches the Android emulator, following the
 docker-android pattern. Uses ADB for boot detection, APK install,
 and shell commands.
+
+`start()` gives every sandbox an empty device. It wipes and reuses an AVD
+that an earlier, deleted or ephemeral sandbox of the same name left behind,
+and raises `RuntimeError` when the name is taken by anything else.
+
+The emulator's gRPC service listens on loopback only and requires the token
+it generates at launch. `grpc_port` asks for a fixed port; by default the
+emulator picks a free one from console port + 3000 up.
 
 | Attribute | Type | Description |
 | --- | --- | --- |
@@ -749,6 +793,8 @@ List known Android emulator sandboxes from state files, checking if alive.
 ```python
 async def stop(name: str) -> None
 ```
+
+Stop the emulator of sandbox `name`; raise if it keeps running.
 
 #### AndroidEmulatorRuntime.take_screenshot
 

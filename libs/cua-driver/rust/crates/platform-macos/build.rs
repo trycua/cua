@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=Foundation");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
+    println!("cargo:rustc-link-lib=framework=LocalAuthentication");
 
     // The ScreenCaptureKit bindings pull in Swift runtime libraries such as
     // libswift_Concurrency.dylib. The cua-driver binary emits these rpaths in

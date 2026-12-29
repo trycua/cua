@@ -203,7 +203,7 @@ struct Client {
 
 impl Client {
     fn spawn(endpoint: &str) -> Self {
-        let mut process = Process::spawn(&["mcp", "--socket", endpoint]);
+        let mut process = Process::spawn(&["mcp", "--legacy-mcp", "--socket", endpoint]);
         let stdin = process.0.stdin.take();
         let stdout = process.0.stdout.take().unwrap();
         let (tx, responses) = mpsc::channel();

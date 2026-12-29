@@ -446,9 +446,21 @@ scripts/uninstall-local.sh               # asks first; --yes to skip, --with-lum
 ```
 
 It unregisters the Local helper login item and removes the app, `cua-local`,
-`~/.cua-local`, the Local app support folder and the Local Keychain items
-(`ai.cua.session.local*`). It keeps `~/Cua Volume Local` and the permissions
-macOS granted.
+the Local app support folder, the Local Keychain items
+(`ai.cua.session.local*`) and everything in `~/.cua-local` except the files of
+Cua Volume Local. It resets the permissions macOS granted unless
+`--keep-permissions` is given.
+
+**Your volume's files stay.** They are in `~/.cua-local/volume` (and
+`~/.cua-local/envs/prod/volume` when Local was opted in to production): every
+file, its version history and the changes not uploaded yet. `~/Cua Volume Local`
+only shows them while Local runs, so the uninstaller stops the daemon first,
+which saves pending writes and unmounts that folder. Install Local again to see
+the same files. A volume on S3 needs its keys entered again, since they go with
+the sign-in.
+
+`--delete-volume-data` deletes those files too. It is off by default and
+**cannot be undone**: files, history and changes not uploaded yet are gone.
 
 **The Local bundle id changed.** The first Local builds were
 `com.trycua.spaces.local`; Local is now `com.trycua.spaces.macos.local` (Stable

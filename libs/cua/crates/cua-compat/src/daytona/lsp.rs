@@ -12,8 +12,10 @@
 //! shutdown). A server that is not installed is installed on first start
 //! (pip or npm) when the guest has network; otherwise `start` fails with the
 //! daemon's `LSP_SERVER_NOT_INITIALIZED` style error naming what is missing.
+//! The packages come from the lock files in `lsp/`: every one, dependencies
+//! included, at one version and checked against its hash.
 
-use super::stdio::{Out, Stdio};
+use super::stdio::{MAX_MESSAGE, Out, Stdio};
 use super::toolbox::{error, sandbox, workdir};
 use super::{Daytona, daemon_error, ok_json};
 use axum::Router;
@@ -24,13 +26,16 @@ use http::{HeaderMap, Response, StatusCode};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, oneshot};
 
 pub fn routes(d: Arc<Daytona>) -> Router {
     Router::new()
-        .route("/{id}/lsp/start", post(start))
+        .route(
+            "/{id}/lsp/start",
+            post(|d, id, h, b| crate::detached(start(d, id, h, b))),
+        )
         .route("/{id}/lsp/stop", post(stop))
         .route("/{id}/lsp/did-open", post(did_open))
         .route("/{id}/lsp/did-close", post(did_close))
@@ -50,8 +55,9 @@ pub fn frame(v: &Value) -> Vec<u8> {
     out
 }
 
-/// Pulls the complete messages out of `buf`, leaving a partial one.
-pub fn unframe(buf: &mut Vec<u8>) -> Vec<Value> {
+/// Pulls the complete messages out of `buf`, leaving a partial one. An error
+/// when it can never be completed within [`MAX_MESSAGE`].
+pub fn unframe(buf: &mut Vec<u8>) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     while let Some(h_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
         let head = String::from_utf8_lossy(&buf[..h_end]).into_owned();
@@ -66,15 +72,21 @@ pub fn unframe(buf: &mut Vec<u8>) -> Vec<Value> {
             buf.drain(..h_end + 4);
             continue;
         };
+        if len > MAX_MESSAGE {
+            return Err(format!("a message of {len} bytes"));
+        }
         if buf.len() < h_end + 4 + len {
-            break;
+            return Ok(out);
         }
         let body: Vec<u8> = buf.drain(..h_end + 4 + len).skip(h_end + 4).collect();
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             out.push(v);
         }
     }
-    out
+    if buf.len() > MAX_MESSAGE {
+        return Err("a header without an end".into());
+    }
+    Ok(out)
 }
 
 // ── the client ───────────────────────────────────────────────────────────
@@ -84,6 +96,8 @@ pub struct Server {
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     opened: Mutex<std::collections::HashSet<String>>,
+    /// The process ended: `start` makes a new one.
+    ended: AtomicBool,
     #[allow(dead_code)]
     pub root: String,
     pub language: String,
@@ -95,6 +109,15 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// The running server for `key`.
+    async fn live(&self, key: &(String, String, String)) -> Option<Arc<Server>> {
+        let mut m = self.servers.lock().await;
+        if m.get(key)?.ended.load(Ordering::Acquire) {
+            m.remove(key);
+        }
+        m.get(key).cloned()
+    }
+
     pub async fn drop_sandbox(&self, sandbox_id: &str) {
         let gone: Vec<Arc<Server>> = {
             let mut m = self.servers.lock().await;
@@ -105,9 +128,13 @@ impl Registry {
                 .collect();
             keys.iter().filter_map(|k| m.remove(k)).collect()
         };
-        for s in gone {
-            s.proc.kill().await;
-        }
+        // The sandbox goes too: its deletion does not wait for a guest that
+        // may not answer.
+        tokio::spawn(async move {
+            for s in gone {
+                s.proc.kill().await;
+            }
+        });
     }
 }
 
@@ -120,8 +147,17 @@ impl Server {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await?;
+        let sent = self
+            .send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        // Looked at after the insert: `pump` marks the end before it answers
+        // what is pending.
+        if self.ended.load(Ordering::Acquire) || sent.is_err() {
+            self.pending.lock().await.remove(&id);
+            return Err(sent
+                .err()
+                .unwrap_or_else(|| "the language server ended".into()));
+        }
         match tokio::time::timeout(t, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err("the language server ended".into()),
@@ -146,10 +182,18 @@ impl Server {
     async fn pump(self: Arc<Self>) {
         let mut buf: Vec<u8> = Vec::new();
         loop {
-            match self.proc.next(Duration::from_secs(24 * 3600)).await {
+            match self.proc.next().await {
                 Some(Out::Stdout(b)) => {
                     buf.extend_from_slice(&b);
-                    for m in unframe(&mut buf) {
+                    let messages = match unframe(&mut buf) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            tracing::warn!("compat: ending a language server that sent {e}");
+                            self.proc.kill().await;
+                            return self.end().await;
+                        }
+                    };
+                    for m in messages {
                         if let (Some(id), Some(method)) =
                             (m.get("id"), m.get("method").and_then(Value::as_str))
                         {
@@ -179,17 +223,70 @@ impl Server {
                 Some(Out::Stderr(b)) => {
                     tracing::debug!("compat: lsp: {}", String::from_utf8_lossy(&b).trim_end());
                 }
-                Some(Out::Exit(_)) | None => {
-                    let mut p = self.pending.lock().await;
-                    for (_, tx) in p.drain() {
-                        let _ = tx.send(Err("the language server ended".into()));
-                    }
-                    return;
-                }
+                Some(Out::Exit(_)) | None => return self.end().await,
             }
         }
     }
+
+    async fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+        for (_, tx) in self.pending.lock().await.drain() {
+            let _ = tx.send(Err("the language server ended".into()));
+        }
+    }
 }
+
+/// Installs `python-lsp-server` for the current user from `lsp/python.txt`, in
+/// a directory of its own: the pinned dependencies must not replace versions
+/// the user's own packages need. The command appears in `~/.local/bin` last,
+/// so a failed install leaves none.
+const INSTALL_PYLSP: &str = concat!(
+    r#"exec 2>&1
+set -e
+base="$HOME/.local/share/cua-lsp"
+mkdir -p "$base" "$HOME/.local/bin"
+dir="$(mktemp -d "$base/python.XXXXXX")"
+trap 'rm -rf "${dir:?}"' EXIT
+cat >"$dir/requirements.txt" <<'CUA_LSP_LOCK'
+"#,
+    include_str!("lsp/python.txt"),
+    r#"CUA_LSP_LOCK
+python3 -m pip install --disable-pip-version-check --no-input --require-hashes --only-binary :all: \
+  --target "$dir/site" -r "$dir/requirements.txt"
+cat >"$dir/pylsp" <<EOF
+#!/bin/sh
+PYTHONPATH="$dir/site\${PYTHONPATH:+:\$PYTHONPATH}" exec "$dir/site/bin/pylsp" "\$@"
+EOF
+chmod 0755 "$dir/pylsp"
+mv -f "$dir/pylsp" "$HOME/.local/bin/pylsp"
+trap - EXIT
+"#
+);
+
+/// Installs `typescript-language-server`, and the last TypeScript that has the
+/// `tsserver` it drives, for the current user from `lsp/typescript/`. Laid out
+/// like [`INSTALL_PYLSP`].
+const INSTALL_TYPESCRIPT: &str = concat!(
+    r#"exec 2>&1
+set -e
+base="$HOME/.local/share/cua-lsp"
+mkdir -p "$base" "$HOME/.local/bin"
+dir="$(mktemp -d "$base/typescript.XXXXXX")"
+trap 'rm -rf "${dir:?}"' EXIT
+cat >"$dir/package.json" <<'CUA_LSP_LOCK'
+"#,
+    include_str!("lsp/typescript/package.json"),
+    r#"CUA_LSP_LOCK
+cat >"$dir/package-lock.json" <<'CUA_LSP_LOCK'
+"#,
+    include_str!("lsp/typescript/package-lock.json"),
+    r#"CUA_LSP_LOCK
+(cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund)
+ln -s "$dir/node_modules/.bin/typescript-language-server" "$dir/link"
+mv -f "$dir/link" "$HOME/.local/bin/typescript-language-server"
+trap - EXIT
+"#
+);
 
 /// The server command and how to install it, per `languageId`.
 pub fn server_for(
@@ -201,16 +298,11 @@ pub fn server_for(
     &'static str,
 )> {
     match language {
-        "python" => Some((
-            "pylsp",
-            &[],
-            "python3 -m pip install --user --break-system-packages python-lsp-server 2>&1 || python3 -m pip install --user python-lsp-server 2>&1",
-            "python-lsp-server (pylsp)",
-        )),
+        "python" => Some(("pylsp", &[], INSTALL_PYLSP, "python-lsp-server (pylsp)")),
         "typescript" | "javascript" => Some((
             "typescript-language-server",
             &["--stdio"],
-            "npm install -g typescript-language-server typescript 2>&1 || sudo -n npm install -g typescript-language-server typescript 2>&1",
+            INSTALL_TYPESCRIPT,
             "typescript-language-server",
         )),
         _ => None,
@@ -288,7 +380,7 @@ async fn start(
         Ok(x) => x,
         Err(e) => return e,
     };
-    if d.lsp.servers.lock().await.contains_key(&key) {
+    if d.lsp.live(&key).await.is_some() {
         return ok_json(json!({}));
     }
     let driver = d.drivers.of(&r.id, &c).await;
@@ -347,6 +439,7 @@ async fn start(
         next_id: AtomicU64::new(1),
         pending: Mutex::default(),
         opened: Mutex::default(),
+        ended: AtomicBool::new(false),
         root: root.clone(),
         language: lang.to_string(),
     });
@@ -374,6 +467,11 @@ async fn start(
         return lsp_error(format!("the language server did not initialize: {e}"));
     }
     let _ = server.notify("initialized", json!({})).await;
+    // Another start may have been faster: one server per project.
+    if d.lsp.live(&key).await.is_some() {
+        server.proc.kill().await;
+        return ok_json(json!({}));
+    }
     d.lsp.servers.lock().await.insert(key, server);
     ok_json(json!({}))
 }
@@ -400,7 +498,7 @@ async fn lookup(
         ));
     };
     let (r, c, user, key, root) = key_of(d, headers, id, lang, project).await?;
-    let s = d.lsp.servers.lock().await.get(&key).cloned();
+    let s = d.lsp.live(&key).await;
     match s {
         Some(s) => {
             let driver = d.drivers.of(&r.id, &c).await;
@@ -784,9 +882,9 @@ mod tests {
         let all: Vec<u8> = a.iter().chain(b.iter()).copied().collect();
         for cut in 0..all.len() {
             let mut buf = all[..cut].to_vec();
-            let mut got = unframe(&mut buf);
+            let mut got = unframe(&mut buf).unwrap();
             buf.extend_from_slice(&all[cut..]);
-            got.extend(unframe(&mut buf));
+            got.extend(unframe(&mut buf).unwrap());
             assert_eq!(got.len(), 2, "cut at {cut}");
             assert_eq!(got[0]["result"], "héllo");
             assert!(buf.is_empty());
@@ -804,6 +902,14 @@ mod tests {
         assert_eq!(s.as_array().unwrap().len(), 2);
         assert_eq!(s[1]["name"], "m");
         assert_eq!(s[1]["location"]["uri"], "file:///b.py");
+    }
+
+    #[test]
+    fn a_length_nothing_can_hold_is_an_error() {
+        for len in [usize::MAX, MAX_MESSAGE + 1] {
+            let mut buf = format!("Content-Length: {len}\r\n\r\n{{}}").into_bytes();
+            assert!(unframe(&mut buf).is_err(), "{len}");
+        }
     }
 
     #[test]
@@ -830,6 +936,69 @@ mod tests {
         assert!(server_for("rust").is_none());
     }
 
+    /// Every package is at one exact version with a hash, dependencies too.
+    #[test]
+    fn language_servers_are_locked() {
+        let lock = include_str!("lsp/python.txt").replace("\\\n", " ");
+        let reqs: Vec<&str> = lock.lines().filter(|l| !l.starts_with('#')).collect();
+        assert!(reqs.iter().any(|r| r.starts_with("python-lsp-server==")));
+        for r in &reqs {
+            assert!(r.contains("==") && r.contains("--hash=sha256:"), "{r}");
+        }
+
+        let lock: Value =
+            serde_json::from_str(include_str!("lsp/typescript/package-lock.json")).unwrap();
+        let manifest: Value =
+            serde_json::from_str(include_str!("lsp/typescript/package.json")).unwrap();
+        for (at, p) in lock["packages"].as_object().unwrap() {
+            if at.is_empty() {
+                assert_eq!(p["dependencies"], manifest["dependencies"]);
+                continue;
+            }
+            assert!(p["integrity"].as_str().unwrap().starts_with("sha512-"));
+            let name = at.strip_prefix("node_modules/").unwrap();
+            assert_eq!(p["version"], manifest["dependencies"][name], "{name}");
+        }
+    }
+
+    /// The install scripts in a real shell, with a pip and an npm that refuse:
+    /// no command is left behind for the next start to find.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_install_leaves_no_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for (tool, flags) in [
+            ("python3", "--require-hashes --only-binary :all:"),
+            ("npm", "ci --ignore-scripts"),
+        ] {
+            let p = bin.join(tool);
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\ncase \"$*\" in *\"{flags}\"*) echo hash mismatch >&2 ;; esac\nexit 1\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for language in ["python", "typescript"] {
+            let (cmd, _, install, _) = server_for(language).unwrap();
+            let o = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(install)
+                .env("HOME", d.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            assert!(!o.status.success());
+            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hash mismatch");
+            assert!(!d.path().join(".local/bin").join(cmd).exists());
+            let left = std::fs::read_dir(d.path().join(".local/share/cua-lsp")).unwrap();
+            assert_eq!(left.count(), 0);
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
         #[test]
@@ -842,7 +1011,7 @@ mod tests {
         fn frame_roundtrips(s in "\\PC{0,200}", n in 0i64..1000) {
             let v = json!({"jsonrpc": "2.0", "id": n, "result": s});
             let mut buf = frame(&v);
-            let got = unframe(&mut buf);
+            let got = unframe(&mut buf).unwrap();
             prop_assert_eq!(got, vec![v]);
         }
     }

@@ -1368,3 +1368,18 @@ fn a_host_alias_inside_another_trees_subnet_still_opens_its_localhost_ports() {
         assert!(!r.allows_port(ip(other), Proto::Tcp, 8080), "{other}");
     }
 }
+
+#[test]
+fn a_mistyped_exit_does_not_show_its_password() {
+    for exit in [
+        "socks5://me:s3cret@proxy",
+        "socks5://me:s3cret@proxy:0",
+        "socks5://me:s3@cret@proxy:x",
+        "socks4://me:s3cret@proxy:1080",
+        "me:s3cret@proxy:1080",
+    ] {
+        let e = EgressVia::parse(exit).unwrap_err().to_string();
+        assert!(!e.contains("s3") && !e.contains("cret"), "{e}");
+        assert!(e.contains("***@proxy"), "{e}");
+    }
+}

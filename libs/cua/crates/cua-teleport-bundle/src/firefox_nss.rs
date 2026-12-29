@@ -80,8 +80,18 @@ impl<'a> Der<'a> {
     }
 }
 
-fn der_int(c: &[u8]) -> u32 {
-    c.iter().fold(0u32, |a, &x| (a << 8) | x as u32)
+/// The most key-derivation rounds run. NSS writes 10,000 to 600,000; the count
+/// comes from the file, and an unbounded one would keep a core busy for hours.
+const MAX_ITERATIONS: u32 = 10_000_000;
+
+fn iterations(c: &[u8]) -> Result<u32, TeleportError> {
+    let n = c
+        .iter()
+        .fold(0u64, |a, &x| a.saturating_mul(256).saturating_add(x as u64));
+    match u32::try_from(n) {
+        Ok(n) if n <= MAX_ITERATIONS => Ok(n.max(1)),
+        _ => Err(err("too many key derivation iterations")),
+    }
 }
 
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -90,8 +100,11 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
         out.push(content.len() as u8);
     } else if content.len() < 0x100 {
         out.extend([0x81, content.len() as u8]);
-    } else {
+    } else if content.len() < 0x1_0000 {
         out.extend([0x82, (content.len() >> 8) as u8, content.len() as u8]);
+    } else {
+        out.push(0x84);
+        out.extend((content.len() as u32).to_be_bytes());
     }
     out.extend_from_slice(content);
     out
@@ -103,10 +116,11 @@ type HmacSha1 = Hmac<Sha1>;
 
 /// Legacy NSS PBE: PBKDF1 (SHA-1, `iter` rounds) then the HMAC-SHA1 extension
 /// until `need` bytes exist.
-fn legacy_derive(password: &[u8], salt: &[u8], iter: u32, need: usize) -> Vec<u8> {
-    let mut h = Sha1::digest([password, salt].concat()).to_vec();
+fn legacy_derive(password: &[u8], salt: &[u8], iter: u32, need: usize) -> Zeroizing<Vec<u8>> {
+    let mut h =
+        Zeroizing::new(Sha1::digest(Zeroizing::new([password, salt].concat()).as_slice()).to_vec());
     for _ in 1..iter {
-        h = Sha1::digest(&h).to_vec();
+        h = Zeroizing::new(Sha1::digest(h.as_slice()).to_vec());
     }
     if need <= 20 {
         return h;
@@ -114,7 +128,8 @@ fn legacy_derive(password: &[u8], salt: &[u8], iter: u32, need: usize) -> Vec<u8
     let state_len = salt.len().max(20);
     let mut state = salt.to_vec();
     state.resize(state_len, 0);
-    let mut out = Vec::new();
+    // Room for the whole last block, so no key bytes are left in a reallocation.
+    let mut out = Zeroizing::new(Vec::with_capacity(need + 20));
     while out.len() < need {
         let mut m = <HmacSha1 as Mac>::new_from_slice(&h).expect("HMAC takes any key length");
         m.update(&state);
@@ -139,12 +154,14 @@ fn decrypt_pbe_blob(
     let ct = top.expect(0x04)?;
     let oid = alg.expect(0x06)?;
     let params = alg.expect(0x30)?;
-    let hp = Sha1::digest([global_salt, password].concat()).to_vec();
+    let hp = Zeroizing::new(
+        Sha1::digest(Zeroizing::new([global_salt, password].concat()).as_slice()).to_vec(),
+    );
     if oid == OID_PBE_3DES {
         let mut p = Der(params);
         let salt = p.expect(0x04)?;
-        let iter = der_int(p.expect(0x02)?);
-        let k = legacy_derive(&hp, salt, iter.max(1), 32);
+        let iter = iterations(p.expect(0x02)?)?;
+        let k = legacy_derive(&hp, salt, iter, 32);
         decrypt_3des(&k[..24], &k[k.len().min(40) - 8..], ct)
     } else if oid == OID_PBES2 {
         let mut p = Der(params);
@@ -152,13 +169,13 @@ fn decrypt_pbe_blob(
         kdf.expect(0x06)?;
         let mut kp = Der(kdf.expect(0x30)?);
         let salt = kp.expect(0x04)?;
-        let iter = der_int(kp.expect(0x02)?);
+        let iter = iterations(kp.expect(0x02)?)?;
         let mut enc = Der(p.expect(0x30)?);
         enc.expect(0x06)?;
         let iv = enc.expect(0x04)?;
-        let mut key = [0u8; 32];
-        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(&hp, salt, iter.max(1), &mut key);
-        decrypt_aes256(&key, &sdr_iv(iv), ct)
+        let mut key = Zeroizing::new([0u8; 32]);
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(&hp, salt, iter, key.as_mut_slice());
+        decrypt_aes256(key.as_slice(), &sdr_iv(iv), ct)
     } else {
         Err(err("an unknown password-based encryption scheme"))
     }
@@ -178,7 +195,7 @@ fn sdr_iv(iv: &[u8]) -> Vec<u8> {
 
 fn decrypt_3des(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
     type D = cbc::Decryptor<des::TdesEde3>;
-    let mut buf = ct.to_vec();
+    let mut buf = Zeroizing::new(ct.to_vec());
     let pt = D::new_from_slices(key, iv)
         .map_err(|_| err("a bad 3DES key or IV"))?
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
@@ -188,7 +205,7 @@ fn decrypt_3des(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>, 
 
 fn decrypt_aes256(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
     type D = cbc::Decryptor<aes::Aes256>;
-    let mut buf = ct.to_vec();
+    let mut buf = Zeroizing::new(ct.to_vec());
     let pt = D::new_from_slices(key, iv)
         .map_err(|_| err("a bad AES key or IV"))?
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
@@ -215,33 +232,74 @@ pub fn master_key(
     Ok(key)
 }
 
+type Decrypt = fn(&[u8], &[u8], &[u8]) -> Result<Zeroizing<Vec<u8>>, TeleportError>;
+
+/// One parsed `encryptedUsername`/`encryptedPassword`.
+struct Sealed {
+    key_id: Vec<u8>,
+    iv: Vec<u8>,
+    ct: Vec<u8>,
+    key_len: usize,
+    decrypt: Decrypt,
+}
+
+impl Sealed {
+    fn parse(b64: &str) -> Result<Self, TeleportError> {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|_| err("a login field is not base64"))?;
+        let mut top = Der(Der(&raw).expect(0x30)?);
+        let key_id = top.expect(0x04)?.to_vec();
+        let mut alg = Der(top.expect(0x30)?);
+        let ct = top.expect(0x04)?.to_vec();
+        let oid = alg.expect(0x06)?;
+        let iv = alg.expect(0x04)?.to_vec();
+        let (key_len, decrypt): (usize, Decrypt) = if oid == OID_DES_EDE3_CBC {
+            (24, decrypt_3des)
+        } else if oid == OID_AES256_CBC {
+            (32, decrypt_aes256)
+        } else {
+            return Err(err("an unknown login cipher"));
+        };
+        Ok(Self {
+            key_id,
+            iv,
+            ct,
+            key_len,
+            decrypt,
+        })
+    }
+}
+
 /// Decrypts one `encryptedUsername`/`encryptedPassword` (base64) with the
 /// master key.
 pub fn decrypt_sdr(master: &[u8], b64: &str) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .map_err(|_| err("a login field is not base64"))?;
-    let mut top = Der(Der(&raw).expect(0x30)?);
-    top.expect(0x04)?; // key id
-    let mut alg = Der(top.expect(0x30)?);
-    let ct = top.expect(0x04)?;
-    let oid = alg.expect(0x06)?;
-    let iv = alg.expect(0x04)?;
-    if oid == OID_DES_EDE3_CBC {
-        decrypt_3des(
-            master.get(..24).ok_or_else(|| err("a short master key"))?,
-            iv,
-            ct,
-        )
-    } else if oid == OID_AES256_CBC {
-        decrypt_aes256(
-            master.get(..32).ok_or_else(|| err("a short master key"))?,
-            iv,
-            ct,
-        )
-    } else {
-        Err(err("an unknown login cipher"))
-    }
+    let f = Sealed::parse(b64)?;
+    let key = master
+        .get(..f.key_len)
+        .ok_or_else(|| err("a short master key"))?;
+    (f.decrypt)(key, &f.iv, &f.ct)
+}
+
+/// A `key4.db` key: its id (`nssPrivate.a102`) and value ([`master_key`]).
+pub struct LoginKey {
+    pub id: Vec<u8>,
+    pub key: Zeroizing<Vec<u8>>,
+}
+
+/// [`decrypt_sdr`] with the key the field names: the one with its key id that
+/// fits its cipher. A profile holds several once Firefox has moved it from
+/// 3DES to AES (both under one id), and its private keys for certificates sit
+/// in the same table. As in NSS (`pk11sdr.c`), a field whose key is not there
+/// is tried with each that fits.
+pub fn decrypt_sdr_with(keys: &[LoginKey], b64: &str) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
+    let f = Sealed::parse(b64)?;
+    let fits = || keys.iter().filter(|k| k.key.len() == f.key_len);
+    let named = fits().any(|k| k.id == f.key_id);
+    fits()
+        .filter(|k| !named || k.id == f.key_id)
+        .find_map(|k| (f.decrypt)(&k.key, &f.iv, &f.ct).ok())
+        .ok_or_else(|| err("no key in the profile opens this login"))
 }
 
 /// Encrypts `plain` as an SDR blob (base64) the way Firefox does for new logins
@@ -270,12 +328,8 @@ pub fn encrypt_sdr(
 pub mod testing {
     use super::*;
 
-    /// `(global_salt, item2, a11)` for `master` (24 bytes) under `password`.
-    pub fn key4_blobs(
-        master: &[u8; 24],
-        password: &[u8],
-        pbes2: bool,
-    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    /// `(global_salt, item2, a11)` for `master` under `password`.
+    pub fn key4_blobs(master: &[u8], password: &[u8], pbes2: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let global_salt = vec![0x11u8; 20];
         let entry_salt = vec![0x22u8; 20];
         let hp = Sha1::digest([&global_salt[..], password].concat()).to_vec();
@@ -321,6 +375,18 @@ pub mod testing {
         (global_salt.clone(), seal(PASSWORD_CHECK), seal(master))
     }
 
+    /// A login field as Firefox stores it under an AES-256 key (fixed IV).
+    pub fn sealed_field_aes(key: &[u8; 32], key_id: &[u8], plain: &[u8]) -> String {
+        type E = cbc::Encryptor<aes::Aes256>;
+        let iv = [0x55u8; 16];
+        let ct = E::new_from_slices(key, &iv)
+            .unwrap()
+            .encrypt_padded_vec_mut::<Pkcs7>(plain);
+        let alg = [tlv(0x06, OID_AES256_CBC), tlv(0x04, &iv)].concat();
+        let body = [tlv(0x04, key_id), tlv(0x30, &alg), tlv(0x04, &ct)].concat();
+        base64::engine::general_purpose::STANDARD.encode(tlv(0x30, &body))
+    }
+
     /// A login field as Firefox stores it (3DES master key, fixed IV).
     pub fn sealed_field(master: &[u8; 24], key_id: &[u8], plain: &[u8]) -> String {
         encrypt_sdr(master, key_id, &[0x44u8; 8], plain).expect("a 24-byte key seals")
@@ -332,6 +398,13 @@ mod tests {
     use super::*;
 
     const MASTER: [u8; 24] = *b"0123456789abcdef01234567";
+
+    fn key(id: &[u8], key: &[u8]) -> LoginKey {
+        LoginKey {
+            id: id.to_vec(),
+            key: Zeroizing::new(key.to_vec()),
+        }
+    }
 
     #[test]
     fn both_pbe_schemes_unwrap_the_master_key_and_a_wrong_password_is_refused() {
@@ -347,6 +420,27 @@ mod tests {
             assert!(master_key(&salt, &item2, &a11, b"").is_err());
             assert!(master_key(&salt, &item2, &a11, b"hunter2").is_ok());
         }
+    }
+
+    #[test]
+    fn a_key_database_cannot_ask_for_endless_rounds() {
+        let blob = |count: &[u8]| {
+            let params = [tlv(0x04, &[1; 20]), tlv(0x02, count)].concat();
+            let alg = [tlv(0x06, OID_PBE_3DES), tlv(0x30, &params)].concat();
+            tlv(0x30, &[tlv(0x30, &alg), tlv(0x04, &[0; 8])].concat())
+        };
+        // 2^24, and a count that would wrap a 32-bit integer to 1.
+        for count in [&[1u8, 0, 0, 0][..], &[1, 0, 0, 0, 1]] {
+            let e = decrypt_pbe_blob(b"salt", b"", &blob(count)).unwrap_err();
+            assert!(e.to_string().contains("iterations"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_long_field_round_trips() {
+        let long = vec![b'x'; 0x1_0000];
+        let sealed = testing::sealed_field(&MASTER, &[1; 16], &long);
+        assert_eq!(&*decrypt_sdr(&MASTER, &sealed).unwrap(), &long);
     }
 
     #[test]
@@ -378,5 +472,19 @@ mod tests {
         let got = legacy_derive(&hp, &salt, 1, 32);
         assert_eq!(&got[..20], k1.as_slice());
         assert_eq!(got.len(), 40);
+    }
+
+    #[test]
+    fn a_field_is_opened_with_the_key_it_names() {
+        let aes = [7u8; 32];
+        let keys = [key(&[9], &[3u8; 121]), key(&[2], &aes), key(&[1], &MASTER)];
+        let old = testing::sealed_field(&MASTER, &[1], b"old");
+        let new = testing::sealed_field_aes(&aes, &[2], b"new");
+        assert_eq!(&*decrypt_sdr_with(&keys, &old).unwrap(), b"old");
+        assert_eq!(&*decrypt_sdr_with(&keys, &new).unwrap(), b"new");
+        // A key id nothing has: each key of the right length is tried.
+        let lost = testing::sealed_field_aes(&aes, &[5], b"lost");
+        assert_eq!(&*decrypt_sdr_with(&keys, &lost).unwrap(), b"lost");
+        assert!(decrypt_sdr_with(&keys[2..], &new).is_err());
     }
 }

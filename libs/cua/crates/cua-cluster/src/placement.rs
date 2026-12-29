@@ -67,6 +67,9 @@ pub struct Need {
     /// reports `HostNodeStatus.job_services` may run it, because an older
     /// host would drop the field and run the job without them.
     pub services: bool,
+    /// It was submitted from inside a Space ([`crate::model::from_space`]):
+    /// no elastic capacity and no machine a cloud supplied may run it.
+    pub no_cloud: bool,
 }
 
 /// The provider of a `cloud:<provider>` placement (`cloud:aws`: any host
@@ -100,6 +103,10 @@ pub struct Candidate {
     /// Takes only work that names it (`on`): a machine that does not
     /// provide Spaces still runs its own user's local runs.
     pub pinned: bool,
+    /// Pinned, and so is every other machine here that is no cloud's: work
+    /// that may use no cloud (`Need::no_cloud`) goes here without naming it,
+    /// having nowhere else to go.
+    pub last_own: bool,
     /// The cloud that supplied this host (`aws`), or empty: what a
     /// `cloud:<provider>` job (`Need::on`) matches.
     pub provider: String,
@@ -121,6 +128,11 @@ pub const ELASTIC_PENALTY: f64 = 3.0;
 const BUSY_WEIGHT: f64 = 0.1;
 
 impl Candidate {
+    /// Whether a cloud supplies it: elastic capacity, or a machine added there.
+    pub fn is_cloud(&self) -> bool {
+        self.elastic || !self.provider.is_empty()
+    }
+
     /// CPU free after what is pending.
     pub fn free_millicpus(&self) -> i64 {
         self.status
@@ -194,6 +206,9 @@ impl Candidate {
     }
 
     fn misfit_with(&self, need: &Need, check_room: bool) -> Option<String> {
+        if need.no_cloud && self.is_cloud() {
+            return Some(crate::model::cloud_refused(&self.name));
+        }
         if let Some(p) = cloud_pin(&need.on) {
             if self.provider != p {
                 return Some(format!("{} is not a {p} host", self.name));
@@ -201,7 +216,11 @@ impl Candidate {
         } else if !need.on.is_empty() && need.on != self.name {
             return Some(format!("{} is not {}", self.name, need.on));
         }
-        if self.pinned && need.on != self.name && cloud_pin(&need.on).is_none() {
+        if self.pinned
+            && need.on != self.name
+            && cloud_pin(&need.on).is_none()
+            && !(need.no_cloud && self.last_own)
+        {
             return Some(format!(
                 "{} takes only work that names it (it does not provide Spaces)",
                 self.name
@@ -291,7 +310,15 @@ impl Candidate {
         if s.jobs_max > 0 && s.jobs_running + self.pending_jobs >= s.jobs_max {
             return Some(format!("{} runs its most jobs", self.name));
         }
-        if self.measured().is_some_and(|m| m.memory_pressure >= 2) {
+        if let Some(m) = self.measured()
+            && m.memory_pressure >= 2
+        {
+            if s.memory_total_mb > 0 {
+                return Some(format!(
+                    "{}'s memory pressure is critical ({} of {} MiB available)",
+                    self.name, m.memory_available_mb, s.memory_total_mb
+                ));
+            }
             return Some(format!("{}'s memory pressure is critical", self.name));
         }
         if self.free_millicpus() < i64::from(self.cpu_need(need)) {
@@ -603,6 +630,57 @@ mod tests {
         assert_eq!(hosts[ranked[0]].name, "new");
         let why = hosts[1].misfit(&svc).unwrap();
         assert!(why.contains("does not support job services"), "{why}");
+    }
+
+    #[test]
+    fn work_from_a_space_never_goes_to_a_cloud() {
+        let own = host("mini", 16000, 32768);
+        let modal = Candidate {
+            elastic: true,
+            provider: "modal".into(),
+            ..host("modal", 16000, 32768)
+        };
+        // Elastic alone, and a machine added in a cloud, are cloud too.
+        let elastic = Candidate {
+            elastic: true,
+            ..host("burst", 16000, 32768)
+        };
+        let aws = Candidate {
+            provider: "aws".into(),
+            ..host("c7g-1", 16000, 32768)
+        };
+        let clouds = vec![modal, elastic, aws];
+        for on in ["", "modal", "burst", "c7g-1", "cloud:aws", "cloud:modal"] {
+            let owners = Need {
+                on: on.into(),
+                ..need(1000, 1024)
+            };
+            assert!(!rank(&clouds, &owners, Policy::Spread).is_empty(), "{on}");
+            let spaces = Need {
+                no_cloud: true,
+                ..owners
+            };
+            for policy in [Policy::Spread, Policy::Pack, Policy::Durable] {
+                assert!(rank(&clouds, &spaces, policy).is_empty(), "{on}");
+            }
+            // Not a matter of room: nothing to wait for there.
+            assert!(!nothing_has_room(&clouds, &spaces), "{on}");
+        }
+        let spaces = Need {
+            no_cloud: true,
+            ..need(1000, 1024)
+        };
+        let mut all = clouds;
+        all.push(own);
+        let ranked = rank(&all, &spaces, Policy::Spread);
+        assert_eq!(ranked, [3], "only the owner's own machine");
+        // A machine that takes only work naming it does, unless it is all the
+        // owner has here; that opens it to nothing else.
+        all[3].pinned = true;
+        assert!(rank(&all, &spaces, Policy::Spread).is_empty());
+        all[3].last_own = true;
+        assert_eq!(rank(&all, &spaces, Policy::Spread), [3]);
+        assert!(!rank(&all, &need(1000, 1024), Policy::Spread).contains(&3));
     }
 
     #[test]
@@ -928,6 +1006,47 @@ mod tests {
         });
         let hosts = vec![warm, host("calm", 8000, 16384)];
         assert_eq!(rank(&hosts, &need(1000, 1024), Policy::Spread), vec![1, 0]);
+    }
+
+    #[test]
+    fn memory_pressure_allows_warn_and_reports_mib_on_critical() {
+        let mut warn = host("box", 16000, 32768);
+        warn.status.as_mut().unwrap().memory_total_mb = 7_990;
+        warn.status.as_mut().unwrap().measured = Some(pb::HostMeasured {
+            memory_available_mb: 6_550,
+            memory_pressure: 1,
+            ..Default::default()
+        });
+        assert_eq!(warn.misfit(&need(1000, 1024)), None);
+
+        let mut crit = host("box", 16000, 32768);
+        crit.status.as_mut().unwrap().memory_total_mb = 7_990;
+        crit.status.as_mut().unwrap().measured = Some(pb::HostMeasured {
+            memory_available_mb: 600,
+            memory_pressure: 2,
+            ..Default::default()
+        });
+        let why = crit.misfit(&need(1000, 1024)).unwrap();
+        assert!(
+            why.starts_with("box's memory pressure is critical"),
+            "{why}"
+        );
+        assert_eq!(
+            why,
+            "box's memory pressure is critical (600 of 7990 MiB available)"
+        );
+
+        let mut unknown_total = host("box", 16000, 32768);
+        unknown_total.status.as_mut().unwrap().memory_total_mb = 0;
+        unknown_total.status.as_mut().unwrap().measured = Some(pb::HostMeasured {
+            memory_available_mb: 0,
+            memory_pressure: 2,
+            ..Default::default()
+        });
+        assert_eq!(
+            unknown_total.misfit(&need(1000, 1024)).as_deref(),
+            Some("box's memory pressure is critical")
+        );
     }
 
     #[test]

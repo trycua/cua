@@ -192,9 +192,11 @@ pub enum PlanStep {
     Launch {
         /// Binary.
         bin: String,
-        /// Arguments (trusted table args, then guest file paths).
+        /// Trusted table arguments, before any files.
         args: Vec<String>,
-        /// Guest paths opened (also in `args`).
+        /// Host paths of the sent items to open. Where each one landed is
+        /// only known once the Space confirms its transfer, so the run
+        /// resolves them ([`super::RunReport::sent`]); a plan never guesses.
         files: Vec<String>,
         /// A terminal program.
         terminal: bool,
@@ -302,16 +304,35 @@ pub struct TeleportPlan {
     /// The browser profile to read ([`Consent::profile`]); `None`: `Default`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Host paths the user turned off ([`Consent::exclude`]), set by
+    /// [`Self::approve`]. One that lies inside an approved folder is left
+    /// out of that folder's upload.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// Whether a manifest key is the browser's cookie store.
+fn key_name(key: &str) -> &str {
+    key.rsplit('/').next().unwrap_or(key)
+}
+
+/// Whether a manifest key is the browser's cookie store (Chromium's, Firefox's).
 fn is_cookie_key(key: &str) -> bool {
-    let name = key.rsplit('/').next().unwrap_or(key);
-    name.eq_ignore_ascii_case("cookies")
+    let name = key_name(key);
+    name.eq_ignore_ascii_case("cookies") || name == "cookies.sqlite"
+}
+
+/// Whether a manifest key is a Firefox session file. It holds the session
+/// cookies of every site in one compressed blob, so it cannot be narrowed to
+/// the chosen ones.
+fn is_session_store_key(key: &str) -> bool {
+    matches!(
+        key_name(key),
+        "sessionstore.jsonlz4" | "sessionstore-backups"
+    )
 }
 
 /// Consent, as a UI collects it.
@@ -370,11 +391,106 @@ impl ApprovedPlan {
     }
 }
 
+impl ConsentKind {
+    /// A host path (a file or a folder).
+    fn is_path(self) -> bool {
+        matches!(self, ConsentKind::File | ConsentKind::Folder)
+    }
+
+    /// App state, secret or not.
+    fn is_state(self) -> bool {
+        matches!(self, ConsentKind::State | ConsentKind::Secret)
+    }
+}
+
+/// The step that opens `entry` with the sent `files`, if it can be opened.
+fn launch_step(entry: &CatalogEntry, files: Vec<String>) -> Option<PlanStep> {
+    entry.launch.as_ref().map(|l| PlanStep::Launch {
+        bin: l.bin.clone(),
+        args: l.args.clone(),
+        files,
+        terminal: l.terminal,
+    })
+}
+
 impl TeleportPlan {
+    /// The keys of the consent items `kind` accepts, in consent order.
+    fn consented(&self, kind: fn(ConsentKind) -> bool) -> Vec<String> {
+        self.consent
+            .iter()
+            .filter(|c| kind(c.kind))
+            .map(|c| c.key.clone())
+            .collect()
+    }
+
+    /// Refills every step from the consent items, the only source of what a
+    /// step may touch, and drops the steps left with nothing to do.
+    fn rebuild_steps(&mut self) {
+        let installs = self.consented(|k| k == ConsentKind::Install);
+        let paths = self.consented(ConsentKind::is_path);
+        let state = self.consented(ConsentKind::is_state);
+        self.steps = std::mem::take(&mut self.steps)
+            .into_iter()
+            .filter_map(|step| match step {
+                PlanStep::Install { .. } => (!installs.is_empty()).then(|| PlanStep::Install {
+                    ids: installs.clone(),
+                }),
+                PlanStep::SendFiles { subdir, .. } => {
+                    (!paths.is_empty()).then(|| PlanStep::SendFiles {
+                        paths: paths.clone(),
+                        subdir,
+                    })
+                }
+                // The import opens the app; without one, a launch does.
+                PlanStep::ImportState { .. } if state.is_empty() => launch_step(&self.app, vec![]),
+                PlanStep::ImportState {
+                    provider_id, scope, ..
+                } => Some(PlanStep::ImportState {
+                    provider_id,
+                    scope,
+                    items: state.clone(),
+                }),
+                PlanStep::Launch {
+                    bin,
+                    args,
+                    terminal,
+                    ..
+                } => Some(PlanStep::Launch {
+                    bin,
+                    args,
+                    files: paths.clone(),
+                    terminal,
+                }),
+            })
+            .collect();
+    }
+
+    /// Refuses a step that names anything the consent items do not list.
+    /// [`Self::approve`] only makes plans that pass; a run checks each step
+    /// again right before it acts.
+    pub fn check_step(&self, step: &PlanStep) -> Result<(), UxError> {
+        let (keys, kind): (&[String], fn(ConsentKind) -> bool) = match step {
+            PlanStep::Install { ids } => (ids, |k| k == ConsentKind::Install),
+            PlanStep::SendFiles { paths, .. } => (paths, ConsentKind::is_path),
+            PlanStep::ImportState { items, .. } => (items, ConsentKind::is_state),
+            PlanStep::Launch { files, .. } => (files, ConsentKind::is_path),
+        };
+        match keys
+            .iter()
+            .find(|key| !self.consent.iter().any(|c| kind(c.kind) && &c.key == *key))
+        {
+            None => Ok(()),
+            Some(key) => Err(UxError::NotApproved(format!(
+                "{key:?} is not among the approved items; nothing in this step was run"
+            ))),
+        }
+    }
+
     /// Mints the approval a run needs. Refuses without `approved`, a plan
     /// carrying a secret without `acknowledge_sensitive`, and (while
     /// [`crate::RELAY_SEALING_ENFORCED`] is on) a relay-unsealed plan
-    /// without `acknowledge_relay_plaintext` (S1).
+    /// without `acknowledge_relay_plaintext` (S1). Also refuses an exclusion
+    /// it cannot honor: a key that is not in the plan, or an install.
     pub fn approve(mut self, consent: Consent) -> Result<ApprovedPlan, UxError> {
         if !consent.approved {
             return Err(UxError::NotApproved("the teleport was not approved".into()));
@@ -405,32 +521,58 @@ impl TeleportPlan {
                 crate::RELAY_UNSEALED_WARNING
             )));
         }
+        for key in &consent.exclude {
+            match self.consent.iter().find(|c| &c.key == key) {
+                None => {
+                    return Err(UxError::Invalid(format!(
+                        "cannot leave out {key:?}: it is not an item of this plan"
+                    )));
+                }
+                Some(c) if c.kind == ConsentKind::Install => {
+                    return Err(UxError::Invalid(format!(
+                        "cannot leave out {key:?}: {} needs it",
+                        self.app.name
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        self.withheld = self
+            .consent
+            .iter()
+            .filter(|c| c.kind.is_path() && consent.exclude.contains(&c.key))
+            .map(|c| c.key.clone())
+            .collect();
         // What the user turned off in the review leaves the plan: first the
-        // items they excluded, then, when they chose domains, the cookie
+        // items they excluded, then, when they chose domains, the session
+        // files (every site's cookies, whatever was chosen) and the cookie
         // store itself if no domain was chosen (nothing to read).
         let mut drop_keys: Vec<String> = consent.exclude.clone();
-        if consent
-            .cookie_domains
-            .as_ref()
-            .is_some_and(|d| d.is_empty())
-        {
+        if let Some(domains) = &consent.cookie_domains {
             drop_keys.extend(
                 self.consent
                     .iter()
-                    .filter(|c| is_cookie_key(&c.key))
+                    .filter(|c| {
+                        is_session_store_key(&c.key)
+                            || (domains.is_empty() && is_cookie_key(&c.key))
+                    })
                     .map(|c| c.key.clone()),
             );
         }
-        if !drop_keys.is_empty() {
-            for step in &mut self.steps {
-                if let PlanStep::ImportState { items, .. } = step {
-                    items.retain(|i| !drop_keys.contains(i));
-                }
-            }
-            self.consent.retain(|c| !drop_keys.contains(&c.key));
-            self.total_bytes = self.consent.iter().map(|c| c.bytes).sum();
-            self.sensitive = self.consent.iter().any(|c| c.sensitive);
+        self.consent.retain(|c| !drop_keys.contains(&c.key));
+        self.total_bytes = self.consent.iter().map(|c| c.bytes).sum();
+        self.sensitive = self.consent.iter().any(|c| c.sensitive);
+        // Saved items and passwords travel with the state import: with every
+        // state item off they would be lost without a word.
+        if self.moves == MoveKind::AppWithState
+            && (consent.from_vault.is_some() || consent.include_passwords)
+            && self.consented(ConsentKind::is_state).is_empty()
+        {
+            return Err(UxError::Invalid(
+                "keep at least one state item to send saved items or passwords".into(),
+            ));
         }
+        self.rebuild_steps();
         self.cookie_domains = consent.cookie_domains.clone();
         self.from_vault = consent.from_vault.clone();
         self.include_passwords = consent.include_passwords;
@@ -529,7 +671,7 @@ pub fn build(
     }
 
     // 2. Files.
-    let mut guest_files = vec![];
+    let mut sent_files: Vec<String> = vec![];
     if options.moves == MoveKind::AppWithFiles {
         if options.files.is_empty() {
             return Err(UxError::Invalid(
@@ -541,6 +683,9 @@ pub fn build(
             facts.home.trim_end_matches('/')
         );
         for p in &options.files {
+            if sent_files.contains(p) {
+                continue;
+            }
             let st = files.iter().find(|f| &f.path == p).ok_or_else(|| {
                 UxError::Invalid(format!("{p} was not sized (call stat_paths first)"))
             })?;
@@ -565,10 +710,10 @@ pub fn build(
                 bytes: st.bytes,
                 sensitive: false,
             });
-            guest_files.push(guest);
+            sent_files.push(p.clone());
         }
         steps.push(PlanStep::SendFiles {
-            paths: options.files.clone(),
+            paths: sent_files.clone(),
             subdir: FILES_SUBDIR.into(),
         });
     } else if !options.files.is_empty() {
@@ -667,16 +812,9 @@ pub fn build(
     // 4. Launch (a state import relaunches the app itself).
     if options.launch
         && options.moves != MoveKind::AppWithState
-        && let Some(l) = &entry.launch
+        && let Some(step) = launch_step(entry, sent_files)
     {
-        let mut args = l.args.clone();
-        args.extend(guest_files.iter().cloned());
-        steps.push(PlanStep::Launch {
-            bin: l.bin.clone(),
-            args,
-            files: guest_files,
-            terminal: l.terminal,
-        });
+        steps.push(step);
     }
 
     let sensitive = consent.iter().any(|c| c.sensitive);
@@ -697,6 +835,7 @@ pub fn build(
         include_passwords: false,
         password_domains: None,
         profile: None,
+        withheld: vec![],
     })
 }
 
@@ -769,15 +908,10 @@ mod tests {
             panic!()
         };
         assert_eq!(bin, "code");
-        assert_eq!(
-            files,
-            &[
-                "/root/Downloads/Teleported/project",
-                "/root/Downloads/Teleported/note.txt"
-            ]
-        );
-        assert!(args.ends_with(files));
+        // The launch names the sent items; no guest path is guessed.
+        assert_eq!(files, &paths);
         assert_eq!(args[0], "--no-sandbox");
+        assert!(!args.iter().any(|a| a.contains("Teleported")), "{args:?}");
         // Consent: the install with its pinned checksum, then each host path.
         let kinds: Vec<ConsentKind> = p.consent.iter().map(|c| c.kind).collect();
         assert_eq!(
@@ -1241,5 +1375,228 @@ mod tests {
             Some(&["i1".to_string()][..])
         );
         assert!(p.approve(ok).unwrap().plan().from_vault.is_none());
+    }
+
+    /// Firefox: choosing sites never sends another site's session, and
+    /// choosing none sends no cookies at all.
+    #[test]
+    fn a_choice_of_sites_holds_for_firefox_too() {
+        let mut m = chrome_manifest();
+        m.provider_id = "firefox".into();
+        m.items = [
+            ("firefox/tabs.json", false),
+            ("firefox/cookies.sqlite", true),
+            ("firefox/sessionstore.jsonlz4", true),
+            ("firefox/sessionstore-backups", true),
+        ]
+        .map(|(rel, sensitive)| ManifestItem {
+            label: rel.into(),
+            rel_path: rel.into(),
+            est_bytes: 1,
+            sensitive,
+            default_checked: !sensitive,
+            count: None,
+            count_noun: None,
+        })
+        .to_vec();
+        let mut o = PlanOptions::new(MoveKind::AppWithState);
+        o.sensitive_groups = vec![SensitiveGroup::SignIns];
+        let sent = |cookie_domains: Option<Vec<String>>| {
+            build(
+                &entry("Firefox", "org.mozilla.firefox"),
+                &facts("aarch64"),
+                &o,
+                Some(&m),
+                &[],
+            )
+            .unwrap()
+            .approve(Consent {
+                cookie_domains,
+                ..ok()
+            })
+            .unwrap()
+            .plan()
+            .consented(ConsentKind::is_state)
+        };
+        assert_eq!(sent(None).len(), 4);
+        assert_eq!(
+            sent(Some(vec!["github.com".into()])),
+            ["firefox/tabs.json", "firefox/cookies.sqlite"]
+        );
+        assert_eq!(sent(Some(vec![])), ["firefox/tabs.json"]);
+    }
+
+    fn ok() -> Consent {
+        Consent {
+            approved: true,
+            acknowledge_sensitive: true,
+            ..Default::default()
+        }
+    }
+
+    fn without(keys: &[&str]) -> Consent {
+        Consent {
+            exclude: keys.iter().map(|k| k.to_string()).collect(),
+            ..ok()
+        }
+    }
+
+    const DIR: &str = "/h/project";
+    const NESTED: &str = "/h/project/private.txt";
+    const NOTE: &str = "/h/note.txt";
+
+    /// VS Code with a folder, a file inside that folder and another file.
+    fn files_plan() -> TeleportPlan {
+        let stat = |path: &str, is_dir: bool, bytes: u64| FileStat {
+            path: path.into(),
+            is_dir,
+            bytes,
+            files: 1,
+        };
+        let mut o = PlanOptions::new(MoveKind::AppWithFiles);
+        // A path chosen twice is one item.
+        o.files = [DIR, NESTED, NOTE, NOTE].map(String::from).to_vec();
+        build(
+            &entry("Visual Studio Code", "com.microsoft.VSCode"),
+            &facts("aarch64"),
+            &o,
+            None,
+            &[
+                stat(DIR, true, 100),
+                stat(NESTED, false, 10),
+                stat(NOTE, false, 1),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// (`SendFiles.paths`, `Launch.files`), `None` for an absent step.
+    fn sent_and_opened(p: &TeleportPlan) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        let (mut sent, mut opened) = (None, None);
+        for s in &p.steps {
+            p.check_step(s).unwrap();
+            match s {
+                PlanStep::SendFiles { paths, .. } => sent = Some(paths.clone()),
+                PlanStep::Launch { files, .. } => opened = Some(files.clone()),
+                _ => {}
+            }
+        }
+        (sent, opened)
+    }
+
+    #[test]
+    fn excluded_files_and_folders_leave_every_step() {
+        let keep = |keys: &[&str]| Some(keys.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        for (exclude, kept, bytes) in [
+            (vec![], vec![DIR, NESTED, NOTE], 111),
+            (vec![NOTE], vec![DIR, NESTED], 110),
+            (vec![DIR], vec![NESTED, NOTE], 11),
+            (vec![NESTED], vec![DIR, NOTE], 101),
+            (vec![DIR, NESTED], vec![NOTE], 1),
+        ] {
+            let a = files_plan().approve(without(&exclude)).unwrap();
+            let p = a.plan();
+            assert_eq!(sent_and_opened(p), (keep(&kept), keep(&kept)));
+            assert_eq!(p.total_bytes, bytes);
+            let mut withheld = p.withheld.clone();
+            withheld.sort();
+            let mut want: Vec<String> = exclude.iter().map(|k| k.to_string()).collect();
+            want.sort();
+            assert_eq!(withheld, want);
+        }
+    }
+
+    #[test]
+    fn excluding_every_file_drops_the_send_and_opens_the_app_empty() {
+        let before = files_plan();
+        let a = before
+            .clone()
+            .approve(without(&[DIR, NESTED, NOTE]))
+            .unwrap();
+        let names: Vec<&str> = a.plan().steps.iter().map(|s| s.name()).collect();
+        assert_eq!(names, ["install", "launch"]);
+        assert_eq!(sent_and_opened(a.plan()), (None, Some(vec![])));
+        assert_eq!(a.plan().total_bytes, 0);
+        // The program and its own arguments are untouched.
+        let table = |p: &TeleportPlan| match p.steps.last() {
+            Some(PlanStep::Launch { bin, args, .. }) => (bin.clone(), args.clone()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(table(a.plan()), table(&before));
+    }
+
+    /// Steps come from the consent items, so a step that lists more than
+    /// the user was shown is cut back to what was shown.
+    #[test]
+    fn steps_never_carry_more_than_the_consent_lists() {
+        let mut p = files_plan();
+        for s in &mut p.steps {
+            match s {
+                PlanStep::SendFiles { paths, .. } => paths.push("/h/unlisted".into()),
+                PlanStep::Launch { files, .. } => files.push("/h/unlisted".into()),
+                PlanStep::Install { ids } => ids.push("unlisted".into()),
+                PlanStep::ImportState { .. } => {}
+            }
+        }
+        for s in &p.steps {
+            let e = p.check_step(s).unwrap_err();
+            assert!(matches!(&e, UxError::NotApproved(m) if m.contains("unlisted")));
+        }
+        assert_eq!(
+            p.approve(ok()).unwrap().plan().steps,
+            files_plan().approve(ok()).unwrap().plan().steps
+        );
+    }
+
+    #[test]
+    fn exclusions_that_cannot_be_honored_are_refused() {
+        for key in ["/h/project/", "/h/other", "vscode"] {
+            let e = files_plan().approve(without(&[key])).unwrap_err();
+            assert!(matches!(&e, UxError::Invalid(m) if m.contains(key)), "{e}");
+        }
+    }
+
+    #[test]
+    fn excluded_state_and_secrets_leave_every_step() {
+        const SECRET: &str = "claude/.credentials.json";
+        const STATE: &str = "claude/settings.json";
+        let plan = || {
+            build(
+                &entry("Claude Code", "claude-code"),
+                &facts("aarch64"),
+                &PlanOptions::new(MoveKind::AppWithState),
+                Some(&manifest()),
+                &[],
+            )
+            .unwrap()
+        };
+        for (off, kept) in [(SECRET, STATE), (STATE, SECRET)] {
+            let a = plan().approve(without(&[off])).unwrap();
+            let items = a.plan().steps.iter().find_map(|s| match s {
+                PlanStep::ImportState { items, .. } => Some(items.clone()),
+                _ => None,
+            });
+            assert_eq!(items, Some(vec![kept.to_string()]));
+            assert_eq!(a.plan().sensitive, kept == SECRET);
+            assert!(a.plan().withheld.is_empty());
+        }
+        // Nothing to import: the app is installed and simply opened.
+        let a = plan().approve(without(&[SECRET, STATE])).unwrap();
+        let names: Vec<&str> = a.plan().steps.iter().map(|s| s.name()).collect();
+        assert_eq!(names, ["install", "launch"]);
+        assert!(!a.plan().sensitive);
+        // Saved items and passwords need an import to travel with.
+        for c in [
+            Consent {
+                from_vault: Some(vec!["i1".into()]),
+                ..without(&[SECRET, STATE])
+            },
+            Consent {
+                include_passwords: true,
+                ..without(&[SECRET, STATE])
+            },
+        ] {
+            assert!(matches!(plan().approve(c), Err(UxError::Invalid(_))));
+        }
     }
 }

@@ -140,8 +140,10 @@ fn items_callers_grants_rules_deliveries_status() {
     let d = Delivery {
         import_id: "i".into(),
         target: "t".into(),
+        target_id: Some("0123".into()),
         provider_id: "p".into(),
         items: vec![],
+        revs: [("i1".to_string(), 3)].into(),
         caller_fp: "fp".into(),
         delivered_ms: 1,
         expires_ms: 2,

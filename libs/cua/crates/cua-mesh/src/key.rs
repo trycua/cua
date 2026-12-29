@@ -5,8 +5,9 @@
 //! certificate, and the mesh address derived from the node key.
 
 use std::fmt;
+use std::io;
 use std::net::Ipv6Addr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use base64::Engine as _;
 use boringtun::x25519;
@@ -179,15 +180,19 @@ impl NodeIdentity {
     }
 
     /// Loads `path`, creating (and saving, `0600`) a fresh identity on
-    /// first use.
+    /// first use. An identity that is there but cannot be read is an error,
+    /// never replaced: the node's key is what its peers approved.
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            return Self::from_json(&raw)
-                .map_err(|e| Error::Io(format!("{}: {e}", path.display())));
+        let at = |e: &dyn fmt::Display| Error::Io(format!("{}: {e}", path.display()));
+        match std::fs::read_to_string(path) {
+            Ok(raw) => Self::from_json(&raw).map_err(|e| at(&e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let id = Self::generate()?;
+                id.save(path)?;
+                Ok(id)
+            }
+            Err(e) => Err(at(&e)),
         }
-        let id = Self::generate()?;
-        id.save(path)?;
-        Ok(id)
     }
 
     /// Saves to `path` (`0600`, atomically).
@@ -201,7 +206,7 @@ impl NodeIdentity {
             cert_key: b64(&self.cert_key_der),
         };
         let json = serde_json::to_vec_pretty(&stored).map_err(|e| Error::Io(e.to_string()))?;
-        write_private(path, &json)
+        write_private(path, &json).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
     }
 
     pub(crate) fn from_json(raw: &str) -> Result<Self> {
@@ -242,27 +247,30 @@ impl NodeIdentity {
     }
 }
 
-/// Writes `bytes` to `path` with mode `0600` (atomically: temp + rename).
-pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Writes `bytes` to `path` with mode `0600`, atomically: a new file under a
+/// random name next to it, renamed over it. Never through a link or a file
+/// someone left at the temporary name, and nothing stays behind on failure.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
+        std::fs::create_dir_all(parent)?;
     }
-    let tmp: PathBuf = path.with_extension(format!("tmp{}", std::process::id()));
+    let tmp = path.with_extension(format!("tmp-{}", hex::encode(os_random::<8>())));
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    let mut f = opts
-        .open(&tmp)
-        .map_err(|e| Error::Io(format!("{}: {e}", tmp.display())))?;
-    f.write_all(bytes).map_err(|e| Error::Io(e.to_string()))?;
-    f.sync_all().ok();
+    let mut f = opts.open(&tmp)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
     drop(f);
-    std::fs::rename(&tmp, path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
+    written
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// `N` bytes from the OS RNG. Keys and nonces come from here, never from a
@@ -321,5 +329,43 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn an_identity_that_cannot_be_read_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.json");
+        // There, but not readable as text.
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(NodeIdentity::load_or_create(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, 0x00]);
+    }
+
+    #[test]
+    fn a_failed_private_write_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        // The rename fails: a directory is in the way.
+        let path = dir.path().join("secret.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("x"), b"x").unwrap();
+        assert!(write_private(&path, b"key").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_write_never_follows_a_link_at_the_temporary_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"theirs").unwrap();
+        let path = dir.path().join("secret.json");
+        let guess = path.with_extension(format!("tmp{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, guess).unwrap();
+        write_private(&path, b"key").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"theirs");
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 }

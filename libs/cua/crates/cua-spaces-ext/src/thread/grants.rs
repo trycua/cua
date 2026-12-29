@@ -135,7 +135,7 @@ fn load(store: &ThreadStore) -> Result<Vec<Grant>> {
 }
 
 fn save(store: &ThreadStore, all: &[Grant]) -> Result<()> {
-    std::fs::create_dir_all(store.dir())?;
+    cua_home::create_private_dir(store.dir())?;
     cua_home::write_private(&path(store), &serde_json::to_vec_pretty(all)?).map_err(Error::from)
 }
 
@@ -195,6 +195,19 @@ pub fn revoke(store: &ThreadStore, agent: &str, action: &str) -> Result<usize> {
     let k = key(agent, action);
     let before = all.len();
     all.retain(|g| g.key != k);
+    let gone = before - all.len();
+    if gone > 0 {
+        save(store, &all)?;
+    }
+    Ok(gone)
+}
+
+/// Takes back every grant of `agent`. Returns how many went.
+pub fn revoke_agent(store: &ThreadStore, agent: &str) -> Result<usize> {
+    let _l = lock().lock().expect("grants lock");
+    let mut all = load(store)?;
+    let before = all.len();
+    all.retain(|g| g.agent != agent);
     let gone = before - all.len();
     if gone > 0 {
         save(store, &all)?;

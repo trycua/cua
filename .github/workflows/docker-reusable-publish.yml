@@ -5,11 +5,11 @@ on:
   workflow_call:
     inputs:
       image_name:
-        description: "Name of the Docker image (e.g. cua-ubuntu, cua-xfce)"
+        description: "Name of the Docker image (e.g. cua-qemu-linux)"
         required: true
         type: string
       context_dir:
-        description: "Directory containing the Dockerfile relative to workspace root (e.g. libs/kasm, libs/xfce)"
+        description: "Directory containing the Dockerfile relative to workspace root (e.g. libs/qemu-docker/linux)"
         required: true
         type: string
       dockerfile_path:
@@ -18,7 +18,7 @@ on:
         type: string
         default: "Dockerfile"
       tag_prefix:
-        description: "Prefix for semantic version tags (e.g. docker-kasm-v, docker-xfce-v)"
+        description: "Prefix for semantic version tags (e.g. docker-qemu-linux-v)"
         required: true
         type: string
       docker_hub_org:
@@ -57,7 +57,7 @@ jobs:
           df -h /
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Prepare platform tag
         id: platform
@@ -159,7 +159,7 @@ jobs:
 
       - name: Upload digest artifact (unique per platform)
         if: steps.export-digest.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: digests-${{ steps.platform.outputs.tag }}
           path: /tmp/digests/*.txt
@@ -202,7 +202,7 @@ jobs:
             type=raw,value=latest
 
       - name: Download all digest artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: digests-*
           path: /tmp/digests

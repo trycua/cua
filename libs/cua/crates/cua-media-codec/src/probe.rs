@@ -21,7 +21,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,12 @@ use crate::types::{Backend, LatencyClass, VideoCodec};
 
 /// Environment variable naming the backend a probe child should probe.
 pub const PROBE_CHILD_ENV: &str = "CUA_CODEC_PROBE_CHILD";
+
+/// The most a probe child may print: its answer is one short JSON object.
+const PROBE_OUTPUT_MAX: u64 = 1 << 20;
+
+/// The least time given to read what an exited child printed.
+const PROBE_OUTPUT_GRACE: Duration = Duration::from_millis(250);
 
 /// Probe outcome for one backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,11 +322,12 @@ pub fn probe_in_child(
             return EncoderInfo::unavailable(backend, format!("spawning probe child: {e}"), started)
         }
     };
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let reader = std::thread::spawn(move || {
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (printed, output) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
+        let _ = stdout.take(PROBE_OUTPUT_MAX).read_to_string(&mut s);
+        let _ = printed.send(s);
     });
     let status = loop {
         match child.try_wait() {
@@ -339,14 +346,12 @@ pub fn probe_in_child(
         }
     };
     let Some(status) = status else {
-        // Do not join the reader: a grandchild may still hold the pipe.
         return EncoderInfo::unavailable(
             backend,
             format!("probe child timed out after {timeout:?} (killed)"),
             started,
         );
     };
-    let output = reader.join().unwrap_or_default();
     if !status.success() {
         return EncoderInfo::unavailable(
             backend,
@@ -354,6 +359,18 @@ pub fn probe_in_child(
             started,
         );
     }
+    // The pipe ends when its last holder is gone, and that may be a process
+    // the child left behind: wait no longer than the probe may take.
+    let left = timeout
+        .saturating_sub(started.elapsed())
+        .max(PROBE_OUTPUT_GRACE);
+    let Ok(output) = output.recv_timeout(left) else {
+        return EncoderInfo::unavailable(
+            backend,
+            format!("probe child left its output open past {timeout:?}"),
+            started,
+        );
+    };
     match serde_json::from_str::<EncoderInfo>(output.trim()) {
         Ok(info) if info.backend == backend => info,
         Ok(_) => {
@@ -515,6 +532,24 @@ mod tests {
             ProbeStatus::Unavailable { reason } => assert!(reason.contains("crashed"), "{reason}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_the_child_left_behind_does_not_hold_the_probe() {
+        let started = Instant::now();
+        let info = probe_in_child(
+            Backend::Vaapi,
+            &PathBuf::from("/bin/sh"),
+            &["-c".into(), "sleep 8 & exit 0".into()],
+            Duration::from_millis(300),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "waited {:?} for a process that is not the probe",
+            started.elapsed()
+        );
+        assert!(!info.is_usable());
     }
 
     #[cfg(unix)]

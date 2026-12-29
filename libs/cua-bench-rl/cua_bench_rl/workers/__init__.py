@@ -6,13 +6,14 @@ environments in parallel, enabling efficient RL training and evaluation.
 Components:
 - worker_server: FastAPI server wrapping Environment instances
 - worker_client: HTTP client for interacting with worker servers
+- worker_security: Token, Host and task folder rules they share
 - worker_manager: Utilities for spawning and managing multiple workers
 - dataloader: MultiTurnDataloader and ReplayBuffer for RL training
 """
 
 from typing import TYPE_CHECKING, Any
 
-from .worker_client import CBEnvWorkerClient
+from .worker_client import CBEnvWorkerClient, WorkerRequestError
 from .worker_manager import (
     WorkerHandle,
     WorkerPool,
@@ -25,6 +26,7 @@ __all__ = [
     "CBEnvWorkerClient",
     "WorkerHandle",
     "WorkerPool",
+    "WorkerRequestError",
     "create_workers",
     "cleanup_workers",
     "MultiTurnDataloader",

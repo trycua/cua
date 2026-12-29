@@ -1,7 +1,78 @@
 import type { AgentMessage, ComputerCallOutputMessage } from '../types';
 
+type Fields = Record<string, unknown>;
+
+const isObject = (value: unknown): value is Fields =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// Rendering an object as text would throw, so show it as JSON
+export const toText = (value: unknown): string =>
+  typeof value === 'string' ? value : value == null ? '' : (JSON.stringify(value) ?? '');
+
+const toTextParts = (value: unknown): Fields[] =>
+  (Array.isArray(value) ? value : [])
+    .filter(isObject)
+    .map((part) => (part.text === undefined ? part : { ...part, text: toText(part.text) }));
+
+/** Give an action from an agent the shape the components render. */
+export function toAction(value: unknown): Fields {
+  if (!isObject(value)) return { type: 'unknown' };
+  const action: Fields = {};
+  for (const [key, field] of Object.entries(value)) {
+    if (key === 'keys') action.keys = Array.isArray(field) ? field.map(toText) : [toText(field)];
+    else if (key === 'path') action.path = Array.isArray(field) ? field : [];
+    else action[key] = isObject(field) || Array.isArray(field) ? toText(field) : field;
+  }
+  return { ...action, type: toText(value.type) || 'unknown' };
+}
+
+/**
+ * Give a message the shape the components render. Messages come from the agent server and from
+ * storage, and one malformed message must not take down the whole page.
+ */
+function normalizeMessage(message: Fields): AgentMessage {
+  switch (message.type) {
+    case 'message':
+      if (typeof message.content === 'string') break;
+      return { ...message, content: toTextParts(message.content) } as unknown as AgentMessage;
+    case 'reasoning':
+      return { ...message, summary: toTextParts(message.summary) } as unknown as AgentMessage;
+    case 'computer_call':
+      return { ...message, action: toAction(message.action) } as unknown as AgentMessage;
+    case 'computer_call_output': {
+      const output = isObject(message.output) ? message.output : {};
+      const image_url = typeof output.image_url === 'string' ? output.image_url : '';
+      return { ...message, output: { ...output, image_url } } as unknown as AgentMessage;
+    }
+    case 'function_call':
+      return {
+        ...message,
+        name: toText(message.name),
+        arguments: toText(message.arguments),
+      } as unknown as AgentMessage;
+    case 'function_call_output':
+      return { ...message, output: toText(message.output) } as unknown as AgentMessage;
+  }
+  return message as unknown as AgentMessage;
+}
+
+// ChatMessage skips rendering when its message is the same object, so keep one copy per message
+const normalizedMessages = new WeakMap<Fields, AgentMessage>();
+
+function normalizeMessages(messages: AgentMessage[]): AgentMessage[] {
+  return (messages as unknown[]).filter(isObject).map((message) => {
+    let normalized = normalizedMessages.get(message);
+    if (!normalized) {
+      normalized = normalizeMessage(message);
+      normalizedMessages.set(message, normalized);
+    }
+    return normalized;
+  });
+}
+
 // Process messages to group tool calls and add screenshots
-export const processMessagesForRendering = (messages: AgentMessage[]) => {
+export const processMessagesForRendering = (rawMessages: AgentMessage[]) => {
+  const messages = normalizeMessages(rawMessages);
   const processedMessages: Array<{
     type: 'single';
     message: AgentMessage;

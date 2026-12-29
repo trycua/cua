@@ -707,7 +707,8 @@ cua cloud add [OPTIONS] <COMMAND>
 ```bash test="cli-shape" id="ref-cua-cloud-add"
 cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6
 cua cloud add aws --list
-cua cloud add aws --down
+cua cloud add aws --down --name aws-1
+cua cloud add aws --down --all
 ```
 
 #### `cua cloud add aws`
@@ -718,18 +719,20 @@ EC2 hosts in your connected AWS account (`cua cloud connect aws`) that join your
 cua cloud add aws [OPTIONS]
 ```
 
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="cua-cloud-add-aws--count"></span>`--count` | integer | `1` | How many hosts. |
-| <span id="cua-cloud-add-aws--type"></span>`--type` | string | `c7i.large` | The EC2 instance type. GPU types (g*, p*) only when named here. |
-| <span id="cua-cloud-add-aws--region"></span>`--region` | string |  | Region (default: the connected one). |
-| <span id="cua-cloud-add-aws--ttl-hours"></span>`--ttl-hours` | integer |  | Hours until each host powers off and is terminated (default: the connection's, 8). |
-| <span id="cua-cloud-add-aws--tag"></span>`--tag` | string |  | An extra `key=value` tag applied only to each EC2 instance and its root EBS volume (not the primary network interface, and not the shared pool security group, VPC, subnets, route table or internet gateway). Repeatable. |
-| <span id="cua-cloud-add-aws--disk-gb"></span>`--disk-gb` | integer |  | Root disk in GiB (default 60 for CPU types, 100 for GPU types). |
-| <span id="cua-cloud-add-aws--name"></span>`--name` | string |  | With --down: only this host (`aws-3`). |
-| <span id="cua-cloud-add-aws--no-wait"></span>`--no-wait` | boolean | `false` | Return once the instances exist, without waiting for them to join. |
-| <span id="cua-cloud-add-aws--list"></span>`--list` | boolean | `false` | The hosts `cua cloud add aws` made, their state and whether they joined. |
-| <span id="cua-cloud-add-aws--down"></span>`--down` | boolean | `false` | Terminate the hosts `cua cloud add aws` made (all, or `--name`) and remove them from your pool. |
+| Flag | Short | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| <span id="cua-cloud-add-aws--count"></span>`--count` |  | integer | `1` | How many hosts. |
+| <span id="cua-cloud-add-aws--type"></span>`--type` |  | string | `c7i.large` | The EC2 instance type. GPU types (g*, p*) only when named here. |
+| <span id="cua-cloud-add-aws--region"></span>`--region` |  | string |  | Region (default: the connected one). |
+| <span id="cua-cloud-add-aws--ttl-hours"></span>`--ttl-hours` |  | integer |  | Hours until each host powers off and is terminated (default: the connection's, 8). |
+| <span id="cua-cloud-add-aws--tag"></span>`--tag` |  | string |  | An extra `key=value` tag applied only to each EC2 instance and its root EBS volume (not the primary network interface, and not the shared pool security group, VPC, subnets, route table or internet gateway). Repeatable. |
+| <span id="cua-cloud-add-aws--disk-gb"></span>`--disk-gb` |  | integer |  | Root disk in GiB (default 60 for CPU types, 100 for GPU types). |
+| <span id="cua-cloud-add-aws--name"></span>`--name` |  | string |  | With --down: only this host (`aws-3`). |
+| <span id="cua-cloud-add-aws--no-wait"></span>`--no-wait` |  | boolean | `false` | Return once the instances exist, without waiting for them to join. |
+| <span id="cua-cloud-add-aws--list"></span>`--list` |  | boolean | `false` | The hosts `cua cloud add aws` made, their state and whether they joined. |
+| <span id="cua-cloud-add-aws--down"></span>`--down` |  | boolean | `false` | Terminate hosts `cua cloud add aws` made (one with `--name`, every one with `--all`) and remove them from your pool. Lists them and asks first. |
+| <span id="cua-cloud-add-aws--all"></span>`--all` |  | boolean | `false` | With --down: every AWS host this home made. |
+| <span id="cua-cloud-add-aws--yes"></span>`--yes` | `-y` | boolean | `false` | With --down: do not ask for confirmation (needed without a terminal). |
 
 **Examples**
 
@@ -737,7 +740,8 @@ cua cloud add aws [OPTIONS]
 cua cloud add aws --count 2 --type c7i.large
 cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6 --tag team=ml
 cua cloud add aws --list
-cua cloud add aws --down
+cua cloud add aws --down --name aws-1
+cua cloud add aws --down --all
 ```
 
 ### `cua cloud plan`
@@ -761,7 +765,7 @@ cua cloud plan [OPTIONS]
 | <span id="cua-cloud-plan--region"></span>`--region` | string |  | Only this region. |
 | <span id="cua-cloud-plan--instance-type"></span>`--instance-type` | string |  | Only this machine type. |
 | <span id="cua-cloud-plan--hosts"></span>`--hosts` | integer |  | Exactly this many new machines. |
-| <span id="cua-cloud-plan--max-per-hour"></span>`--max-per-hour` | number |  | A $/hour cap for this plan. |
+| <span id="cua-cloud-plan--max-per-hour"></span>`--max-per-hour` | number |  | A $/hour cap for this plan, below the budget's. |
 | <span id="cua-cloud-plan--together"></span>`--together` | boolean | `false` | Keep them on one machine (forks of one checkpoint). |
 | <span id="cua-cloud-plan--no-scale"></span>`--no-scale` | boolean | `false` | Add no machines. |
 | <span id="cua-cloud-plan--devices-only"></span>`--devices-only` | boolean | `false` | Only your own devices. |
@@ -846,7 +850,7 @@ cua cloud hosts rm aws-1 aws-2
 
 ### `cua cloud budget`
 
-The elastic pool's budget: a $/hour cap, a monthly cap, the autoscale switch. Without flags, shows them and what the clouds cost now.
+The elastic pool's budget: a $/hour cap, a monthly cap, the autoscale switch. Without flags, shows them and what the clouds cost now. Only a person can change them: in an agent's shell it only shows them.
 
 ```text output
 cua cloud budget [OPTIONS]

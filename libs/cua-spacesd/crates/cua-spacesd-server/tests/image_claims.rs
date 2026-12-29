@@ -59,6 +59,7 @@ fn everywhere() -> Vec<&'static str> {
         process::EXEC_LEDGER_FEATURE,
         server::RELAY_ATTACH_FEATURE,
         services::teleport::WIPE_FEATURE,
+        cua_machine_seal::SEALED_CALL_FEATURE,
     ]
 }
 

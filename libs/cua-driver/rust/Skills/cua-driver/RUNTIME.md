@@ -23,17 +23,17 @@ Use the advertised `tools/list` contract over MCP. Tool names are `snake_case`; 
 
 Use the CLI by default when a shell is available, or the existing MCP connection when the caller provides one. A multi-call CLI workflow must pass the same nonempty, non-`default` label on every call that accepts it. Tools without a public session parameter, particularly recording controls, need one persistent MCP connection for a coherent lifecycle.
 
-Bare MCP owns a runtime on Windows/Linux and upgrades through the signed `CuaDriver.app` service identity on macOS. Across all three OSes, bare `cua-driver mcp` serves the [packed tools](SKILL.md#packed-mcp-tools) (`apps`, `computer` and, when allowed, `browser`). `--legacy-mcp` serves the full tool list, including the individual recording controls. `cua-driver mcp --socket <endpoint>` explicitly selects a service (legacy tool list). One-shot CLI calls are service-backed. Starting a process that serves MCP is not the same as connecting a client: use the harness's MCP integration, not independent shell writes to a dead stdin.
+Bare MCP owns a runtime on Windows/Linux and upgrades through the signed `CuaDriver.app` service identity on macOS. Across all three OSes, bare `cua-driver mcp` and `cua-driver mcp --socket <endpoint>` serve the [packed tools](SKILL.md#packed-mcp-tools) (`apps`, `computer` and, when allowed, `browser`) by default. `--legacy-mcp`, `--text-only`, and embedded hosts serve the full tool list, including the individual recording controls. `cua-driver mcp --socket <endpoint>` explicitly selects a service; pass `--legacy-mcp` alongside `--socket` for the full tool list. One-shot CLI calls are service-backed. Starting a process that serves MCP is not the same as connecting a client: use the harness's MCP integration, not independent shell writes to a dead stdin.
 
-For missing software, use the installation instructions in [README.md](README.md) with user approval. `check-update` is read-only; `update --apply` installs software. After an approved update, check both the executable and daemon. Do not interpret a nonzero updater exit as proof that nothing changed. On macOS, [MACOS.md](MACOS.md#install-and-approve-permissions) covers approving Cua Driver's own Accessibility and Screen Recording prompts, including when an owner may authorize you to do it.
+For missing software, use the installation instructions in [README.md](README.md) with user approval. To update, run the installer again. After an approved update, check both the executable and daemon. Do not interpret a nonzero installer exit as proof that nothing changed. On macOS, [MACOS.md](MACOS.md#install-and-approve-permissions) covers approving Cua Driver's own Accessibility and Screen Recording prompts, including when an owner may authorize you to do it.
 
-`skills update` replaces the installed pack. Back up personal edits before refreshing. `skills install --from main` is for source validation, not proof of compatibility with a release binary. Other platform guides are installed only with `--all-platforms`.
+`cua connect setup --cua-driver --skills-only` replaces the installed pack. Back up personal edits before refreshing.
 
 ## Session lifecycle
 
 For multi-call work, prefer a short public label and pass the same label on every call that accepts it. Passing it once is not sticky: omission uses the transport's implicit session. Named CLI state is shared only within the daemon's CLI namespace, not with arbitrary MCP connections or a new daemon generation.
 
-`start_session` is optional: actions can establish the run. Use it to configure the initial cursor theme or revive a name after `end_session`. The default idle TTL is five minutes. After an idle end, the next action or window read with the same label (or none) starts the session again, but its old snapshots and element tokens stay retired, so re-read the window state after a long wait. Only `end_session` makes a label refuse until `start_session`.
+`start_session` is optional: actions can establish the run. Use it to set the initial cursor badge or revive a name after `end_session`. The default idle TTL is five minutes. After an idle end, the next action or window read with the same label (or none) starts the session again, but its old snapshots and element tokens stay retired, so re-read the window state after a long wait. Only `end_session` makes a label refuse until `start_session`.
 
 ```bash
 cua-driver start_session '{"session":"run-1"}'
@@ -90,24 +90,20 @@ grant, caller identity, or bearer credential.
 
 Keep the agent overlay visible while controlling pointer or keyboard input. Cursor-bearing and keyboard actions re-show it automatically. The overlay indicates activity, not proof that input landed.
 
-On Linux, ordinary `click({x,y,button:"none"})` moves only this synthetic cursor. The explicit desktop-pointer escape hatch must not be used unless the user asked for real-pointer control. Check `describe click` for the supported target form.
+On Linux, ordinary `hover({x,y})` moves only this synthetic cursor. The explicit desktop-pointer escape hatch must not be used unless the user asked for real-pointer control. Check `describe hover` for the supported target form.
 
-A pixel click already animates the cursor. Use `button:"none"` to indicate a location without pressing a button. Omit `count`, modifiers and element tokens when hovering.
+A pixel click already animates the cursor. Use `hover` to indicate a location without pressing a button.
 
-The default theme is a session-colored arrow with a soft halo (`cursor.halo`, on by default) that floats gently at rest and while moving (a slow sway, bob and tilt), settling to exactly zero before every click, drag, scroll and typing (`cursor.float`, on by default). While it moves its tip points along the path (`cursor.rotate`: `heading` by default, or `lean` or `off`); it is upright again on arrival, so clicks, typing and scrolling are upright. The cursor never draws action marks. The glow/ripple/squish motion effects are opt-in (off by default). Named sessions have stable palette colors. Native hosts own delivery/target badges separately from theme artwork; cursor state is scoped to the private lifecycle.
+The cursor is a session-colored arrow. It glides straight to each target in about 140 ms, shows a ring where it clicks, and fades out after a while without activity. Actions never wait for the glide. Named sessions have stable palette colors, and cursor state is scoped to the private lifecycle.
 
-Use `set_agent_cursor` with a session label to change any combination of `enabled`, `motion`, `theme` and `badge`. For example, `{"session":"run-1","enabled":true,"badge":{"show_session_label":false},"motion":{"style":"magnetic"}}`. Read the result with `get_agent_cursor_state`.
-
-The `motion` object takes `style` (`signature_arc` default, `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, `classic`), `timing` (`native`, `fitts`, `fixed`), `effects` (`trail`, `glow`, `magnet`, `ripple`, `squish` as `on`, `off`, or `default`; `default` restores the style default, and an omitted effect keeps its current setting), and the arc knobs `start_handle`, `end_handle`, `arc_size`, `arc_flow` (bezier styles) plus `spring` and `turn_radius` (`classic`) where advertised. Choose preinstalled artwork with `theme.theme_id`. Never supply inline theme code or arbitrary source paths through agent tools. The trusted local `cursor-theme` workflow owns validation, compilation, preview, installation, and removal.
+Use `set_agent_cursor` with a session label to change `enabled`, `badge` or both. For example, `{"session":"run-1","enabled":true,"badge":{"show_session_label":false}}`. Read the result with `get_agent_cursor_state`.
 
 Overlay operations need a suitable UI event loop. macOS direct SDK/MCP runtimes without a certified host main-thread adapter can return `facility_unavailable`; do not report that as a successful move. See [EMBEDDING.md](EMBEDDING.md).
 
 ## Cleanup and evidence
 
-Finish the owned recording, inspect its result, then end the run. Existing-profile browser cleanup can restore settings Cua enabled; check `end_session` errors and follow [BROWSER.md](BROWSER.md) rather than abandoning cleanup silently.
+Finish the owned recording, inspect its result, then end the run. Ending it also closes browsers the driver launched for it.
 
 Do not stop a shared daemon or close the user's app merely because the task ended. Close an application only when requested, using its normal UI and handling unsaved-work prompts without discarding data.
 
 Preserve raw screenshots and action results in a run-specific directory. Report the observed postcondition, relevant version/platform, and any remaining limitation. Review captures for private content before attaching them to a public issue or PR.
-
-For a local MCP HTTP endpoint, the trusted host owns `CUA_DRIVER_RS_MCP_HTTP_PORT` and a host-generated token of at least 32 characters in `CUA_DRIVER_RS_MCP_HTTP_TOKEN`. The client authenticates with the bearer header. Never print credentials or treat a public session label as authentication.

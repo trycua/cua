@@ -15,11 +15,11 @@
 //! 1. A client connects to an allocated port. In front of the pod, Traefik
 //!    (a TCP entrypoint per port) prepends a PROXY protocol v2 header with
 //!    the client's address when `CUA_RELAY_TCP_PROXY_PROTOCOL=on`.
-//! 2. The relay checks the share's lease, the per-address connection rate
-//!    and the share's connection cap, then opens a WebSocket *through its
-//!    own router* (an in-process HTTP connection) to the share's public
-//!    path on the computer: `/share/pub/<token>/`. Everything a public link
-//!    goes through applies unchanged: the computer must be an account
+//! 2. The relay checks the share's connection cap (a connection counts from
+//!    the moment it is accepted), its lease and the per-address connection
+//!    rate, then opens a WebSocket *through its own router* (an in-process
+//!    HTTP connection) to the share's public path on the computer:
+//!    `/share/pub/<token>/`. Everything a public link goes through applies unchanged: the computer must be an account
 //!    machine that is sharing, the public-share rate limits, metering, a
 //!    "stop sharing" cut.
 //! 3. The computer's spacesd hands the WebSocket to the cua daemon's share
@@ -53,10 +53,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -68,7 +70,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::api::{error, Caller};
 use crate::devices::AuditEvent;
+use crate::erasure::Holds;
+use crate::persist::Durable;
 use crate::server::{Registrant, Relay};
+use crate::viewer::Recent;
 
 /// How often the reconcile sweep runs.
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
@@ -81,6 +86,21 @@ pub const REFUSED_TARGET_PORTS: &[u16] = &[
     22, 23, 2375, 2376, 3306, 3389, 5432, 5900, 5901, 6379, 6443, 10250, 25575, 27017,
 ];
 
+/// A connection that carries nothing is probed after this long, then every
+/// [`KEEPALIVE_INTERVAL`]: a client that vanished without closing (its network
+/// is gone) must not hold one of the share's connections until the share ends.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Once one side of a connection closed it, the other one has this long to
+/// finish.
+const CLOSE_LINGER: Duration = Duration::from_secs(30);
+
+/// The largest WebSocket message taken from a share's computer (its gateway
+/// sends at most 32 KiB). A message is held whole in memory, for every
+/// connection of the share.
+const MAX_SHARE_MESSAGE: usize = 256 * 1024;
+
 /// The share token's length (hex), as for public links.
 const TOKEN_LEN: usize = 40;
 
@@ -92,7 +112,8 @@ const DNS_TAG: &str = "cua-relay tcp-share";
 /// turns the feature off (the API answers 404).
 #[derive(Debug, Clone)]
 pub struct TcpShareConfig {
-    /// First and last port of the pool (inclusive).
+    /// First and last port of the pool (inclusive). `(0, 0)` lets the OS bind
+    /// an ephemeral port per allocation (rejected by [`Self::parse_ports`]).
     pub ports: (u16, u16),
     /// Address the listeners bind (inside the pod).
     pub listen: IpAddr,
@@ -329,26 +350,29 @@ impl ByteBucket {
     }
 
     fn moved(&self) -> u64 {
-        self.moved.load(std::sync::atomic::Ordering::Relaxed)
+        self.moved.load(Ordering::Relaxed)
     }
 
-    /// Whether moving `n` more bytes would pass the data cap `max` (0: no
-    /// cap), so a chunk that crosses it is not carried at all. When it
-    /// would, the share counts as full: no new connection is carried and
-    /// the daemon sees the cap reached.
-    fn would_pass(&self, n: usize, max: u64) -> bool {
-        let pass = max > 0 && self.moved().saturating_add(n as u64) > max;
-        if pass {
-            self.moved
-                .fetch_max(max, std::sync::atomic::Ordering::Relaxed);
+    /// Counts `n` more bytes against the data cap `max` (0: no cap), in one
+    /// step for all connections of the share. `false`: they would pass it, so
+    /// the chunk is not carried at all and the share counts as full: no new
+    /// connection is carried and the daemon sees the cap reached.
+    fn reserve(&self, n: usize, max: u64) -> bool {
+        let counted = self
+            .moved
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |moved| {
+                let after = moved.saturating_add(n as u64);
+                (max == 0 || after <= max).then_some(after)
+            })
+            .is_ok();
+        if !counted {
+            self.moved.fetch_max(max, Ordering::Relaxed);
         }
-        pass
+        counted
     }
 
     /// Waits until `n` bytes may pass.
     async fn take(&self, n: usize) {
-        self.moved
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         let n = n as f64;
         loop {
             let wait = {
@@ -370,7 +394,7 @@ impl ByteBucket {
 
 struct Live {
     task: tokio::task::AbortHandle,
-    connections: Arc<std::sync::atomic::AtomicU32>,
+    connections: Arc<AtomicU32>,
     bytes: Arc<ByteBucket>,
     /// Cancelled when the allocation closes: ends every connection.
     cut: tokio_util::sync::CancellationToken,
@@ -383,14 +407,33 @@ pub struct TcpShares {
     file: crate::persist::StateFile,
     allocations: Mutex<BTreeMap<u16, Allocation>>,
     live: Mutex<HashMap<u16, Live>>,
-    per_ip: Mutex<HashMap<IpAddr, Bucket>>,
-    /// DNS record ids by SRV name, as last listed or created.
-    dns_ids: Mutex<HashMap<String, String>>,
+    /// New connections by [`client_network`].
+    per_ip: Mutex<Recent<IpAddr, Bucket>>,
+    /// Held by the DNS pass that runs: two at once would each create the
+    /// records the other is about to.
+    dns_pass: tokio::sync::Mutex<()>,
+    /// A DNS pass waits to start; it will see every change made until then.
+    dns_queued: AtomicBool,
     http: reqwest::Client,
 }
 
 fn now_secs() -> u64 {
     crate::assertion::now_secs()
+}
+
+struct ValidatedAllocate {
+    token: String,
+    service: Option<String>,
+    allow: Vec<String>,
+    name: Option<String>,
+    ttl: u64,
+}
+
+fn pool_exhausted() -> (StatusCode, String) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "every public TCP port of this relay is in use; try again later".to_owned(),
+    )
 }
 
 impl TcpShares {
@@ -421,7 +464,8 @@ impl TcpShares {
             allocations: Mutex::new(allocations),
             live: Mutex::default(),
             per_ip: Mutex::default(),
-            dns_ids: Mutex::default(),
+            dns_pass: tokio::sync::Mutex::default(),
+            dns_queued: AtomicBool::new(false),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(3))
                 .timeout(Duration::from_secs(15))
@@ -437,18 +481,33 @@ impl TcpShares {
 
     /// Queues the allocations file (written by the writer thread: the
     /// allocations lock is never held across the disk).
-    fn save(&self, allocations: &BTreeMap<u16, Allocation>) {
+    fn save(&self, allocations: &BTreeMap<u16, Allocation>) -> Durable {
         if !self.file.is_persisted() {
-            return;
+            return Durable::ready();
         }
         let body = Persisted {
             allocations: allocations.values().cloned().collect(),
         };
-        self.file
-            .replace(move |out| {
-                serde_json::to_writer_pretty(&mut *out, &body).map_err(std::io::Error::other)
-            })
-            .detach();
+        self.file.replace(move |out| {
+            serde_json::to_writer_pretty(&mut *out, &body).map_err(std::io::Error::other)
+        })
+    }
+
+    /// Account deletion: closes the shares of `owner`'s computers. The file is
+    /// rewritten every call, so a retry after a failed write finishes the job.
+    /// Returns how many there were.
+    #[cfg(feature = "hosted")]
+    pub(crate) async fn erase_account(&self, owner: &str) -> std::io::Result<usize> {
+        let mut closed = 0;
+        for a in self.list().into_iter().filter(|a| a.owner == owner) {
+            closed += usize::from(
+                self.remove_and_stop(a.port, |cur| cur.owner == owner)
+                    .is_some(),
+            );
+        }
+        let saved = self.save(&self.allocations.lock().expect("allocations"));
+        saved.await?;
+        Ok(closed)
     }
 
     /// Waits until the allocations file holds every write queued so far
@@ -473,12 +532,7 @@ impl TcpShares {
             .lock()
             .expect("live")
             .get(&a.port)
-            .map(|l| {
-                (
-                    l.connections.load(std::sync::atomic::Ordering::Relaxed),
-                    l.bytes.moved(),
-                )
-            })
+            .map(|l| (l.connections.load(Ordering::Relaxed), l.bytes.moved()))
             .unwrap_or((0, 0));
         AllocationView {
             port: a.port,
@@ -497,16 +551,14 @@ impl TcpShares {
         }
     }
 
-    /// Takes one new connection from `ip`; `false` when it is over its rate.
+    /// Takes one new connection from the network `ip` is in; `false` when it
+    /// is over its rate.
     fn admit_ip(&self, ip: IpAddr) -> bool {
         let rate = self.config.conn_rps_per_ip;
         let burst = self.config.conn_burst_per_ip;
         let now = Instant::now();
         let mut g = self.per_ip.lock().expect("per ip");
-        if g.len() > 50_000 {
-            g.retain(|_, b| now.duration_since(b.last) < Duration::from_secs(300));
-        }
-        let b = g.entry(ip).or_insert(Bucket {
+        let b = g.entry(client_network(ip), || Bucket {
             tokens: burst,
             last: now,
         });
@@ -520,13 +572,10 @@ impl TcpShares {
         }
     }
 
-    /// Allocates a port for `machine` (owned by `owner`).
-    pub fn allocate(
+    fn validate_allocate(
         &self,
-        machine: &str,
-        owner: &str,
         req: &AllocateRequest,
-    ) -> Result<Allocation, (StatusCode, String)> {
+    ) -> Result<ValidatedAllocate, (StatusCode, String)> {
         let bad = |m: &str| (StatusCode::BAD_REQUEST, m.to_owned());
         if req.token.len() != TOKEN_LEN || !req.token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(bad("token must be 40 hex characters"));
@@ -565,9 +614,29 @@ impl TcpShares {
         }
         let max_ttl = self.config.max_ttl.as_secs();
         let ttl = req.ttl_secs.unwrap_or(max_ttl).clamp(60, max_ttl);
-        let now = now_secs();
-        let mut g = self.allocations.lock().expect("allocations");
-        if g.values().any(|a| a.token == req.token) {
+        let name = req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(|n| n.chars().take(64).collect());
+        Ok(ValidatedAllocate {
+            token: req.token.to_ascii_lowercase(),
+            service,
+            allow,
+            name,
+            ttl,
+        })
+    }
+
+    fn check_quota(
+        &self,
+        g: &BTreeMap<u16, Allocation>,
+        machine: &str,
+        owner: &str,
+        token: &str,
+    ) -> Result<(), (StatusCode, String)> {
+        if g.values().any(|a| a.token == token) {
             return Err((
                 StatusCode::CONFLICT,
                 "this share already has a port".to_owned(),
@@ -593,18 +662,19 @@ impl TcpShares {
                 ),
             ));
         }
-        let (first, last) = self.config.ports;
-        let free: Vec<u16> = (first..=last).filter(|p| !g.contains_key(p)).collect();
-        if free.is_empty() {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "every public TCP port of this relay is in use; try again later".to_owned(),
-            ));
-        }
-        // A random free port, so a port number says nothing about when (or
-        // whether) a share was made.
-        let port = free[rand::random::<u32>() as usize % free.len()];
-        let srv_name = match (&service, &self.config.srv_domain) {
+        Ok(())
+    }
+
+    fn build_allocation(
+        &self,
+        machine: &str,
+        owner: &str,
+        port: u16,
+        req: &AllocateRequest,
+        v: &ValidatedAllocate,
+    ) -> Allocation {
+        let now = now_secs();
+        let srv_name = match (&v.service, &self.config.srv_domain) {
             (Some(s), Some(domain)) => Some(format!(
                 "{}-{}.{domain}",
                 short_service(s),
@@ -612,29 +682,51 @@ impl TcpShares {
             )),
             _ => None,
         };
-        let a = Allocation {
+        Allocation {
             port,
             machine: machine.to_owned(),
             owner: owner.to_owned(),
-            token: req.token.to_ascii_lowercase(),
+            token: v.token.clone(),
             target_port: req.target_port,
-            service,
+            service: v.service.clone(),
             srv_name,
-            name: req
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .map(|n| n.chars().take(64).collect()),
+            name: v.name.clone(),
             created: now,
-            lease_until: (now + self.config.lease.as_secs()).min(now + ttl),
-            ends: now + ttl,
-            allow,
+            lease_until: (now + self.config.lease.as_secs()).min(now + v.ttl),
+            ends: now + v.ttl,
+            allow: v.allow.clone(),
             check_host: req.check_host,
             max_bytes: req.max_bytes.unwrap_or(0),
-        };
+        }
+    }
+
+    /// Allocates a port for `machine` (owned by `owner`).
+    pub fn allocate(
+        &self,
+        machine: &str,
+        owner: &str,
+        req: &AllocateRequest,
+    ) -> Result<Allocation, (StatusCode, String)> {
+        let v = self.validate_allocate(req)?;
+        let mut g = self.allocations.lock().expect("allocations");
+        self.check_quota(&g, machine, owner, &v.token)?;
+        let (first, last) = self.config.ports;
+        if first == 0 {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "TCP share port 0 requires binding a listener".to_owned(),
+            ));
+        }
+        let free: Vec<u16> = (first..=last).filter(|p| !g.contains_key(p)).collect();
+        if free.is_empty() {
+            return Err(pool_exhausted());
+        }
+        // A random free port, so a port number says nothing about when (or
+        // whether) a share was made.
+        let port = free[rand::random::<u32>() as usize % free.len()];
+        let a = self.build_allocation(machine, owner, port, req, &v);
         g.insert(port, a.clone());
-        self.save(&g);
+        self.save(&g).detach();
         Ok(a)
     }
 
@@ -644,32 +736,45 @@ impl TcpShares {
         let a = g.get_mut(&port).filter(|a| a.machine == machine)?;
         a.lease_until = (now_secs() + self.config.lease.as_secs()).min(a.ends);
         let a = a.clone();
-        self.save(&g);
+        self.save(&g).detach();
         Some(a)
     }
 
-    /// Removes `port` from the table (the caller closes it).
-    fn take(&self, port: u16) -> Option<Allocation> {
+    /// Removes the allocation of `port` from the table and stops its listener
+    /// and connections, if `still` says it is the one the caller means: since
+    /// the caller looked, the port may have been closed and given to someone
+    /// else's share.
+    /// Locks `allocations` then `live` (same order as `commit_bound` and
+    /// `start_listener`) so a concurrent listener attach cannot outlive removal.
+    fn remove_and_stop(
+        &self,
+        port: u16,
+        still: impl FnOnce(&Allocation) -> bool,
+    ) -> Option<Allocation> {
         let mut g = self.allocations.lock().expect("allocations");
+        if !still(g.get(&port)?) {
+            return None;
+        }
         let a = g.remove(&port)?;
-        self.save(&g);
-        Some(a)
-    }
-
-    /// Stops the listener of `port` and every connection on it.
-    fn stop_listener(&self, port: u16) {
-        if let Some(l) = self.live.lock().expect("live").remove(&port) {
+        self.save(&g).detach();
+        let live = self.live.lock().expect("live").remove(&port);
+        drop(g);
+        if let Some(l) = live {
             l.cut.cancel();
             l.task.abort();
         }
+        Some(a)
     }
 }
 
+/// A service name as RFC 6335 has it (DNS refuses a record with another one):
+/// a letter somewhere, and hyphens only between other characters.
 fn valid_service(s: &str) -> bool {
     (1..=15).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !s.starts_with('-')
+        && s.bytes().any(|b| b.is_ascii_lowercase())
+        && s.split('-').all(|part| !part.is_empty())
 }
 
 /// The short label prefix of a service (`minecraft` -> `mc`).
@@ -726,10 +831,16 @@ pub async fn reconcile(relay: &Relay, tcp: &Arc<TcpShares>) {
         }
     }
     for (a, reason) in ended {
-        if tcp.take(a.port).is_some() {
-            tcp.stop_listener(a.port);
-            audit(relay, &a, "tcp_share_closed", reason);
-        }
+        // An erasure of its owner closes it without a word in the audit log.
+        let close = async {
+            if relay.erasures.hold(&[&a.owner], Holds::Owner).is_ok()
+                // Not if it changed since: renewed, or another share by now.
+                && tcp.remove_and_stop(a.port, |cur| *cur == a).is_some()
+            {
+                audit(relay, &a, "tcp_share_closed", reason);
+            }
+        };
+        let _ = relay.erasures.run(close).await;
     }
     // Listeners for every allocation (after a restart, or one that failed).
     for a in tcp.list() {
@@ -738,24 +849,19 @@ pub async fn reconcile(relay: &Relay, tcp: &Arc<TcpShares>) {
             start_listener(relay, tcp, &a).await;
         }
     }
-    if let Err(e) = reconcile_dns(tcp).await {
-        tracing::warn!(error = %e, "tcp shares: DNS reconcile failed (retried next sweep)");
-    }
+    // Not awaited: a slow DNS API must not keep ended shares open.
+    request_dns_pass(tcp);
 }
 
-async fn start_listener(relay: &Relay, tcp: &Arc<TcpShares>, a: &Allocation) {
-    let addr = SocketAddr::new(tcp.config.listen, a.port);
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!(port = a.port, error = %e, "tcp shares: cannot listen (retried next sweep)");
-            return;
-        }
-    };
-    let connections = Arc::new(std::sync::atomic::AtomicU32::new(0));
+fn spawn_listener(
+    relay: &Relay,
+    tcp: &Arc<TcpShares>,
+    port: u16,
+    listener: tokio::net::TcpListener,
+) -> Live {
+    let connections = Arc::new(AtomicU32::new(0));
     let bytes = Arc::new(ByteBucket::new(tcp.config.bytes_per_sec));
     let cut = tokio_util::sync::CancellationToken::new();
-    let port = a.port;
     let (relay2, tcp2, conns2, bytes2, cut2) = (
         relay.clone(),
         tcp.clone(),
@@ -772,52 +878,226 @@ async fn start_listener(relay: &Relay, tcp: &Arc<TcpShares>, a: &Allocation) {
                     continue;
                 }
             };
+            // Counted before it has said anything: a connection that never
+            // does costs the relay a socket like any other.
+            let Some(guard) = ConnGuard::take(&conns2, tcp2.config.max_conns_per_share) else {
+                continue;
+            };
             let _ = stream.set_nodelay(true);
-            let (relay, tcp, conns, bytes, cut) = (
-                relay2.clone(),
-                tcp2.clone(),
-                conns2.clone(),
-                bytes2.clone(),
-                cut2.clone(),
-            );
+            if let Err(e) = keep_alive(&stream) {
+                tracing::debug!(port, error = %e, "tcp shares: no keep-alive on a connection");
+            }
+            let (relay, tcp, bytes, cut) =
+                (relay2.clone(), tcp2.clone(), bytes2.clone(), cut2.clone());
             tokio::spawn(async move {
-                serve_connection(relay, tcp, port, stream, peer, conns, bytes, cut).await;
+                let _guard = guard;
+                // Closing the share ends the connection wherever it is, also
+                // while it is still being set up.
+                tokio::select! {
+                    biased;
+                    _ = cut.cancelled() => {}
+                    _ = serve_connection(relay, tcp, port, stream, peer, bytes, &cut) => {}
+                }
             });
         }
     })
     .abort_handle();
-    tcp.live.lock().expect("live").insert(
-        port,
-        Live {
-            task,
-            connections,
-            bytes,
-            cut,
-        },
-    );
-}
-
-/// Decrements the share's connection count when a connection ends.
-struct ConnGuard(Arc<std::sync::atomic::AtomicU32>);
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    Live {
+        task,
+        connections,
+        bytes,
+        cut,
     }
 }
 
+async fn start_listener(relay: &Relay, tcp: &Arc<TcpShares>, a: &Allocation) {
+    let addr = SocketAddr::new(tcp.config.listen, a.port);
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(port = a.port, error = %e, "tcp shares: cannot listen (retried next sweep)");
+            return;
+        }
+    };
+    let g = tcp.allocations.lock().expect("allocations");
+    let still_same = g
+        .get(&a.port)
+        .is_some_and(|cur| cur.token == a.token && cur.created == a.created);
+    if !still_same {
+        return;
+    }
+    let mut live = tcp.live.lock().expect("live");
+    if live.contains_key(&a.port) {
+        return;
+    }
+    live.insert(a.port, spawn_listener(relay, tcp, a.port, listener));
+}
+
+enum Commit {
+    Added(Allocation),
+    Taken(tokio::net::TcpListener),
+}
+
 #[allow(clippy::too_many_arguments)]
+fn commit_bound(
+    relay: &Relay,
+    tcp: &Arc<TcpShares>,
+    machine: &str,
+    owner: &str,
+    req: &AllocateRequest,
+    v: &ValidatedAllocate,
+    port: u16,
+    listener: tokio::net::TcpListener,
+) -> Result<Commit, (StatusCode, String)> {
+    let mut g = tcp.allocations.lock().expect("allocations");
+    tcp.check_quota(&g, machine, owner, &v.token)?;
+    let mut live = tcp.live.lock().expect("live");
+    if g.contains_key(&port) || live.contains_key(&port) {
+        return Ok(Commit::Taken(listener));
+    }
+    let a = tcp.build_allocation(machine, owner, port, req, v);
+    g.insert(port, a.clone());
+    tcp.save(&g).detach();
+    live.insert(port, spawn_listener(relay, tcp, port, listener));
+    Ok(Commit::Added(a))
+}
+
+/// Validates the request, binds a live listener, and records the allocation and
+/// listener together so `reconcile` never races on the same port and a port
+/// already bound elsewhere on the host is skipped rather than returned as 201.
+async fn allocate_and_listen(
+    relay: &Relay,
+    tcp: &Arc<TcpShares>,
+    machine: &str,
+    owner: &str,
+    req: &AllocateRequest,
+) -> Result<Allocation, (StatusCode, String)> {
+    let v = tcp.validate_allocate(req)?;
+    let ephemeral = tcp.config.ports == (0, 0);
+    let candidates = {
+        let g = tcp.allocations.lock().expect("allocations");
+        tcp.check_quota(&g, machine, owner, &v.token)?;
+        if ephemeral {
+            Vec::new()
+        } else {
+            let (first, last) = tcp.config.ports;
+            let mut free: Vec<u16> = (first..=last)
+                .filter(|p| *p != 0 && !g.contains_key(p))
+                .collect();
+            if free.is_empty() {
+                return Err(pool_exhausted());
+            }
+            // Shuffle so a port number says nothing about when (or whether) a
+            // share was made, and so occupied ports on the host are skipped.
+            use rand::seq::SliceRandom as _;
+            free.shuffle(&mut rand::thread_rng());
+            free
+        }
+    };
+    if ephemeral {
+        // Hold any collided listeners across attempts so the OS hands out a
+        // distinct port if an un-listening persisted allocation occupies one.
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let listener = tokio::net::TcpListener::bind(SocketAddr::new(tcp.config.listen, 0))
+                .await
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "tcp shares: cannot bind ephemeral listener");
+                    pool_exhausted()
+                })?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "tcp shares: cannot read bound listener address");
+                    pool_exhausted()
+                })?
+                .port();
+            match commit_bound(relay, tcp, machine, owner, req, &v, port, listener)? {
+                Commit::Added(a) => return Ok(a),
+                Commit::Taken(listener) => held.push(listener),
+            }
+        }
+        return Err(pool_exhausted());
+    }
+    bind_candidates(relay, tcp, machine, owner, req, &v, candidates).await
+}
+
+async fn bind_candidates(
+    relay: &Relay,
+    tcp: &Arc<TcpShares>,
+    machine: &str,
+    owner: &str,
+    req: &AllocateRequest,
+    v: &ValidatedAllocate,
+    candidates: Vec<u16>,
+) -> Result<Allocation, (StatusCode, String)> {
+    for port in candidates {
+        let addr = SocketAddr::new(tcp.config.listen, port);
+        let listener = match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(port, error = %e, "tcp shares: cannot listen; trying another port");
+                continue;
+            }
+        };
+        if let Commit::Added(a) = commit_bound(relay, tcp, machine, owner, req, v, port, listener)?
+        {
+            return Ok(a);
+        }
+    }
+    Err(pool_exhausted())
+}
+
+/// Decrements the share's connection count when a connection ends.
+struct ConnGuard(Arc<AtomicU32>);
+
+impl ConnGuard {
+    /// Counts one more connection; `None` when the share has `max` already.
+    fn take(connections: &Arc<AtomicU32>, max: u32) -> Option<Self> {
+        connections
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(connections.clone()))
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Has the system probe an idle connection and end it when the client is gone.
+fn keep_alive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    socket2::SockRef::from(stream).set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(KEEPALIVE_IDLE)
+            .with_interval(KEEPALIVE_INTERVAL),
+    )
+}
+
+/// What the connection rate counts a client as: an IPv4 address (also when
+/// written as IPv4-mapped IPv6), or the /64 of an IPv6 one, all of which a
+/// single host can use.
+fn client_network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::from((u128::from(v6) >> 64 << 64).to_be_bytes()),
+        v4 => v4,
+    }
+}
+
 async fn serve_connection(
     relay: Relay,
     tcp: Arc<TcpShares>,
     port: u16,
     mut stream: tokio::net::TcpStream,
     peer: SocketAddr,
-    connections: Arc<std::sync::atomic::AtomicU32>,
     bytes: Arc<ByteBucket>,
-    cut: tokio_util::sync::CancellationToken,
+    cut: &tokio_util::sync::CancellationToken,
 ) {
-    let client = if tcp.config.proxy_protocol {
+    let mut client = if tcp.config.proxy_protocol {
         match tokio::time::timeout(Duration::from_secs(5), read_proxy_v2(&mut stream)).await {
             Ok(Ok(Some(addr))) => addr,
             Ok(Ok(None)) => peer,
@@ -828,6 +1108,8 @@ async fn serve_connection(
     } else {
         peer
     };
+    // An allowlist names IPv4 clients by their IPv4 address.
+    client.set_ip(client.ip().to_canonical());
     if !tcp.admit_ip(client.ip()) {
         return;
     }
@@ -878,11 +1160,6 @@ async fn serve_connection(
             _ => return,
         }
     }
-    let n = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let _guard = ConnGuard(connections.clone());
-    if n >= tcp.config.max_conns_per_share {
-        return;
-    }
     let ws = match open_machine_socket(&relay, &a, client).await {
         Ok(ws) => ws,
         Err(e) => {
@@ -890,7 +1167,7 @@ async fn serve_connection(
             return;
         }
     };
-    splice(stream, ws, bytes, cut, first, a.max_bytes).await;
+    splice(stream, ws, bytes, cut, first, a.max_bytes, CLOSE_LINGER).await;
 }
 
 /// Whether `ip` is in `cidr` (`a.b.c.d/n`, IPv6 too).
@@ -1024,7 +1301,15 @@ async fn open_machine_socket(
     );
     let (ws, response) = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio_tungstenite::client_async(request, ours),
+        tokio_tungstenite::client_async_with_config(
+            request,
+            ours,
+            Some(tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+                max_message_size: Some(MAX_SHARE_MESSAGE),
+                max_frame_size: Some(MAX_SHARE_MESSAGE),
+                ..Default::default()
+            }),
+        ),
     )
     .await
     .map_err(|_| "the share did not answer in time".to_string())?
@@ -1036,19 +1321,22 @@ async fn open_machine_socket(
 }
 
 /// Copies bytes between the client's TCP connection and the share's
-/// WebSocket until either side closes or the allocation is closed.
+/// WebSocket until either side closes; the other one then has `linger` to
+/// finish. Cancels `cut` when the share reaches its data cap; the caller ends
+/// every connection on it.
 async fn splice(
     stream: tokio::net::TcpStream,
     ws: MachineSocket,
     bytes: Arc<ByteBucket>,
-    cut: tokio_util::sync::CancellationToken,
+    cut: &tokio_util::sync::CancellationToken,
     first: Vec<u8>,
     max_bytes: u64,
+    linger: Duration,
 ) {
     let (mut tcp_read, mut tcp_write) = stream.into_split();
     let (mut ws_write, mut ws_read) = ws.split();
     let up_bytes = bytes.clone();
-    let up_cut = cut.clone();
+    let from_client = &mut tcp_read;
     // The data cap: every connection of the share ends once it is reached.
     let watch_bytes = bytes.clone();
     let over_cap = async move {
@@ -1065,6 +1353,10 @@ async fn splice(
     let up = async move {
         // What was read to check the handshake goes first.
         if !first.is_empty() {
+            if !up_bytes.reserve(first.len(), max_bytes) {
+                cut.cancel();
+                return;
+            }
             up_bytes.take(first.len()).await;
             if ws_write.send(Message::Binary(first)).await.is_err() {
                 return;
@@ -1072,13 +1364,13 @@ async fn splice(
         }
         let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let n = match tcp_read.read(&mut buf).await {
+            let n = match from_client.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
             // A chunk that would pass the cap is not carried: the share ends.
-            if up_bytes.would_pass(n, max_bytes) {
-                up_cut.cancel();
+            if !up_bytes.reserve(n, max_bytes) {
+                cut.cancel();
                 break;
             }
             up_bytes.take(n).await;
@@ -1092,7 +1384,6 @@ async fn splice(
         }
         let _ = ws_write.close().await;
     };
-    let down_cut = cut.clone();
     let down = async move {
         while let Some(Ok(msg)) = ws_read.next().await {
             let data = match msg {
@@ -1100,8 +1391,8 @@ async fn splice(
                 Message::Close(_) => break,
                 _ => continue,
             };
-            if bytes.would_pass(data.len(), max_bytes) {
-                down_cut.cancel();
+            if !bytes.reserve(data.len(), max_bytes) {
+                cut.cancel();
                 break;
             }
             bytes.take(data.len()).await;
@@ -1111,13 +1402,25 @@ async fn splice(
         }
         let _ = tcp_write.shutdown().await;
     };
-    tokio::select! {
-        _ = async { tokio::join!(up, down) } => {}
-        _ = cut.cancelled() => {}
+    let share_closed = tokio::select! {
+        _ = down => true,
+        _ = async {
+            up.await;
+            tokio::time::sleep(linger).await;
+        } => false,
         _ = over_cap => {
             tracing::info!("tcp shares: a share reached its data cap");
             cut.cancel();
+            false
         }
+    };
+    if share_closed {
+        // What the client still sends can go nowhere, but is read until it
+        // closes too: closing a socket with unread bytes resets it, and the
+        // client could lose the last thing the share said.
+        let mut rest = [0u8; 4096];
+        let drain = async { while matches!(tcp_read.read(&mut rest).await, Ok(n) if n > 0) {} };
+        let _ = tokio::time::timeout(linger, drain).await;
     }
 }
 
@@ -1155,6 +1458,14 @@ fn dns_tag(srv_domain: &str) -> String {
     format!("{DNS_TAG} {srv_domain}")
 }
 
+/// Whether a record's `comment` (`<tag> <port>`) carries exactly `tag`: the
+/// domain of another relay may begin like this one's.
+fn is_tagged(comment: &str, tag: &str) -> bool {
+    comment
+        .strip_prefix(tag)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
 /// The SRV owner name for an allocation (`_minecraft._tcp.mc-….m.cua.sh`).
 fn srv_owner(a: &Allocation) -> Option<String> {
     Some(format!(
@@ -1164,6 +1475,40 @@ fn srv_owner(a: &Allocation) -> Option<String> {
     ))
 }
 
+/// Starts a DNS pass in the background. Passes run one at a time, and at most
+/// one waits: opening and closing shares in a loop costs the DNS API no more.
+fn request_dns_pass(tcp: &Arc<TcpShares>) {
+    if tcp.config.dns.is_none() || tcp.dns_queued.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tcp = tcp.clone();
+    tokio::spawn(async move {
+        let _pass = tcp.dns_pass.lock().await;
+        tcp.dns_queued.store(false, Ordering::SeqCst);
+        if let Err(e) = reconcile_dns(&tcp).await {
+            tracing::warn!(error = %e, "tcp shares: DNS update failed (retried next sweep)");
+        }
+    });
+}
+
+/// The API's answer to one change, as an error unless it was made.
+async fn dns_changed(response: reqwest::Result<reqwest::Response>) -> Result<(), String> {
+    let response = response.map_err(|e| e.to_string())?;
+    let status = response.status();
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("HTTP {status}: {e}"))?;
+    if body.get("success").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let errors = body.get("errors").cloned().unwrap_or_default();
+    Err(format!("HTTP {status}: {errors}"))
+}
+
+/// Makes the zone's records of this relay match the live allocations. A record
+/// that cannot be changed does not keep the others from it: they are other
+/// people's shares.
 async fn reconcile_dns(tcp: &TcpShares) -> Result<(), String> {
     let (Some(dns), Some(domain)) = (&tcp.config.dns, &tcp.config.srv_domain) else {
         return Ok(());
@@ -1192,7 +1537,7 @@ async fn reconcile_dns(tcp: &TcpShares) -> Result<(), String> {
         existing.extend(
             r.result
                 .into_iter()
-                .filter(|rec| rec.comment.as_deref().is_some_and(|c| c.starts_with(&tag))),
+                .filter(|rec| rec.comment.as_deref().is_some_and(|c| is_tagged(c, &tag))),
         );
         let pages = r.result_info.map(|i| i.total_pages).unwrap_or(1);
         if page >= pages {
@@ -1205,6 +1550,7 @@ async fn reconcile_dns(tcp: &TcpShares) -> Result<(), String> {
         .into_iter()
         .filter_map(|a| Some((srv_owner(&a)?, a)))
         .collect();
+    let mut failed: Vec<String> = Vec::new();
     // Delete what no live allocation explains (closed shares, a crash
     // between allocate and close, a port that moved).
     for rec in &existing {
@@ -1220,13 +1566,10 @@ async fn reconcile_dns(tcp: &TcpShares) -> Result<(), String> {
                 "{}/zones/{}/dns_records/{}",
                 dns.api_base, dns.zone_id, rec.id
             );
-            tcp.http
-                .delete(&url)
-                .bearer_auth(&dns.token)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            tcp.dns_ids.lock().expect("dns ids").remove(&rec.name);
+            let sent = tcp.http.delete(&url).bearer_auth(&dns.token).send().await;
+            if let Err(e) = dns_changed(sent).await {
+                failed.push(format!("delete {}: {e}", rec.name));
+            }
         }
     }
     let present: std::collections::HashSet<&str> = existing
@@ -1252,31 +1595,16 @@ async fn reconcile_dns(tcp: &TcpShares) -> Result<(), String> {
             },
         });
         let url = format!("{}/zones/{}/dns_records", dns.api_base, dns.zone_id);
-        let r: serde_json::Value = tcp
-            .http
-            .post(&url)
-            .bearer_auth(&dns.token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
-        if r.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
-            return Err(format!(
-                "create {name}: {}",
-                r.get("errors").cloned().unwrap_or_default()
-            ));
-        }
-        if let Some(id) = r.pointer("/result/id").and_then(serde_json::Value::as_str) {
-            tcp.dns_ids
-                .lock()
-                .expect("dns ids")
-                .insert(name.clone(), id.to_owned());
+        let request = tcp.http.post(&url).bearer_auth(&dns.token).json(&body);
+        if let Err(e) = dns_changed(request.send().await).await {
+            failed.push(format!("create {name}: {e}"));
         }
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
 }
 
 // ---- API -------------------------------------------------------------------
@@ -1305,50 +1633,95 @@ fn feature(relay: &Relay) -> Result<Arc<TcpShares>, Response> {
     })
 }
 
-/// The computer's owner account, when the caller is its owner (from an
-/// enrolled device) or the computer itself.
-#[allow(clippy::result_large_err)] // axum's Response is the route error everywhere here.
-async fn owner_of(
-    relay: &Relay,
-    headers: &HeaderMap,
-    id: &str,
-) -> Result<(String, Option<String>), Response> {
-    if relay.tcp.as_ref().is_some_and(|t| t.config.edge) {
-        return edge_owner(relay, headers, id);
+enum TcpCaller {
+    Edge,
+    Relay(Box<Caller>),
+}
+
+struct TcpAuth {
+    tcp: Arc<TcpShares>,
+    caller: TcpCaller,
+}
+
+impl FromRequestParts<Relay> for TcpAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let tcp = feature(state)?;
+        let caller = if tcp.config.edge {
+            verify_edge_token(state, &parts.headers)?;
+            TcpCaller::Edge
+        } else {
+            let caller = crate::api::caller(state, &parts.headers).await?;
+            caller.require_device()?;
+            TcpCaller::Relay(Box::new(caller))
+        };
+        Ok(Self { tcp, caller })
     }
-    let caller = crate::api::caller(relay, headers).await?;
-    caller.require_device()?;
-    let record = relay
-        .directory
-        .get(id)
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such computer"))?;
-    match &caller {
-        Caller::Machine(m) if m.id == id => {}
-        Caller::Machine(_) => {
-            return Err(error(
-                StatusCode::FORBIDDEN,
-                "computer token for another computer",
-            ))
-        }
-        Caller::Account(who, _) => {
-            if who.user != record.owner.id {
-                // Not the owner: indistinguishable from a missing machine
-                // unless it is shared with the caller.
-                return Err(error(StatusCode::FORBIDDEN, "only the owner can do this"));
+}
+
+impl TcpAuth {
+    /// The computer's owner account, when the caller is its owner (from an
+    /// enrolled device), the computer itself, or a joined edge machine.
+    #[allow(clippy::result_large_err)] // axum's Response is the route error everywhere here.
+    fn owner_of(&self, relay: &Relay, id: &str) -> Result<(String, Option<String>), Response> {
+        match &self.caller {
+            TcpCaller::Edge => {
+                if relay.machine(id).is_none() {
+                    return Err(error(
+                        StatusCode::NOT_FOUND,
+                        "that computer is not joined to this edge",
+                    ));
+                }
+                Ok(("edge".into(), Some("machine".into())))
+            }
+            TcpCaller::Relay(caller) => {
+                let record = relay
+                    .directory
+                    .get(id)
+                    .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such computer"))?;
+                match caller.as_ref() {
+                    Caller::Machine(m) if m.id == id => {}
+                    Caller::Machine(_) => {
+                        return Err(error(
+                            StatusCode::FORBIDDEN,
+                            "computer token for another computer",
+                        ))
+                    }
+                    Caller::Account(who, _) => {
+                        if who.account != record.owner.id {
+                            // Not the owner: indistinguishable from a missing machine
+                            // unless it is shared with the caller.
+                            return Err(error(StatusCode::FORBIDDEN, "only the owner can do this"));
+                        }
+                    }
+                }
+                Ok((record.owner.id.clone(), caller.actor()))
             }
         }
     }
-    Ok((record.owner.id.clone(), caller.actor()))
 }
 
-/// On an edge: the caller must hold the edge's static token, and the
-/// machine must be joined with it.
+impl TcpAuth {
+    /// [`Self::owner_of`] for a call that opens, renews or closes a share: a
+    /// phone must have signed in just now, as for the rest of the account's
+    /// control plane.
+    #[allow(clippy::result_large_err)] // axum's Response is the route error everywhere here.
+    fn owner_to_change(
+        &self,
+        relay: &Relay,
+        id: &str,
+    ) -> Result<(String, Option<String>), Response> {
+        if let TcpCaller::Relay(caller) = &self.caller {
+            caller.phone_needs_recent_sign_in(relay)?;
+        }
+        self.owner_of(relay, id)
+    }
+}
+
+/// On an edge: the caller must hold the edge's static token.
 #[allow(clippy::result_large_err)] // axum's Response is the route error everywhere here.
-fn edge_owner(
-    relay: &Relay,
-    headers: &HeaderMap,
-    id: &str,
-) -> Result<(String, Option<String>), Response> {
+fn verify_edge_token(relay: &Relay, headers: &HeaderMap) -> Result<(), Response> {
     use subtle::ConstantTimeEq as _;
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -1366,13 +1739,7 @@ fn edge_owner(
             "missing or wrong edge token",
         ));
     }
-    if relay.machine(id).is_none() {
-        return Err(error(
-            StatusCode::NOT_FOUND,
-            "that computer is not joined to this edge",
-        ));
-    }
-    Ok(("edge".into(), Some("machine".into())))
+    Ok(())
 }
 
 fn audit(relay: &Relay, a: &Allocation, kind: &str, detail: &str) {
@@ -1402,18 +1769,15 @@ fn audit(relay: &Relay, a: &Allocation, kind: &str, detail: &str) {
 
 async fn allocate_route(
     State(relay): State<Relay>,
+    auth: TcpAuth,
     Path(id): Path<String>,
-    headers: HeaderMap,
     Json(req): Json<AllocateRequest>,
 ) -> Response {
-    let tcp = match feature(&relay) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let (owner, actor) = match owner_of(&relay, &headers, &id).await {
+    let (owner, actor) = match auth.owner_to_change(&relay, &id) {
         Ok(v) => v,
         Err(r) => return r,
     };
+    let tcp = auth.tcp;
     // Only machines that joined as the account (not static-token machines)
     // carry public shares.
     if let Some(m) = relay.machine(&id).filter(|_| !tcp.config.edge) {
@@ -1424,11 +1788,10 @@ async fn allocate_route(
             );
         }
     }
-    let a = match tcp.allocate(&id, &owner, &req) {
+    let a = match allocate_and_listen(&relay, &tcp, &id, &owner, &req).await {
         Ok(a) => a,
         Err((status, message)) => return error(status, message),
     };
-    start_listener(&relay, &tcp, &a).await;
     audit(
         &relay,
         &a,
@@ -1436,52 +1799,34 @@ async fn allocate_route(
         &format!("by {}", actor.as_deref().unwrap_or("owner")),
     );
     // The SRV record is made in the background; the sweep retries it.
-    {
-        let tcp = tcp.clone();
-        tokio::spawn(async move {
-            if let Err(e) = reconcile_dns(&tcp).await {
-                tracing::warn!(error = %e, "tcp shares: DNS update failed (retried next sweep)");
-            }
-        });
-    }
+    request_dns_pass(&tcp);
     (StatusCode::CREATED, Json(tcp.view(&a))).into_response()
 }
 
-async fn list_route(
-    State(relay): State<Relay>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let tcp = match feature(&relay) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    if let Err(r) = owner_of(&relay, &headers, &id).await {
+async fn list_route(State(relay): State<Relay>, auth: TcpAuth, Path(id): Path<String>) -> Response {
+    if let Err(r) = auth.owner_of(&relay, &id) {
         return r;
     }
-    let rows: Vec<AllocationView> = tcp
+    let rows: Vec<AllocationView> = auth
+        .tcp
         .list()
         .iter()
         .filter(|a| a.machine == id)
-        .map(|a| tcp.view(a))
+        .map(|a| auth.tcp.view(a))
         .collect();
     Json(serde_json::json!({ "shares": rows })).into_response()
 }
 
 async fn keepalive_route(
     State(relay): State<Relay>,
+    auth: TcpAuth,
     Path((id, port)): Path<(String, u16)>,
-    headers: HeaderMap,
 ) -> Response {
-    let tcp = match feature(&relay) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    if let Err(r) = owner_of(&relay, &headers, &id).await {
+    if let Err(r) = auth.owner_to_change(&relay, &id) {
         return r;
     }
-    match tcp.keepalive(&id, port) {
-        Some(a) => Json(tcp.view(&a)).into_response(),
+    match auth.tcp.keepalive(&id, port) {
+        Some(a) => Json(auth.tcp.view(&a)).into_response(),
         None => error(
             StatusCode::NOT_FOUND,
             "no such TCP share (it may have ended)",
@@ -1491,38 +1836,21 @@ async fn keepalive_route(
 
 async fn close_route(
     State(relay): State<Relay>,
+    auth: TcpAuth,
     Path((id, port)): Path<(String, u16)>,
-    headers: HeaderMap,
 ) -> Response {
-    let tcp = match feature(&relay) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    if let Err(r) = owner_of(&relay, &headers, &id).await {
+    if let Err(r) = auth.owner_to_change(&relay, &id) {
         return r;
     }
-    let owned = tcp
-        .allocations
-        .lock()
-        .expect("allocations")
-        .get(&port)
-        .is_some_and(|a| a.machine == id);
-    if !owned {
+    let tcp = auth.tcp;
+    let Some(a) = tcp.remove_and_stop(port, |a| a.machine == id) else {
         return error(
             StatusCode::NOT_FOUND,
             "no such TCP share (it may have ended)",
         );
-    }
-    if let Some(a) = tcp.take(port) {
-        tcp.stop_listener(port);
-        audit(&relay, &a, "tcp_share_closed", "stopped");
-        let tcp = tcp.clone();
-        tokio::spawn(async move {
-            if let Err(e) = reconcile_dns(&tcp).await {
-                tracing::warn!(error = %e, "tcp shares: DNS update failed (retried next sweep)");
-            }
-        });
-    }
+    };
+    audit(&relay, &a, "tcp_share_closed", "stopped");
+    request_dns_pass(&tcp);
     Json(serde_json::json!({ "closed": port })).into_response()
 }
 
@@ -1604,6 +1932,8 @@ mod tests {
             Ok((26000, 26063))
         );
         assert_eq!(TcpShareConfig::parse_ports("31000"), Ok((31000, 31000)));
+        assert!(TcpShareConfig::parse_ports("0").is_err());
+        assert!(TcpShareConfig::parse_ports("0-0").is_err());
         assert!(TcpShareConfig::parse_ports("0-10").is_err());
         assert!(TcpShareConfig::parse_ports("200-100").is_err());
         assert!(TcpShareConfig::parse_ports("1-5000").is_err());
@@ -1653,6 +1983,92 @@ mod tests {
             t.allocate("m5", "cy", &req('f', 7777)).unwrap_err().0,
             StatusCode::SERVICE_UNAVAILABLE
         );
+        // Ephemeral (0, 0) pools cannot allocate without binding a listener.
+        let eph = shares(TcpShareConfig {
+            ports: (0, 0),
+            ..TcpShareConfig::default()
+        });
+        assert_eq!(
+            eph.allocate("m1", "ada", &req('a', 25565)).unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn allocate_and_listen_skips_occupied_ports_and_binds_ephemeral() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy = occupied.local_addr().unwrap().port();
+
+        // A single-port pool whose port is already held must fail with 503 and
+        // leave no allocation or live listener behind.
+        let single = Arc::new(shares(TcpShareConfig {
+            ports: (busy, busy),
+            listen: IpAddr::from([127, 0, 0, 1]),
+            ..TcpShareConfig::default()
+        }));
+        let err = allocate_and_listen(&relay, &single, "m1", "ada", &req('a', 7777))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(single.list().is_empty());
+        assert!(single.live.lock().unwrap().is_empty());
+
+        // Trying `[busy, spare]` skips the occupied port first and binds `spare`
+        // instead; retry if another process took `spare` before we bound it.
+        let mut skipped = false;
+        let r = req('a', 7777);
+        for _ in 0..32 {
+            let spare = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            if spare == busy {
+                continue;
+            }
+            let pool = Arc::new(shares(TcpShareConfig {
+                ports: (busy.min(spare), busy.max(spare)),
+                listen: IpAddr::from([127, 0, 0, 1]),
+                ..TcpShareConfig::default()
+            }));
+            let v = pool.validate_allocate(&r).unwrap();
+            match bind_candidates(&relay, &pool, "m1", "ada", &r, &v, vec![busy, spare]).await {
+                Ok(a) => {
+                    assert_eq!(a.port, spare);
+                    assert!(pool.live.lock().unwrap().contains_key(&spare));
+                    assert!(pool.remove_and_stop(spare, |_| true).is_some());
+                    assert!(pool.live.lock().unwrap().is_empty());
+                    skipped = true;
+                    break;
+                }
+                Err((status, _)) => assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE),
+            }
+        }
+        assert!(
+            skipped,
+            "failed to bind a free spare port after skipping busy"
+        );
+        drop(occupied);
+
+        // `(0, 0)` binds a non-zero OS-assigned port and attaches it atomically.
+        let eph = Arc::new(shares(TcpShareConfig {
+            ports: (0, 0),
+            listen: IpAddr::from([127, 0, 0, 1]),
+            ..TcpShareConfig::default()
+        }));
+        let a = allocate_and_listen(&relay, &eph, "m1", "ada", &req('b', 7777))
+            .await
+            .unwrap();
+        assert_ne!(a.port, 0);
+        assert!(eph.live.lock().unwrap().contains_key(&a.port));
+        assert!(eph.remove_and_stop(a.port, |_| true).is_some());
+        assert!(eph.live.lock().unwrap().is_empty());
+
+        // `start_listener` must not attach a listener for a removed allocation.
+        start_listener(&relay, &eph, &a).await;
+        assert!(eph.live.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1721,13 +2137,9 @@ mod tests {
     #[test]
     fn the_connection_count_drops_when_a_connection_ends() {
         let n = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let guards: Vec<ConnGuard> = (0..64)
-            .map(|_| {
-                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                ConnGuard(n.clone())
-            })
-            .collect();
+        let guards: Vec<ConnGuard> = (0..64).map(|_| ConnGuard::take(&n, 64).unwrap()).collect();
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 64);
+        assert!(ConnGuard::take(&n, 64).is_none(), "over the cap");
         drop(guards);
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
@@ -1752,5 +2164,435 @@ mod tests {
         let mut rest = [0u8; 5];
         s.read_exact(&mut rest).await.unwrap();
         assert_eq!(&rest, b"hello");
+    }
+
+    /// A share on `127.0.0.1` with a port of its own.
+    async fn listening(cfg: TcpShareConfig, r: &AllocateRequest) -> (Arc<TcpShares>, Allocation) {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let tcp = Arc::new(shares(TcpShareConfig {
+            ports: (0, 0),
+            listen: IpAddr::from([127, 0, 0, 1]),
+            public_host: "tcp.m.example".into(),
+            ..cfg
+        }));
+        let a = allocate_and_listen(&relay, &tcp, "m1", "ada", r)
+            .await
+            .unwrap();
+        (tcp, a)
+    }
+
+    /// Waits until the relay ended `s`, which must be well before it gives up
+    /// on a handshake (5 s).
+    async fn ended(s: &mut tokio::net::TcpStream, what: &str) {
+        let mut b = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut b))
+            .await
+            .unwrap_or_else(|_| panic!("{what}: still open"))
+            .unwrap_or(0);
+        assert_eq!(n, 0, "{what}");
+    }
+
+    fn host_checked() -> AllocateRequest {
+        AllocateRequest {
+            check_host: true,
+            ..req('a', 25565)
+        }
+    }
+
+    async fn wait_for_connections(tcp: &TcpShares, a: &Allocation, n: u32) {
+        for _ in 0..500 {
+            if tcp.view(a).connections == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{} connections, not {n}", tcp.view(a).connections);
+    }
+
+    /// Clients that connect and say nothing count against the share's cap, so
+    /// they cannot pile up sockets while the relay waits for a handshake.
+    #[tokio::test]
+    async fn connections_that_say_nothing_are_held_to_the_cap() {
+        let cfg = TcpShareConfig {
+            max_conns_per_share: 2,
+            ..TcpShareConfig::default()
+        };
+        let (tcp, a) = listening(cfg, &host_checked()).await;
+        let connect = || tokio::net::TcpStream::connect(("127.0.0.1", a.port));
+        let _silent = (connect().await.unwrap(), connect().await.unwrap());
+        wait_for_connections(&tcp, &a, 2).await;
+        ended(&mut connect().await.unwrap(), "the third connection").await;
+    }
+
+    /// An IPv4 client whose address arrives as IPv4-mapped IPv6 is the one an
+    /// IPv4 allowlist names.
+    #[tokio::test]
+    async fn an_allowlist_knows_an_ipv4_client_written_as_ipv6() {
+        let cfg = TcpShareConfig {
+            proxy_protocol: true,
+            ..TcpShareConfig::default()
+        };
+        let mut r = host_checked();
+        r.allow = vec!["198.51.100.0/24".into()];
+        let (_tcp, a) = listening(cfg, &r).await;
+        let from = |ip: &str| {
+            let ip: std::net::Ipv6Addr = ip.parse().unwrap();
+            let mut h = b"\r\n\r\n\0\r\nQUIT\n\x21\x21\0\x24".to_vec();
+            h.extend(ip.octets());
+            h.extend([0u8; 20]);
+            async move {
+                let mut s = tokio::net::TcpStream::connect(("127.0.0.1", a.port))
+                    .await
+                    .unwrap();
+                s.write_all(&h).await.unwrap();
+                s
+            }
+        };
+        ended(&mut from("::ffff:203.0.113.9").await, "not on the list").await;
+        // On the list: the relay goes on to wait for the handshake.
+        let mut s = from("::ffff:198.51.100.9").await;
+        let read = tokio::time::timeout(Duration::from_secs(1), s.read_u8()).await;
+        assert!(read.is_err(), "refused: {read:?}");
+    }
+
+    #[tokio::test]
+    async fn closing_a_share_ends_connections_still_being_set_up() {
+        let (tcp, a) = listening(TcpShareConfig::default(), &host_checked()).await;
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", a.port))
+            .await
+            .unwrap();
+        wait_for_connections(&tcp, &a, 1).await;
+        assert!(tcp.remove_and_stop(a.port, |_| true).is_some());
+        ended(&mut s, "a connection of a closed share").await;
+    }
+
+    /// The two ends of a spliced connection: the client's socket and the
+    /// share's side of the WebSocket.
+    async fn spliced(
+        first: &[u8],
+        max_bytes: u64,
+        linger: Duration,
+    ) -> (
+        tokio::net::TcpStream,
+        MachineSocket,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let ws = WebSocketStream::from_raw_socket(ours, Role::Client, None).await;
+        let share = WebSocketStream::from_raw_socket(theirs, Role::Server, None).await;
+        let (stream, first) = (accepted.unwrap().0, first.to_vec());
+        let task = tokio::spawn(async move {
+            let bytes = Arc::new(ByteBucket::new(1 << 20));
+            let cut = tokio_util::sync::CancellationToken::new();
+            splice(stream, ws, bytes, &cut, first, max_bytes, linger).await;
+        });
+        (client.unwrap(), share, task)
+    }
+
+    #[tokio::test]
+    async fn a_connection_ends_when_its_share_closes_it_though_the_client_stays() {
+        let (mut client, mut share, task) = spliced(b"", 0, Duration::from_millis(200)).await;
+        share.send(Message::Binary(b"bye".to_vec())).await.unwrap();
+        share.close(None).await.unwrap();
+        let mut got = [0u8; 3];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"bye");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the relay let go of the connection")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_ends_when_the_client_leaves_though_its_share_does_not_answer() {
+        let (client, share, task) = spliced(b"", 0, Duration::from_millis(200)).await;
+        drop(client);
+        // `share` never reads the close.
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the relay let go of the connection")
+            .unwrap();
+        drop(share);
+    }
+
+    /// The share says a last word and closes while the client keeps sending:
+    /// the client reads that word and a clean end, not a reset.
+    #[tokio::test]
+    async fn a_client_still_sending_gets_the_shares_last_word_and_a_clean_end() {
+        let (mut client, mut share, task) = spliced(b"", 0, CLOSE_LINGER).await;
+        share
+            .send(Message::Binary(b"kicked".to_vec()))
+            .await
+            .unwrap();
+        share.close(None).await.unwrap();
+        for _ in 0..20 {
+            client.write_all(&[1u8; 1024]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"kicked");
+        drop(client);
+        task.await.unwrap();
+    }
+
+    /// A client that closes its half still gets what the share had sent.
+    #[tokio::test]
+    async fn what_the_share_sent_still_arrives_after_the_client_stops_sending() {
+        let (mut client, mut share, task) = spliced(b"", 0, CLOSE_LINGER).await;
+        client.write_all(b"last").await.unwrap();
+        client.shutdown().await.unwrap();
+        assert_eq!(
+            share.next().await.unwrap().unwrap(),
+            Message::Binary(b"last".to_vec())
+        );
+        share
+            .send(Message::Binary(b"reply".to_vec()))
+            .await
+            .unwrap();
+        let mut got = [0u8; 5];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"reply");
+        drop(share);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bytes_read_for_the_handshake_count_against_the_data_cap() {
+        let (_client, mut share, task) = spliced(&[7u8; 100], 64, CLOSE_LINGER).await;
+        let got = tokio::time::timeout(Duration::from_secs(5), share.next())
+            .await
+            .expect("the connection ended");
+        assert!(!matches!(got, Some(Ok(Message::Binary(_)))), "{got:?}");
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn connections_moving_at_once_never_pass_the_data_cap_together() {
+        const CAP: u64 = 1_000_000;
+        let b = ByteBucket::new(1 << 20);
+        let start = std::sync::Barrier::new(8);
+        let carried: u64 = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        (0..50_000).filter(|_| b.reserve(7, CAP)).count() as u64 * 7
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert!(carried <= CAP && carried > CAP - 7, "{carried}");
+        assert_eq!(b.moved(), CAP, "the share counts as full");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_connection_is_probed_for_a_client_that_is_gone() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let stream = accepted.unwrap().0;
+        keep_alive(&stream).unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(socket.tcp_keepalive_time().unwrap(), KEEPALIVE_IDLE);
+        assert_eq!(socket.tcp_keepalive_interval().unwrap(), KEEPALIVE_INTERVAL);
+    }
+
+    /// The sweep and an owner's close act on what they looked up. By then the
+    /// port may have been closed and given to another account's share.
+    #[test]
+    fn closing_a_share_never_closes_the_one_that_got_its_port_since() {
+        let t = shares(TcpShareConfig {
+            ports: (26000, 26000),
+            ..TcpShareConfig::default()
+        });
+        let ada = t.allocate("m1", "ada", &req('a', 7777)).unwrap();
+        assert!(t.remove_and_stop(ada.port, |cur| *cur == ada).is_some());
+        let bob = t.allocate("m2", "bob", &req('b', 7777)).unwrap();
+        assert_eq!(bob.port, ada.port);
+        assert!(t.remove_and_stop(ada.port, |cur| *cur == ada).is_none());
+        assert!(t
+            .remove_and_stop(ada.port, |cur| cur.machine == "m1")
+            .is_none());
+        assert_eq!(t.list(), vec![bob]);
+    }
+
+    #[test]
+    fn an_ipv6_client_cannot_leave_its_connection_rate_by_changing_address() {
+        let t = shares(TcpShareConfig {
+            conn_rps_per_ip: 0.001,
+            conn_burst_per_ip: 3.0,
+            ..TcpShareConfig::default()
+        });
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let admitted = (0..50)
+            .filter(|i| t.admit_ip(ip(&format!("2001:db8:1:2::{i:x}"))))
+            .count();
+        assert_eq!(admitted, 3);
+        assert!(t.admit_ip(ip("2001:db8:1:3::1")), "another network");
+        assert_eq!(client_network(ip("::ffff:192.0.2.1")), ip("192.0.2.1"));
+    }
+
+    #[test]
+    fn a_flood_of_addresses_keeps_the_connection_rates_bounded() {
+        let t = shares(TcpShareConfig::default());
+        for i in 0..crate::viewer::MAX_RECENT as u32 * 3 {
+            assert!(t.admit_ip(IpAddr::from((0x0a00_0000 + i).to_be_bytes())));
+        }
+        let held = t.per_ip.lock().unwrap().len();
+        assert!(held <= crate::viewer::MAX_RECENT, "{held}");
+    }
+
+    #[test]
+    fn service_names_are_ones_dns_takes() {
+        for ok in ["minecraft", "a", "7days", "x-1-y"] {
+            assert!(valid_service(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-a",
+            "a-",
+            "a--b",
+            "123",
+            "1-2",
+            "a_b",
+            "abcdefghijklmnop",
+        ] {
+            assert!(!valid_service(bad), "{bad}");
+        }
+    }
+
+    /// A Cloudflare stand-in: SRV records by id. Names with `refused` cannot be
+    /// created, the record `stuck` cannot be deleted.
+    #[derive(Default)]
+    struct FakeDns {
+        records: Mutex<BTreeMap<String, serde_json::Value>>,
+        lists: AtomicU32,
+        running: AtomicU32,
+        overlapped: AtomicBool,
+    }
+
+    async fn fake_dns() -> (Arc<FakeDns>, DnsConfig) {
+        use serde_json::{json, Value};
+        type Dns = State<Arc<FakeDns>>;
+        async fn list(State(dns): Dns) -> Json<Value> {
+            if dns.running.fetch_add(1, Ordering::SeqCst) > 0 {
+                dns.overlapped.store(true, Ordering::SeqCst);
+            }
+            dns.lists.fetch_add(1, Ordering::SeqCst);
+            let records: Vec<_> = dns.records.lock().unwrap().values().cloned().collect();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            dns.running.fetch_sub(1, Ordering::SeqCst);
+            Json(json!({"success": true, "result": records}))
+        }
+        async fn create(State(dns): Dns, Json(mut r): Json<Value>) -> Response {
+            if r["name"].as_str().unwrap().contains("refused") {
+                let body = json!({"success": false, "errors": ["invalid name"]});
+                return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+            }
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            r["id"] = json!(id);
+            dns.records.lock().unwrap().insert(id, r);
+            Json(json!({"success": true})).into_response()
+        }
+        async fn remove(State(dns): Dns, Path((_, id)): Path<(String, String)>) -> Response {
+            if id == "stuck" {
+                let body = json!({"success": false, "errors": ["try later"]});
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
+            }
+            dns.records.lock().unwrap().remove(&id);
+            Json(json!({"success": true})).into_response()
+        }
+        let dns = Arc::new(FakeDns::default());
+        let app = Router::new()
+            .route("/zones/{zone}/dns_records", get(list).post(create))
+            .route("/zones/{zone}/dns_records/{id}", delete(remove))
+            .with_state(dns.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = DnsConfig {
+            zone_id: "zone".into(),
+            token: "token".into(),
+            api_base: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (dns, config)
+    }
+
+    fn with_dns(dns: DnsConfig) -> Arc<TcpShares> {
+        Arc::new(shares(TcpShareConfig {
+            public_host: "tcp.m.example".into(),
+            srv_domain: Some("m.example".into()),
+            dns: Some(dns),
+            per_account: 100,
+            per_machine: 100,
+            ..TcpShareConfig::default()
+        }))
+    }
+
+    /// One account's record that DNS refuses, or a stale one that cannot be
+    /// deleted, does not keep the other shares from getting their names.
+    #[tokio::test]
+    async fn one_refused_dns_record_does_not_hold_up_the_others() {
+        let (dns, config) = fake_dns().await;
+        let t = with_dns(config);
+        let record = |id: &str, comment: &str| {
+            let r =
+                serde_json::json!({"id": id, "name": format!("_x._tcp.{id}"), "comment": comment});
+            dns.records.lock().unwrap().insert(id.into(), r);
+        };
+        record("stuck", "cua-relay tcp-share m.example 26001");
+        record("stale", "cua-relay tcp-share m.example 26002");
+        // Another relay's, whose domain begins like this one's.
+        record("other", "cua-relay tcp-share m.example.net 26003");
+        for (i, c) in ('a'..='f').enumerate() {
+            let a = t.allocate("m1", "ada", &req(c, 7777)).unwrap();
+            if i % 2 == 0 {
+                let mut g = t.allocations.lock().unwrap();
+                g.get_mut(&a.port).unwrap().srv_name = Some(format!("refused-{i}.m.example"));
+            }
+        }
+        let error = reconcile_dns(&t).await.unwrap_err();
+        assert_eq!(error.matches("create ").count(), 3, "{error}");
+        assert!(error.contains("delete _x._tcp.stuck: HTTP 500"), "{error}");
+        let g = dns.records.lock().unwrap();
+        assert!(g.contains_key("other"), "another relay's record");
+        assert!(!g.contains_key("stale"));
+        // `stuck`, `other` and the three shares with a good name.
+        assert_eq!(g.len(), 5, "{g:?}");
+    }
+
+    #[tokio::test]
+    async fn dns_passes_run_one_at_a_time_and_do_not_pile_up() {
+        let (dns, config) = fake_dns().await;
+        let t = with_dns(config);
+        let mut ports = Vec::new();
+        for c in "abcdef0123456789".chars() {
+            ports.push(t.allocate("m1", "ada", &req(c, 7777)).unwrap().port);
+            request_dns_pass(&t);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The last pass sees the last change.
+        for _ in 0..500 {
+            if dns.records.lock().unwrap().len() >= ports.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _idle = t.dns_pass.lock().await;
+        assert_eq!(dns.records.lock().unwrap().len(), ports.len(), "no doubles");
+        assert!(!dns.overlapped.load(Ordering::SeqCst));
+        let lists = dns.lists.load(Ordering::SeqCst);
+        assert!(lists < ports.len() as u32, "{lists} passes");
     }
 }

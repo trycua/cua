@@ -3,6 +3,7 @@
 
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useLayoutEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as appCore from "../core";
@@ -150,6 +151,140 @@ describe("SettingsPanel device-flow sign-in", () => {
     await act(async () => emitSignedOut());
     expect(screen.getByRole("button", { name: "Sign in to Cua" })).toBeInTheDocument();
     expect(screen.queryByText("user@cua.ai")).toBeNull();
+  });
+
+  it("keeps the user signed in and says why when the sign-out fails", async () => {
+    const user = userEvent.setup();
+    const { auth, emitSignedIn } = mockAuth();
+    // Tauri rejects with the command's string, not an Error.
+    auth.signOut.mockImplementationOnce(async () => {
+      // The shell first repeats who is still signed in, without a name here.
+      emitSignedIn();
+      throw "could not sign out: the keychain is locked";
+    });
+    renderPanel({ auth, signedInIdentity: "user@cua.ai" });
+
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+    const account = within(screen.getByRole("region", { name: "Account" }));
+    expect(account.getByRole("alert")).toHaveTextContent(/^Could not sign out: the keychain is locked$/);
+    expect(account.getByText("user@cua.ai")).toBeInTheDocument();
+    expect(account.getByRole("button", { name: "Sign out" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Sign in to Cua" })).toBeNull();
+
+    // The event can also land after the rejection: the error stays.
+    await act(async () => emitSignedIn("user@cua.ai"));
+    expect(account.getByRole("alert")).toHaveTextContent("the keychain is locked");
+  });
+
+  it.each([
+    [new Error("disk full"), "Could not sign out: disk full"],
+    [undefined, "Could not sign out. Try again."],
+  ])("words a sign-out rejection of %s", async (rejection, text) => {
+    const user = userEvent.setup();
+    const { auth } = mockAuth();
+    auth.signOut.mockRejectedValueOnce(rejection);
+    renderPanel({ auth, signedInIdentity: "user@cua.ai" });
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(text);
+  });
+
+  it("clears the sign-out error on a retry that works", async () => {
+    const user = userEvent.setup();
+    const { auth } = mockAuth();
+    auth.signOut.mockRejectedValueOnce("could not sign out: the keychain is locked");
+    renderPanel({ auth, signedInIdentity: "user@cua.ai" });
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(auth.signOut).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Sign in to Cua" })).toBeInTheDocument();
+  });
+
+  it("signs out once, and stays signed in until the shell answers", async () => {
+    const { auth } = mockAuth();
+    let finish: () => void = () => {};
+    auth.signOut.mockImplementation(() => new Promise<void>((resolve) => (finish = resolve)));
+    renderPanel({ auth, signedInIdentity: "user@cua.ai" });
+    const button = screen.getByRole("button", { name: "Sign out" });
+    // Two clicks before React renders the disabled button.
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+    expect(auth.signOut).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("user@cua.ai")).toBeInTheDocument();
+    expect(button).toBeDisabled();
+
+    await act(async () => finish());
+    expect(screen.queryByText("user@cua.ai")).toBeNull();
+    expect(screen.getByRole("button", { name: "Sign in to Cua" })).toBeEnabled();
+  });
+
+  it("shows the shell's own reason when sign-in cannot start", async () => {
+    const user = userEvent.setup();
+    const { auth } = mockAuth();
+    auth.beginSignIn.mockRejectedValueOnce("the sign-in server did not answer");
+    renderPanel({ auth });
+    await user.click(screen.getByRole("button", { name: "Sign in to Cua" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("the sign-in server did not answer");
+  });
+
+  it("does not wait on a sign-in that failed before it finished starting", async () => {
+    const user = userEvent.setup();
+    const { auth, emitFailed } = mockAuth();
+    auth.beginSignIn.mockImplementationOnce(async () => {
+      emitFailed("access denied");
+      return { userCode: "WXYZ-1234", verificationUri: "https://auth.cua.ai/device" };
+    });
+    renderPanel({ auth });
+    await user.click(screen.getByRole("button", { name: "Sign in to Cua" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("access denied");
+    expect(screen.queryByText("WXYZ-1234")).toBeNull();
+  });
+
+  it("changes the account in the same paint as the window around it", () => {
+    const { auth } = mockAuth();
+    const painted: string[] = [];
+    let changeAccount: (identity?: string) => void = () => {};
+    function Window() {
+      const [identity, setIdentity] = useState<string | undefined>("user@cua.ai");
+      changeAccount = setIdentity;
+      // Runs once this account is in the DOM, before the browser paints it.
+      useLayoutEffect(() => {
+        const account = within(screen.getByRole("region", { name: "Account" }));
+        painted.push(`${identity}: ${account.queryByText("user@cua.ai") ? "signed in" : "signed out"}`);
+      }, [identity]);
+      return (
+        <SettingsPanel
+          menuBar={false}
+          onMenuBarMode={vi.fn()}
+          onOpenExternal={vi.fn()}
+          onClose={vi.fn()}
+          auth={auth}
+          signedInIdentity={identity}
+        />
+      );
+    }
+    render(<Window />);
+    act(() => changeAccount(undefined));
+    act(() => changeAccount("user@cua.ai"));
+    expect(painted).toEqual(["user@cua.ai: signed in", "undefined: signed out", "user@cua.ai: signed in"]);
+  });
+
+  it("drops a subscription that is ready only after the panel closed", async () => {
+    const { auth } = mockAuth();
+    const off = vi.fn();
+    let ready: (off: () => void) => void = () => {};
+    const late = { ...auth, onSignedIn: () => new Promise<() => void>((resolve) => (ready = resolve)) };
+    const { unmount } = render(
+      <SettingsPanel menuBar={false} onMenuBarMode={vi.fn()} onOpenExternal={vi.fn()} onClose={vi.fn()} auth={late} />,
+    );
+    unmount();
+    await act(async () => ready(off));
+    expect(off).toHaveBeenCalledTimes(1);
   });
 
   it("surfaces a sign-in failure with a retry", async () => {

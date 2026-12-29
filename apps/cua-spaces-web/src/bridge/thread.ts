@@ -350,6 +350,8 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
     [setLive],
   );
   const loadingEarlier = useRef(false);
+  /** Moves on with the Space shown: an answer asked for in another one is not drawn in this one. */
+  const shown = useRef(0);
   const merge = useCallback((more: readonly ThreadEntry[]) => {
     if (!more.length) return;
     setEntries((was) => dedupe([...was, ...more]));
@@ -368,6 +370,8 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
     setShares([]);
     setLive([]);
     setHasMoreBefore(false);
+    shown.current += 1;
+    loadingEarlier.current = false;
     if (!spaceId || !data) return;
     let alive = true;
     let cursor = 0;
@@ -387,27 +391,37 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
     document.addEventListener("visibilitychange", onVisible);
     void (async () => {
       let backoff = 1_000;
-      try {
-        const first = await data.call("thread.read", { spaceId, limit: FIRST_PAGE });
-        if (!alive) return;
-        cursor = first.cursor;
-        liveKey = first.live.key;
-        setLive(first.live.agents);
-        merge(first.entries);
-        setMe(first.me);
-        setRole(first.role);
-        setHasMoreBefore(first.hasMoreBefore);
-        setReadSeq(first.readSeq ?? readSeqFrom(first.entries, first.unread, first.me));
-        setStatus("ready");
-        markRead();
-      } catch (e) {
-        if (!alive) return;
-        if (isMissingThreadTool(e)) {
-          setStatus("unsupported");
-          return;
+      // The first page says who reads and from where; the follow goes on from it. Asked again until it answers.
+      let read = false;
+      while (!read) {
+        try {
+          const first = await data.call("thread.read", { spaceId, limit: FIRST_PAGE });
+          if (!alive) return;
+          cursor = first.cursor;
+          liveKey = first.live.key;
+          setLive(first.live.agents);
+          merge(first.entries);
+          setMe(first.me);
+          setRole(first.role);
+          setHasMoreBefore(first.hasMoreBefore);
+          setReadSeq(first.readSeq ?? readSeqFrom(first.entries, first.unread, first.me));
+          setStatus("ready");
+          setError(null);
+          markRead();
+          read = true;
+          backoff = 1_000;
+        } catch (e) {
+          if (!alive) return;
+          if (isMissingThreadTool(e)) {
+            setStatus("unsupported");
+            return;
+          }
+          setError(message(e));
+          setStatus("error");
+          await sleep(backoff);
+          if (!alive) return;
+          backoff = Math.min(MAX_BACKOFF_MS, backoff * 2);
         }
-        setError(message(e));
-        setStatus("error");
       }
       while (alive) {
         try {
@@ -483,21 +497,25 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
     const oldest = entries[0]?.seq;
     if (!spaceId || !data || !hasMoreBefore || oldest === undefined || loadingEarlier.current) return;
     loadingEarlier.current = true;
+    const at = shown.current;
     try {
       const page = await data.call("thread.read", { spaceId, before: oldest, limit: FIRST_PAGE });
+      if (at !== shown.current) return;
       merge(page.entries);
       setHasMoreBefore(page.hasMoreBefore && page.entries.length > 0);
     } catch (e) {
-      setError(message(e));
+      if (at === shown.current) setError(message(e));
     } finally {
-      loadingEarlier.current = false;
+      if (at === shown.current) loadingEarlier.current = false;
     }
   }, [data, spaceId, entries, hasMoreBefore, merge]);
 
   const post = useCallback(
     async (text: string, view?: ThreadView | null, replyTo?: number | null) => {
       if (!spaceId || !data || !text.trim()) return null;
+      const at = shown.current;
       const entry = await data.call("thread.post", { spaceId, text: text.trim(), ...(view ? { view } : {}), ...(replyTo != null ? { replyTo } : {}) });
+      if (at !== shown.current) return entry ?? null;
       if (entry) merge([entry]);
       // Your own message: everything above it is read; the divider goes.
       setReadSeq(null);
@@ -508,8 +526,9 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
   const answer = useCallback(
     async (approval: number, approve: boolean) => {
       if (!spaceId || !data) return;
+      const at = shown.current;
       const entry = await data.call("thread.post", { spaceId, text: approve ? "Approved" : "Denied", answer: { approval, approve } });
-      if (entry) merge([entry]);
+      if (entry && at === shown.current) merge([entry]);
     },
     [data, spaceId, merge],
   );
@@ -517,8 +536,9 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
   const setRights = useCallback(
     async (name: string, rights: Partial<AgentRights>) => {
       if (!spaceId || !data) return;
+      const at = shown.current;
       const m = await data.call("thread.setRights", { spaceId, name, ...rights });
-      if (m) setMembers((was) => was.map((x) => (x.name === m.name ? m : x)));
+      if (m && at === shown.current) setMembers((was) => was.map((x) => (x.name === m.name ? m : x)));
     },
     [data, spaceId],
   );
@@ -526,7 +546,9 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
   const removeAgent = useCallback(
     async (name: string) => {
       if (!spaceId || !data) return;
+      const at = shown.current;
       await data.call("thread.agentRemove", { spaceId, name });
+      if (at !== shown.current) return;
       // It leaves the members now; its posts stay, and the daemon's note arrives with the next read.
       setMembers((was) => was.filter((x) => x.name !== name));
       membersDue.current();

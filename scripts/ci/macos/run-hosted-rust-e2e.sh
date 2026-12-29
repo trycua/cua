@@ -111,14 +111,14 @@ capture_diagnostics() {
     -name 'cua-driver*' -newer "${BOOTSTRAP_DIR}/phase.txt" \
     -exec cp {} "${BOOTSTRAP_DIR}/" \; 2>/dev/null
   if [[ -x "${INSTALLED_BIN}" ]]; then
-    "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" status \
+    "${INSTALLED_BIN}" status --socket "${DAEMON_SOCKET}" \
       > "${BOOTSTRAP_DIR}/daemon-status.txt" 2>&1
-    "${INSTALLED_BIN}" permissions status --json \
+    "${INSTALLED_BIN}" permissions status --socket "${DAEMON_SOCKET}" --json \
       > "${BOOTSTRAP_DIR}/permissions-final.json" 2> "${BOOTSTRAP_DIR}/permissions-final.err"
     codesign -dvvv -r- "${LOCAL_APP}" \
       > "${BOOTSTRAP_DIR}/codesign-final.txt" 2>&1
     if [[ "${DAEMON_STARTED}" == 1 ]]; then
-      "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" stop >/dev/null 2>&1
+      "${INSTALLED_BIN}" stop --socket "${DAEMON_SOCKET}" >/dev/null 2>&1
     fi
   fi
   if [[ "${command_status}" == 0 ]]; then
@@ -460,18 +460,19 @@ mark_phase "daemon-start"
 # They hold the reason a daemon exits or stops answering, so keep both.
 : > "${DAEMON_LOG}"
 open -n -g --stdout "${DAEMON_LOG}" --stderr "${DAEMON_LOG}" "${LOCAL_APP}" --args \
-  --socket "${DAEMON_SOCKET}" \
   serve \
+  --socket "${DAEMON_SOCKET}" \
   --permission-mode unrestricted \
   --dangerously-bypass-approvals
 DAEMON_STARTED=1
 
 PERMISSIONS_READY=0
 for _ in {1..60}; do
-  if "${INSTALLED_BIN}" permissions status --json \
+  if "${INSTALLED_BIN}" permissions status --socket "${DAEMON_SOCKET}" --json \
       > "${BOOTSTRAP_DIR}/permissions.json" 2> "${BOOTSTRAP_DIR}/permissions.err" \
       && jq -e '
-        .accessibility == true
+        .daemon_running == true
+        and .accessibility == true
         and .screen_recording == true
         and .screen_recording_capturable == null
         and .direct_capture_status == "not_checked"
@@ -486,11 +487,11 @@ done
   || fail "installed daemon did not report the seeded app-specific permissions"
 [[ -S "${DAEMON_SOCKET}" ]] || fail "installed daemon socket is missing"
 
-"${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" call get_config '{}' \
+"${INSTALLED_BIN}" call --socket "${DAEMON_SOCKET}" get_config '{}' \
   > "${BOOTSTRAP_DIR}/driver-config.json"
 grep -Fq "${SOURCE_SHA}" "${BOOTSTRAP_DIR}/driver-config.json" \
   || fail "installed daemon did not report the requested source SHA"
-"${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" list_apps '{}' \
+"${INSTALLED_BIN}" call --socket "${DAEMON_SOCKET}" list_apps '{}' \
   > "${BOOTSTRAP_DIR}/driver-list-apps.json"
 
 # Record what a daemon that stopped answering is doing before it is restarted:
@@ -499,7 +500,7 @@ grep -Fq "${SOURCE_SHA}" "${BOOTSTRAP_DIR}/driver-config.json" \
 capture_wedged_daemon() {
   local daemon_pid
   local seen=0
-  for daemon_pid in $(pgrep -f "cua-driver-local --socket ${DAEMON_SOCKET} serve" 2>/dev/null); do
+  for daemon_pid in $(pgrep -f "cua-driver-local serve --socket ${DAEMON_SOCKET}" 2>/dev/null); do
     seen=1
     printf '%s daemon pid %s still running; sampling it\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${daemon_pid}"
@@ -515,14 +516,14 @@ capture_wedged_daemon() {
 watch_daemon() {
   local daemon_status
   while sleep 3; do
-    daemon_status="$("${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" status 2>&1 || true)"
+    daemon_status="$("${INSTALLED_BIN}" status --socket "${DAEMON_SOCKET}" 2>&1 || true)"
     if [[ "${daemon_status}" != *"permission mode: unrestricted"* ]]; then
       printf '%s daemon status probe failed; confirming before restart\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       printf '%s\n' "${daemon_status}"
       for _ in {1..3}; do
         sleep 1
-        daemon_status="$("${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" status 2>&1 || true)"
+        daemon_status="$("${INSTALLED_BIN}" status --socket "${DAEMON_SOCKET}" 2>&1 || true)"
         [[ "${daemon_status}" == *"permission mode: unrestricted"* ]] && break
       done
       if [[ "${daemon_status}" == *"permission mode: unrestricted"* ]]; then
@@ -532,15 +533,15 @@ watch_daemon() {
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       printf '%s\n' "${daemon_status}"
       capture_wedged_daemon
-      "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" stop >/dev/null 2>&1 || true
+      "${INSTALLED_BIN}" stop --socket "${DAEMON_SOCKET}" >/dev/null 2>&1 || true
       open -n -g --stdout "${DAEMON_LOG}" --stderr "${DAEMON_LOG}" "${LOCAL_APP}" --args \
-        --socket "${DAEMON_SOCKET}" \
         serve \
+        --socket "${DAEMON_SOCKET}" \
         --permission-mode unrestricted \
         --dangerously-bypass-approvals
       for _ in {1..60}; do
         sleep 1
-        daemon_status="$("${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" status 2>&1 || true)"
+        daemon_status="$("${INSTALLED_BIN}" status --socket "${DAEMON_SOCKET}" 2>&1 || true)"
         [[ "${daemon_status}" == *"permission mode: unrestricted"* ]] && break
       done
     fi

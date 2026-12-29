@@ -12,6 +12,7 @@ error text.
 |---|---|
 | `image_pull_not_found` | The image is not in the registry. |
 | `image_pull_auth` | The registry refused the download. |
+| `image_pull_tls` | The registry's TLS certificate is not trusted, usually because a corporate proxy inspects HTTPS and the container engine does not trust its CA. |
 | `image_pull_network` | The network failed or timed out during the download. |
 | `image_pull_rate_limited` | The registry rate-limited the download. |
 | `image_pull` | The download failed for another reason, or stopped partway. |
@@ -87,7 +88,7 @@ when it fails for a reason that usually passes: `runtime_start`,
 `vm_boot_timeout` or `services_unreachable`. It never retries a lasting
 cause, such as `insufficient_disk`, `runtime_permission`, `runtime_missing`,
 `runtime_not_running`, `unsupported`, `invalid_argument`, `local_network`,
-`out_of_memory` or `quota_exceeded`.
+`out_of_memory`, `image_pull_tls` or `quota_exceeded`.
 
 `cua_space_create` is sent once per create, for its final outcome, with
 `retry_attempt` set to `1` when the app retried it. A retried create that

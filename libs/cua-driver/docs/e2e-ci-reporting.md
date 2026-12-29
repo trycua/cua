@@ -187,7 +187,7 @@ fields into `cua-e2e-result/v2` and adds the observation:
 | Refuse | Delivered | Any | Fail pending contract review |
 
 The structured refusal enum currently recognizes
-`background_unavailable`, `background_occluded`, and
+`background_unavailable`, `target_occluded`, `foreground_unavailable`, and
 `background_uipi_blocked`. Each refusal case declares the exact subset allowed
 by its controlled setup. String-prefix or message-substring matching is not
 accepted.

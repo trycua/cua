@@ -21,7 +21,7 @@
 //! - **Origin.** Only agent input draws an agent cursor. Input a trusted host
 //!   relays for a human (a Cua Spaces viewer clicking through a media
 //!   stream) is marked [`InputOrigin::Human`] with the private
-//!   [`INPUT_ORIGIN_ARG`]; its session never draws the overlay, because the
+//!   [`InputOrigin`]; its session never draws the overlay, because the
 //!   viewer already sees its own cursor and a second, agent-styled one on
 //!   the guest desktop would misattribute the human's action. Every platform
 //!   overlay checks [`overlay_suppressed`] at its single command entry point,
@@ -31,12 +31,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-/// Private (underscore-prefixed, so never caller-forgeable) tool argument a
-/// trusted adapter sets to say who originated the input: `"human"` or
-/// `"agent"`. Public callers' reserved arguments are stripped at every
-/// ingress, so an agent cannot hide its cursor by claiming to be a human.
-pub const INPUT_ORIGIN_ARG: &str = "_input_origin";
 
 /// Who originated a driver session's input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,7 +50,7 @@ impl InputOrigin {
         }
     }
 
-    /// Parse the [`INPUT_ORIGIN_ARG`] value; anything else is `None`.
+    /// Parse the [`InputOrigin`] value; anything else is `None`.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "agent" => Some(Self::Agent),
@@ -123,37 +117,10 @@ pub fn set_explicit_cursor(session: &str, enabled: bool) {
 }
 
 pub fn cursor_session(args: &serde_json::Value) -> Option<&str> {
-    ["session", "_session_id"]
-        .into_iter()
-        .find_map(|k| args.get(k)?.as_str().filter(|s| !s.is_empty()))
+    args.get("session")?.as_str().filter(|s| !s.is_empty())
 }
 
-/// An empty key suppresses native placement, animation and render commands
-/// before any work is scheduled. Cursor identity on the isolated route
-/// keeps each platform's anonymous and legacy-session behavior.
-pub fn input_cursor_key(
-    args: &serde_json::Value,
-    platform: cua_driver_contract::Platform,
-) -> String {
-    use cua_driver_contract::Platform;
-    if !crate::desktop_state::Dispatch::draw_cursor() {
-        return String::new();
-    }
-    match platform {
-        Platform::Linux => crate::tool_args::resolve_session_key(args),
-        Platform::Windows => crate::tool_args::session_key(args).unwrap_or_default(),
-        Platform::Macos => cursor_session(args).map(str::to_owned).unwrap_or_else(|| {
-            static ID: OnceLock<String> = OnceLock::new();
-            ID.get_or_init(|| format!("auto-{:x}", std::process::id()))
-                .clone()
-        }),
-    }
-}
-
-pub(crate) fn explicit_cursor(args: &serde_json::Value) -> bool {
-    let Some(key) = cursor_session(args) else {
-        return false;
-    };
+pub(crate) fn explicit_for(key: &str) -> bool {
     origins()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -189,20 +156,15 @@ pub const AGENT_CURSOR_FADE: Duration = Duration::from_millis(180);
 pub const AGENT_CURSOR_HIDDEN_ALPHA: f64 = 0.004;
 
 /// [`AGENT_CURSOR_IDLE_TIMEOUT`] in milliseconds, the unit of the public
-/// `idle_hide_ms` motion setting.
+/// `--idle-hide-ms` option.
 pub fn default_idle_hide_ms() -> f64 {
     AGENT_CURSOR_IDLE_TIMEOUT.as_secs_f64() * 1000.0
 }
 
-/// Whether `idle_hide_ms` enables idle hiding (positive and finite).
-fn idle_hiding(idle_hide_ms: f64) -> bool {
-    idle_hide_ms.is_finite() && idle_hide_ms > 0.0
-}
-
 /// Opacity of a cursor that has been idle for `idle_secs`, with the fade
-/// starting after `idle_hide_ms` (0 disables idle hiding).
+/// starting after `idle_hide_ms` (0 or not finite disables idle hiding).
 pub fn idle_alpha(idle_secs: f64, idle_hide_ms: f64) -> f64 {
-    if !idle_hiding(idle_hide_ms) {
+    if !idle_hide_ms.is_finite() || idle_hide_ms <= 0.0 {
         return 1.0;
     }
     let fade_start = idle_hide_ms / 1000.0;
@@ -216,47 +178,24 @@ pub fn idle_alpha(idle_secs: f64, idle_hide_ms: f64) -> f64 {
     }
 }
 
-/// Idle and session-end state of one agent cursor, advanced by the render
-/// loop's frame delta.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Idle state of one agent cursor, advanced by the overlay's frame delta.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AgentCursorVisibility {
     idle_secs: f64,
-    ended: bool,
-}
-
-impl Default for AgentCursorVisibility {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl AgentCursorVisibility {
     pub const fn new() -> Self {
-        Self {
-            idle_secs: 0.0,
-            ended: false,
-        }
+        Self { idle_secs: 0.0 }
     }
 
     /// The session acted through this cursor: show it and restart the idle
-    /// clock. An ended cursor stays hidden; the owning session must be
-    /// revived first (see [`Self::revive`]).
+    /// clock.
     pub fn activity(&mut self) {
         self.idle_secs = 0.0;
     }
 
-    /// The owning session ended: hide at once.
-    pub fn end(&mut self) {
-        self.ended = true;
-    }
-
-    /// An explicit `start_session` revived the owning session.
-    pub fn revive(&mut self) {
-        self.ended = false;
-        self.idle_secs = 0.0;
-    }
-
-    /// Advance by `dt` seconds. `busy` (a glide, spring or click in progress)
+    /// Advance by `dt` seconds. `busy` (a glide, click or held button)
     /// counts as activity.
     pub fn tick(&mut self, dt: f64, busy: bool) {
         if busy {
@@ -270,122 +209,11 @@ impl AgentCursorVisibility {
         self.idle_secs
     }
 
-    /// Set the idle clock directly (render loops that credit wall-clock time
-    /// while parked).
-    pub fn set_idle_secs(&mut self, idle_secs: f64) {
-        if idle_secs.is_finite() {
-            self.idle_secs = idle_secs.max(0.0);
-        }
-    }
-
     /// Current opacity multiplier, 0 to 1.
     pub fn alpha(&self, idle_hide_ms: f64) -> f64 {
-        if self.ended {
-            0.0
-        } else {
-            idle_alpha(self.idle_secs, idle_hide_ms)
-        }
-    }
-
-    pub fn is_hidden(&self, idle_hide_ms: f64) -> bool {
-        self.alpha(idle_hide_ms) < AGENT_CURSOR_HIDDEN_ALPHA
-    }
-
-    /// Time until the idle fade starts, or `None` when it already started,
-    /// the cursor ended, or idle hiding is off. Render loops that park while
-    /// nothing moves sleep at most this long.
-    pub fn until_idle_fade(&self, idle_hide_ms: f64) -> Option<Duration> {
-        if self.ended || !idle_hiding(idle_hide_ms) {
-            return None;
-        }
-        let remaining = idle_hide_ms / 1000.0 - self.idle_secs;
-        (remaining > 0.0).then(|| Duration::from_secs_f64(remaining))
+        idle_alpha(self.idle_secs, idle_hide_ms)
     }
 }
-
-/// What a single-cursor surface should do after an event.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SharedSurfaceAction {
-    /// Draw the command; `switched` is true when a different session now owns
-    /// the surface (restyle it for that session).
-    Draw { switched: bool },
-    /// Hide the surface.
-    Hide,
-    /// Leave the surface as it is.
-    Keep,
-}
-
-/// Arbitration for a backend that can draw only one agent cursor, such as the
-/// GNOME Shell helper. The surface belongs to the session that drew last; only
-/// that session's end, or its idle timeout, hides it. Another session ending
-/// leaves it alone.
-#[derive(Debug, Clone, Default)]
-pub struct SharedCursorSurface {
-    owner: Option<String>,
-    last_activity: Option<Instant>,
-    ended: std::collections::HashSet<String>,
-}
-
-impl SharedCursorSurface {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A render command for `key` at `now`.
-    pub fn on_command(&mut self, key: &str, now: Instant) -> SharedSurfaceAction {
-        if self.ended.contains(key) {
-            return SharedSurfaceAction::Keep;
-        }
-        let switched = self.owner.as_deref() != Some(key);
-        self.owner = Some(key.to_owned());
-        self.last_activity = Some(now);
-        SharedSurfaceAction::Draw { switched }
-    }
-
-    /// The session behind `key` ended.
-    pub fn on_session_end(&mut self, key: &str) -> SharedSurfaceAction {
-        if key.is_empty() || key == "default" {
-            return SharedSurfaceAction::Keep;
-        }
-        self.ended.insert(key.to_owned());
-        if self.owner.as_deref() == Some(key) {
-            self.owner = None;
-            self.last_activity = None;
-            SharedSurfaceAction::Hide
-        } else {
-            SharedSurfaceAction::Keep
-        }
-    }
-
-    /// The session behind `key` was explicitly revived.
-    pub fn on_session_revive(&mut self, key: &str) {
-        self.ended.remove(key);
-    }
-
-    /// Check the idle timeout at `now`.
-    pub fn poll_idle(&mut self, now: Instant, idle_timeout: Duration) -> SharedSurfaceAction {
-        match self.last_activity {
-            Some(at) if now.saturating_duration_since(at) >= idle_timeout => {
-                self.last_activity = None;
-                SharedSurfaceAction::Hide
-            }
-            _ => SharedSurfaceAction::Keep,
-        }
-    }
-
-    /// When the idle timeout hides the surface, if it is showing.
-    pub fn idle_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
-        self.last_activity.map(|at| at + idle_timeout)
-    }
-
-    pub fn owner(&self) -> Option<&str> {
-        self.owner.as_deref()
-    }
-}
-
-/// Canonical refusal code returned when an explicit agent-cursor overlay tool
-/// cannot be serviced because no live overlay renderer is attached.
-pub const OVERLAY_FACILITY_UNAVAILABLE_CODE: &str = "facility_unavailable";
 
 /// Maximum time an explicit cursor-overlay tool waits for an in-flight overlay
 /// thread or main-thread event loop startup to finish before reporting
@@ -417,15 +245,12 @@ pub enum OverlayUnavailableReason {
     RendererNotStarted,
     /// The overlay render loop or event loop exited or disconnected.
     RendererStopped,
-    /// The overlay command queue is full, so the renderer is not draining
-    /// commands.
-    CommandQueueFull,
     /// This session's overlay is suppressed because its input origin is human.
     SuppressedForSession,
 }
 
 impl OverlayUnavailableReason {
-    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::protocol::ToolResult {
+    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::os::Refusal {
         use cua_driver_contract::Platform::{Linux, Macos, Windows};
         use OverlayUnavailableReason::*;
         let (facility, system) = match platform {
@@ -441,7 +266,6 @@ impl OverlayUnavailableReason {
                 SDK runtime or `--no-overlay`); use a private worker or daemon-backed host when a \
                 visible agent cursor is required",
             (SuppressedForSession,_)=>"the agent cursor overlay is suppressed for this human-origin session",
-            (CommandQueueFull,_)=>&format!("the {system} overlay command queue is full and not draining"),
             (NoDisplay,Linux)=>"no usable X11 display or active Wayland output could be opened for the cursor overlay",
             (NoDisplay,Macos)=>"no active macOS display layout is available to host the cursor overlay",
             (NoDisplay,Windows)=>"the Windows virtual screen reported non-positive bounds (no active display)",
@@ -464,11 +288,11 @@ impl OverlayUnavailableReason {
             (InitializationFailed,Windows)=>"the Windows overlay thread could not initialize its layered window or render timer",
             (InitializationFailed | UnsupportedCompositor,Macos)=>"the macOS overlay renderer failed to initialize",
         };
-        cursor_overlay_unavailable(
-            facility,
-            self,
-            format!("{system} agent cursor overlay is unavailable: {detail}"),
+        crate::os::Refusal::new(
+            crate::os::RefusalCode::FacilityUnavailable,
+            format!("{system} agent cursor overlay is unavailable ({facility}): {detail}"),
         )
+        .reason(self.as_str())
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -481,7 +305,6 @@ impl OverlayUnavailableReason {
             Self::InitializationFailed => "initialization_failed",
             Self::RendererNotStarted => "renderer_not_started",
             Self::RendererStopped => "renderer_stopped",
-            Self::CommandQueueFull => "command_queue_full",
             Self::SuppressedForSession => "suppressed_for_session",
         }
     }
@@ -606,41 +429,6 @@ impl OverlayHostTracker {
     }
 }
 
-/// Map a non-blocking channel send result onto the corresponding overlay
-/// unavailability reason.
-pub fn overlay_unavailable_from_try_send<T>(
-    result: Result<(), std::sync::mpsc::TrySendError<T>>,
-) -> Result<(), OverlayUnavailableReason> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-            Err(OverlayUnavailableReason::RendererStopped)
-        }
-        Err(std::sync::mpsc::TrySendError::Full(_)) => {
-            Err(OverlayUnavailableReason::CommandQueueFull)
-        }
-    }
-}
-
-/// Build the canonical structured `facility_unavailable` refusal for an
-/// agent-cursor overlay tool when no live overlay renderer can service it.
-pub fn cursor_overlay_unavailable(
-    facility: &str,
-    reason: OverlayUnavailableReason,
-    message: impl Into<String>,
-) -> crate::protocol::ToolResult {
-    let message = message.into();
-    crate::protocol::ToolResult::error(message.clone()).with_structured(serde_json::json!({
-        "status": "refused",
-        "refusal": {
-            "code": OVERLAY_FACILITY_UNAVAILABLE_CODE,
-            "facility": facility,
-            "reason": reason.as_str(),
-            "message": message,
-        }
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,20 +465,18 @@ mod tests {
         let mut cursor = AgentCursorVisibility::new();
         cursor.tick(14.9, false);
         assert_eq!(cursor.alpha(IDLE_MS), 1.0);
-        assert!(cursor.until_idle_fade(IDLE_MS).is_some());
         cursor.tick(0.1 + AGENT_CURSOR_FADE.as_secs_f64() / 2.0, false);
         let mid = cursor.alpha(IDLE_MS);
         assert!(mid > 0.0 && mid < 1.0, "mid-fade alpha {mid}");
-        assert_eq!(cursor.until_idle_fade(IDLE_MS), None);
         cursor.tick(AGENT_CURSOR_FADE.as_secs_f64(), false);
-        assert!(cursor.is_hidden(IDLE_MS));
+        assert!(cursor.alpha(IDLE_MS) == 0.0);
     }
 
     #[test]
     fn activity_and_motion_reset_the_idle_clock() {
         let mut cursor = AgentCursorVisibility::new();
         cursor.tick(20.0, false);
-        assert!(cursor.is_hidden(IDLE_MS));
+        assert!(cursor.alpha(IDLE_MS) == 0.0);
         cursor.activity();
         assert_eq!(cursor.alpha(IDLE_MS), 1.0);
         cursor.tick(10.0, false);
@@ -704,91 +490,6 @@ mod tests {
         let mut cursor = AgentCursorVisibility::new();
         cursor.tick(3600.0, false);
         assert_eq!(cursor.alpha(0.0), 1.0);
-        assert_eq!(cursor.until_idle_fade(0.0), None);
-    }
-
-    #[test]
-    fn session_end_hides_at_once_and_only_revive_restores() {
-        let mut cursor = AgentCursorVisibility::new();
-        cursor.end();
-        assert_eq!(cursor.alpha(IDLE_MS), 0.0, "no fade after session end");
-        assert_eq!(cursor.until_idle_fade(IDLE_MS), None);
-        cursor.activity();
-        assert!(
-            cursor.is_hidden(IDLE_MS),
-            "a late action cannot resurrect it"
-        );
-        cursor.revive();
-        assert_eq!(cursor.alpha(IDLE_MS), 1.0);
-    }
-
-    #[test]
-    fn ending_one_cursor_leaves_another_visible() {
-        let mut a = AgentCursorVisibility::new();
-        let mut b = AgentCursorVisibility::new();
-        a.end();
-        b.tick(1.0, false);
-        assert!(a.is_hidden(IDLE_MS));
-        assert_eq!(b.alpha(IDLE_MS), 1.0);
-    }
-
-    #[test]
-    fn shared_surface_hides_only_for_its_owner() {
-        let now = Instant::now();
-        let mut surface = SharedCursorSurface::new();
-        assert_eq!(
-            surface.on_command("run-a", now),
-            SharedSurfaceAction::Draw { switched: true }
-        );
-        assert_eq!(
-            surface.on_command("run-a", now),
-            SharedSurfaceAction::Draw { switched: false }
-        );
-        // Another session (that never drew, or drew earlier) ending keeps it.
-        assert_eq!(surface.on_session_end("run-b"), SharedSurfaceAction::Keep);
-        assert_eq!(surface.owner(), Some("run-a"));
-        // A late command from the ended session cannot take the surface.
-        assert_eq!(surface.on_command("run-b", now), SharedSurfaceAction::Keep);
-        assert_eq!(surface.on_session_end("run-a"), SharedSurfaceAction::Hide);
-        assert_eq!(surface.owner(), None);
-        assert_eq!(surface.on_session_end("default"), SharedSurfaceAction::Keep);
-        surface.on_session_revive("run-b");
-        assert_eq!(
-            surface.on_command("run-b", now),
-            SharedSurfaceAction::Draw { switched: true }
-        );
-    }
-
-    #[test]
-    fn shared_surface_hides_after_idle_timeout() {
-        let start = Instant::now();
-        let mut surface = SharedCursorSurface::new();
-        surface.on_command("run-a", start);
-        assert_eq!(
-            surface.idle_deadline(AGENT_CURSOR_IDLE_TIMEOUT),
-            Some(start + AGENT_CURSOR_IDLE_TIMEOUT)
-        );
-        let before = start + AGENT_CURSOR_IDLE_TIMEOUT - Duration::from_millis(1);
-        assert_eq!(
-            surface.poll_idle(before, AGENT_CURSOR_IDLE_TIMEOUT),
-            SharedSurfaceAction::Keep
-        );
-        let after = start + AGENT_CURSOR_IDLE_TIMEOUT;
-        assert_eq!(
-            surface.poll_idle(after, AGENT_CURSOR_IDLE_TIMEOUT),
-            SharedSurfaceAction::Hide
-        );
-        // Hidden once: no repeated hides, no deadline until the next command.
-        assert_eq!(
-            surface.poll_idle(after, AGENT_CURSOR_IDLE_TIMEOUT),
-            SharedSurfaceAction::Keep
-        );
-        assert_eq!(surface.idle_deadline(AGENT_CURSOR_IDLE_TIMEOUT), None);
-        // The idle owner still owns it; its next action redraws in place.
-        assert_eq!(
-            surface.on_command("run-a", after),
-            SharedSurfaceAction::Draw { switched: false }
-        );
     }
 
     #[test]
@@ -878,21 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_try_send_and_refusal_envelope_match_contract() {
-        use std::sync::mpsc::sync_channel;
-
-        let (tx, rx) = sync_channel::<u8>(1);
-        assert_eq!(overlay_unavailable_from_try_send(tx.try_send(1)), Ok(()));
-        assert_eq!(
-            overlay_unavailable_from_try_send(tx.try_send(2)),
-            Err(OverlayUnavailableReason::CommandQueueFull)
-        );
-        drop(rx);
-        assert_eq!(
-            overlay_unavailable_from_try_send(tx.try_send(3)),
-            Err(OverlayUnavailableReason::RendererStopped)
-        );
-
+    fn the_refusal_envelope_matches_the_contract() {
         let reasons = [
             OverlayUnavailableReason::NotEnabledByHost,
             OverlayUnavailableReason::NoGraphicAccess,
@@ -902,40 +589,27 @@ mod tests {
             OverlayUnavailableReason::InitializationFailed,
             OverlayUnavailableReason::RendererNotStarted,
             OverlayUnavailableReason::RendererStopped,
-            OverlayUnavailableReason::CommandQueueFull,
             OverlayUnavailableReason::SuppressedForSession,
         ];
         let unique: std::collections::HashSet<&str> = reasons.iter().map(|r| r.as_str()).collect();
         assert_eq!(unique.len(), reasons.len());
 
-        let result = cursor_overlay_unavailable(
-            "windows_cursor_overlay",
-            OverlayUnavailableReason::NoDisplay,
-            "no active display",
-        );
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.as_ref().unwrap();
+        let refusal =
+            OverlayUnavailableReason::NoDisplay.refusal(cua_driver_contract::Platform::Windows);
+        let result = crate::protocol::ToolResult::from(refusal);
+        let structured = result.structured_content.clone().unwrap();
         assert_eq!(structured["status"], "refused");
-        assert_eq!(
-            structured["refusal"]["code"],
-            OVERLAY_FACILITY_UNAVAILABLE_CODE
-        );
-        assert_eq!(structured["refusal"]["facility"], "windows_cursor_overlay");
-        assert_eq!(structured["refusal"]["reason"], "no_display");
-        assert_eq!(structured["refusal"]["message"], "no active display");
-        assert!(cua_driver_contract::is_refusal_envelope(structured));
+        assert_eq!(structured["reason"], "no_display");
+        assert!(cua_driver_contract::is_refusal_envelope(&structured));
         for tool in ["set_agent_cursor", "get_agent_cursor_state"] {
             let wire = serde_json::to_value(&result).unwrap();
             let checked = crate::mcp_result::conforming_tool_result(tool, wire);
             assert_eq!(checked["isError"], true);
             assert_eq!(
                 checked["structuredContent"]["refusal"]["code"],
-                OVERLAY_FACILITY_UNAVAILABLE_CODE
+                "facility_unavailable"
             );
-            assert_eq!(
-                checked["structuredContent"]["refusal"]["reason"],
-                "no_display"
-            );
+            assert_eq!(checked["structuredContent"]["reason"], "no_display");
         }
     }
 }

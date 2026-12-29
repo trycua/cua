@@ -2,15 +2,15 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { useRouter } from "expo-router";
-import { useCallback, useState } from "react";
+import { useCallback } from "react";
 import { View } from "react-native";
 
-import { useBackend } from "../state/backend";
 import { useTheme } from "../theme/theme";
 import { Text } from "../ui/Text";
 import { useLayout } from "../layout/layout";
 import { HomeScreen } from "./home/HomeScreen";
 import { StreamView } from "./stream/StreamView";
+import { useDesktopControl } from "./stream/useDesktopControl";
 import { ThreadScreen } from "./thread/ThreadScreen";
 import { useSpaceList } from "../state/backend";
 
@@ -19,9 +19,8 @@ export function Workspace({ selected, onSelect, entry }: { selected: string | nu
   const { c } = useTheme();
   const layout = useLayout();
   const router = useRouter();
-  const backend = useBackend();
   const { list } = useSpaceList();
-  const [controlled, setControlled] = useState(false);
+  const { controlled, toggle: toggleControl } = useDesktopControl(selected);
   const space = list?.spaces.find((s) => s.id === selected);
 
   const open = useCallback(
@@ -33,13 +32,6 @@ export function Workspace({ selected, onSelect, entry }: { selected: string | nu
   );
   const settings = useCallback(() => router.push("/settings"), [router]);
   const newTask = useCallback(() => router.push("/new"), [router]);
-  const toggleControl = useCallback(
-    async (on: boolean) => {
-      setControlled(on);
-      if (selected) await backend.takeControl(selected, on).catch(() => setControlled(!on));
-    },
-    [backend, selected],
-  );
   const home = <HomeScreen onOpen={open} onSettings={settings} onNewTask={newTask} />;
   if (layout === "phone") return home;
 

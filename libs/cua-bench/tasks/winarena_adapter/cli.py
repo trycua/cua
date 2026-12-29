@@ -14,23 +14,35 @@ Usage:
 """
 
 import argparse
+import ipaddress
 import os
 import platform
 import subprocess
 import sys
-import urllib.request
 from pathlib import Path
+from typing import Optional
 
 # Get the adapter directory
 ADAPTER_DIR = Path(__file__).parent
 INFRA_DIR = ADAPTER_DIR / "infra"
 SCRIPTS_DIR = INFRA_DIR / "scripts"
 
-# Windows 11 Enterprise Evaluation ISO download URL (Microsoft official)
-WINDOWS_ISO_URL = "https://go.microsoft.com/fwlink/?linkid=2334167&clcid=0x409"
+# Windows 11 Enterprise Evaluation 25H2 (Microsoft official). This is the file that
+# https://go.microsoft.com/fwlink/?linkid=2334167&clcid=0x409 led to when it was pinned;
+# that link moves on to new builds, which have another hash.
+WINDOWS_ISO_URL = (
+    "https://software-static.download.prss.microsoft.com/dbazure/"
+    "888969d5-f34g-4e03-ac9d-1f9786c66749/26200.6584.250915-1905.25h2_ge_release_svc_refresh_"
+    "CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso"
+)
+WINDOWS_ISO_SHA256 = "a61adeab895ef5a4db436e0a7011c92a2ff17bb0357f58b13bbc4062e535e7b9"
 
 # Default container name
 DEFAULT_CONTAINER_NAME = "winarena"
+
+# The noVNC desktop and RDP have no password, so they are published on loopback
+# unless --bind-address asks for another interface.
+DEFAULT_BIND_ADDRESS = "127.0.0.1"
 
 
 def get_docker_image_name(mode: str = "azure") -> str:
@@ -38,6 +50,55 @@ def get_docker_image_name(mode: str = "azure") -> str:
     if mode == "dev":
         return "trycua/winarena-dev:latest"
     return "trycua/winarena:latest"
+
+
+def bind_address(value: str) -> str:
+    """Parse ``--bind-address``: an IP address of the host."""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an IP address") from error
+
+
+def publish_args(args) -> list[str]:
+    """``docker run`` flags that publish the VM's browser desktop and RDP."""
+    address = ipaddress.ip_address(args.bind_address)
+    if not address.is_loopback:
+        print(
+            f"Warning: publishing the VM desktop and RDP on {address}. They have no password; "
+            "anyone who can reach this address controls the VM."
+        )
+    host = f"[{address}]" if address.version == 6 else str(address)
+    return [
+        "-p",
+        f"{host}:{args.browser_port}:8006",
+        "-p",
+        f"{host}:{args.rdp_port}:3389",
+    ]
+
+
+def mount_args(image_path: Path) -> list[str]:
+    """``docker run`` flags for the VM disk and the setup scripts.
+
+    The VM writes its disk to ``/storage``. ``/shared`` holds setup scripts the
+    guest only reads, so it is read-only: otherwise a guest could edit files in
+    this checkout. The host writes ``install_config.json`` before the start.
+    """
+    setup_path = INFRA_DIR / "vm" / "setup"
+    return ["-v", f"{image_path}:/storage", "-v", f"{setup_path}:/shared:ro"]
+
+
+def api_key_args() -> list[str]:
+    """``docker run`` flags that pass the API keys on by name.
+
+    Docker reads the values from its own environment, so they never show up in
+    the process list or in printed commands.
+    """
+    if os.environ.get("OPENAI_API_KEY"):
+        return ["-e", "OPENAI_API_KEY"]
+    if os.environ.get("AZURE_API_KEY") and os.environ.get("AZURE_ENDPOINT"):
+        return ["-e", "AZURE_API_KEY", "-e", "AZURE_ENDPOINT"]
+    return []
 
 
 def check_docker():
@@ -113,42 +174,54 @@ def get_iso_path() -> Path:
     return get_data_dir() / "windows.iso"
 
 
-def download_windows_iso(dest_path: Path) -> bool:
+def iso_sha256(value: str) -> str:
+    """Parse ``--iso-sha256``."""
+    from .downloads import normalize_sha256
+
+    try:
+        return normalize_sha256(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def is_expected_iso(path: Path, sha256: str) -> bool:
+    """Whether ``path`` is the complete, unmodified ISO with this SHA-256."""
+    from .downloads import sha256_of
+
+    print(f"Verifying {path} (this takes a moment)...")
+    return sha256_of(path) == sha256
+
+
+def download_windows_iso(dest_path: Path, sha256: str = WINDOWS_ISO_SHA256) -> bool:
     """Download Windows 11 ISO from Microsoft.
 
-    Returns True if download succeeded, False otherwise.
+    ``dest_path`` only changes once the whole file is there and has the expected
+    SHA-256. Returns True if download succeeded, False otherwise.
     """
+    from .downloads import download_verified
+
     print("\nDownloading Windows 11 Enterprise Evaluation ISO...")
     print(f"  URL: {WINDOWS_ISO_URL}")
     print(f"  Destination: {dest_path}")
-    print("\n  This is a large file (~6GB) and may take a while.\n")
+    print("\n  This is a large file (~7GB) and may take a while.\n")
+
+    def report_progress(downloaded: int, total: Optional[int]) -> None:
+        downloaded_mb = downloaded / (1024 * 1024)
+        if total:
+            percent = min(100, downloaded * 100 / total)
+            total_mb = total / (1024 * 1024)
+            line = f"\r  Progress: {percent:.1f}% ({downloaded_mb:.1f}/{total_mb:.1f} MB)"
+        else:
+            line = f"\r  Downloaded: {downloaded_mb:.1f} MB"
+        print(line, end="", flush=True)
 
     try:
-        # Create parent directory if needed
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Download with progress
-        def report_progress(block_num, block_size, total_size):
-            downloaded = block_num * block_size
-            if total_size > 0:
-                percent = min(100, downloaded * 100 / total_size)
-                downloaded_mb = downloaded / (1024 * 1024)
-                total_mb = total_size / (1024 * 1024)
-                print(
-                    f"\r  Progress: {percent:.1f}% ({downloaded_mb:.1f}/{total_mb:.1f} MB)",
-                    end="",
-                    flush=True,
-                )
-            else:
-                downloaded_mb = downloaded / (1024 * 1024)
-                print(f"\r  Downloaded: {downloaded_mb:.1f} MB", end="", flush=True)
-
-        urllib.request.urlretrieve(WINDOWS_ISO_URL, dest_path, reporthook=report_progress)
-        print("\n\n✓ Download complete!")
-        return True
+        download_verified(WINDOWS_ISO_URL, dest_path, sha256, progress=report_progress)
     except Exception as e:
-        print(f"\n\n✗ Download failed: {e}")
+        print(f"\n\nDownload failed: {e}")
         return False
+    print("\n\nDownload complete and verified.")
+    return True
 
 
 # =============================================================================
@@ -189,12 +262,25 @@ def cmd_vm_setup(args):
         if not iso_path.exists():
             print(f"Error: ISO file not found: {iso_path}")
             return 1
+        if args.iso_sha256 and not is_expected_iso(iso_path, args.iso_sha256):
+            print(f"Error: {iso_path} does not have the SHA-256 {args.iso_sha256}")
+            return 1
     else:
         # Check default location
         default_iso = get_iso_path()
-        if default_iso.exists():
+        expected_sha256 = args.iso_sha256 or WINDOWS_ISO_SHA256
+        found = default_iso.exists()
+        if found and is_expected_iso(default_iso, expected_sha256):
             iso_path = default_iso
             print(f"Using existing ISO: {iso_path}")
+        elif found and not args.download_iso:
+            print(f"Error: {default_iso} is incomplete or not the expected ISO.")
+            print("Replace it with --download-iso, or name your own ISO with --iso.")
+            return 1
+        elif args.download_iso:
+            if not download_windows_iso(default_iso, expected_sha256):
+                return 1
+            iso_path = default_iso
         else:
             # No ISO found - prompt user
             print("\n" + "=" * 60)
@@ -202,7 +288,7 @@ def cmd_vm_setup(args):
             print("=" * 60)
             print("\nTo create a base image, you need a Windows 11 ISO file.")
             print("\nOptions:")
-            print("  1. Download automatically (~6GB):")
+            print("  1. Download automatically (~7GB):")
             print("     python -m tasks.winarena_adapter.cli vm setup --download-iso")
             print("\n  2. Provide your own ISO:")
             print("     python -m tasks.winarena_adapter.cli vm setup --iso /path/to/windows.iso")
@@ -210,13 +296,7 @@ def cmd_vm_setup(args):
             print(f"     {WINDOWS_ISO_URL}")
             print(f"     Then save to: {default_iso}")
             print()
-
-            if args.download_iso:
-                if not download_windows_iso(default_iso):
-                    return 1
-                iso_path = default_iso
-            else:
-                return 1
+            return 1
 
     print(f"\nUsing Windows ISO: {iso_path}")
 
@@ -259,20 +339,14 @@ def cmd_vm_setup(args):
         "run",
         "-t",  # Always allocate pseudo-TTY for QEMU
         "--rm",
-        "-p",
-        f"{args.browser_port}:8006",
-        "-p",
-        f"{args.rdp_port}:3389",
+        *publish_args(args),
         "--name",
         "winarena-setup",
         "--platform",
         "linux/amd64",
-        "-v",
-        f"{image_path}:/storage",
+        *mount_args(image_path),
         "-v",
         f"{iso_path}:/custom.iso:ro",  # Mount the Windows ISO
-        "-v",
-        f"{setup_path}:/shared",  # Mount setup folder for live updates
         "--cap-add",
         "NET_ADMIN",
         "--stop-timeout",
@@ -379,7 +453,6 @@ def cmd_vm_start(args):
 
     image_name = get_docker_image_name()
     image_path = get_image_path()
-    setup_path = INFRA_DIR / "vm" / "setup"
 
     # Check if base image exists
     windows_boot = image_path / "windows.boot"
@@ -418,18 +491,12 @@ def cmd_vm_start(args):
         "-d",  # Always detached for start command
         "-t",  # Pseudo-TTY for QEMU
         "--rm",
-        "-p",
-        f"{args.browser_port}:8006",
-        "-p",
-        f"{args.rdp_port}:3389",
+        *publish_args(args),
         "--name",
         container_name,
         "--platform",
         "linux/amd64",
-        "-v",
-        f"{image_path}:/storage",
-        "-v",
-        f"{setup_path}:/shared",  # Mount setup folder for live updates
+        *mount_args(image_path),
         "--cap-add",
         "NET_ADMIN",
         "--stop-timeout",
@@ -632,9 +699,6 @@ def cmd_task_run(args):
     print(f"  Browser: http://localhost:{args.browser_port}")
     print(f"  RDP: localhost:{args.rdp_port}")
 
-    # Get the setup folder path (contains setup.ps1, tools_config.json, etc.)
-    setup_path = INFRA_DIR / "vm" / "setup"
-
     container_name = args.container_name or DEFAULT_CONTAINER_NAME
 
     # Build docker command
@@ -643,18 +707,12 @@ def cmd_task_run(args):
         "run",
         "-it" if sys.stdout.isatty() else "-i",
         "--rm",
-        "-p",
-        f"{args.browser_port}:8006",
-        "-p",
-        f"{args.rdp_port}:3389",
+        *publish_args(args),
         "--name",
         container_name,
         "--platform",
         "linux/amd64",
-        "-v",
-        f"{image_path}:/storage",
-        "-v",
-        f"{setup_path}:/shared",  # Mount setup folder for live updates
+        *mount_args(image_path),
         "--cap-add",
         "NET_ADMIN",
         "--stop-timeout",
@@ -672,11 +730,7 @@ def cmd_task_run(args):
     docker_cmd.extend(["-e", f"CPU_CORES={args.cpus}"])
 
     # Add API keys from environment
-    if os.environ.get("OPENAI_API_KEY"):
-        docker_cmd.extend(["-e", f"OPENAI_API_KEY={os.environ['OPENAI_API_KEY']}"])
-    elif os.environ.get("AZURE_API_KEY") and os.environ.get("AZURE_ENDPOINT"):
-        docker_cmd.extend(["-e", f"AZURE_API_KEY={os.environ['AZURE_API_KEY']}"])
-        docker_cmd.extend(["-e", f"AZURE_ENDPOINT={os.environ['AZURE_ENDPOINT']}"])
+    docker_cmd.extend(api_key_args())
 
     docker_cmd.append(image_name)
 
@@ -739,7 +793,13 @@ Examples:
     vm_setup_parser = vm_subparsers.add_parser("setup", help="Create the Windows VM base image")
     vm_setup_parser.add_argument("--iso", help="Path to Windows 11 ISO file")
     vm_setup_parser.add_argument(
-        "--download-iso", action="store_true", help="Download Windows 11 ISO from Microsoft (~6GB)"
+        "--download-iso", action="store_true", help="Download Windows 11 ISO from Microsoft (~7GB)"
+    )
+    vm_setup_parser.add_argument(
+        "--iso-sha256",
+        type=iso_sha256,
+        help="SHA-256 the ISO must have (default: the pinned build; "
+        "with --iso, checked only if given)",
     )
     vm_setup_parser.add_argument(
         "--detach", "-d", action="store_true", help="Run in background (detached mode)"
@@ -762,6 +822,13 @@ Examples:
         "--browser-port", default="8006", help="noVNC port (default: 8006)"
     )
     vm_setup_parser.add_argument("--rdp-port", default="3390", help="RDP port (default: 3390)")
+    vm_setup_parser.add_argument(
+        "--bind-address",
+        type=bind_address,
+        default=DEFAULT_BIND_ADDRESS,
+        help="Host address to publish the noVNC and RDP ports on; "
+        "they have no password (default: %(default)s)",
+    )
     vm_setup_parser.set_defaults(func=cmd_vm_setup)
 
     # vm start
@@ -778,6 +845,13 @@ Examples:
         "--browser-port", default="8006", help="noVNC port (default: 8006)"
     )
     vm_start_parser.add_argument("--rdp-port", default="3390", help="RDP port (default: 3390)")
+    vm_start_parser.add_argument(
+        "--bind-address",
+        type=bind_address,
+        default=DEFAULT_BIND_ADDRESS,
+        help="Host address to publish the noVNC and RDP ports on; "
+        "they have no password (default: %(default)s)",
+    )
     vm_start_parser.add_argument(
         "--container-name", help=f"Container name (default: {DEFAULT_CONTAINER_NAME})"
     )
@@ -825,6 +899,13 @@ Examples:
         "--browser-port", default="8006", help="noVNC port (default: 8006)"
     )
     task_run_parser.add_argument("--rdp-port", default="3390", help="RDP port (default: 3390)")
+    task_run_parser.add_argument(
+        "--bind-address",
+        type=bind_address,
+        default=DEFAULT_BIND_ADDRESS,
+        help="Host address to publish the noVNC and RDP ports on; "
+        "they have no password (default: %(default)s)",
+    )
     task_run_parser.add_argument(
         "--container-name", help=f"Container name (default: {DEFAULT_CONTAINER_NAME})"
     )

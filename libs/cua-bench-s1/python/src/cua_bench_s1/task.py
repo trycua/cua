@@ -330,9 +330,12 @@ def dataset_hash(tasks: list[CuaTask]) -> str:
 
 def load_jsonl(path: str | Path) -> list[CuaTask]:
     tasks = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            tasks.append(CuaTask.from_json(json.loads(line)))
+    # Not str.splitlines(): it also splits on U+2028 and friends, which
+    # `save_jsonl` writes unescaped inside JSON strings.
+    with Path(path).open(encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                tasks.append(CuaTask.from_json(json.loads(line)))
     return tasks
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import math
 import sys
 import types
@@ -7,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import torch
 
 TRAINING_ROOT = Path(__file__).resolve().parents[2] / "training"
 sys.path.insert(0, str(TRAINING_ROOT))
@@ -18,6 +20,7 @@ except ImportError:
     sys.path.insert(0, str(BENCH_S1_SRC))
     from cua_bench_s1.task import CuaTask  # noqa: E402,F401
 
+import train_4b_rl  # noqa: E402
 from train_4b_rl import (  # noqa: E402
     MAX_OPTIONS,
     brier_step_coefficient,
@@ -249,3 +252,86 @@ def test_brier_pushes_confidence_toward_the_realized_outcome():
     assert brier_step_coefficient(0.9, 0.0, 4) > 0
     assert brier_step_coefficient(0.2, 1.0, 4) < 0
     assert brier_step_coefficient(1.0, 1.0, 4) == pytest.approx(0.0)
+
+
+def test_training_keeps_screenshots_for_the_update_then_removes_them(tmp_path, monkeypatch):
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    monkeypatch.setattr(train_4b_rl.tempfile, "tempdir", str(temp_root))
+    seen = []
+
+    class Env:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return None
+
+        async def reset(self):
+            return types.SimpleNamespace(
+                done=False, instruction="", metadata={}, screenshot=b"", step_count=0, reward=None
+            )
+
+        async def elements(self):
+            return []
+
+        async def step(self, action):
+            return types.SimpleNamespace(done=True, reward=1.0)
+
+    class FakePolicy:
+        def __init__(self, *args, **kwargs):
+            self.torch = torch
+            self.model = torch.nn.Linear(1, 1)
+            self.model.set_adapter = lambda name: None
+            self.model.save_pretrained = lambda path, selected_adapters: None
+            self.tokenizer = types.SimpleNamespace(save_pretrained=lambda path: None)
+
+        def encode(self, task):
+            return types.SimpleNamespace(options=["option"]), {}, [1]
+
+        def log_probs(self, inputs, letter_ids, *, adapter, grad):
+            return torch.zeros(1)
+
+    def render(png, elements, path):
+        Path(path).write_text(str(len(seen)))
+        return ["mark"]
+
+    async def no_values(env):
+        return {}
+
+    def accumulate(policy, group, args):
+        seen.extend(Path(task).read_text() for _, steps in group for task, _, _ in steps)
+        paths = {task for _, steps in group for task, _, _ in steps}
+        assert len(paths) == 2, "episodes of one group must not overwrite each other"
+        return False, {}
+
+    agentic = types.ModuleType("cua_bench_s1.agentic")
+    agentic.CuaBenchBasicEnv = Env
+    agentic.list_task_variants = lambda **kwargs: {"env": 1}
+    bench_types = types.ModuleType("cua_bench.types")
+    bench_types.WaitAction = object
+    monkeypatch.setitem(sys.modules, "cua_bench_s1.agentic", agentic)
+    monkeypatch.setitem(sys.modules, "cua_bench", types.ModuleType("cua_bench"))
+    monkeypatch.setitem(sys.modules, "cua_bench.types", bench_types)
+    monkeypatch.setattr(train_4b_rl, "Policy", FakePolicy)
+    monkeypatch.setattr(train_4b_rl, "live_values", no_values)
+    monkeypatch.setattr(train_4b_rl, "render_marked_screenshot", render)
+    monkeypatch.setattr(
+        train_4b_rl, "build_task_multimodal", lambda obs, marks, shot, *a, **k: shot
+    )
+    monkeypatch.setattr(
+        train_4b_rl, "option_to_actions", lambda *a: types.SimpleNamespace(actions=["act"])
+    )
+    monkeypatch.setattr(train_4b_rl, "accumulate_batch_grads", accumulate)
+    args = train_4b_rl.build_parser().parse_args(
+        ["--sft-adapter", "sft", "--out", str(tmp_path / "out"), "--envs", "env"]
+        + ["--epochs", "1", "--samples", "2", "--modality", "multimodal"]
+    )
+
+    asyncio.run(train_4b_rl.train_async(args))
+
+    assert len(seen) == 2
+    assert list(temp_root.glob("cua_s1_rl_*")) == []

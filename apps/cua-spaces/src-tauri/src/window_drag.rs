@@ -70,6 +70,74 @@ pub(crate) fn offscreen_origin(width: f64) -> (f64, f64) {
     (-(width.max(0.0) + OFFSCREEN_MARGIN), 0.0)
 }
 
+/// A window the parking logic can read and move (Accessibility in the shell,
+/// a fake in tests).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) trait ParkableWindow {
+    /// The window's origin, or `None` when it cannot be read.
+    fn position(&self) -> Option<(f64, f64)>;
+    /// The window's width, 0 when it cannot be read.
+    fn width(&self) -> f64;
+    /// Moves the window; `false` when the move was refused.
+    fn move_to(&self, x: f64, y: f64) -> bool;
+}
+
+/// The on-screen origins of the windows parked off-screen, by CGWindowID, so
+/// a restore puts each one back exactly where it was.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct ParkedWindows {
+    origins: std::collections::HashMap<u32, (f64, f64)>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl ParkedWindows {
+    /// The saved on-screen origin of a parked window.
+    #[cfg(test)]
+    fn saved(&self, window_id: u32) -> Option<(f64, f64)> {
+        self.origins.get(&window_id).copied()
+    }
+
+    /// Parks the window off-screen. Safe to repeat: the saved origin of a
+    /// window that is still parked is never replaced by the parking spot.
+    pub(crate) fn hide(&mut self, window_id: u32, window: &impl ParkableWindow) -> bool {
+        let Some(position) = window.position() else {
+            return false;
+        };
+        // Parking always leaves a negative x, even when macOS clamps the
+        // move. A saved window at x >= 0 was moved back by something else,
+        // so where it is now is its origin.
+        let origin = match self.origins.get(&window_id) {
+            Some(saved) if position.0 < 0.0 => *saved,
+            _ => position,
+        };
+        self.origins.insert(window_id, origin);
+        let (x, y) = offscreen_origin(window.width());
+        if window.move_to(x, y) {
+            return true;
+        }
+        // A refused move may still have happened (the app answered too late):
+        // forget the origin only when the window is known to be there.
+        if window.position() == Some(origin) {
+            self.origins.remove(&window_id);
+        }
+        false
+    }
+
+    /// Puts a parked window back. The saved origin is forgotten only once the
+    /// window has moved, so a failed restore can be tried again.
+    pub(crate) fn restore(&mut self, window_id: u32, window: &impl ParkableWindow) -> bool {
+        let Some(&(x, y)) = self.origins.get(&window_id) else {
+            return false;
+        };
+        let restored = window.move_to(x, y);
+        if restored {
+            self.origins.remove(&window_id);
+        }
+        restored
+    }
+}
+
 /// The `window-drag` event payload.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -273,6 +341,136 @@ pub fn ensure_monitor(app: &AppHandle, state: &WindowDragState) -> bool {
 mod tests {
     use super::*;
     use cua_teleport::ux::window::{MouseEvent, Rect, WindowDragTracker, WindowInfo};
+    use std::cell::Cell;
+
+    /// An 800 pt wide window that can refuse or clamp moves.
+    struct FakeWindow {
+        at: Cell<Option<(f64, f64)>>,
+        refuses: Cell<bool>,
+        min_x: f64,
+    }
+
+    impl FakeWindow {
+        fn at(x: f64, y: f64) -> Self {
+            Self {
+                at: Cell::new(Some((x, y))),
+                refuses: Cell::new(false),
+                min_x: f64::NEG_INFINITY,
+            }
+        }
+    }
+
+    impl ParkableWindow for FakeWindow {
+        fn position(&self) -> Option<(f64, f64)> {
+            self.at.get()
+        }
+        fn width(&self) -> f64 {
+            800.0
+        }
+        fn move_to(&self, x: f64, y: f64) -> bool {
+            if self.refuses.get() {
+                return false;
+            }
+            self.at.set(Some((x.max(self.min_x), y)));
+            true
+        }
+    }
+
+    #[test]
+    fn hiding_twice_keeps_the_on_screen_position() {
+        let (mut parked, w) = (ParkedWindows::default(), FakeWindow::at(120.0, 40.0));
+        assert!(parked.hide(7, &w));
+        assert_eq!(w.position(), Some((-1000.0, 0.0)));
+        assert!(parked.hide(7, &w));
+        assert_eq!(parked.saved(7), Some((120.0, 40.0)));
+        assert!(parked.restore(7, &w));
+        assert_eq!(w.position(), Some((120.0, 40.0)));
+        // The entry is gone: nothing is left to restore.
+        assert_eq!(parked.saved(7), None);
+        assert!(!parked.restore(7, &w));
+        assert_eq!(w.position(), Some((120.0, 40.0)));
+    }
+
+    #[test]
+    fn hiding_twice_keeps_the_position_when_macos_clamps_the_parking_spot() {
+        let mut w = FakeWindow::at(120.0, 40.0);
+        w.min_x = -760.0;
+        let mut parked = ParkedWindows::default();
+        assert!(parked.hide(7, &w));
+        assert_eq!(w.position(), Some((-760.0, 0.0)));
+        assert!(parked.hide(7, &w));
+        assert_eq!(parked.saved(7), Some((120.0, 40.0)));
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_position_for_a_retry() {
+        let (mut parked, w) = (ParkedWindows::default(), FakeWindow::at(120.0, 40.0));
+        assert!(parked.hide(7, &w));
+        w.refuses.set(true);
+        assert!(!parked.restore(7, &w));
+        assert_eq!(parked.saved(7), Some((120.0, 40.0)));
+        // Hiding again in between does not lose it either.
+        assert!(!parked.hide(7, &w));
+        assert_eq!(parked.saved(7), Some((120.0, 40.0)));
+        w.refuses.set(false);
+        assert!(parked.restore(7, &w));
+        assert_eq!(w.position(), Some((120.0, 40.0)));
+        assert_eq!(parked.saved(7), None);
+    }
+
+    #[test]
+    fn a_window_moved_back_on_screen_is_saved_where_it_is_now() {
+        let (mut parked, w) = (ParkedWindows::default(), FakeWindow::at(120.0, 40.0));
+        assert!(parked.hide(7, &w));
+        w.at.set(Some((300.0, 90.0)));
+        assert!(parked.hide(7, &w));
+        assert_eq!(parked.saved(7), Some((300.0, 90.0)));
+    }
+
+    #[test]
+    fn a_refused_hide_saves_nothing_for_a_window_that_did_not_move() {
+        let (mut parked, w) = (ParkedWindows::default(), FakeWindow::at(-300.0, 40.0));
+        w.refuses.set(true);
+        assert!(!parked.hide(7, &w));
+        assert_eq!(parked.saved(7), None);
+        w.at.set(None);
+        assert!(!parked.hide(7, &w));
+        assert_eq!(parked.saved(7), None);
+    }
+
+    /// The move reports a failure but happens: the origin must survive.
+    #[test]
+    fn a_hide_that_reports_failure_but_moves_the_window_can_be_restored() {
+        struct Late(FakeWindow);
+        impl ParkableWindow for Late {
+            fn position(&self) -> Option<(f64, f64)> {
+                self.0.position()
+            }
+            fn width(&self) -> f64 {
+                self.0.width()
+            }
+            fn move_to(&self, x: f64, y: f64) -> bool {
+                self.0.move_to(x, y);
+                false
+            }
+        }
+        let (mut parked, w) = (ParkedWindows::default(), Late(FakeWindow::at(120.0, 40.0)));
+        assert!(!parked.hide(7, &w));
+        assert_eq!(parked.saved(7), Some((120.0, 40.0)));
+        assert!(parked.restore(7, &w.0));
+        assert_eq!(w.position(), Some((120.0, 40.0)));
+    }
+
+    #[test]
+    fn windows_are_parked_independently() {
+        let mut parked = ParkedWindows::default();
+        let (a, b) = (FakeWindow::at(10.0, 20.0), FakeWindow::at(30.0, 40.0));
+        assert!(parked.hide(1, &a));
+        assert!(parked.hide(2, &b));
+        assert!(parked.restore(1, &a));
+        assert_eq!(parked.saved(1), None);
+        assert_eq!(parked.saved(2), Some((30.0, 40.0)));
+    }
 
     fn fixture(x: f64) -> Vec<WindowInfo> {
         vec![WindowInfo {
@@ -366,7 +564,6 @@ mod tests {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::{Mutex, OnceLock};
 
@@ -375,7 +572,7 @@ mod imp {
     use core_foundation::string::{CFString, CFStringRef};
     use core_graphics::geometry::{CGPoint, CGSize};
 
-    use super::offscreen_origin;
+    use super::{ParkableWindow, ParkedWindows};
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
@@ -415,11 +612,31 @@ mod imp {
 
     // --- Foreign window hide/restore (Accessibility) -------------------------
 
-    /// Original on-screen positions of windows we've parked off-screen, keyed by
-    /// CGWindowID so a restore puts each frame back exactly where it was.
-    fn hide_store() -> &'static Mutex<HashMap<u32, (f64, f64)>> {
-        static STORE: OnceLock<Mutex<HashMap<u32, (f64, f64)>>> = OnceLock::new();
-        STORE.get_or_init(|| Mutex::new(HashMap::new()))
+    /// The parked windows. The lock is held for a whole hide or restore (on a
+    /// blocking worker, never the main thread), so two of them cannot
+    /// interleave on one window.
+    fn hide_store() -> &'static Mutex<ParkedWindows> {
+        static STORE: OnceLock<Mutex<ParkedWindows>> = OnceLock::new();
+        STORE.get_or_init(Mutex::default)
+    }
+
+    /// A live AX window element, borrowed from its app's `AXWindows` array.
+    struct AxWindow(AXUIElementRef);
+
+    impl ParkableWindow for AxWindow {
+        fn position(&self) -> Option<(f64, f64)> {
+            unsafe { copy_attr(self.0, "AXPosition").and_then(|v| ax_point(&v)) }
+        }
+
+        fn width(&self) -> f64 {
+            unsafe { copy_attr(self.0, "AXSize").and_then(|v| ax_size(&v)) }
+                .map(|(w, _)| w)
+                .unwrap_or(0.0)
+        }
+
+        fn move_to(&self, x: f64, y: f64) -> bool {
+            unsafe { set_position(self.0, x, y) }
+        }
     }
 
     /// Owning process id for a CGWindowID, or None when the window is gone.
@@ -493,28 +710,12 @@ mod imp {
             if _AXUIElementGetWindow(elem, &mut wid) != K_AX_ERROR_SUCCESS || wid != window_id {
                 continue;
             }
-            if hidden {
-                let Some(pos) = copy_attr(elem, "AXPosition").and_then(|v| ax_point(&v)) else {
-                    return false;
-                };
-                let width = copy_attr(elem, "AXSize")
-                    .and_then(|v| ax_size(&v))
-                    .map(|(w, _)| w)
-                    .unwrap_or(0.0);
-                hide_store()
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(window_id, pos);
-                let (ox, oy) = offscreen_origin(width);
-                return set_position(elem, ox, oy);
-            }
-            let orig = hide_store()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&window_id);
-            return match orig {
-                Some((ox, oy)) => set_position(elem, ox, oy),
-                None => false,
+            let window = AxWindow(elem);
+            let mut parked = hide_store().lock().unwrap_or_else(|p| p.into_inner());
+            return if hidden {
+                parked.hide(window_id, &window)
+            } else {
+                parked.restore(window_id, &window)
             };
         }
         false

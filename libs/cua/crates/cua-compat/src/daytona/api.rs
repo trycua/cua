@@ -9,7 +9,7 @@ use super::{Daytona, backend_error, error, ok_json};
 use crate::auth::KeyEntry;
 use crate::backend::{BackendError, CreateExtras, CreateSpec, Placement, Source};
 use crate::e2b::TemplateTarget;
-use crate::state::{OnTimeout, Record, now_ms};
+use crate::state::{OnTimeout, Record, deadline_in, now_ms};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, RawQuery, State};
@@ -24,15 +24,33 @@ pub fn routes(d: Arc<Daytona>) -> Router {
         .route("/api/config", get(config))
         .route("/api/sandbox", post(super::create::create).get(list))
         .route("/api/sandbox/{id}", get(info).delete(delete))
-        .route("/api/sandbox/{id}/start", post(start))
-        .route("/api/sandbox/{id}/recover", post(recover))
-        .route("/api/sandbox/{id}/stop", post(stop))
-        .route("/api/sandbox/{id}/pause", post(pause))
-        .route("/api/sandbox/{id}/archive", post(archive))
-        .route("/api/sandbox/{id}/fork", post(fork))
+        .route(
+            "/api/sandbox/{id}/start",
+            post(|d, id, h, q| crate::detached(start(d, id, h, q))),
+        )
+        .route(
+            "/api/sandbox/{id}/recover",
+            post(|d, id, h, q| crate::detached(recover(d, id, h, q))),
+        )
+        .route(
+            "/api/sandbox/{id}/stop",
+            post(|d, id, h, q| crate::detached(stop(d, id, h, q))),
+        )
+        .route(
+            "/api/sandbox/{id}/pause",
+            post(|d, id, h, q| crate::detached(pause(d, id, h, q))),
+        )
+        .route(
+            "/api/sandbox/{id}/archive",
+            post(|d, id, h, q| crate::detached(archive(d, id, h, q))),
+        )
+        .route(
+            "/api/sandbox/{id}/fork",
+            post(|d, id, h, b| crate::detached(fork(d, id, h, b))),
+        )
         .route(
             "/api/sandbox/{id}/snapshot",
-            post(super::snapshots::sandbox_snapshot),
+            post(|d, id, h, b| crate::detached(super::snapshots::sandbox_snapshot(d, id, h, b))),
         )
         .route("/api/sandbox/{id}/labels", put(labels))
         .route("/api/sandbox/{id}/public/{public}", post(public))
@@ -62,6 +80,16 @@ pub fn routes(d: Arc<Daytona>) -> Router {
         .route("/api/sandbox/{id}/parent", get(parent))
         .route("/api/sandbox/{id}/ancestors", get(ancestors))
         .route("/api/sandbox/{id}/resize", post(resize))
+        .route("/api/sandbox/{id}/nodes", post(no_multi_node))
+        .route("/api/sandbox/{id}/nodes/remove", post(no_multi_node))
+        .route(
+            "/api/sandbox/{id}/nodes/{rank}/replace",
+            post(no_multi_node_sub),
+        )
+        .route(
+            "/api/sandbox/{id}/membership-operations/{operation_id}",
+            get(no_multi_node_sub),
+        )
         .route("/api/sandbox/{id}/network-settings", post(network_settings))
         .route(
             "/api/sandbox/{id}/secrets",
@@ -140,7 +168,10 @@ pub fn state_of(r: &Record) -> String {
             .get("stoppedAt")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if archive > 0 && since > 0 && since + (archive as u64) * 60_000 <= now_ms() {
+        if archive > 0
+            && since > 0
+            && since.saturating_add((archive as u64).saturating_mul(60_000)) <= now_ms()
+        {
             return "archived".into();
         }
     }
@@ -254,7 +285,7 @@ fn apply_policy(r: &mut Record, now: u64) {
         (stop, "stopped")
     };
     if minutes > 0 {
-        let at = now.saturating_add((minutes as u64).saturating_mul(60_000));
+        let at = deadline_in((minutes as u64).saturating_mul(60_000));
         r.end_at_ms = Some(at);
         r.on_timeout = OnTimeout::Pause;
         r.extra.insert("pausedAs".into(), json!(as_));
@@ -335,13 +366,8 @@ pub(super) async fn resolve_snapshot(
     if snapshot.is_empty() || snapshot == "base" {
         return Ok((Source::Image(None), CreateExtras::default()));
     }
-    let found = d
-        .snapshots
-        .lock()
-        .await
-        .iter()
-        .find(|s| s.name == snapshot || s.id == snapshot)
-        .cloned();
+    let kid = key.id();
+    let found = super::snapshots::find(d, &kid, snapshot).await;
     if let Some(s) = &found {
         if s.state != "active" {
             return Err(error(
@@ -355,20 +381,25 @@ pub(super) async fn resolve_snapshot(
             TemplateTarget::Checkpoint(c) => Source::Checkpoint(c.clone()),
         };
         if let Some(b) = &s.build {
-            let built = super::build::resolve(d, &b.dockerfile, &b.context_hashes)
+            let built = super::build::resolve(d, &kid, &b.dockerfile, &b.context_hashes)
                 .await
                 .map_err(|m| error(StatusCode::BAD_REQUEST, format!("Snapshot {snapshot}: {m}")))?;
             extras.build = built.build;
+            extras.build_files = built.stage;
             extras.command = built.command;
             source = Source::Image(Some(built.from));
         }
         return Ok((source, extras));
     }
     match d.backend.checkpoints(&Daytona::identity(key)).await {
-        Ok(cps) if cps.iter().any(|c| c.name == snapshot) => {
-            return Ok((Source::Checkpoint(snapshot.into()), CreateExtras::default()));
+        Ok(cps) => {
+            // A checkpoint another key made is not this one's to start from.
+            if cps.iter().any(|c| c.name == snapshot)
+                && d.store.may_use_snapshot(snapshot, &kid).await
+            {
+                return Ok((Source::Checkpoint(snapshot.into()), CreateExtras::default()));
+            }
         }
-        Ok(_) => {}
         Err(e) => return Err(backend_error(e)),
     }
     if snapshot.contains('/') || snapshot.contains(':') {
@@ -451,7 +482,7 @@ pub(super) async fn start_sandbox(
         end_at_ms: None,
         on_timeout: OnTimeout::Pause,
         delete_after_pause_ms: None,
-        hard_end_at_ms: ttl.map(|m| now + m * 60_000),
+        hard_end_at_ms: ttl.map(|m| deadline_in(m.saturating_mul(60_000))),
         auto_resume: false,
         paused: false,
         internet: n.internet,
@@ -526,6 +557,10 @@ pub(super) async fn start_sandbox(
                                 }
                             }
                         }
+                    } else {
+                        // Deleted while its image was built.
+                        let who = Daytona::identity(&key2);
+                        d2.backend.delete(&who, &created.name).await.ok();
                     }
                 }
                 Err(e) => {
@@ -687,6 +722,26 @@ pub(crate) fn egress_of(r: &Record) -> Option<cua_spacesd_client::EgressPolicy> 
         allow_cidrs: cidrs,
         allow_domains: domains,
     })
+}
+
+/// Puts back the network rules of a sandbox whose guest started afresh (a
+/// fork, a reboot): they live in the running guest. A sandbox must not go on
+/// with an open network its owner had closed, so an error here ends the
+/// caller's operation.
+pub(super) async fn restore_egress(d: &Daytona, r: &Record) -> Result<(), BackendError> {
+    let policy = if r.internet {
+        egress_of(r)
+    } else {
+        Some(cua_spacesd_client::EgressPolicy {
+            block_all: true,
+            ..Default::default()
+        })
+    };
+    let Some(policy) = policy else { return Ok(()) };
+    let c = d.spacesd(r).await?;
+    c.set_egress(&policy)
+        .await
+        .map_err(|e| BackendError::Other(format!("Applying the network policy failed: {e}")))
 }
 
 async fn response_parts(r: Response<Body>) -> (StatusCode, String) {
@@ -1059,7 +1114,9 @@ async fn list(
         .take(limit)
         .map(|(_, v)| v.clone())
         .collect();
-    let next = (start + limit < items.len()).then(|| encode_cursor(start + limit));
+    let next = Some(start.saturating_add(limit))
+        .filter(|n| *n < items.len())
+        .map(encode_cursor);
     ok_json(json!({"items": page, "nextCursor": next}))
 }
 
@@ -1206,6 +1263,12 @@ async fn transition(d: &Daytona, key: &KeyEntry, id: &str, op: Op, force: bool) 
             return backend_error(e);
         }
         d.forget(&r.id).await;
+        if op == Op::Recover
+            && let Err(e) = restore_egress(d, &r).await
+        {
+            let _ = d.backend.suspend(&r.identity(), &r.cua_name).await;
+            return backend_error(e);
+        }
         let now = now_ms();
         d.store
             .update(&r.id, |r| {
@@ -1238,7 +1301,7 @@ async fn transition(d: &Daytona, key: &KeyEntry, id: &str, op: Op, force: bool) 
                 }
                 r.extra.insert("updatedAt".into(), json!(now));
                 if del >= 0 && to == "stopped" {
-                    r.end_at_ms = Some(now + del as u64 * 60_000);
+                    r.end_at_ms = Some(deadline_in((del as u64).saturating_mul(60_000)));
                     r.on_timeout = OnTimeout::Kill;
                 } else if to == "archived" {
                     // Archived sandboxes keep their auto-delete clock.
@@ -1314,6 +1377,10 @@ async fn fork(
         "autoPauseInterval",
         "autoArchiveInterval",
         "autoDeleteInterval",
+        "networkAllowList",
+        "domainAllowList",
+        "outboundProxyUrl",
+        "workDir",
     ] {
         if let Some(v) = r.extra.get(k) {
             extra.insert(k.into(), v.clone());
@@ -1343,7 +1410,13 @@ async fn fork(
         extras: CreateExtras::default(),
     };
     match start_sandbox(&d, &key, n, false).await {
-        Ok(f) => ok_json(sandbox_dto(&d, &f)),
+        Ok(f) => match restore_egress(&d, &f).await {
+            Ok(()) => ok_json(sandbox_dto(&d, &f)),
+            Err(e) => {
+                d.kill(&f.id).await;
+                backend_error(e)
+            }
+        },
         Err(e) => {
             let _ = d.backend.delete_checkpoint(&r.identity(), &cp).await;
             backend_error(e)
@@ -1442,7 +1515,7 @@ async fn ttl(
 ) -> Response<Body> {
     set_field(&d, &headers, &id, |r| {
         r.extra.insert("ttlMinutes".into(), json!(minutes));
-        r.hard_end_at_ms = (minutes > 0).then(|| now_ms() + minutes * 60_000);
+        r.hard_end_at_ms = (minutes > 0).then(|| deadline_in(minutes.saturating_mul(60_000)));
     })
     .await
 }
@@ -1531,11 +1604,17 @@ async fn signed_preview(
         Err(e) => return e,
     };
     let token = crate::auth::new_token()[..32].to_string();
-    let exp = now_ms() + q.expires_in_seconds.unwrap_or(60).max(1) * 1000;
-    d.signed
-        .lock()
-        .await
-        .insert(token.clone(), (r.id.clone(), port, exp));
+    let exp = deadline_in(
+        q.expires_in_seconds
+            .unwrap_or(60)
+            .max(1)
+            .saturating_mul(1000),
+    );
+    let now = now_ms();
+    let mut signed = d.signed.lock().await;
+    signed.retain(|_, (_, _, exp)| *exp >= now);
+    signed.insert(token.clone(), (r.id.clone(), port, exp));
+    drop(signed);
     ok_json(json!({
         "sandboxId": r.id,
         "port": port,
@@ -1553,10 +1632,15 @@ async fn expire_signed(
         Ok(k) => k,
         Err(r) => return r,
     };
-    if let Err(e) = owned(&d, &key, &id).await {
-        return e;
+    let r = match owned(&d, &key, &id).await {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let mut signed = d.signed.lock().await;
+    if signed.get(&token).is_some_and(|(sid, _, _)| *sid == r.id) {
+        signed.remove(&token);
     }
-    d.signed.lock().await.remove(&token);
+    drop(signed);
     Response::builder()
         .status(StatusCode::OK)
         .body(Body::empty())
@@ -1570,8 +1654,11 @@ async fn lineage(d: &Daytona, key: &KeyEntry, r: &Record) -> Vec<Record> {
         .get("parentId")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let kid = key.id();
     while let Some(p) = cur {
-        match d.find(key, &p).await {
+        // By id only: a sandbox may be named like another's id, which would
+        // make the line a circle.
+        match d.store.get(&p).await.filter(|pr| pr.key_id == kid) {
             Some(pr) => {
                 cur = pr
                     .extra
@@ -1739,10 +1826,15 @@ async fn resize(
             // The core boots the resized VM again; a sandbox that was stopped
             // stays stopped (Daytona resizes a stopped sandbox without
             // starting it); a stopped sandbox here is a suspended Space.
-            if res.is_ok() && r.paused {
-                res = d.backend.suspend(&r.identity(), &r.cua_name).await;
-            }
             d.forget(&r.id).await;
+            if res.is_ok() {
+                res = restore_egress(&d, &r).await;
+                if r.paused || res.is_err() {
+                    let suspended = d.backend.suspend(&r.identity(), &r.cua_name).await;
+                    res = res.and(suspended);
+                    d.forget(&r.id).await;
+                }
+            }
             let refused = matches!(res, Err(BackendError::Unsupported(_)));
             d.store
                 .update(&r.id, |r| {
@@ -2107,6 +2199,36 @@ async fn no_telemetry() -> Response<Body> {
         StatusCode::NOT_FOUND,
         "Sandbox telemetry is not available from the Cua gateway",
     )
+}
+
+async fn reject_multi_node(d: &Daytona, headers: &HeaderMap, id: &str) -> Response<Body> {
+    let key = match authed(d, headers).await {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    if let Err(r) = owned(d, &key, id).await {
+        return r;
+    }
+    error(
+        StatusCode::BAD_REQUEST,
+        "Multi-node sandboxes are not supported by the Cua gateway: each sandbox maps to a single Cua Space",
+    )
+}
+
+async fn no_multi_node(
+    State(d): State<Arc<Daytona>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response<Body> {
+    reject_multi_node(&d, &headers, &id).await
+}
+
+async fn no_multi_node_sub(
+    State(d): State<Arc<Daytona>>,
+    headers: HeaderMap,
+    Path((id, _)): Path<(String, String)>,
+) -> Response<Body> {
+    reject_multi_node(&d, &headers, &id).await
 }
 /// `GET .../build-logs-url`: `{url}` of the log stream.
 pub(super) async fn logs_url(d: &Daytona, path: String) -> Response<Body> {

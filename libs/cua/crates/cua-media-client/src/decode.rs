@@ -21,6 +21,9 @@ use cua_media_codec::audio::codec::{
 };
 use cua_media_codec::audio::AudioFormat;
 use cua_media_protocol::v2::{AudioCodecName, AudioConfig, AudioDirection};
+use cua_media_transport::audio::track_restarted;
+
+use crate::v2::check_track_limit;
 
 /// One decoded frame, packed top-down BGRA (`stride = width * 4`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,11 +151,16 @@ impl VideoDecoder {
         self.last_sequence = Some(frame.sequence);
         match frame.codec {
             "bgra" => {
-                let expected = frame.width as usize * frame.height as usize * 4;
-                if frame.data.len() != expected {
+                let expected = (frame.width as usize)
+                    .checked_mul(frame.height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .filter(|bytes| *bytes != 0);
+                if expected != Some(frame.data.len()) {
                     return Err(format!(
-                        "BGRA payload is {} bytes, expected {expected}",
-                        frame.data.len()
+                        "a BGRA payload of {} bytes is not a {}x{} frame",
+                        frame.data.len(),
+                        frame.width,
+                        frame.height
                     ));
                 }
                 Ok(VideoOutcome::Frame(decoded(
@@ -274,6 +282,7 @@ struct Track {
     config_epoch: u8,
     format: AudioFormat,
     last_sequence: Option<u32>,
+    last_pts_us: u64,
 }
 
 /// Longest gap filled by concealment; longer gaps just resume.
@@ -306,6 +315,7 @@ impl AudioDecoders {
             sample_rate: config.sample_rate_hz,
             channels: u16::from(config.channels),
         };
+        check_track_limit(&self.tracks, config.track_id)?;
         let decoder = open_audio_decoder(&AudioEncodingConfig {
             codec,
             format,
@@ -323,6 +333,7 @@ impl AudioDecoders {
                 config_epoch: config.config_epoch,
                 format,
                 last_sequence: None,
+                last_pts_us: 0,
             },
         );
         Ok(())
@@ -351,7 +362,8 @@ impl AudioDecoders {
         let frame_samples = usize::from(packet.frame_samples);
         let frame_us = u64::from(packet.frame_samples) * 1_000_000
             / u64::from(track.format.sample_rate.max(1));
-        if let Some(last) = track.last_sequence {
+        let restarted = track_restarted(packet.discontinuity, packet.pts_us, track.last_pts_us);
+        if let Some(last) = track.last_sequence.filter(|_| !restarted) {
             let gap = packet.sequence.wrapping_sub(last).wrapping_sub(1);
             if gap >= 0x8000_0000 {
                 // Older than what was already played.
@@ -375,6 +387,7 @@ impl AudioDecoders {
             }
         }
         track.last_sequence = Some(packet.sequence);
+        track.last_pts_us = packet.pts_us;
         if packet.dtx || packet.data.is_empty() {
             return out;
         }
@@ -535,6 +548,110 @@ mod tests {
                 ..frame
             })
             .is_err());
+    }
+
+    #[test]
+    fn a_bgra_size_that_overflows_or_is_zero_is_an_error() {
+        for (width, height) in [(1 << 31, 1 << 31), (u32::MAX, u32::MAX), (0, 0), (0, 5)] {
+            let frame = EncodedVideo {
+                codec: "bgra",
+                width,
+                height,
+                ..encoded(0, true, &[])
+            };
+            let got = std::panic::catch_unwind(|| VideoDecoder::new().decode(frame));
+            assert!(matches!(got, Ok(Err(_))), "{width}x{height}: {got:?}");
+        }
+    }
+
+    fn opus_track(track_id: u16) -> AudioConfig {
+        AudioConfig {
+            track_id,
+            config_epoch: 0,
+            direction: AudioDirection::Down,
+            codec: AudioCodecName::Opus,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_ms: 20,
+            bitrate_kbps: 64,
+            fec: true,
+            dtx: true,
+            opus_pre_skip: 312,
+            source: cua_media_protocol::v2::AudioSourceRef {
+                source_id: "desktop".into(),
+                kind: "desktop".into(),
+                desktop_fallback: false,
+            },
+        }
+    }
+
+    #[test]
+    fn a_server_cannot_open_decoders_without_end() {
+        let mut decoders = AudioDecoders::new();
+        let opened = (1..=1_000)
+            .filter(|id| decoders.configure(&opus_track(*id)).is_ok())
+            .count();
+        assert_eq!(opened, 256);
+        // A track that is open can still change.
+        decoders.configure(&opus_track(1)).unwrap();
+    }
+
+    /// `frame_samples` is a number in the packet header: a lost packet is
+    /// concealed for at most what one Opus frame can hold.
+    #[test]
+    fn a_packet_that_claims_an_impossible_frame_length_is_not_concealed() {
+        let mut decoders = AudioDecoders::new();
+        decoders.configure(&opus_track(1)).unwrap();
+        let data = open_audio_encoder(&AudioEncodingConfig::downlink())
+            .unwrap()
+            .encode(&vec![1000i16; 960 * 2])
+            .unwrap()
+            .data;
+        let packet = |sequence, frame_samples| EncodedAudio {
+            track_id: 1,
+            sequence,
+            pts_us: 0,
+            frame_samples,
+            config_epoch: 0,
+            discontinuity: false,
+            dtx: false,
+            data: &data,
+        };
+        assert_eq!(decoders.decode(packet(1, 960)).len(), 1);
+        let frames = decoders.decode(packet(4, 65_520));
+        assert!(frames.iter().all(|frame| !frame.concealed));
+        assert_eq!(frames.len(), 1, "the packet itself still plays");
+    }
+
+    #[test]
+    fn audio_resumes_after_the_track_restarts() {
+        let mut decoders = AudioDecoders::new();
+        decoders
+            .configure(&AudioConfig {
+                codec: AudioCodecName::PcmS16le,
+                ..opus_track(1)
+            })
+            .unwrap();
+        let mut packet = |discontinuity, sequence, pts_us| {
+            decoders
+                .decode(EncodedAudio {
+                    track_id: 1,
+                    sequence,
+                    pts_us,
+                    frame_samples: 960,
+                    config_epoch: 0,
+                    discontinuity,
+                    dtx: false,
+                    data: &[0; 960 * 2 * 2],
+                })
+                .len()
+        };
+        assert_eq!(packet(false, 1_000, 1_000_000), 1);
+        // The restarted track starts its sequence anywhere.
+        assert_eq!(packet(true, 5, 2_000_000), 1);
+        assert_eq!(packet(false, 6, 2_020_000), 1);
+        // A reordered packet from before the restart stays dropped.
+        assert_eq!(packet(true, 4, 1_980_000), 0);
     }
 
     #[test]

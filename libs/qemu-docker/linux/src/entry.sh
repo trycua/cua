@@ -12,6 +12,9 @@ cleanup() {
 # Install trap for signals
 trap cleanup SIGTERM SIGINT SIGHUP SIGQUIT
 
+# Directory of QEMU's control socket (see ARGUMENTS in the Dockerfile)
+install -d -m 0700 /run/cua-qmp || exit 1
+
 # Start the VM in the background
 echo "Starting Ubuntu VM..."
 /usr/bin/tini -s /run/entry.sh &

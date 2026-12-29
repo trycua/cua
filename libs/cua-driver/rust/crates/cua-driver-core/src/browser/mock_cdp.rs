@@ -37,10 +37,7 @@ pub(crate) struct MockEvent {
 pub(crate) struct MockReply {
     pub events: Vec<MockEvent>,
     pub suppress_response: bool,
-    /// Hold the reply this long before sending it (a slow but live page).
-    pub delay: Option<std::time::Duration>,
     pub result: Result<Value, (i64, String)>,
-    pub response_ready: Option<Arc<tokio::sync::Notify>>,
     /// Sent verbatim as the reply's `result`, for payloads a `Value` cannot
     /// model or that the decoder must reject.
     pub raw_result: Option<String>,
@@ -52,8 +49,6 @@ impl MockReply {
             events: Vec::new(),
             result: Ok(result),
             suppress_response: false,
-            delay: None,
-            response_ready: None,
             raw_result: None,
         }
     }
@@ -64,8 +59,6 @@ impl MockReply {
             events: Vec::new(),
             result: Ok(json!({})),
             suppress_response: true,
-            delay: None,
-            response_ready: None,
             raw_result: None,
         }
     }
@@ -75,15 +68,8 @@ impl MockReply {
             events: Vec::new(),
             result: Err((code, message.to_owned())),
             suppress_response: false,
-            delay: None,
-            response_ready: None,
             raw_result: None,
         }
-    }
-
-    pub fn after_notification(mut self, ready: Arc<tokio::sync::Notify>) -> Self {
-        self.response_ready = Some(ready);
-        self
     }
 
     /// The exact shape Chromium uses for an unimplemented method.
@@ -106,13 +92,22 @@ impl MockReply {
 
 pub(crate) type MockHandler = Arc<dyn Fn(&MockCall) -> MockReply + Send + Sync>;
 
-/// A running mock endpoint. Dropping it aborts the accept loop.
+/// A running mock endpoint. Dropping it closes every connection.
 pub(crate) struct MockCdpServer {
     addr: SocketAddr,
     /// Completed WebSocket handshakes: each one is a browser-level
     /// connection a real browser would ask the person to approve.
     accepted: Arc<std::sync::atomic::AtomicUsize>,
+    active: Arc<std::sync::atomic::AtomicUsize>,
     accept_task: tokio::task::JoinHandle<()>,
+}
+
+struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl MockCdpServer {
@@ -122,19 +117,26 @@ impl MockCdpServer {
             .expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let accepted_count = accepted.clone();
+        let active_count = active.clone();
         let accept_task = tokio::spawn(async move {
+            // Dropping the server drops its open connections too.
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let handler = handler.clone();
                 let accepted_count = accepted_count.clone();
-                tokio::spawn(async move {
+                let active_count = active_count.clone();
+                connections.spawn(async move {
                     let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
                         return;
                     };
                     accepted_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    active_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _active_guard = ActiveGuard(active_count);
                     while let Some(Ok(msg)) = ws.next().await {
                         let Message::Text(text) = msg else { continue };
                         let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -169,12 +171,6 @@ impl MockCdpServer {
                         if reply.suppress_response {
                             continue;
                         }
-                        if let Some(delay) = reply.delay {
-                            tokio::time::sleep(delay).await;
-                        }
-                        if let Some(ready) = reply.response_ready {
-                            ready.notified().await;
-                        }
                         let mut response = match reply.result {
                             Ok(result) => json!({ "id": id, "result": result }),
                             Err((code, message)) => {
@@ -198,12 +194,17 @@ impl MockCdpServer {
         Self {
             addr,
             accepted,
+            active,
             accept_task,
         }
     }
 
     pub fn accepted_connections(&self) -> usize {
         self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn ws_url(&self) -> String {

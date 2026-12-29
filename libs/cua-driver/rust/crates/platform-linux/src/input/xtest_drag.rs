@@ -85,6 +85,7 @@ fn private_slave(pair: &ClaimedPair, devices: &[XIDeviceInfo]) -> Option<u8> {
 }
 
 struct Pointer<'a> {
+    req: Request<'a>,
     x: &'a focus_guard::X,
     master: u16,
     slave: u8,
@@ -108,33 +109,35 @@ impl<'a> Pointer<'a> {
     }
 
     fn press(&mut self) -> Result<()> {
-        action::admit(|| {
-            self.pressed = true;
-            self.button(xinput::DEVICE_BUTTON_PRESS_EVENT)
-        })??
-        .check()?;
+        self.req
+            .admit(|| {
+                self.pressed = true;
+                self.button(xinput::DEVICE_BUTTON_PRESS_EVENT)
+            })??
+            .check()?;
         Ok(())
     }
 
     fn warp(&self, (x, y): (i32, i32)) -> Result<()> {
         let dx = i32::from(i16::try_from(x)?) << 16;
         let dy = i32::from(i16::try_from(y)?) << 16;
-        action::admit(|| {
-            let cookie = self.x.conn.xinput_xi_warp_pointer(
-                0,
-                self.x.root,
-                0,
-                0,
-                0,
-                0,
-                dx,
-                dy,
-                self.master,
-            )?;
-            self.x.conn.flush()?;
-            Ok::<_, anyhow::Error>(cookie)
-        })??
-        .check()?;
+        self.req
+            .admit(|| {
+                let cookie = self.x.conn.xinput_xi_warp_pointer(
+                    0,
+                    self.x.root,
+                    0,
+                    0,
+                    0,
+                    0,
+                    dx,
+                    dy,
+                    self.master,
+                )?;
+                self.x.conn.flush()?;
+                Ok::<_, anyhow::Error>(cookie)
+            })??
+            .check()?;
         Ok(())
     }
 
@@ -172,14 +175,18 @@ impl Drop for Pointer<'_> {
 }
 
 struct Lease {
-    display: *mut x11::xlib::Display,
+    mode: MasterMode,
+    display: XlibDisplay,
     pair: ClaimedPair,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        MasterMode::current().retire(self.display, self.pair.pointer_id, &self.pair.pointer_name);
-        unsafe { x11::xlib::XCloseDisplay(self.display) };
+        self.mode.release_pair(
+            self.display.0,
+            self.pair.pointer_id,
+            &self.pair.pointer_name,
+        );
     }
 }
 
@@ -213,38 +220,16 @@ impl Drop for CursorHideGuard<'_> {
     }
 }
 
-fn lease(cursor_id: &str) -> Result<Lease> {
-    let display = open_display()?;
-    let mut major = 2;
-    let mut minor = 3;
-    let status = unsafe { x11::xinput2::XIQueryVersion(display, &mut major, &mut minor) };
-    let pair = if status == 0 {
-        MasterEvents::XiOnly.take(
-            display,
-            &master_pointer_name(cursor_id),
-            PairPreference::Any,
-        )
-    } else {
-        Err(anyhow!("XIQueryVersion failed with status {status}"))
-    };
-    match pair {
-        Ok(pair) => Ok(Lease { display, pair }),
-        Err(error) => {
-            unsafe { x11::xlib::XCloseDisplay(display) };
-            Err(error)
-        }
-    }
-}
-
 pub(crate) fn send_gtk3_drag(
+    req: Request<'_>,
     pid: u32,
     cursor_id: &str,
     drag: &VirtualPointerDrag,
 ) -> Result<PointerEffect> {
-    let _op = MPX_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = mpx();
     let x = focus_guard::X::open()?;
     let target = drag.target_window;
-    if drag.path.len() != 2
+    if drag.path.len() < 2
         || drag.button != 1
         || !supported_server(&x)
         || !crate::x11::window_belongs_to_pid_on(&x.conn, target, pid)
@@ -252,33 +237,47 @@ pub(crate) fn send_gtk3_drag(
         bail!("unsupported or stale GTK3 drag target");
     }
     let start = drag.path[0];
-    let end = drag.path[1];
-    // Reject invalid endpoints before any arithmetic on untrusted coordinates.
-    check_point(&x, target, start.0, start.1)?;
-    check_point(&x, target, end.0, end.1)?;
-    let (cum, total) = path_cumulative(&drag.path);
-    let steps = drag.steps.max(1);
-    let points =
-        (0..=steps).map(|i| point_on_path(&drag.path, &cum, total, i as f64 / steps as f64));
+    let end = *drag.path.last().expect("path has at least two points");
+    // Reject invalid waypoints before any arithmetic on untrusted coordinates.
+    for &(px, py) in &drag.path {
+        check_point(&x, target, px, py)?;
+    }
+    let exact = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+    let path = DragPath::through(drag.path.iter().copied().map(exact).collect(), drag.steps);
+    let points = || {
+        path.points()
+            .map(|(x, y)| (x.round() as i32, y.round() as i32))
+    };
     // Refuse a covered drop before generating even a press. Recheck while
     // moving in case the user brings a window across the path.
-    for (px, py) in points.clone().skip(1).take(steps - 1) {
+    for (px, py) in points().take(path.step_count().saturating_sub(1)) {
         check_point(&x, target, px, py)?;
     }
     let event_base = button_base(&x.conn)?;
-    let lease = lease(cursor_id)?;
+    let display = open_display()?;
+    require_xi2(display.0)?;
+    let pair = MasterEvents::XiOnly.take(
+        pool.mode,
+        display.0,
+        &pool.master_pointer_name(cursor_id),
+        PairPreference::Any,
+    )?;
+    let lease = Lease {
+        display,
+        pair,
+        mode: pool.mode,
+    };
     let devices = x.conn.xinput_xi_query_device(0u16)?.reply()?.infos;
     let _cursor_hide = CursorHideGuard::acquire(&x.conn, target);
     let mut pointer = Pointer {
+        req,
         x: &x,
         master: lease.pair.pointer_id.try_into()?,
         slave: private_slave(&lease.pair, &devices).context("no private XTEST pointer")?,
         event_base,
         pressed: false,
     };
-    let saved = save_focus_state(lease.display);
-    let popups = mapped_popups(lease.display);
-    let before = root_region_pixels(end.0, end.1);
+    let before = PointerObservation::read(lease.display.0, &x, None, end);
     pointer.warp(start)?;
     pointer.check(start)?;
     let cover = check_point(&x, target, start.0, start.1)?;
@@ -287,9 +286,9 @@ pub(crate) fn send_gtk3_drag(
     }
     pointer.press()?;
     pointer.check(start)?;
-    crate::interaction::pause(Duration::from_millis(40));
-    let delay = Duration::from_millis(drag.duration_ms / steps as u64);
-    for point in points.skip(1) {
+    req.pause(Duration::from_millis(40));
+    let delay = path.pause(Duration::from_millis(drag.duration_ms));
+    for point in points() {
         // TargetOccluded promises no input was sent. That is only true
         // before the press. Once held, report interruption without retry.
         check_point(&x, target, point.0, point.1).map_err(|_| {
@@ -298,15 +297,15 @@ pub(crate) fn send_gtk3_drag(
             )
         })?;
         pointer.warp(point)?;
-        crate::interaction::pause(delay);
+        req.pause(delay);
     }
-    crate::interaction::pause(Duration::from_millis(20));
+    req.pause(Duration::from_millis(20));
     pointer.check(end)?;
-    let release = cua_driver_core::desktop_state::desktop().snapshot();
+    let release = before_release();
     pointer.release()?;
     pointer.check(end)?;
-    wait_for_pointer_effect(release);
-    let mut effect = pointer_effect(lease.display, &saved, before, &popups, None, end.0, end.1);
+    wait_for_pointer_effect(req, release);
+    let mut effect = before.finish(lease.display.0);
     effect.retargeted_to = cover;
     Ok(effect)
 }

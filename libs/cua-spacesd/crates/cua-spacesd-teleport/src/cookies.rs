@@ -35,7 +35,8 @@ use cua_teleport_bundle::Platform;
 
 use crate::host::HostEffects;
 use crate::keychain::{install_generic_noted, read_secret, trusted_app_for};
-use crate::ledger::ImportRecord;
+use crate::ledger::{ensure_private_db, CookieRowRef, ImportRecord, ItemRef};
+use crate::rows::Merger;
 use crate::{Result, TeleportError};
 
 /// The Keychain account name a Chromium-family browser's Safe Storage item
@@ -85,6 +86,7 @@ pub fn ensure_safe_storage_secret(
     // snapshot shares that PRNG's state with every other clone.
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
     let secret = hex::encode(raw).into_bytes();
+    record.installing_keychain(service, account)?;
     // Created with the browser trusted from the start: its team id goes in the
     // item's partition list, so the browser reads its own key without the
     // "wants to access key ... enter the login keychain password" dialog.
@@ -259,6 +261,7 @@ pub(crate) fn destination_cipher(
     record: &mut ImportRecord,
 ) -> Result<DestCipher> {
     if platform == Platform::Windows {
+        record.guard(local_state)?;
         let existed = local_state.is_file();
         let mut random = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut random);
@@ -267,7 +270,7 @@ pub(crate) fn destination_cipher(
                 .map_err(|e| TeleportError::Provider(format!("Windows browser key: {e}")))?;
         if created && !existed {
             // A Local State this import made goes with it on wipe.
-            record.file_written(local_state);
+            record.file_created(local_state)?;
         }
         return Ok(DestCipher::Gcm(key));
     }
@@ -314,12 +317,20 @@ fn install_into_db(
     items: &[CookieItem],
     record: &mut ImportRecord,
 ) -> Result<usize> {
+    record.guard(db)?;
     if !db.is_file() {
         // Never-launched browser: create the database Chrome itself would.
+        if let Some(parent) = db.parent() {
+            record.create_dir_all(parent)?;
+        }
         create_cookies_db(db)
             .map_err(|e| TeleportError::Provider(format!("creating Cookies failed: {e}")))?;
     }
-    let conn = rusqlite::Connection::open(db)
+    let mut conn = rusqlite::Connection::open(db)
+        .map_err(|e| TeleportError::Provider(format!("opening Cookies failed: {e}")))?;
+    // All rows or none: a failure must not leave cookies that nothing names.
+    let conn = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| TeleportError::Provider(format!("opening Cookies failed: {e}")))?;
     let present = existing_columns(&conn, "cookies")
         .map_err(|e| TeleportError::Provider(format!("reading Cookies schema failed: {e}")))?;
@@ -341,19 +352,12 @@ fn install_into_db(
     // profile's table somehow lacks `value` entirely, drop it rather than
     // failing, since it carries no information here.
     columns.retain(|c| *c != "value" || present.contains("value"));
-    let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
-    let sql = format!(
-        "INSERT OR REPLACE INTO cookies ({}) VALUES ({})",
-        columns.join(", "),
-        placeholders.join(", ")
-    );
-    let mut stmt = conn
-        .prepare(&sql)
+    let mut merger = Merger::new(&conn, "cookies", columns.clone(), &CookieRowRef::COLUMNS)
         .map_err(|e| TeleportError::Provider(format!("preparing cookie insert failed: {e}")))?;
 
     let now = chrome_now_utc();
     let digest_values = cookies_meta_version(&conn) >= HOST_KEY_DIGEST_META_VERSION;
-    let mut written = 0usize;
+    let mut rows = Vec::with_capacity(items.len());
     for item in items {
         let plain = plaintext_for(digest_values, &item.host_key, &item.value);
         let encrypted = key.encrypt(&plain);
@@ -386,18 +390,30 @@ fn install_into_db(
                 other => unreachable!("column {other} was filtered out of KNOWN_COLUMNS above"),
             });
         }
-        stmt.execute(rusqlite::params_from_iter(args))
+        let merged = merger
+            .merge(args)
             .map_err(|e| TeleportError::Provider(format!("writing a cookie failed: {e}")))?;
+        let Some(merged) = merged else { continue };
         // `Cookies` is an existing database this import does not own (see
         // the module doc): never ledgered as a whole file, or `WipeImport`
         // would delete every cookie the destination's own browser already
-        // had. Instead, the exact row -- by Chromium's own uniqueness for
-        // one (`host_key`, `name`, `path`) -- so wipe can `DELETE` only
-        // this row later.
-        record.cookie_row_written(db, &item.host_key, &item.name, &item.path);
-        written += 1;
+        // had. Instead, the exact row -- by the database's own uniqueness for
+        // one -- and what was there before, so wipe can take out or put back
+        // only this row later.
+        rows.push(ItemRef::Cookie(CookieRowRef {
+            db: db.to_path_buf(),
+            host_key: item.host_key.clone(),
+            name: item.name.clone(),
+            path: item.path.clone(),
+            key: merged.key,
+            prior: merged.prior,
+        }));
     }
-    Ok(written)
+    drop(merger);
+    record.merging(rows)?;
+    conn.commit()
+        .map_err(|e| TeleportError::Provider(format!("saving the cookies failed: {e}")))?;
+    Ok(items.len())
 }
 
 /// The `Cookies` meta version this module creates fresh databases at: the
@@ -437,9 +453,7 @@ fn cookies_db_paths(profile_dir: &Path) -> Vec<std::path::PathBuf> {
 /// Chrome fills itself has a default, so [`install_cookies`]'s partial
 /// `INSERT` is valid. Safe to call if another writer created it first.
 fn create_cookies_db(db: &Path) -> std::io::Result<()> {
-    if let Some(parent) = db.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    ensure_private_db(db)?;
     let err = |e: rusqlite::Error| std::io::Error::other(e.to_string());
     let conn = rusqlite::Connection::open(db).map_err(err)?;
     conn.execute_batch(
@@ -479,12 +493,6 @@ fn create_cookies_db(db: &Path) -> std::io::Result<()> {
             rusqlite::params![key, value.to_string()],
         )
         .map_err(err)?;
-    }
-    drop(conn);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(db, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
@@ -994,6 +1002,6 @@ mod tests {
         let plain = chromium_crypto::gcm::decrypt(&key, &enc).unwrap();
         assert_eq!(&plain[..32], Sha256::digest(b".github.com").as_slice());
         assert_eq!(&plain[32..], b"gh-win");
-        assert!(record.files.contains(&local_state));
+        assert!(record.wrote(&local_state));
     }
 }

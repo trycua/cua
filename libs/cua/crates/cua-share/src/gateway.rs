@@ -24,11 +24,14 @@ use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 
+#[cfg(unix)]
+use cua_sandbox_core::cua_spacesd_client::accept::accept;
 use cua_sandbox_core::proxy::{Forwarder, ProxyRoute};
 
 use crate::GwBody;
 use crate::access::{CALLER_HEADER, Caller, Verdict, decide};
 use crate::files::{Root, text};
+use crate::lease::{Conn, Leased, Leases};
 use crate::limiter::RateLimiter;
 use crate::model::{ID_LEN, Share, TOKEN_LEN, Target, now_ms};
 use crate::store::ShareStore;
@@ -58,6 +61,10 @@ pub struct GatewayConfig {
     pub public_rps: f64,
     /// Burst of one public share.
     pub public_burst: f64,
+    /// Requests and connections one public share serves at once. Those that
+    /// last (a download, an event stream, a WebSocket) each hold files open
+    /// here and in the app, which the request rate does not limit.
+    pub public_open: usize,
     /// Requests a second for ids and tokens that match no share.
     pub unknown_rps: f64,
     /// Burst for ids and tokens that match no share.
@@ -71,6 +78,7 @@ impl Default for GatewayConfig {
         Self {
             public_rps: 30.0,
             public_burst: 120.0,
+            public_open: 256,
             unknown_rps: 5.0,
             unknown_burst: 20.0,
             open_log_interval: Duration::from_secs(300),
@@ -87,6 +95,7 @@ pub struct Gateway {
     cfg: GatewayConfig,
     public_limit: RateLimiter,
     unknown_limit: RateLimiter,
+    leases: Leases,
     opened: Mutex<HashMap<(String, String, String), Instant>>,
 }
 
@@ -152,6 +161,7 @@ impl Gateway {
             audit,
             forwarder: Forwarder::new(),
             cfg,
+            leases: Leases::default(),
             opened: Mutex::new(HashMap::new()),
         }
     }
@@ -247,23 +257,41 @@ impl Gateway {
                 };
             }
         }
+        let limited = |what| {
+            let who = format!("anonymous:{}", short(&share.key));
+            self.log_once((share.handle.clone(), who), "rate-limited", what);
+        };
         if public && let Err(wait) = self.public_limit.check(&share.handle) {
-            self.log_once(
-                (
-                    share.handle.clone(),
-                    format!("anonymous:{}", short(&share.key)),
-                ),
-                "rate-limited",
-                "public link over its request rate",
-            );
+            limited("public link over its request rate");
             return Self::throttled(wait);
         }
+        // From here on the connection ends with the share.
+        let conn = req.extensions_mut().remove::<Conn>().unwrap_or_default();
+        let max = self.cfg.public_open;
+        let Some(lease) = self.leases.take(&self.store, &share, &conn, max) else {
+            limited("public link over its open connections");
+            return Self::throttled(Duration::from_secs(1));
+        };
         self.log_once(
             (share.handle.clone(), principal),
             "open",
             &share.target.describe(),
         );
-        self.serve(&share, req, &rest).await
+        let resp = tokio::select! {
+            r = self.serve(&share, req, &rest) => r,
+            () = conn.cut() => return text(StatusCode::GONE, "this link has ended"),
+        };
+        if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+            conn.keep(lease);
+            return resp;
+        }
+        resp.map(|body| {
+            Leased {
+                body,
+                _lease: lease,
+            }
+            .boxed()
+        })
     }
 
     fn unknown(&self) -> Response<GwBody> {
@@ -354,6 +382,8 @@ impl Gateway {
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok())
             && let Some(rest_of) = loc.strip_prefix(&format!("http://{authority}"))
+            // Port 30001 is not port 3000 with a `1` after it.
+            && (rest_of.is_empty() || rest_of.starts_with(['/', '?', '#']))
             && !host.is_empty()
             && let Ok(v) = HeaderValue::from_str(&format!("{proto}://{host}{rest_of}"))
         {
@@ -434,7 +464,11 @@ impl Gateway {
             let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
                 hyper_util::rt::TokioIo::new(upgraded),
                 tokio_tungstenite::tungstenite::protocol::Role::Server,
-                None,
+                Some(
+                    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                        .max_message_size(Some(MAX_TCP_MESSAGE))
+                        .max_frame_size(Some(MAX_TCP_MESSAGE)),
+                ),
             )
             .await;
             splice_tcp(ws, upstream).await;
@@ -471,25 +505,37 @@ impl Gateway {
             std::fs::remove_file(path)?;
         }
         let listener = tokio::net::UnixListener::bind(path)?;
+        let socket_id = socket_file_id(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         let gw = self;
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let stream = accept(&listener, "share gateway").await;
                 let gw = gw.clone();
                 tokio::spawn(async move {
-                    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                    let conn = Conn::default();
+                    let io = hyper_util::rt::TokioIo::new(conn.wrap(stream));
+                    let of = conn.clone();
+                    let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
                         let gw = gw.clone();
+                        req.extensions_mut().insert(of.clone());
                         async move { Ok::<_, std::convert::Infallible>(gw.handle(req).await) }
                     });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                        .with_upgrades()
-                        .await;
+                    let serving = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .with_upgrades();
+                    // An upgraded connection has left `serving` by the time
+                    // it is cut; its stream fails instead.
+                    tokio::select! {
+                        _ = serving => {}
+                        () = conn.cut() => {}
+                    }
                 });
             }
         });
         Ok(GatewayHandle {
             path: path.to_path_buf(),
+            socket_id,
             task: Some(task),
         })
     }
@@ -509,8 +555,19 @@ fn is_loopback_authority(authority: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// How long one side of a TCP share's connection may stay open once the other
+/// has closed: time to take in the last bytes. An app that ignores the end of
+/// its input would otherwise keep the connection, and its descriptors here,
+/// for good.
+const LEFT_BEHIND: Duration = Duration::from_secs(30);
+
 /// Copies between the relay's WebSocket and the Space port until either
 /// side closes.
+/// The largest WebSocket message of a TCP share, as on the relay's side
+/// (which sends what it read from a client in chunks of 32 KiB). A message is
+/// held whole before it goes to the Space, once per open connection.
+const MAX_TCP_MESSAGE: usize = 256 * 1024;
+
 async fn splice_tcp<S>(ws: tokio_tungstenite::WebSocketStream<S>, upstream: tokio::net::TcpStream)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -551,12 +608,26 @@ where
         }
         let _ = ws_write.close().await;
     };
-    tokio::join!(to_space, to_client);
+    tokio::pin!(to_space, to_client);
+    let _ = tokio::select! {
+        () = &mut to_space => tokio::time::timeout(LEFT_BEHIND, to_client).await,
+        () = &mut to_client => tokio::time::timeout(LEFT_BEHIND, to_space).await,
+    };
 }
 
-/// A running gateway listener; dropping it stops it and removes the socket.
+#[cfg(unix)]
+fn socket_file_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// A running gateway listener; dropping it stops it and removes the socket if
+/// it still refers to the socket bound by this handle.
 pub struct GatewayHandle {
     path: PathBuf,
+    #[cfg(unix)]
+    socket_id: (u64, u64),
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -565,6 +636,15 @@ impl GatewayHandle {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Stops the listener, waits for its accept task to finish, and removes the
+    /// socket if it still matches the inode bound by this handle.
+    pub async fn stop(mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+            let _ = t.await;
+        }
+    }
 }
 
 impl Drop for GatewayHandle {
@@ -572,7 +652,13 @@ impl Drop for GatewayHandle {
         if let Some(t) = self.task.take() {
             t.abort();
         }
-        let _ = std::fs::remove_file(&self.path);
+        #[cfg(unix)]
+        let owned = socket_file_id(&self.path).ok() == Some(self.socket_id);
+        #[cfg(not(unix))]
+        let owned = true;
+        if owned {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

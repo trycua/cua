@@ -223,7 +223,10 @@ impl ChromeProvider {
     /// permission not granted for the calling process, which surfaces as
     /// osascript error -1743 — is also the most completely hidden, because it
     /// looks exactly like a tidy browser.
-    fn fetch_tabs(&self) -> Result<Vec<String>> {
+    ///
+    /// `edge` names the browser asked: Microsoft Edge, else Google Chrome.
+    fn fetch_tabs(&self, edge: bool) -> Result<Vec<String>> {
+        let browser = browser_name(edge);
         // An explicit opt-out is not a failure. `without_devtools()` turns off
         // every enumeration mechanism on purpose — it is how callers (and the
         // hermetic tests) say "do not touch a live browser" — so the honest
@@ -246,10 +249,10 @@ impl ChromeProvider {
                 Err(err) => {
                     #[cfg(target_os = "macos")]
                     if self.allow_applescript {
-                        return fetch_tabs_applescript(&*self.host);
+                        return fetch_tabs_applescript(&*self.host, browser);
                     }
                     return Err(TeleportError::Provider(format!(
-                        "Chrome DevTools endpoint {addr} is configured but unreachable \
+                        "{browser} DevTools endpoint {addr} is configured but unreachable \
                          ({err}); cannot enumerate open tabs"
                     )));
                 }
@@ -259,36 +262,41 @@ impl ChromeProvider {
         // URLs via AppleScript. This is the usual path in practice.
         #[cfg(target_os = "macos")]
         if self.allow_applescript {
-            return fetch_tabs_applescript(&*self.host);
+            return fetch_tabs_applescript(&*self.host, browser);
         }
         // Nothing left to try. Do not pretend the browser was empty.
-        Err(TeleportError::Provider(
-            "cannot enumerate Chrome's open tabs: no DevTools endpoint is configured \
-             and no other method is available on this platform. Launch Chrome with \
+        Err(TeleportError::Provider(format!(
+            "cannot enumerate {browser}'s open tabs: no DevTools endpoint is configured \
+             and no other method is available on this platform. Launch it with \
              --remote-debugging-port=9222 and pass its address, or deselect \"Open \
              tabs\" and rely on the Sessions/ store, which restores the window \
              layout on the destination."
-                .to_string(),
-        ))
+        )))
     }
 }
 
-/// Read the open tab URLs from a running Chrome via AppleScript (macOS). Returns
-/// `Ok(vec![])` only when Chrome is not running; any other failure is an `Err`
+/// The name macOS knows the browser by: its process, and its `tell application`.
+fn browser_name(edge: bool) -> &'static str {
+    if edge {
+        "Microsoft Edge"
+    } else {
+        "Google Chrome"
+    }
+}
+
+/// Read the open tab URLs from a running `browser` via AppleScript (macOS). Returns
+/// `Ok(vec![])` only when it is not running; any other failure is an `Err`
 /// carrying osascript's own diagnosis (commonly -1743, "Not authorized to send
 /// Apple events to Google Chrome", i.e. the Automation permission).
 #[cfg(target_os = "macos")]
-fn fetch_tabs_applescript(host: &dyn HostEffects) -> Result<Vec<String>> {
+fn fetch_tabs_applescript(host: &dyn HostEffects, browser: &str) -> Result<Vec<String>> {
     // "Chrome isn't running" is the one legitimate empty answer, and it has to
     // be established BEFORE asking, because `tell application "Google Chrome"`
     // would otherwise LAUNCH Chrome just to be asked what it has open — a
     // browser window appearing on the user's screen because they previewed a
     // manifest. pgrep matches the real bundle executable.
     let running = host
-        .run(
-            &HostCommand::new(EffectKind::ProcessLookup, "/usr/bin/pgrep")
-                .args(["-x", "Google Chrome"]),
-        )
+        .run(&HostCommand::new(EffectKind::ProcessLookup, "/usr/bin/pgrep").args(["-x", browser]))
         .map(|output| output.success)
         .unwrap_or(false);
     if !running {
@@ -298,7 +306,8 @@ fn fetch_tabs_applescript(host: &dyn HostEffects) -> Result<Vec<String>> {
     // it can't be read); the remaining lines are every tab in window order. The
     // active tab is reordered to the front below so the guest opens with the
     // same tab focused (Chrome activates the first URL argument on launch).
-    const SCRIPT: &str = r#"tell application "Google Chrome"
+    let script = format!(
+        r#"tell application "{browser}"
 set activeURL to ""
 try
   set activeURL to URL of active tab of front window
@@ -310,12 +319,13 @@ repeat with w in windows
   end repeat
 end repeat
 return out
-end tell"#;
-    match run_osascript_bounded(host, SCRIPT, APPLESCRIPT_BUDGET) {
+end tell"#
+    );
+    match run_osascript_bounded(host, &script, APPLESCRIPT_BUDGET) {
         Ok(raw) => Ok(reorder_active_tab_first(&raw)),
         Err(why) => Err(TeleportError::Provider(
             crate::privacy::plain_words(&why).unwrap_or_else(|| {
-                format!("Google Chrome is running but its open tabs could not be read: {why}")
+                format!("{browser} is running but its open tabs could not be read: {why}")
             }),
         )),
     }
@@ -643,7 +653,7 @@ impl ExportProvider for ChromeProvider {
         // with nothing open. Say so in the notes, and leave the row unchecked so
         // a default teleport does not ship an empty tabs.json. `capture_selected`
         // is where the same failure becomes fatal.
-        let tab_count = match self.fetch_tabs() {
+        let tab_count = match self.fetch_tabs(is_edge(&app.app_id)) {
             Ok(tabs) => Some((tabs.len() as u64, "tabs")),
             Err(err) => {
                 notes.push(format!("Open tabs could NOT be read: {err}"));
@@ -741,7 +751,7 @@ impl ExportProvider for ChromeProvider {
             // silently drops the thing it was for. An empty list is still
             // written when Chrome genuinely has nothing open — `fetch_tabs`
             // reserves `Ok(vec![])` for exactly that.
-            let tabs = self.fetch_tabs()?;
+            let tabs = self.fetch_tabs(is_edge(&app.app_id))?;
             let tabs_json = serde_json::to_vec(&tabs)?;
             writer.add_bytes(TABS_JSON, 0o644, &tabs_json)?;
         }
@@ -1407,7 +1417,7 @@ mod tests {
             })
         }));
         let provider = ChromeProvider::new().with_host(host.clone());
-        let tabs = provider.fetch_tabs();
+        let tabs = provider.fetch_tabs(false);
         assert_eq!(host.calls_of(EffectKind::BrowserDevTools).len(), 1);
         if cfg!(target_os = "macos") {
             assert_eq!(
@@ -1424,6 +1434,53 @@ mod tests {
         } else {
             assert!(tabs.is_err());
             assert!(host.calls_of(EffectKind::AppleScript).is_empty());
+        }
+    }
+
+    /// Teleporting Edge asks Edge for its tabs. Chrome, which the user did not
+    /// pick, is neither looked for nor read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_tabs_of_edge_come_from_edge() {
+        use crate::host::{EffectKind, FakeHost, HostOutput};
+
+        let dir = fake_profile();
+        let host = Arc::new(FakeHost::new().with_responder(|command| {
+            let asks_edge = command.args.iter().any(|a| a.contains("Microsoft Edge"));
+            Ok(match command.kind {
+                EffectKind::ProcessLookup => HostOutput::ok(""),
+                EffectKind::AppleScript if asks_edge => HostOutput::ok("\nhttps://edge.example/\n"),
+                EffectKind::AppleScript => HostOutput::ok("\nhttps://chrome.example/\n"),
+                _ => HostOutput::failed(),
+            })
+        }));
+        let provider = ChromeProvider::new()
+            .with_host(host.clone())
+            .with_profile_dir(dir.path().join("Default"));
+        let edge = AppRef {
+            app_id: "com.microsoft.edgemac".into(),
+            display_name: "Microsoft Edge".into(),
+            platform: Platform::MacOS,
+        };
+        provider
+            .manifest(&edge, None, TransferScope::TabsOnly)
+            .unwrap();
+        let mut bundle = Vec::new();
+        provider
+            .export(&edge, TransferScope::TabsOnly, &mut bundle)
+            .unwrap();
+        let entries = BundleReader::open(Cursor::new(bundle))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let tabs = entries.iter().find(|e| e.rel_path == TABS_JSON).unwrap();
+        let tabs: Vec<String> = serde_json::from_slice(&tabs.bytes).unwrap();
+        assert_eq!(tabs, ["https://edge.example/"]);
+        for call in host.calls() {
+            assert!(
+                !call.args.iter().any(|a| a.contains("Google Chrome")),
+                "{call:?}"
+            );
         }
     }
 
@@ -1469,7 +1526,7 @@ mod tests {
         };
 
         let err = provider
-            .fetch_tabs()
+            .fetch_tabs(false)
             .expect_err("must not report zero tabs");
         let msg = err.to_string();
         assert!(msg.contains("unreachable"), "unhelpful message: {msg}");

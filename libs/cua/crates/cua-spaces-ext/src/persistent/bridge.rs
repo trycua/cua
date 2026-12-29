@@ -25,10 +25,10 @@
 use crate::SpacesDrive as _;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cua_spacesd_client::{DownloadOptions, SpacesdClient, UploadOptions, pb};
 use serde_json::{Map, Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::members::PostArgs;
 use super::{AgentRecord, Persistent};
@@ -36,8 +36,11 @@ use cua_spaces::extension::Caller;
 use cua_spaces::mcp::{McpServer, ToolExtension, ToolOutcome};
 use cua_spaces::{Error, Result, Spaces};
 
-/// Largest unanswered line buffered per session.
+/// Largest request line, and the most read from a session in one pass.
 const MAX_LINE: usize = 16 * 1024 * 1024;
+
+/// Calls of one session answered at a time. The rest wait in the pipe.
+const MAX_INFLIGHT: usize = 256;
 
 /// Server instructions the agent sees.
 const BASE_INSTRUCTIONS: &str = "Cua: tools for a persistent agent. Your Space has a thread where people and other agents talk: thread_read reads it, thread_post posts (an @name of another agent gives it a task), thread_inbox lists the tasks addressed to you, thread_claim takes one and thread_reply answers it and marks it done. notify_user tells your user something in the Cua app (use it for results they asked for, or when you need them). The Cua Volume keeps files beyond this Space: your home is agents/<you>/ (your memory lives there too), public/ is shared reference (read only), spaces/<this space>/ is this Space's folder; anything else needs volume_request_access, which the user approves. computer_list shows the user's own computers you were allowed to use; computer_list_tools and computer_call use them. Never put secrets in the drive: the user's Keyvault holds them.";
@@ -59,10 +62,184 @@ pub fn instructions() -> &'static str {
 /// Per-run pipe state kept by the supervisor.
 #[derive(Default)]
 pub struct BridgeState {
-    offsets: HashMap<String, u64>,
-    partial: HashMap<String, Vec<u8>>,
-    writers: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
-    inflight: HashMap<String, Arc<AtomicUsize>>,
+    pipes: HashMap<String, Pipe>,
+}
+
+/// One session's pipe.
+struct Pipe {
+    /// Bytes of `.in` read so far.
+    offset: u64,
+    /// What was read and not handed out yet.
+    buffer: Vec<u8>,
+    /// Inside a line that was too long: everything up to its end is dropped.
+    skipping: bool,
+    /// The answers already in `.out` when this pipe was first seen, and the
+    /// size `.in` had: calls up to there may have run before.
+    answered: HashMap<String, usize>,
+    answered_until: u64,
+    writer: Arc<tokio::sync::Mutex<()>>,
+    /// One permit per call being answered.
+    calls: Arc<Semaphore>,
+}
+
+impl Pipe {
+    fn new(answered: HashMap<String, usize>, answered_until: u64) -> Pipe {
+        Pipe {
+            offset: 0,
+            buffer: Vec::new(),
+            skipping: false,
+            answered,
+            answered_until,
+            writer: Arc::default(),
+            calls: Arc::new(Semaphore::new(MAX_INFLIGHT)),
+        }
+    }
+
+    fn has_line(&self) -> bool {
+        self.buffer.contains(&b'\n')
+    }
+
+    /// Takes in the next bytes of `.in`. A line that passes [`MAX_LINE`] is
+    /// dropped whole (its end must not be read as a request of its own): true
+    /// when that starts.
+    fn receive(&mut self, mut bytes: &[u8]) -> bool {
+        self.offset += bytes.len() as u64;
+        if self.skipping {
+            let Some(end) = bytes.iter().position(|b| *b == b'\n') else {
+                return false;
+            };
+            self.skipping = false;
+            bytes = &bytes[end + 1..];
+        }
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() > MAX_LINE && !self.has_line() {
+            self.buffer = Vec::new();
+            self.skipping = true;
+        }
+        self.skipping
+    }
+}
+
+fn request_id(message: &Value) -> Option<String> {
+    message
+        .get("id")
+        .filter(|id| id.is_string() || id.is_number())
+        .map(Value::to_string)
+}
+
+fn record_answers(response: &Value, answered: &mut HashMap<String, usize>) -> Result<()> {
+    if let Some(batch) = response.as_array().filter(|batch| !batch.is_empty()) {
+        for response in batch {
+            if response.is_array() {
+                return Err(Error::Agent(
+                    "bridge response journal contains an invalid response".into(),
+                ));
+            }
+            record_answers(response, answered)?;
+        }
+        return Ok(());
+    }
+    if response["jsonrpc"] != "2.0"
+        || response.get("method").is_some()
+        || response.get("result").is_some() == response.get("error").is_some()
+        || response.get("error").is_some_and(|error| {
+            !error.get("code").is_some_and(Value::is_i64)
+                || !error.get("message").is_some_and(Value::is_string)
+        })
+        || !response
+            .get("id")
+            .is_some_and(|id| id.is_null() || id.is_string() || id.is_number())
+    {
+        return Err(Error::Agent(
+            "bridge response journal contains an invalid response".into(),
+        ));
+    }
+    if let Some(id) = request_id(response) {
+        *answered.entry(id).or_insert(0) += 1;
+    }
+    Ok(())
+}
+
+fn unanswered(message: Value, answered: &mut HashMap<String, usize>) -> Option<Value> {
+    if let Value::Array(batch) = message {
+        if batch.is_empty() {
+            return Some(Value::Array(batch));
+        }
+        let pending: Vec<_> = batch
+            .into_iter()
+            .filter_map(|m| unanswered(m, answered))
+            .collect();
+        return (!pending.is_empty()).then_some(Value::Array(pending));
+    }
+    if let Some(remaining) = request_id(&message).and_then(|id| answered.get_mut(&id))
+        && *remaining > 0
+    {
+        *remaining -= 1;
+        return None;
+    }
+    Some(message)
+}
+
+/// Responses are the durable receipts for completed calls. Recover them
+/// before reading an old pipe after a host restart; otherwise its input
+/// would repeat side effects such as posting a message or asking approval.
+/// Counts also handle sequential reuse of an ID, without depending on the
+/// order in which concurrent calls finished. Numeric and string IDs differ.
+async fn answered_calls(
+    guest: &SpacesdClient,
+    path: &str,
+    size: u64,
+) -> Result<HashMap<String, usize>> {
+    let mut answered = HashMap::new();
+    let mut offset = 0;
+    let mut pending = Vec::new();
+    while offset < size {
+        let mut bytes = Vec::new();
+        guest
+            .download_with(
+                path,
+                DownloadOptions {
+                    offset,
+                    length: (size - offset).min(64 * 1024),
+                    ..Default::default()
+                },
+                &mut bytes,
+            )
+            .await
+            .map_err(Error::Env)?;
+        if bytes.is_empty() {
+            return Err(Error::Agent(
+                "bridge response journal ended during recovery".into(),
+            ));
+        }
+        offset += bytes.len() as u64;
+        for byte in bytes {
+            if byte != b'\n' {
+                pending.push(byte);
+                if pending.len() > MAX_LINE {
+                    return Err(Error::Agent(
+                        "bridge response journal line is too large".into(),
+                    ));
+                }
+                continue;
+            }
+            if !pending.iter().all(u8::is_ascii_whitespace) {
+                let response: Value = serde_json::from_slice(&pending).map_err(|_| {
+                    Error::Agent("bridge response journal contains an invalid response".into())
+                })?;
+                record_answers(&response, &mut answered)?;
+            }
+            pending.clear();
+        }
+    }
+    // A partial receipt is ambiguous. Refuse to replay its request rather
+    // than risk repeating a side effect whose response was interrupted.
+    if !pending.is_empty() {
+        return Err(Error::Agent(
+            "bridge response journal contains an incomplete response".into(),
+        ));
+    }
+    Ok(answered)
 }
 
 /// The MCP server that answers `rec`'s bridge.
@@ -107,62 +284,46 @@ pub async fn pump(
         let Some(id) = e.name.strip_suffix(".in") else {
             continue;
         };
-        let offset = *state.offsets.get(id).unwrap_or(&0);
-        if e.size > offset {
-            let mut buf = Vec::new();
-            guest
-                .download_with(
-                    &e.path,
-                    DownloadOptions {
-                        offset,
-                        length: e.size - offset,
-                        ..Default::default()
-                    },
-                    &mut buf,
-                )
-                .await
-                .map_err(Error::Env)?;
-            state
-                .offsets
-                .insert(id.to_string(), offset + buf.len() as u64);
-            let pending = state.partial.entry(id.to_string()).or_default();
-            pending.extend_from_slice(&buf);
-            let Some(last_nl) = pending.iter().rposition(|b| *b == b'\n') else {
-                if pending.len() > MAX_LINE {
-                    pending.clear();
-                }
-                continue;
+        let out_path = format!("{dir}/{id}.out");
+        if e.size > 0 && !state.pipes.contains_key(id) {
+            let answered = match entries
+                .iter()
+                .find(|entry| entry.name == format!("{id}.out"))
+            {
+                Some(output) => answered_calls(guest, &out_path, output.size).await?,
+                None => HashMap::new(),
             };
-            let complete: Vec<u8> = pending.drain(..=last_nl).collect();
-            let out_path = format!("{dir}/{id}.out");
-            let writer = state
-                .writers
-                .entry(id.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone();
-            let inflight = state
-                .inflight
-                .entry(id.to_string())
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-                .clone();
-            for line in complete.split(|b| *b == b'\n') {
-                if line.iter().all(u8::is_ascii_whitespace) {
-                    continue;
-                }
-                dispatched += 1;
-                let message: Value = match serde_json::from_slice(line) {
-                    Ok(v) => v,
-                    Err(e) => json!({"jsonrpc": "2.0", "id": null, "__parse_error": e.to_string()}),
-                };
-                let (server, guest, out_path, writer, inflight) = (
+            state
+                .pipes
+                .insert(id.to_string(), Pipe::new(answered, e.size));
+        }
+        if let Some(pipe) = state.pipes.get_mut(id) {
+            let mut too_long = false;
+            if e.size > pipe.offset && !pipe.has_line() {
+                let mut buf = Vec::new();
+                guest
+                    .download_with(
+                        &e.path,
+                        DownloadOptions {
+                            offset: pipe.offset,
+                            length: (e.size - pipe.offset).min(MAX_LINE as u64),
+                            ..Default::default()
+                        },
+                        &mut buf,
+                    )
+                    .await
+                    .map_err(Error::Env)?;
+                too_long = pipe.receive(&buf);
+            }
+            let answer = |message: Value, permit: OwnedSemaphorePermit| {
+                let (server, guest, out_path, writer) = (
                     server.clone(),
                     guest.clone(),
                     out_path.clone(),
-                    writer.clone(),
-                    inflight.clone(),
+                    pipe.writer.clone(),
                 );
-                inflight.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let reply = match message.get("__parse_error").and_then(Value::as_str) {
                         Some(e) => Some(json!({"jsonrpc": "2.0", "id": null,
                             "error": {"code": cua_spaces::mcp::codes::PARSE_ERROR, "message": e}})),
@@ -187,25 +348,51 @@ pub async fn pump(
                             tracing::warn!("bridge: could not answer {out_path}: {e}");
                         }
                     }
-                    inflight.fetch_sub(1, Ordering::SeqCst);
                 });
+            };
+            let mut used = 0;
+            while let Some(len) = pipe.buffer[used..].iter().position(|b| *b == b'\n') {
+                let line = &pipe.buffer[used..used + len];
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    used += len + 1;
+                    continue;
+                }
+                let Ok(permit) = pipe.calls.clone().try_acquire_owned() else {
+                    break;
+                };
+                let message: Value = match serde_json::from_slice(line) {
+                    Ok(v) => v,
+                    Err(e) => json!({"jsonrpc": "2.0", "id": null, "__parse_error": e.to_string()}),
+                };
+                used += len + 1;
+                let Some(message) = unanswered(message, &mut pipe.answered) else {
+                    continue;
+                };
+                dispatched += 1;
+                answer(message, permit);
+            }
+            if too_long && let Ok(permit) = pipe.calls.clone().try_acquire_owned() {
+                answer(
+                    json!({"__parse_error": format!("a request is at most {MAX_LINE} bytes")}),
+                    permit,
+                );
+            }
+            pipe.buffer.drain(..used);
+            if pipe.offset >= pipe.answered_until && !pipe.has_line() {
+                pipe.answered.clear();
             }
         }
         // A session whose pipe closed and whose answers are all written is
         // cleaned up.
         let closed = names.contains(&format!("{id}.closed"));
-        let idle = state
-            .inflight
-            .get(id)
-            .is_none_or(|n| n.load(Ordering::SeqCst) == 0);
-        if closed && idle && state.offsets.get(id).copied().unwrap_or(0) >= e.size {
+        let done = state.pipes.get(id).map_or(e.size == 0, |p| {
+            p.offset >= e.size && !p.has_line() && p.calls.available_permits() == MAX_INFLIGHT
+        });
+        if closed && done {
             for ext in ["in", "out", "closed"] {
                 let _ = guest.remove(&format!("{dir}/{id}.{ext}"), false).await;
             }
-            state.offsets.remove(id);
-            state.partial.remove(id);
-            state.writers.remove(id);
-            state.inflight.remove(id);
+            state.pipes.remove(id);
         }
     }
     Ok(dispatched)
@@ -403,8 +590,7 @@ impl AgentTools {
                     o.entry("space").or_insert(json!(self.space));
                     o.remove("agent");
                 }
-                let args: cua_spaces_contract::inputs::RequestSiteLogin = serde_json::from_value(a)
-                    .map_err(|e| Error::invalid(format!("request_site_login: {e}")))?;
+                let args = cua_spaces::site_login::parse_args(a)?;
                 let v = cua_spaces::site_login::request_site_login(
                     &self.persistent.spaces,
                     args,
@@ -433,14 +619,19 @@ impl AgentTools {
         }
     }
 
-    /// `list_space_windows` and `stream_space_window` for one of this agent's own child Spaces. The window is shown
-    /// in this agent's Space (`into` is fixed here, whatever the arguments say): its Stream list, where the person
-    /// watches, streamed straight from the child. Any other Space is refused. These tools live here, on the host,
-    /// so a home whose image carries an older `cua` has them too.
-    async fn child_windows(&self, tool: &str, mut a: Value) -> Result<ToolOutcome> {
+    /// Whether `target` names this agent's own Space.
+    fn is_own_space(&self, target: &str) -> bool {
+        self.persistent
+            .spaces
+            .resolve(target)
+            .is_ok_and(|id| id.to_string() == self.space)
+    }
+
+    /// The id of `target` when it is a child Space of this agent's (made by it, or by one of those); any other
+    /// Space is refused. `what`: what the agent may do with its children only.
+    async fn child_space(&self, target: &str, what: &str) -> Result<String> {
         let spaces = &self.persistent.spaces;
-        let target = str_arg(&a, "space")?.to_string();
-        let info = spaces.find(&target).await.map_err(|_| {
+        let info = spaces.find(target).await.map_err(|_| {
             Error::invalid(format!(
                 "no Space {target:?} among yours: pass the name of a child Space you made"
             ))
@@ -448,9 +639,20 @@ impl AgentTools {
         let id = info.id.to_string();
         if !spaces.descendants(&self.space)?.contains(&id) {
             return Err(Error::invalid(format!(
-                "{target:?} is not a child Space of yours: you can only show windows of Spaces you made"
+                "{target:?} is not a child Space of yours: you can only {what} Spaces you made"
             )));
         }
+        Ok(id)
+    }
+
+    /// `list_space_windows` and `stream_space_window` for one of this agent's own child Spaces. The window is shown
+    /// in this agent's Space (`into` is fixed here, whatever the arguments say): its Stream list, where the person
+    /// watches, streamed straight from the child. Any other Space is refused. These tools live here, on the host,
+    /// so a home whose image carries an older `cua` has them too.
+    async fn child_windows(&self, tool: &str, mut a: Value) -> Result<ToolOutcome> {
+        let spaces = &self.persistent.spaces;
+        let target = str_arg(&a, "space")?.to_string();
+        let id = self.child_space(&target, "show windows of").await?;
         if let Some(o) = a.as_object_mut() {
             o.insert("space".into(), json!(id));
             if tool == "stream_space_window" {
@@ -466,17 +668,7 @@ impl AgentTools {
         let spaces = &self.persistent.spaces;
         let target = str_arg(&a, "space")?.to_string();
         let app = str_arg(&a, "app")?.to_string();
-        let info = spaces.find(&target).await.map_err(|_| {
-            Error::invalid(format!(
-                "no Space {target:?} among yours: pass the name of a child Space you made"
-            ))
-        })?;
-        let id = info.id.to_string();
-        if !spaces.descendants(&self.space)?.contains(&id) {
-            return Err(Error::invalid(format!(
-                "{target:?} is not a child Space of yours: you can only open apps in Spaces you made"
-            )));
-        }
+        let id = self.child_space(&target, "open apps in").await?;
         // The child's own driver tool (the same one `computer_launch` calls), on its desktop.
         let child = spaces.space(&id).await?;
         let mut arguments = Map::new();
@@ -670,6 +862,18 @@ impl AgentTools {
         if !cua_spaces::agents::github_auth::valid_host(host) {
             return Err(Error::invalid("`host` is not a valid GitHub host name"));
         }
+        // The repository is read before anyone is asked, so it must be in
+        // this agent's Space or in one it made.
+        let from = match a.get("from_space").and_then(Value::as_str) {
+            Some(s) if !self.is_own_space(s) => match self.child_space(s, "push code from").await {
+                Ok(id) => id,
+                Err(e) => {
+                    self.audit("denied", ht::REPO_PUSH, "not a Space of this agent's");
+                    return Err(e);
+                }
+            },
+            _ => self.space.clone(),
+        };
         let mut req = ht::PushRequest {
             repo: repo.into(),
             host: host.into(),
@@ -710,10 +914,7 @@ impl AgentTools {
             );
             return Err(conn.refusal());
         }
-        let from = a
-            .get("from_space")
-            .and_then(Value::as_str)
-            .unwrap_or(&self.space);
+        let from = from.as_str();
         let space = self.persistent.spaces.space(from).await?;
         let bundle = format!("/tmp/cua-push-{}.bundle", self.run_id);
         let m = ht::measure_in_space(&space, path, &bundle).await?;
@@ -860,7 +1061,7 @@ impl ToolExtension for AgentTools {
                            "open_pr": {"type": "boolean", "description": "Open a pull request (default true)."},
                            "base": {"type": "string", "description": "Target branch (default: the repository's)."},
                            "host": {"type": "string", "description": "The GitHub host (default github.com; a GitHub Enterprise host name otherwise)."},
-                           "from_space": {"type": "string", "description": "The Space holding the repository (default: yours)."}}),
+                           "from_space": {"type": "string", "description": "The Space holding the repository: yours (the default) or a child Space you made."}}),
                     &["path", "repo", "branch"],
                 ),
                 false,

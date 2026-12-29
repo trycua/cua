@@ -42,6 +42,7 @@ pub mod maintenance;
 pub mod pool;
 #[doc(hidden)]
 pub mod runtime;
+pub mod service_grants;
 pub mod share_types;
 pub mod shares;
 /// Routes of public TCP shares and the share settings (from `cua-share`).
@@ -298,8 +299,19 @@ impl Error {
     }
 
     /// Encodes as a `tonic::Status` with a packed `DaemonErrorInfo`.
+    ///
+    /// The message travels three times (the status message and two copies in
+    /// its details), in headers a peer may refuse above 16 KiB: an engine's
+    /// several-KiB error (a failed container start names every mount) broke
+    /// the connection, which a client reported as "the daemon stopped". It is
+    /// cut at [`MAX_STATUS_MESSAGE`] characters here, and logged whole.
     pub fn to_status(&self) -> tonic::Status {
         use tonic::Code;
+        let full = self.message();
+        let message = cap_message(full);
+        if message.len() != full.len() {
+            tracing::warn!(chars = full.chars().count(), error = %full, "an error too long for a status was cut");
+        }
         let code = match self {
             Error::InvalidArgument(_) | Error::InvalidPlacement { .. } => Code::InvalidArgument,
             Error::NotFound(_) => Code::NotFound,
@@ -328,18 +340,18 @@ impl Error {
         }
         let info = DaemonErrorInfo {
             reason: self.reason() as i32,
-            message: self.message().to_string(),
+            message: message.clone(),
             metadata,
         };
         let rpc = cua_spacesd_client::error::RpcStatus {
             code: code as i32,
-            message: self.message().to_string(),
+            message: message.clone(),
             details: vec![pbjson_types::Any {
                 type_url: ERROR_INFO_TYPE_URL.into(),
                 value: info.encode_to_vec().into(),
             }],
         };
-        tonic::Status::with_details(code, self.message().to_string(), rpc.encode_to_vec().into())
+        tonic::Status::with_details(code, message, rpc.encode_to_vec().into())
     }
 
     /// Decodes a status produced by [`Error::to_status`]; statuses without
@@ -538,9 +550,23 @@ pub fn default_discovery_path() -> PathBuf {
 #[derive(Debug)]
 pub struct InstanceLock {
     _file: Option<std::fs::File>,
+    locked: bool,
     path: PathBuf,
     #[cfg(unix)]
     id: Option<(u64, u64)>,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing the fd so
+        // a concurrently forked child that still holds a duplicated fd until
+        // exec cannot keep the lock held.
+        if self.locked
+            && let Some(file) = self._file.as_ref()
+        {
+            let _ = file.unlock();
+        }
+    }
 }
 
 /// The `(st_dev, st_ino)` identity of `path` itself (does not follow a final
@@ -561,6 +587,42 @@ pub fn target_file_id(path: &std::path::Path) -> Option<(u64, u64)> {
 fn metadata_file_id(meta: std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
+}
+
+/// Snapshot of a directory's identity so background tasks stop writing when a
+/// daemon's home is removed or replaced from under it.
+#[derive(Clone, Copy, Debug)]
+pub struct DirIdentity {
+    #[cfg(unix)]
+    id: Option<(u64, u64)>,
+}
+
+impl DirIdentity {
+    /// Records the current identity of `dir` (`None` if absent).
+    pub fn capture(dir: &std::path::Path) -> Self {
+        #[cfg(not(unix))]
+        let _ = dir;
+        Self {
+            #[cfg(unix)]
+            id: target_file_id(dir),
+        }
+    }
+
+    /// Whether `dir` still exists as a directory and, on Unix when an identity
+    /// was captured at start, still resolves to the same `(st_dev, st_ino)`.
+    pub fn is_intact(&self, dir: &std::path::Path) -> bool {
+        if !dir.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            self.id.is_none_or(|id| target_file_id(dir) == Some(id))
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
 }
 
 fn read_lock_pid(pid_path: &std::path::Path) -> Option<u32> {
@@ -641,7 +703,10 @@ impl InstanceLock {
             .open(path)
             .ok()?;
         match file.try_lock() {
-            Ok(()) => None,
+            Ok(()) => {
+                let _ = file.unlock();
+                None
+            }
             Err(std::fs::TryLockError::WouldBlock) => Some(InstanceHeld {
                 path: path.to_path_buf(),
                 pid: read_lock_pid(&instance_pid_path(path)),
@@ -698,6 +763,7 @@ impl InstanceLock {
                     tracing::warn!(path = %path.display(), error = %e, "no single-instance lock");
                     return Ok(Self {
                         _file: None,
+                        locked: false,
                         path: path.to_path_buf(),
                         #[cfg(unix)]
                         id: None,
@@ -712,6 +778,7 @@ impl InstanceLock {
                         if locked_id.is_some() && locked_id != target_file_id(path) {
                             // Unlinked or replaced while waiting: reopen so two
                             // processes never hold locks on different inodes.
+                            let _ = file.unlock();
                             drop(file);
                             unlink_retries = unlink_retries.saturating_add(1);
                             if unlink_retries <= 16 || std::time::Instant::now() < deadline {
@@ -734,6 +801,7 @@ impl InstanceLock {
                     let id = file.metadata().ok().map(metadata_file_id);
                     return Ok(Self {
                         _file: Some(file),
+                        locked: false,
                         path: path.to_path_buf(),
                         #[cfg(unix)]
                         id,
@@ -746,11 +814,29 @@ impl InstanceLock {
         let id = file.metadata().ok().map(metadata_file_id);
         Ok(Self {
             _file: Some(file),
+            locked: true,
             path: path.to_path_buf(),
             #[cfg(unix)]
             id,
         })
     }
+}
+
+/// The longest error message a status carries, in characters.
+pub const MAX_STATUS_MESSAGE: usize = 2000;
+
+/// `message`, cut to [`MAX_STATUS_MESSAGE`] characters with what was dropped
+/// said, or as it is when short enough.
+fn cap_message(message: &str) -> String {
+    let n = message.chars().count();
+    if n <= MAX_STATUS_MESSAGE {
+        return message.to_string();
+    }
+    let head: String = message.chars().take(MAX_STATUS_MESSAGE).collect();
+    format!(
+        "{head}... ({} more characters; the daemon's log has the whole message)",
+        n - MAX_STATUS_MESSAGE
+    )
 }
 
 /// What every caller shows when no daemon listens: [`Error::DaemonNotRunning`].
@@ -1162,6 +1248,38 @@ pub fn random_token() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// An engine's failed-start error is several KiB (it names every mount),
+    /// and travels three times in a status: past what a peer takes in headers
+    /// the connection broke and the client said the daemon had stopped.
+    #[test]
+    fn a_long_error_is_cut_so_it_fits_in_a_status_and_a_short_one_is_not() {
+        let long = format!("OCI runtime start failed: {}", "mount ".repeat(4000));
+        let st = Error::Runtime(long.clone()).to_status();
+        let total = st.message().len() + st.details().len();
+        assert!(total < 8 * 1024, "{total} bytes");
+        assert!(
+            st.message().starts_with("OCI runtime start failed: mount"),
+            "{}",
+            st.message()
+        );
+        assert!(st.message().contains("more characters"), "{}", st.message());
+        // The decoded error still says what failed.
+        let back = Error::from_status(&st);
+        assert!(
+            back.message().starts_with("OCI runtime start failed"),
+            "{}",
+            back.message()
+        );
+        let short = Error::Runtime("disk full".into()).to_status();
+        assert_eq!(short.message(), "disk full");
+        assert_eq!(
+            cap_message("é".repeat(MAX_STATUS_MESSAGE).as_str())
+                .chars()
+                .count(),
+            MAX_STATUS_MESSAGE
+        );
+    }
+
     use super::*;
 
     #[cfg(unix)]
@@ -1449,5 +1567,57 @@ mod instance_lock_tests {
         drop(first);
         assert!(InstanceLock::acquire(&path, Duration::ZERO).is_err());
         drop(second);
+    }
+
+    #[test]
+    fn dropping_lock_unlocks_even_with_cloned_descriptor_open() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("daemon.lock");
+        let first = InstanceLock::acquire(&path, Duration::ZERO).unwrap();
+        let cloned = first
+            ._file
+            .as_ref()
+            .expect("lock file")
+            .try_clone()
+            .unwrap();
+        assert_eq!(
+            InstanceLock::holder(&path).and_then(|h| h.pid),
+            Some(std::process::id())
+        );
+        // Simulate a duplicated descriptor held across drop by a forked child
+        // between fork and exec.
+        drop(first);
+        assert_eq!(InstanceLock::holder(&path), None);
+        let second = InstanceLock::acquire(&path, Duration::ZERO)
+            .expect("second acquire should succeed immediately after drop");
+        assert!(InstanceLock::holder(&path).is_some());
+        drop(second);
+        drop(cloned);
+    }
+
+    #[test]
+    fn dropping_unlocked_fallback_does_not_unlock_shared_descriptor() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("daemon.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        file.try_lock().unwrap();
+        let cloned = file.try_clone().unwrap();
+        let unlocked = InstanceLock {
+            _file: Some(cloned),
+            locked: false,
+            path: path.clone(),
+            #[cfg(unix)]
+            id: None,
+        };
+        drop(unlocked);
+        assert!(InstanceLock::holder(&path).is_some());
+        let _ = file.unlock();
+        drop(file);
     }
 }

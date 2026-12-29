@@ -29,18 +29,6 @@ pub fn desktop_frame_window_refusal(id: u64) -> anyhow::Error {
     ))
 }
 
-/// The next step for a niri input refusal: its detail names the remedy.
-/// `None` for refusals that do not come from niri, which keep the generic
-/// suggestion.
-pub fn refusal_suggestion(detail: &str) -> Option<&'static str> {
-    if detail.contains("without pid and window_id") {
-        return Some("Drop pid and window_id to act at desktop scope on the latest get_desktop_state screenshot, or pass window-local coordinates from get_window_state.");
-    }
-    detail.contains("niri").then_some(
-        "Take a new screenshot (get_desktop_state for desktop-scope points, get_window_state for a floating window) after the remedy the detail names, and retry with its coordinates.",
-    )
-}
-
 /// An IPC failure on an input route, with its whole cause chain. A refusal
 /// that already carries the code is kept as it is.
 pub(crate) fn input_unavailable(error: anyhow::Error) -> anyhow::Error {
@@ -69,17 +57,11 @@ fn focus_target<C: FnMut(Instant) -> Result<UnixStream>>(
         .find(|window| window.id == id)
         .ok_or_else(|| foreground_unavailable(format!("niri window {id} no longer exists")))?;
     let target_pid = target.pid.and_then(|pid| u32::try_from(pid).ok());
-    if let Some(pid) = pid {
-        interaction::policy::identity(
-            &(Some(pid), id),
-            &interaction::facts::Fact::Known(Some((target_pid, target.id))),
-        )
-        .map_err(|_| {
-            foreground_unavailable(format!(
-                "niri window {id} belongs to pid {}, not pid {pid}",
-                target_pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
-            ))
-        })?;
+    if let Some(pid) = pid.filter(|pid| target_pid != Some(*pid)) {
+        return Err(foreground_unavailable(format!(
+            "niri window {id} belongs to pid {}, not pid {pid}",
+            target_pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
+        )));
     }
     Ok((!target.is_focused).then_some(target))
 }
@@ -107,7 +89,7 @@ fn focus_window<C: FnMut(Instant) -> Result<UnixStream>>(
     confirm: Duration,
 ) -> Result<()> {
     ipc.action(focus_window_action(id))?;
-    confirm_focus(ipc, id, pid, interaction::operation_deadline(confirm))
+    confirm_focus(ipc, id, pid, ipc.request().deadline(confirm))
 }
 
 pub(super) fn confirm_focus<C: FnMut(Instant) -> Result<UnixStream>>(
@@ -118,7 +100,7 @@ pub(super) fn confirm_focus<C: FnMut(Instant) -> Result<UnixStream>>(
 ) -> Result<()> {
     // The last focus niri reported, `None` until a read-back answers.
     let mut focused: Option<Option<IpcWindow>> = None;
-    if interaction::confirm(deadline, |deadline| {
+    if confirm(deadline, |deadline| {
         let Some(window) =
             read_back::<Option<IpcWindow>, _>(ipc, Request::FocusedWindow, deadline)?
         else {
@@ -126,10 +108,7 @@ pub(super) fn confirm_focus<C: FnMut(Instant) -> Result<UnixStream>>(
         };
         let observed = window.as_ref().map(|window| (window.pid, window.id));
         focused = Some(window);
-        anyhow::Ok(interaction::policy::focused(
-            &(pid, id),
-            &interaction::facts::Fact::Known(observed),
-        ))
+        anyhow::Ok(observed == Some((pid, id)))
     })? {
         return Ok(());
     }
@@ -167,8 +146,9 @@ fn timed_out(error: &anyhow::Error) -> bool {
 }
 
 /// Focus an exact niri window for input, confirmed by read-back.
-pub fn activate(id: u64, pid: Option<u32>) -> Result<()> {
-    activate_in(&mut ipc(), id, pid, FOCUS_CONFIRM_TIMEOUT).map_err(input_unavailable)
+pub fn activate(req: crate::input::Request<'_>, id: u64, pid: Option<u32>) -> Result<()> {
+    activate_in(&mut ipc().for_input(req), id, pid, FOCUS_CONFIRM_TIMEOUT)
+        .map_err(input_unavailable)
 }
 
 /// The window niri sends keyboard input to, or `None` when no window has it.
@@ -267,7 +247,7 @@ fn restore_focus<C: FnMut(Instant) -> Result<UnixStream>>(
         return Ok(());
     }
     // Someone focused another window meanwhile: theirs is the newer choice.
-    if let Some(chosen) = interaction::policy::newer_choice(focused, Some(target.id), prior_id) {
+    if let Some(chosen) = newer_choice(focused, Some(target.id), prior_id) {
         tracing::info!(
             window = chosen,
             "niri focus moved to another window during input; leaving it there"
@@ -279,7 +259,7 @@ fn restore_focus<C: FnMut(Instant) -> Result<UnixStream>>(
         .iter()
         .find(|workspace| workspace.is_focused)
         .map(|workspace| workspace.id);
-    if let Some(chosen) = interaction::policy::newer_choice(
+    if let Some(chosen) = newer_choice(
         workspaces
             .into_iter()
             .find(|workspace| workspace.is_focused)
@@ -323,7 +303,7 @@ fn restore_focus<C: FnMut(Instant) -> Result<UnixStream>>(
     // niri applies workspace switches asynchronously: poll like the
     // single-workspace restore does.
     let mut pending = None;
-    if interaction::confirm(cleanup, |deadline| {
+    if confirm(cleanup, |deadline| {
         let Some(now) = read_back::<Vec<IpcWorkspace>, _>(ipc, Request::Workspaces, deadline)?
         else {
             return Ok(false);
@@ -356,7 +336,7 @@ fn restore_workspace<C: FnMut(Instant) -> Result<UnixStream>>(
     cleanup: Instant,
 ) -> Result<()> {
     ipc.restore_action(focus_workspace_action(workspace), cleanup)?;
-    let focused = interaction::confirm(cleanup, |deadline| {
+    let focused = confirm(cleanup, |deadline| {
         let workspaces: Option<Vec<IpcWorkspace>> = read_back(ipc, Request::Workspaces, deadline)?;
         anyhow::Ok(workspaces.is_some_and(|workspaces| {
             workspaces
@@ -373,52 +353,44 @@ fn restore_workspace<C: FnMut(Instant) -> Result<UnixStream>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interaction;
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
 
-    fn with_focused_window_in<C: FnMut(Instant) -> Result<UnixStream>, T>(
-        ipc: &mut Ipc<C>,
+    fn with_focused_window_in<C: FnMut(Instant) -> Result<UnixStream> + 'static, T>(
+        ipc: Ipc<C>,
         pid: u32,
         id: u64,
         confirm: Duration,
         body: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        interaction::transaction(
+        let action = ipc.action.clone();
+        let _lane = interaction::hold_lane(crate::input::Request {
+            action: action.as_ref(),
+            ..Default::default()
+        })?;
+        let back = interaction::take_focus(
             ipc,
             |ipc| save_focus(ipc, pid, id),
-            |ipc, saved| focus_saved(ipc, saved, confirm),
-            body,
+            |ipc, saved| match saved {
+                Some(saved) => focus_saved(ipc, saved, confirm),
+                None => activate_in(ipc, id, Some(pid), confirm),
+            },
             restore_saved,
-        )
-    }
-
-    #[test]
-    fn a_niri_refusal_suggests_the_remedy_its_detail_names() {
-        let tiled = aim_at(&tiled_scene(Some(5)).window(5).unwrap(), 10, 20).unwrap_err();
-        assert!(tiled.to_string().contains("float the window"));
-        assert!(refusal_suggestion(&tiled.to_string())
-            .unwrap()
-            .starts_with("Take a new screenshot"));
-        let edge = desktop_admission(&tiled_scene(Some(5)), &[(10, 100).into()]).unwrap_err();
-        assert!(refusal_suggestion(&edge.to_string()).is_some());
-        // A refusal that is not niri's keeps the generic suggestion.
-        assert_eq!(
-            refusal_suggestion("foreground_unavailable: no window"),
-            None
-        );
+        )?;
+        let done = body();
+        let restored = back.map_or(Ok(()), interaction::GiveBack::now);
+        done.and_then(|value| restored.map(|()| value))
     }
 
     #[test]
     fn focus_transaction_confirms_runs_and_restores() {
         let fake = focus_fixture();
-        let seen = with_focused_window_in(
-            &mut fake_ipc(&fake),
-            107,
-            7,
-            Duration::from_millis(100),
-            || Ok(fake.lock().unwrap().focused()),
-        )
-        .unwrap();
+        let seen =
+            with_focused_window_in(fake_ipc(&fake), 107, 7, Duration::from_millis(100), || {
+                Ok(fake.lock().unwrap().focused())
+            })
+            .unwrap();
         assert_eq!(seen, Some(7));
         assert_eq!(fake.lock().unwrap().focused(), Some(5));
     }
@@ -428,17 +400,12 @@ mod tests {
         let fake = focus_fixture();
         fake.lock().unwrap().ignore_focus = true;
         let mut ran = false;
-        let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
-            107,
-            7,
-            Duration::from_millis(50),
-            || {
+        let error =
+            with_focused_window_in(fake_ipc(&fake), 107, 7, Duration::from_millis(50), || {
                 ran = true;
                 Ok(())
-            },
-        )
-        .unwrap_err();
+            })
+            .unwrap_err();
         assert!(!ran);
         assert_eq!(
             error.to_string(),
@@ -450,7 +417,7 @@ mod tests {
     fn a_lost_niri_refuses_focus_bound_input_with_the_typed_code() {
         let mut ran = false;
         let error = with_focused_window_in(
-            &mut ipc_with(
+            ipc_with(
                 |_| bail!("niri was recognised as pid 20, but the compositor is now pid 40"),
                 Duration::from_millis(50),
             ),
@@ -474,7 +441,7 @@ mod tests {
     fn another_pid_refuses_without_focusing() {
         let fake = focus_fixture();
         let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
+            fake_ipc(&fake),
             999,
             7,
             Duration::from_millis(50),
@@ -498,7 +465,7 @@ mod tests {
         let fake = focus_fixture();
         fake.lock().unwrap().windows[1]["pid"] = Value::Null;
         let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
+            fake_ipc(&fake),
             107,
             7,
             Duration::from_millis(50),
@@ -516,7 +483,7 @@ mod tests {
         let fake = focus_fixture();
         fake.lock().unwrap().overview = true;
         let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
+            fake_ipc(&fake),
             107,
             7,
             Duration::from_millis(50),
@@ -534,10 +501,9 @@ mod tests {
         let fake = focus_fixture();
         let action = crate::input::action::Action::new(Duration::from_secs(60));
         action.abandon();
-        let _bound = crate::input::action::bind(action);
         let mut ran = false;
         let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
+            fake_ipc(&fake).for_input(crate::input::Request::new(&action)),
             107,
             7,
             Duration::from_millis(50),
@@ -574,9 +540,8 @@ mod tests {
         };
         let fake = focus_fixture();
         let action = crate::input::action::Action::new(Duration::from_secs(60));
-        let _bound = crate::input::action::bind(action.clone());
         let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
+            fake_ipc(&fake).for_input(crate::input::Request::new(&action)),
             107,
             7,
             Duration::from_millis(100),
@@ -606,17 +571,11 @@ mod tests {
         let call_1 = {
             let fake = fake.clone();
             std::thread::spawn(move || {
-                with_focused_window_in(
-                    &mut fake_ipc(&fake),
-                    107,
-                    7,
-                    Duration::from_millis(100),
-                    || {
-                        in_body.send(()).unwrap();
-                        released.recv().unwrap();
-                        Ok(())
-                    },
-                )
+                with_focused_window_in(fake_ipc(&fake), 107, 7, Duration::from_millis(100), || {
+                    in_body.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok(())
+                })
                 .unwrap();
                 finished.send(()).unwrap();
             })
@@ -625,17 +584,11 @@ mod tests {
         let call_2 = {
             let fake = fake.clone();
             std::thread::spawn(move || {
-                with_focused_window_in(
-                    &mut fake_ipc(&fake),
-                    107,
-                    7,
-                    Duration::from_millis(100),
-                    || {
-                        // Typing outlasts call 1's restore.
-                        let _ = call_1_finished.recv_timeout(Duration::from_secs(2));
-                        Ok(fake.lock().unwrap().focused())
-                    },
-                )
+                with_focused_window_in(fake_ipc(&fake), 107, 7, Duration::from_millis(100), || {
+                    // Typing outlasts call 1's restore.
+                    let _ = call_1_finished.recv_timeout(Duration::from_secs(2));
+                    Ok(fake.lock().unwrap().focused())
+                })
                 .unwrap()
             })
         };
@@ -651,21 +604,16 @@ mod tests {
         let fake = focus_fixture();
         fake.lock().unwrap().ignore_focus_on = vec![5];
         let mut ran = false;
-        let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
-            107,
-            7,
-            Duration::from_millis(50),
-            || {
+        let error =
+            with_focused_window_in(fake_ipc(&fake), 107, 7, Duration::from_millis(50), || {
                 ran = true;
                 Ok(())
-            },
-        )
-        .unwrap_err();
+            })
+            .unwrap_err();
         assert!(ran);
         assert_eq!(
             format!("{error:#}"),
-            "the input was sent, but the prior focus could not be restored: niri could not restore prior window 5: foreground_unavailable: niri did not confirm focus on window 5 (focused: 7)"
+            "niri could not restore prior window 5: foreground_unavailable: niri did not confirm focus on window 5 (focused: 7)"
         );
         assert_eq!(
             format!("{:#}", error.root_cause()),
@@ -674,29 +622,11 @@ mod tests {
     }
 
     #[test]
-    fn body_error_keeps_the_restore_error_as_context() {
-        let fake = focus_fixture();
-        fake.lock().unwrap().ignore_focus_on = vec![5];
-        let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
-            107,
-            7,
-            Duration::from_millis(50),
-            || Err::<(), _>(anyhow!("wtype failed")),
-        )
-        .unwrap_err();
-        assert!(error.to_string().starts_with(
-            "wtype failed; the prior focus also could not be restored: niri could not restore prior window 5"
-        ));
-        assert_eq!(error.root_cause().to_string(), "wtype failed");
-    }
-
-    #[test]
     fn focus_niri_did_not_confirm_is_still_undone() {
         let fake = focus_fixture();
         fake.lock().unwrap().focus_taken_on = vec![7];
         let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
+            fake_ipc(&fake),
             107,
             7,
             Duration::from_millis(50),
@@ -890,18 +820,12 @@ mod tests {
             .unwrap()
             .windows
             .push(floating(9, 1, (500.0, 60.0), (100, 100)));
-        with_focused_window_in(
-            &mut fake_ipc(&fake),
-            107,
-            7,
-            Duration::from_millis(100),
-            || {
-                fake.lock()
-                    .unwrap()
-                    .reply(r#"{"Action":{"FocusWindow":{"id":9}}}"#);
-                Ok(())
-            },
-        )
+        with_focused_window_in(fake_ipc(&fake), 107, 7, Duration::from_millis(100), || {
+            fake.lock()
+                .unwrap()
+                .reply(r#"{"Action":{"FocusWindow":{"id":9}}}"#);
+            Ok(())
+        })
         .unwrap();
         let fake = fake.lock().unwrap();
         assert_eq!(fake.focused(), Some(9));
@@ -918,18 +842,12 @@ mod tests {
             .unwrap()
             .workspaces
             .push(workspace(3, "winit", false, None));
-        with_focused_window_in(
-            &mut fake_ipc(&fake),
-            107,
-            7,
-            Duration::from_millis(100),
-            || {
-                fake.lock()
-                    .unwrap()
-                    .reply(r#"{"Action":{"FocusWorkspace":{"reference":{"Id":3}}}}"#);
-                Ok(())
-            },
-        )
+        with_focused_window_in(fake_ipc(&fake), 107, 7, Duration::from_millis(100), || {
+            fake.lock()
+                .unwrap()
+                .reply(r#"{"Action":{"FocusWorkspace":{"reference":{"Id":3}}}}"#);
+            Ok(())
+        })
         .unwrap();
         let fake = fake.lock().unwrap();
         assert!(fake.active(3) && !fake.active(1));
@@ -954,17 +872,12 @@ mod tests {
             fake.workspaces[1]["is_focused"] = json!(false);
             fake.workspace_lag = 2;
         }
-        let seen = with_focused_window_in(
-            &mut fake_ipc(&fake),
-            107,
-            7,
-            Duration::from_millis(100),
-            || {
+        let seen =
+            with_focused_window_in(fake_ipc(&fake), 107, 7, Duration::from_millis(100), || {
                 let fake = fake.lock().unwrap();
                 Ok((fake.focused(), fake.active(4)))
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         assert_eq!(seen, (Some(7), true));
         let fake = fake.lock().unwrap();
         assert!(fake.active(1) && fake.active(3) && !fake.active(4));
@@ -983,13 +896,9 @@ mod tests {
                 ws["is_active"] = json!(ws["id"] == 3);
             }
         }
-        with_focused_window_in(
-            &mut fake_ipc(&fake),
-            107,
-            7,
-            Duration::from_millis(100),
-            || Ok(()),
-        )
+        with_focused_window_in(fake_ipc(&fake), 107, 7, Duration::from_millis(100), || {
+            Ok(())
+        })
         .unwrap();
         let fake = fake.lock().unwrap();
         assert!(fake

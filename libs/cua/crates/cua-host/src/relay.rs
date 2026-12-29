@@ -157,6 +157,11 @@ pub struct Machine {
     /// `<relay>/m/<id>`. `<relay>/m/<id>` works on the hosted relay too.
     #[serde(default)]
     pub url: String,
+    /// The label that names the machine in its share links' origins
+    /// (`<s|p><key>-<share label>.<host domain>`). Absent from relays that
+    /// predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_label: Option<String>,
     /// Allowlist (owner view only): accounts with full use (editors).
     #[serde(default)]
     pub allow: Vec<String>,
@@ -471,7 +476,7 @@ pub struct DeviceListing {
 }
 
 /// `POST /v1/devices` response.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Enrollment {
     /// The device.
     pub device: DeviceView,
@@ -488,6 +493,18 @@ pub struct Enrollment {
     /// empty from relays that predate it.
     #[serde(default)]
     pub superseded: Vec<String>,
+}
+
+impl std::fmt::Debug for Enrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Enrollment")
+            .field("device", &self.device)
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .field("enforce_after", &self.enforce_after)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("superseded", &self.superseded)
+            .finish()
+    }
 }
 
 /// One audit event of the account.
@@ -572,12 +589,21 @@ struct AuditList {
 }
 
 /// `POST /v1/devices/session` response.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct DeviceSession {
     /// Session token.
     pub session: String,
     /// Expiry (Unix seconds).
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for DeviceSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceSession")
+            .field("session", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Most times one request is sent while the proxy throttles this client.
@@ -638,12 +664,24 @@ const READ_RETRY_BASE: Duration = Duration::from_millis(250);
 const READ_RETRY_BASE: Duration = Duration::from_millis(5);
 
 /// HTTP client for one relay.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RelayClient {
     base: String,
     pub(crate) http: reqwest::Client,
     device_session: Option<String>,
     sleeper: Sleeper,
+}
+
+impl std::fmt::Debug for RelayClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayClient")
+            .field("base", &self.base)
+            .field(
+                "device_session",
+                &self.device_session.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Waits between throttled attempts. Unit tests of this crate record the
@@ -666,20 +704,32 @@ impl Sleeper {
     }
 }
 
+/// `id` as one segment of a URL's path, with everything that would end it
+/// escaped. Ids come from users and from other machines: `../devices/x` or
+/// `x?spaces=delete` must not turn a request into another one. `.` and `..`
+/// have no escaped form (a URL parser resolves `%2e` too), so they and an
+/// empty id are errors.
+pub(crate) fn seg(id: &str) -> Result<String> {
+    let id = id.trim();
+    if matches!(id, "" | "." | "..") {
+        return Err(Error::InvalidArgument(format!("{id:?} is not an id")));
+    }
+    Ok(id
+        .bytes()
+        .map(|b| match b {
+            b'-' | b'.' | b'_' | b'~' | b':' | b'@' => char::from(b).to_string(),
+            b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect())
+}
+
 impl RelayClient {
     /// A client for `base` (`https://relay.cua.ai`, `http://127.0.0.1:8080`,
     /// `wss://…` is accepted and mapped to `https://…`).
     pub fn new(base: &str) -> Result<Self> {
         let base = normalize_base(base)?;
-        // One client per process (cua_auth::http): a client per call read
-        // the OS roots and opened a new TLS connection for every relay call
-        // (F53). Its pool keeps connections to the relay alive between calls.
-        let http = cua_auth::http::shared(cua_auth::http::Shape {
-            connect_timeout: Duration::from_secs(10),
-            timeout: Duration::from_secs(30),
-            user_agent: None,
-        })
-        .map_err(|e| Error::Relay(e.to_string()))?;
+        let http = crate::http::client().map_err(|e| Error::Relay(e.to_string()))?;
         Ok(Self {
             base,
             http,
@@ -710,7 +760,7 @@ impl RelayClient {
 
     /// Opens `url` once the way a signed-in device would: GET with the
     /// account token (when given) and this client's device session, and
-    /// redirects followed only within the same host (the credentials never
+    /// redirects followed only within the same origin (the credentials never
     /// leave it). Reads at most `max_body` bytes. Used to confirm a shared
     /// link loads before it is handed to anyone.
     pub async fn open_link(
@@ -721,19 +771,10 @@ impl RelayClient {
     ) -> Result<LinkProbe> {
         let start =
             reqwest::Url::parse(url).map_err(|e| Error::InvalidArgument(format!("{url}: {e}")))?;
-        let host = start.host_str().map(str::to_owned);
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= 5 {
-                    attempt.error("too many redirects")
-                } else if attempt.url().host_str().map(str::to_owned) == host {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
+            .redirect(crate::http::same_origin_redirects())
             .build()
             .map_err(|e| Error::Relay(e.to_string()))?;
         let mut req = http.get(start);
@@ -843,10 +884,20 @@ impl RelayClient {
         let status = resp.status();
         let limit = plan_limit(resp.headers());
         let retry_after = retry_after(resp.headers());
-        let body = resp
-            .text()
+        if status.is_redirection() {
+            return Err((
+                Error::Relay(format!(
+                    "{}: answered with a redirect to another address (HTTP {}), which is not \
+                     followed; check the relay URL",
+                    self.base,
+                    status.as_u16()
+                )),
+                false,
+            ));
+        }
+        let body = crate::http::read_text(resp, crate::http::MAX_RESPONSE_BYTES)
             .await
-            .map_err(|e| (Error::Relay(e.to_string()), false))?;
+            .map_err(|e| (Error::Relay(e), false))?;
         if !status.is_success() {
             // A plan limit is a decision, not a hiccup: sending it again
             // gets the same answer.
@@ -1058,7 +1109,7 @@ impl RelayClient {
     ) -> Result<DeviceView> {
         self.send(
             self.http
-                .patch(self.url(&format!("/v1/devices/{id}")))
+                .patch(self.url(&format!("/v1/devices/{}", seg(id)?)))
                 .json(&serde_json::json!({ "name": name })),
             account_token,
         )
@@ -1068,7 +1119,8 @@ impl RelayClient {
     /// Revokes a device (from an enrolled device).
     pub async fn revoke_device(&self, account_token: &str, id: &str) -> Result<DeviceView> {
         self.send(
-            self.http.delete(self.url(&format!("/v1/devices/{id}"))),
+            self.http
+                .delete(self.url(&format!("/v1/devices/{}", seg(id)?))),
             account_token,
         )
         .await
@@ -1106,7 +1158,8 @@ impl RelayClient {
 
     /// One machine (`credential` = account token or the machine token).
     pub async fn machine(&self, credential: &str, id: &str) -> Result<Machine> {
-        self.get(&format!("/v1/machines/{id}"), credential).await
+        self.get(&format!("/v1/machines/{}", seg(id)?), credential)
+            .await
     }
 
     /// Renames / changes the allowlist / toggles sharing (owner).
@@ -1118,7 +1171,7 @@ impl RelayClient {
     ) -> Result<Machine> {
         self.send(
             self.http
-                .patch(self.url(&format!("/v1/machines/{id}")))
+                .patch(self.url(&format!("/v1/machines/{}", seg(id)?)))
                 .json(patch),
             account_token,
         )
@@ -1161,7 +1214,7 @@ impl RelayClient {
         let mut url = self.url("/v1/spaces/default");
         if let Some(h) = here.filter(|h| !h.is_empty()) {
             url.push_str("?here=");
-            url.push_str(h);
+            url.extend(url::form_urlencoded::byte_serialize(h.as_bytes()));
         }
         self.spaces_route(self.http.get(url), account_token).await
     }
@@ -1192,7 +1245,7 @@ impl RelayClient {
     pub async fn confirm(&self, account_token: &str, id: &str) -> Result<Machine> {
         self.send(
             self.http
-                .post(self.url(&format!("/v1/machines/{id}/confirm")))
+                .post(self.url(&format!("/v1/machines/{}/confirm", seg(id)?)))
                 .json(&serde_json::json!({})),
             account_token,
         )
@@ -1216,7 +1269,7 @@ impl RelayClient {
         id: &str,
         delete_spaces: bool,
     ) -> Result<()> {
-        let mut url = self.url(&format!("/v1/machines/{id}"));
+        let mut url = self.url(&format!("/v1/machines/{}", seg(id)?));
         if delete_spaces {
             url.push_str("?spaces=delete");
         }
@@ -1230,7 +1283,7 @@ impl RelayClient {
     /// the owner. A relay that predates it answers
     /// [`RELAY_NEEDS_UPDATE`] ([`is_relay_outdated`]).
     pub async fn leave(&self, account_token: &str, id: &str) -> Result<LeaveReply> {
-        let url = self.url(&format!("/v1/machines/{id}/leave"));
+        let url = self.url(&format!("/v1/machines/{}/leave", seg(id)?));
         match self
             .send_once::<LeaveReply>(
                 self.http.post(url).json(&serde_json::json!({})),
@@ -1260,7 +1313,7 @@ impl RelayClient {
     ) -> Result<TcpShareView> {
         self.send(
             self.http
-                .post(self.url(&format!("/v1/machines/{id}/tcp-shares")))
+                .post(self.url(&format!("/v1/machines/{}/tcp-shares", seg(id)?)))
                 .json(req),
             credential,
         )
@@ -1275,8 +1328,10 @@ impl RelayClient {
         port: u16,
     ) -> Result<TcpShareView> {
         self.send(
-            self.http
-                .post(self.url(&format!("/v1/machines/{id}/tcp-shares/{port}/keepalive"))),
+            self.http.post(self.url(&format!(
+                "/v1/machines/{}/tcp-shares/{port}/keepalive",
+                seg(id)?
+            ))),
             credential,
         )
         .await
@@ -1287,7 +1342,7 @@ impl RelayClient {
         let _: serde_json::Value = self
             .send(
                 self.http
-                    .delete(self.url(&format!("/v1/machines/{id}/tcp-shares/{port}"))),
+                    .delete(self.url(&format!("/v1/machines/{}/tcp-shares/{port}", seg(id)?))),
                 credential,
             )
             .await?;
@@ -1304,7 +1359,7 @@ impl RelayClient {
         let l: List = self
             .send(
                 self.http
-                    .get(self.url(&format!("/v1/machines/{id}/tcp-shares"))),
+                    .get(self.url(&format!("/v1/machines/{}/tcp-shares", seg(id)?))),
                 credential,
             )
             .await?;
@@ -1315,7 +1370,7 @@ impl RelayClient {
     pub async fn stop_sharing(&self, credential: &str, id: &str) -> Result<Machine> {
         self.send(
             self.http
-                .post(self.url(&format!("/v1/machines/{id}/stop-sharing"))),
+                .post(self.url(&format!("/v1/machines/{}/stop-sharing", seg(id)?))),
             credential,
         )
         .await
@@ -1325,7 +1380,7 @@ impl RelayClient {
     pub async fn start_sharing(&self, credential: &str, id: &str) -> Result<Machine> {
         self.send(
             self.http
-                .post(self.url(&format!("/v1/machines/{id}/start-sharing"))),
+                .post(self.url(&format!("/v1/machines/{}/start-sharing", seg(id)?))),
             credential,
         )
         .await
@@ -1686,6 +1741,41 @@ mod tests {
         let e = client.leave("bob-tok", id).await.unwrap_err();
         assert!(is_relay_outdated(&e), "{e:?}");
         assert_eq!(e.to_string(), "relay: the Cua relay needs an update");
+    }
+
+    /// An id is one part of the path, whatever is in it.
+    #[tokio::test]
+    async fn an_id_never_changes_which_route_is_called() {
+        use std::sync::{Arc, Mutex};
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = log.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            seen.lock().unwrap().push(uri.to_string());
+            async { axum::Json(serde_json::json!({"space": "relay:x"})) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = RelayClient::new(&format!("http://{addr}")).unwrap();
+        let sent = || std::mem::take(&mut *log.lock().unwrap());
+
+        client.delete("tok", "m1?spaces=delete#").await.unwrap();
+        assert_eq!(sent(), ["/v1/machines/m1%3Fspaces%3Ddelete%23"]);
+        client.delete("tok", "../devices/d1").await.unwrap();
+        assert_eq!(sent(), ["/v1/machines/..%2Fdevices%2Fd1"]);
+        let _ = client.revoke_device("tok", "a/../../machines/m1").await;
+        assert_eq!(sent(), ["/v1/devices/a%2F..%2F..%2Fmachines%2Fm1"]);
+        let _ = client.stop_sharing("tok", "m1/leave?").await;
+        assert_eq!(sent(), ["/v1/machines/m1%2Fleave%3F/stop-sharing"]);
+        let _ = client.resolve_default_space("tok", Some("a&b=c")).await;
+        assert_eq!(sent(), ["/v1/spaces/default?here=a%26b%3Dc"]);
+        for id in ["", " ", ".", ".."] {
+            assert!(client.delete("tok", id).await.is_err(), "{id:?}");
+        }
+        assert!(sent().is_empty());
+        // A plain id is sent as it is.
+        client.delete("tok", "relay:m-1_a.b").await.unwrap();
+        assert_eq!(sent(), ["/v1/machines/relay:m-1_a.b"]);
     }
 
     /// The default-Space routes and `spaces=delete`, against a mock relay

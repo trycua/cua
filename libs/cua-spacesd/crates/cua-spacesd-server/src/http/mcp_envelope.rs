@@ -3,8 +3,7 @@
 
 //! Typed cua-driver envelopes over `/mcp` (`ai.cua.driver.envelopes` v1).
 //!
-//! The wire contract is cua-driver's (`libs/cua-driver/docs/mcp-envelope-carrier.md`,
-//! reference implementation `cua-driver/src/mcp_envelope.rs`): `initialize`
+//! The wire contract is `libs/cua-driver/docs/mcp-envelope-carrier.md`: `initialize`
 //! advertises `capabilities.experimental["ai.cua.driver.envelopes"] =
 //! {"version": 1}`, and four acknowledged JSON-RPC methods carry the canonical
 //! Driver envelopes:

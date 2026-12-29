@@ -127,7 +127,8 @@ class DoomFrame:
     game_variables: dict
 
 
-def _pick_target(labels, hostile_names: tuple[str, ...] | None) -> float | None:
+def _pick_target(labels, hostile_names: tuple[str, ...] | None,
+                 screen_center_x: float) -> float | None:
     """Returns the x-center (in screen pixels) of the hostile actor closest
     to horizontal screen-center, or None if no hostile actor is visible.
     Real ground truth from ViZDoom's labels buffer -- never inferred from
@@ -136,7 +137,7 @@ def _pick_target(labels, hostile_names: tuple[str, ...] | None) -> float | None:
                   and (hostile_names is None or l.object_name in hostile_names)]
     if not candidates:
         return None
-    return min((l.x + l.width / 2.0) for l in candidates)
+    return min((l.x + l.width / 2.0 for l in candidates), key=lambda x: abs(x - screen_center_x))
 
 
 def gold_button(target_x_center: float | None, screen_center_x: float,
@@ -290,12 +291,12 @@ def run_episodes(
                 state = game.get_state()
                 if state is None:
                     break
-                screen_w = game.get_screen_width()
-                target_x = _pick_target(state.labels, cfg["hostile_names"])
+                screen_center_x = game.get_screen_width() / 2.0
+                target_x = _pick_target(state.labels, cfg["hostile_names"], screen_center_x)
                 doom_frame = DoomFrame(
                     screen_rgb=state.screen_buffer,
                     target_x_center=target_x,
-                    screen_center_x=screen_w / 2.0,
+                    screen_center_x=screen_center_x,
                     game_variables={"vars": list(state.game_variables)},
                 )
                 task = convert_frame(

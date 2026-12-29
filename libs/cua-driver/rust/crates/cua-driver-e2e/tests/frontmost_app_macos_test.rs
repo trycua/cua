@@ -112,26 +112,31 @@ impl Drop for QuitCalculator {
 #[test]
 #[ignore = "needs a logged-in macOS desktop; switches the frontmost app"]
 fn no_overlay_daemon_reports_the_current_frontmost_app() {
-    bring_app_to_front("Finder");
-    let mut driver = McpDriver::spawn().expect("start a no-overlay cua-driver daemon");
-
-    let (reported, finder) = active_pid(&mut driver);
-    assert_eq!(reported, Some(finder), "first read: Finder is in front");
-
     let _quit = QuitCalculator;
     let calculator = bring_app_to_front("Calculator");
+    let mut driver = McpDriver::spawn().expect("start a no-overlay cua-driver daemon");
+
     let (reported, oracle) = active_pid(&mut driver);
     assert_eq!(oracle, calculator);
     assert_eq!(
         reported,
         Some(calculator),
-        "list_apps kept the app that was in front at the daemon's first read"
+        "first read: Calculator is in front"
     );
 
     let finder = bring_app_to_front("Finder");
     let (reported, oracle) = active_pid(&mut driver);
     assert_eq!(oracle, finder);
-    assert_eq!(reported, Some(finder), "switch back to Finder");
+    assert_eq!(
+        reported,
+        Some(finder),
+        "list_apps kept the app that was in front at the daemon's first read"
+    );
+
+    let calculator = bring_app_to_front("Calculator");
+    let (reported, oracle) = active_pid(&mut driver);
+    assert_eq!(oracle, calculator);
+    assert_eq!(reported, Some(calculator), "switch back to Calculator");
 }
 
 /// The LaunchServices ASN of `pid` or one of its child processes.

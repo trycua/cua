@@ -6,11 +6,11 @@ This module tests the full worker system end-to-end:
 - MultiTurnDataloader with mock model training loop
 - ReplayBuffer functionality with tokenization
 
-All tests use real simulated (Playwright) environments - no mocking of env functions.
+Workers are real processes. Their tasks use an in-memory desktop (see worker_helpers),
+so no sandbox is started.
 """
 
 import time
-from pathlib import Path
 
 import pytest
 
@@ -29,24 +29,7 @@ from cua_bench_rl.workers.worker_manager import (  # noqa: E402
     cleanup_workers,
     create_workers,
 )
-
-# Simple HTML for test tasks
-SIMPLE_BUTTON_HTML = """
-<div class="flex flex-col items-center justify-center h-full w-full bg-gray-100 p-4">
-    <h1 class="text-xl mb-4">Test Task</h1>
-    <button
-        id="test-btn"
-        class="btn bg-blue-500 text-white px-4 py-2 rounded"
-        onclick="window.__clicked = true; window.__score = 1.0;"
-    >
-        Click Me
-    </button>
-</div>
-<script>
-    window.__clicked = false;
-    window.__score = 0.0;
-</script>
-"""
+from worker_helpers import create_test_task  # noqa: E402
 
 
 class MockTokenizer:
@@ -287,38 +270,6 @@ class MockModel:
         return torch.tensor(padded)
 
 
-def create_test_task(tmp_path: Path, name: str = "test-task") -> Path:
-    """Create a test task directory with simulated provider."""
-    task_dir = tmp_path / name
-    task_dir.mkdir()
-    (task_dir / "main.py").write_text(f'''
-import cua_bench as cb
-
-HTML = """{SIMPLE_BUTTON_HTML}"""
-
-pid = None
-
-@cb.tasks_config(split="train")
-def get_tasks():
-    return [cb.Task(
-        description="Click the button",
-        computer={{"provider": "simulated", "setup_config": {{"width": 800, "height": 600}}}}
-    )]
-
-@cb.setup_task(split="train")
-async def setup(task, session):
-    global pid
-    pid = await session.launch_window(html=HTML, title="Test", width=400, height=300)
-
-@cb.evaluate_task(split="train")
-async def evaluate(task, session):
-    global pid
-    clicked = await session.execute_javascript(pid, "window.__clicked")
-    return [1.0 if clicked else 0.0]
-''')
-    return task_dir
-
-
 class TestWorkerClientE2E:
     """E2E tests for CBEnvWorkerClient with real worker server."""
 
@@ -332,6 +283,7 @@ class TestWorkerClientE2E:
             n_workers=1,
             allowed_ips=["127.0.0.1"],
             startup_timeout=30.0,
+            task_roots=[tmp_path],
         )
 
         try:
@@ -399,6 +351,7 @@ class TestDataloaderE2E:
             n_workers=1,
             allowed_ips=["127.0.0.1"],
             startup_timeout=30.0,
+            task_roots=[tmp_path],
         )
 
         try:
@@ -498,6 +451,7 @@ class TestDataloaderE2E:
             n_workers=1,
             allowed_ips=["127.0.0.1"],
             startup_timeout=30.0,
+            task_roots=[tmp_path],
         )
 
         try:
@@ -579,6 +533,7 @@ class TestWorkerPoolContextManager:
             n_workers=1,
             allowed_ips=["127.0.0.1"],
             startup_timeout=30.0,
+            task_roots=[tmp_path],
         ) as pool:
             assert len(pool.urls) == 1
 

@@ -4,8 +4,8 @@
 //! Multi-client / multi-cursor / overlay session tests.
 //!
 //! Concurrent driver processes, per-cursor instance state, cross-process
-//! isolation, and the live overlay render loop. Cursor motion knobs are owned
-//! by `protocol_schema_test::cursor_motion_knobs_are_applied`. Split out of the old monolithic `mcp_protocol_test.rs`;
+//! isolation, and the live overlay render loop. Cursor settings are owned by
+//! `protocol_schema_test::cursor_settings_are_applied`. Split out of the old monolithic `mcp_protocol_test.rs`;
 //! mac/windows pairs merge and branch only where assertions differ.
 //!
 //! Note: the originals asserted process liveness with `child.try_wait()`.
@@ -113,11 +113,11 @@ fn concurrent_multi_driver_isolation() {
     if !cfg!(target_os = "windows") {
         child_a.send(&serde_json::json!({
             "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{"name":"click","arguments":{"button":"none", "session":"alpha","x":100,"y":100}}
+            "params":{"name":"hover","arguments":{"session":"alpha","x":100,"y":100}}
         }));
         child_b.send(&serde_json::json!({
             "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{"name":"click","arguments":{"button":"none", "session":"beta","x":200,"y":200}}
+            "params":{"name":"hover","arguments":{"session":"beta","x":200,"y":200}}
         }));
         let mv_a = child_a.recv();
         let mv_b = child_b.recv();
@@ -176,29 +176,11 @@ fn session_owned_cursor_state_is_independent() {
     driver.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"set_agent_cursor","arguments":{
-            "session":"agent1","motion":{"spring":0.7,"style":"dc-magnetic","timing":"fitts",
-            "effects":{"ripple":false}}
+            "session":"agent1","badge":{"show_session_label":false}
         }}
     }));
-    let motion = driver.recv();
-    assert!(!motion["result"]["isError"].as_bool().unwrap_or(false));
-    let echoed = &motion["result"]["structuredContent"]["motion"];
-    assert_eq!(echoed["style"], "magnetic");
-    assert_eq!(echoed["timing"], "fitts");
-    assert_eq!(echoed["effects"]["ripple"], false);
-    assert_eq!(echoed["effects"]["magnet"], true);
-
-    driver.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":40,"method":"tools/call",
-        "params":{"name":"set_agent_cursor","arguments":{
-            "session":"agent1","motion":{"style":"zigzag"}
-        }}
-    }));
-    let rejected = driver.recv();
-    assert!(
-        rejected["result"]["isError"].as_bool().unwrap_or(false),
-        "unknown style was accepted: {rejected:?}"
-    );
+    let labelled = driver.recv();
+    assert!(!labelled["result"]["isError"].as_bool().unwrap_or(false));
 
     driver.send(&serde_json::json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
@@ -209,7 +191,9 @@ fn session_owned_cursor_state_is_independent() {
     let hidden = driver.recv();
     assert!(!hidden["result"]["isError"].as_bool().unwrap_or(false));
 
-    for (id, session, expected_enabled) in [(6, "agent1", true), (7, "agent2", false)] {
+    for (id, session, expected_enabled, expected_label) in
+        [(6, "agent1", true, false), (7, "agent2", false, true)]
+    {
         driver.send(&serde_json::json!({
             "jsonrpc":"2.0","id":id,"method":"tools/call",
             "params":{"name":"get_agent_cursor_state","arguments":{"session":session}}
@@ -222,13 +206,10 @@ fn session_owned_cursor_state_is_independent() {
         let state = &response["result"]["structuredContent"];
         assert_eq!(state["session"].as_str(), Some(session));
         assert_eq!(state["enabled"].as_bool(), Some(expected_enabled));
-        assert_eq!(state["theme"]["id"].as_str(), Some("cua.default"));
-        let expected_style = if session == "agent1" {
-            "magnetic"
-        } else {
-            "signature_arc"
-        };
-        assert_eq!(state["motion"]["style"].as_str(), Some(expected_style));
+        assert_eq!(
+            state["badge"]["show_session_label"].as_bool(),
+            Some(expected_label)
+        );
     }
 }
 
@@ -258,7 +239,7 @@ fn overlay_hover_stays_alive() {
             "jsonrpc": "2.0",
             "id": id,
             "method": "tools/call",
-            "params": { "name":"click","arguments":{"button":"none",  "x": x, "y": y } }
+            "params": { "name":"hover","arguments":{"x": x, "y": y } }
         }));
         let resp = d.recv();
         assert_eq!(resp["id"], id);

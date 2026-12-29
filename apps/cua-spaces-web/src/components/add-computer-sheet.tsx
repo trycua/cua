@@ -2,14 +2,14 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, LoaderCircleIcon, MoreHorizontalIcon } from "lucide-react";
-import { Fragment, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import { Trans } from "react-i18next";
 import { encode } from "uqr";
 
 import {
+  DEFAULT_RELAY_URL,
   displayPairingCode,
-  normalizePairingCode,
-  pairingLinkRelay,
+  joinTarget,
   teamName,
   useJoinWithCode,
   useMachines,
@@ -18,11 +18,13 @@ import {
   useRelayUsage,
   useSession,
   useTeamChoices,
+  type JoinTarget,
   type Machine,
   type PairingHook,
 } from "@/bridge";
 import { CopyButton } from "@/components/prompt-line";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { GroupedSection } from "@/components/ui/grouped";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -106,6 +108,7 @@ export function agentPrompt(code: string, url: string | null = null): string {
  * "Added: <name>" by itself, whichever way it was added. "Have a code?
  * Enter it" is the other side: this computer joins with a code made
  * elsewhere (a `cua://add/<code>` link opens it with the code filled in).
+ * It joins only after the person agrees to what that code's account can do.
  *
  * A code is made on opening when this computer can make one (signed in and
  * enrolled); it renews by itself when it expires while the sheet is open.
@@ -125,8 +128,9 @@ export function AddComputerSheet({
   onOpenChange: (open: boolean) => void;
   /** The page shown on opening (`enter` for a `cua://add` link). */
   initialView?: AddView;
-  /** A code from a `cua://add/<code>` link: fills Enter a code; nothing joins until the person presses Add. */
+  /** A code from a `cua://add/<code>` link: fills Enter a code; nothing joins until the person agrees and presses Add. */
   initialCode?: string;
+  /** The relay that link names; it goes only with the link's own code. */
   initialRelay?: string | null;
   /** How often to ask whether the code was used (tests). */
   pollMs?: number;
@@ -159,7 +163,14 @@ export function AddComputerSheet({
   const chosenTeam = chosen ? choices.all.find((c) => c.id === chosen) : undefined;
 
   const canCode = signedIn && listed !== undefined && !notice;
-  const pairing = usePairingCode({ open, enabled: canCode, pollMs, team: chosen, onUsed: () => void refresh().catch(() => {}) });
+  const pairing = usePairingCode({
+    open,
+    enabled: canCode,
+    account: signedIn ? (session?.identity ?? null) : null,
+    pollMs,
+    team: chosen,
+    onUsed: () => void refresh().catch(() => {}),
+  });
   const noCode = !signedIn || Boolean(notice) || pairing.phase === "error";
 
   // Any new computer on the account ends the wait, however it was added
@@ -674,26 +685,31 @@ function EnterCode({
   const { refresh } = useMachines();
   const joining = useJoinWithCode({ onJoined: () => void refresh().catch(() => {}) });
   const [text, setText] = useState(initialCode);
+  // What the person agreed to: this code through this relay, nothing else.
+  const [agreed, setAgreed] = useState<string | null>(null);
   const { reset } = joining;
   useEffect(() => {
+    setAgreed(null);
     if (open) {
       setText(initialCode ? displayPairingCode(initialCode) : "");
       reset();
     }
-  }, [open, initialCode, reset]);
+  }, [open, initialCode, initialRelay, reset]);
 
   const busy = joining.phase === "joining";
   const joined = joining.phase === "joined";
-  const ready = normalizePairingCode(text) !== null;
-  const relay = initialRelay ?? pairingLinkRelay(text);
+  const target = joinTarget(text, { code: initialCode, relay: initialRelay });
+  // Null while there is nothing to agree to: no whole code, or a relay that can't be used.
+  const terms = target.code && target.address ? `${target.code} ${target.address}` : null;
+  const ready = terms !== null && agreed === terms;
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!busy && !joined && ready) void joining.join(text, relay);
+    if (!busy && !joined && ready) void joining.join(text, target.relay && target.address);
   };
 
   return (
     <form onSubmit={submit} data-join-with-code={joining.phase}>
-      <div className="px-6 pt-5 pb-5">
+      <div className="max-h-[80vh] overflow-y-auto px-6 pt-5 pb-5">
         <DialogTitle className="flex items-center gap-1 text-[15px] font-semibold">
           <Button size="icon-sm" variant="ghost" aria-label={t("computers.add.back")} className="-ml-2" onClick={onBack} disabled={busy} data-add-back="">
             <ChevronLeftIcon />
@@ -701,11 +717,6 @@ function EnterCode({
           {t("computers.add.method_code")}
         </DialogTitle>
         <DialogDescription className="mt-1 text-[13px] text-muted-foreground">{t("computers.add.enter_trust")}</DialogDescription>
-        {relay ? (
-          <p className="mt-2 text-xs text-muted-foreground" data-join-relay="">
-            <Trans i18nKey="computers.add.own_relay" ns="computers" values={{ relay }} components={{ host: <span className="text-foreground" /> }} />
-          </p>
-        ) : null}
         <Input
           autoFocus
           aria-label={t("computers.add.code_label")}
@@ -716,8 +727,12 @@ function EnterCode({
           spellCheck={false}
           autoCapitalize="characters"
           autoComplete="off"
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            setText(e.target.value);
+            setAgreed(null);
+          }}
         />
+        <JoinTerms target={target} agreed={ready} disabled={terms === null || busy || joined} onAgree={(on) => setAgreed(on ? terms : null)} />
         {joining.error ? (
           <p role="alert" className="mt-2 text-xs text-destructive" data-join-error="">
             {joining.error}
@@ -756,6 +771,50 @@ function EnterCode({
         )}
       </FooterBar>
     </form>
+  );
+}
+
+/** Where the code takes this computer, what its account can then do here, and the box to agree to it. */
+function JoinTerms({ target, agreed, disabled, onAgree }: { target: JoinTarget; agreed: boolean; disabled: boolean; onAgree: (on: boolean) => void }) {
+  const t = useT();
+  const id = useId();
+  return (
+    <div className="mt-4 text-[13px]">
+      <div id={id} className="flex flex-col gap-3 rounded-lg bg-muted p-3" data-join-terms="">
+        {target.fromLink ? <p data-join-from-link="">{t("computers.add.join_from_link")}</p> : null}
+        <dl className="flex flex-col gap-3">
+          <div data-join-relay="">
+            <dt className="text-xs text-muted-foreground">{t("computers.add.join_relay")}</dt>
+            <dd className="break-all">{target.address ?? target.relay}</dd>
+            {target.address === null ? (
+              <dd role="alert" className="text-xs text-destructive" data-join-relay-invalid="">
+                {t("computers.add.join_relay_invalid")}
+              </dd>
+            ) : target.address !== DEFAULT_RELAY_URL ? (
+              <dd className="text-xs text-muted-foreground" data-join-relay-other="">
+                {t("computers.add.join_relay_other")}
+              </dd>
+            ) : null}
+          </div>
+          <div data-join-account="">
+            <dt className="text-xs text-muted-foreground">{t("computers.add.join_account")}</dt>
+            <dd>{t("computers.add.join_account_unknown")}</dd>
+          </div>
+        </dl>
+        <p data-join-access="">{t("computers.add.join_access")}</p>
+      </div>
+      <label className="mt-3 flex items-start gap-2.5">
+        <Checkbox
+          className="mt-0.5"
+          checked={agreed}
+          disabled={disabled}
+          aria-describedby={id}
+          onCheckedChange={(on) => onAgree(on === true)}
+          data-join-consent=""
+        />
+        <span className={cn(disabled && "text-muted-foreground")}>{t("computers.add.join_consent")}</span>
+      </label>
+    </div>
   );
 }
 

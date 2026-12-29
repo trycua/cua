@@ -430,10 +430,11 @@ async fn an_unknown_account_is_a_200_with_zero_counts() {
         "teams",
         "grants",
         "pending_deletions",
+        "tcp_shares",
     ] {
         assert_eq!(v[k], 0, "{k}: {v}");
     }
-    for k in ["usage", "plan_cache", "pool", "spaces_settings"] {
+    for k in ["push", "usage", "plan_cache", "pool", "spaces_settings"] {
         assert_eq!(v[k], false, "{k}: {v}");
     }
     assert_eq!(
@@ -643,7 +644,7 @@ async fn it_erases_one_account_everywhere_and_nobody_elses_and_survives_a_restar
     // Her device session is gone with her device.
     let (s, _) = ada.get(&env.base, "/v1/devices").await;
     assert!(!s.is_success(), "{s}");
-    assert_eq!(env.call(&b, &ada).await, StatusCode::FORBIDDEN);
+    assert_eq!(env.call(&b, &ada).await, StatusCode::UNAUTHORIZED);
 
     // Others' data: Bob's machine lost only her share; her machine is gone
     // from Bob's list; Cy's data is intact; the teams are cleaned.
@@ -718,6 +719,7 @@ async fn it_erases_one_account_everywhere_and_nobody_elses_and_survives_a_restar
         "teams",
         "grants",
         "pending_deletions",
+        "tcp_shares",
     ] {
         assert_eq!(again[k], 0, "{k}: {again}");
     }
@@ -894,5 +896,89 @@ async fn internal_routes_refuse_requests_that_came_through_a_proxy() {
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
     }
+    env.stop.cancel();
+}
+
+#[tokio::test]
+async fn it_erases_the_accounts_phones_and_alert_preferences() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("push.json");
+    let hub = Arc::new(cua_push::PushHub::new(
+        cua_push::Registry::open(&file).unwrap(),
+        Arc::new(cua_push::MockProvider::new()),
+    ));
+    for sub in [ADA, BOB] {
+        hub.registry
+            .register(
+                sub,
+                &format!("dev_{sub}"),
+                cua_push::Platform::Ios,
+                &sub.replace('-', "0").repeat(4),
+                "ai.cua.spaces.mobile",
+                false,
+                "phone",
+                None,
+                "en",
+                true,
+            )
+            .unwrap();
+    }
+    let relay = Relay::new(RelayConfig {
+        push: Some(cua_relay::push_api::PushConfig::new(hub.clone())),
+        ..config(&issuer, dir.path(), Some(INTERNAL))
+    });
+    let base = serve(&relay).await;
+    let (s, v) = erase_on(&base, ADA, &[], Some(INTERNAL)).await;
+    assert_eq!((s, &v["push"]), (StatusCode::OK, &json!(true)), "{v}");
+    assert!(hub.registry.phones(ADA).is_empty());
+    assert_eq!(hub.registry.phones(BOB).len(), 1);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(ADA));
+    let (s, v) = erase_on(&base, ADA, &[], Some(INTERNAL)).await;
+    assert_eq!((s, &v["push"]), (StatusCode::OK, &json!(false)), "{v}");
+}
+
+#[tokio::test]
+async fn erasing_an_account_clears_it_from_the_team_machines_it_left() {
+    let env = Env::start().await;
+    let (ada, bob) = (env.enroll(ADA).await, env.enroll(BOB).await);
+    let (b, _) = env.machine(&bob, &[]).await;
+    let (s, team) = bob
+        .post(&env.base, "/v1/teams", json!({"name": "crew"}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{team}");
+    let team = team["id"].as_str().unwrap().to_owned();
+    let (s, v) = bob
+        .post(
+            &env.base,
+            &format!("/v1/teams/{team}/machines"),
+            json!({"machine": b}),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = bob
+        .post(
+            &env.base,
+            &format!("/v1/teams/{team}/invites"),
+            json!({"email": ADA_EMAIL}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = ada
+        .post(&env.base, "/v1/teams/join", json!({"team": team}))
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = ada
+        .post(&env.base, &format!("/v1/machines/{b}/leave"), json!({}))
+        .await;
+    assert!(s.is_success(), "{v}");
+    let directory = env.dir.path().join("machines.json");
+    let raw = || std::fs::read_to_string(&directory).unwrap();
+    assert!(raw().contains(ADA), "she hid it from her list");
+
+    let (s, v) = env.erase(ADA, &[]).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!raw().contains(ADA), "still named: {}", raw());
+    assert_eq!(bob.machines(&env.base).await.len(), 1);
     env.stop.cancel();
 }

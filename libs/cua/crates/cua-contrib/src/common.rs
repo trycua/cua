@@ -7,8 +7,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    io::Write as _,
     path::PathBuf,
-    time::{Duration, Instant},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// A secret string: `Debug` and `Display` never show it.
@@ -64,21 +66,42 @@ impl CredentialStore {
     }
 
     fn read(&self) -> StoreMap {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.load().unwrap_or_default()
+    }
+
+    /// What is stored (nothing when there is no file). A file that is there
+    /// but cannot be read is an error, so a change never replaces the other
+    /// providers' keys with nothing.
+    fn load(&self) -> Result<StoreMap> {
+        let b = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoreMap::new()),
+            Err(e) => return Err(e.into()),
+        };
+        // Only where it broke: the message of a parse error can quote a key.
+        serde_json::from_slice(&b).map_err(|e| {
+            Error::InvalidArgument(format!(
+                "{} is damaged (line {}, column {}); fix it or move it away, then try again",
+                self.path.display(),
+                e.line(),
+                e.column()
+            ))
+        })
     }
 
     fn write(&self, m: &StoreMap) -> Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(m)?)?;
-        restrict(&tmp)?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        let body = serde_json::to_vec_pretty(m)?;
+        let (tmp, mut f) = create_private_beside(&self.path)?;
+        let written = f.write_all(&body).and_then(|()| f.sync_all());
+        drop(f);
+        let done = written.and_then(|()| std::fs::rename(&tmp, &self.path));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(done?)
     }
 
     /// The stored value of `var` for `provider`.
@@ -92,7 +115,7 @@ impl CredentialStore {
 
     /// Stores `var` for `provider`.
     pub fn set(&self, provider: &str, var: &str, value: &Secret) -> Result<()> {
-        let mut m = self.read();
+        let mut m = self.load()?;
         m.entry(provider.to_string())
             .or_default()
             .insert(var.to_string(), value.expose().to_string());
@@ -101,7 +124,7 @@ impl CredentialStore {
 
     /// Removes everything stored for `provider`; whether anything was.
     pub fn remove(&self, provider: &str) -> Result<bool> {
-        let mut m = self.read();
+        let mut m = self.load()?;
         let had = m.remove(provider).is_some();
         if had {
             self.write(&m)?;
@@ -118,15 +141,28 @@ impl CredentialStore {
     }
 }
 
-#[cfg(unix)]
-fn restrict(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn restrict(_path: &std::path::Path) -> std::io::Result<()> {
-    Ok(())
+/// A new file beside `path` that only the owner can read from the moment it
+/// exists. It is never one that was already there, nor a link's target.
+fn create_private_beside(path: &std::path::Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!(
+        "{}-{nanos:x}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let f = opts.open(&tmp)?;
+    Ok((tmp, f))
 }
 
 /// Where a credential came from (for `cua auth provider ls`).
@@ -489,6 +525,35 @@ mod tests {
         }
         assert!(store.remove("e2b").unwrap());
         assert!(store.get("e2b", "E2B_API_KEY").is_none());
+    }
+
+    #[test]
+    fn a_damaged_store_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::at(dir.path().join("c.json"));
+        let damaged = r#"{"e2b": {"E2B_API_KEY": "k1"},"#;
+        std::fs::write(store.path(), damaged).unwrap();
+        let e = store
+            .set("daytona", "DAYTONA_API_KEY", &Secret::new("k2"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("damaged") && !e.contains("k1"), "{e}");
+        assert!(store.remove("e2b").is_err());
+        assert_eq!(std::fs::read_to_string(store.path()).unwrap(), damaged);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_is_never_written_through_a_file_that_was_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        std::fs::write(&other, "").unwrap();
+        std::os::unix::fs::symlink(&other, dir.path().join("c.json.tmp")).unwrap();
+        let store = CredentialStore::at(dir.path().join("c.json"));
+        store.set("e2b", "E2B_API_KEY", &Secret::new("k1")).unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "");
+        assert!(!store.path().is_symlink());
+        assert_eq!(store.get("e2b", "E2B_API_KEY").unwrap().expose(), "k1");
     }
 
     #[test]

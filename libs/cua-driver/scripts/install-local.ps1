@@ -64,7 +64,6 @@ $RepoRoot    = (Resolve-Path "$ScriptDir\..\rust").Path
 $BinaryName  = "cua-driver-local.exe"
 $BuiltBinaryName = "cua-driver.exe"
 $UiaBinaryName = "cua-driver-uia-local.exe"
-$ThemeBinaryName = "cua-cursor-theme.exe"
 # Always release-config — matches the binary install.ps1 hands end users.
 $Config      = "release"
 
@@ -184,7 +183,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 # ---------- Build ----------------------------------------------------------
 
-Write-Step "cargo build --release -p cua-driver -p cua-driver-uia -p cursor-theme-cli"
+Write-Step "cargo build --release -p cua-driver -p cua-driver-uia"
 Push-Location $RepoRoot
 try {
     # Windows PowerShell 5.1 promotes native stderr into ErrorRecord objects.
@@ -193,7 +192,7 @@ try {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & cargo build --release -p cua-driver -p cua-driver-uia -p cursor-theme-cli
+        & cargo build --release -p cua-driver -p cua-driver-uia
         $buildExit = $LASTEXITCODE
     }
     finally {
@@ -209,13 +208,8 @@ finally {
 }
 $BuiltBinary = Join-Path $RepoRoot "target\$Config\$BuiltBinaryName"
 $BuiltUiaBinary = Join-Path $RepoRoot "target\$Config\cua-driver-uia.exe"
-$BuiltThemeBinary = Join-Path $RepoRoot "target\$Config\$ThemeBinaryName"
 if (-not (Test-Path -LiteralPath $BuiltBinary)) {
     Write-Host "Error: build produced no binary at $BuiltBinary" -ForegroundColor Red
-    exit 1
-}
-if (-not (Test-Path -LiteralPath $BuiltThemeBinary)) {
-    Write-Host "Error: build produced no cursor-theme compiler at $BuiltThemeBinary" -ForegroundColor Red
     exit 1
 }
 
@@ -260,7 +254,6 @@ if (Test-Path -LiteralPath $DestBinary) {
 Write-Step "staging into $VersionedDir"
 New-Item -ItemType Directory -Path $VersionedDir -Force | Out-Null
 Copy-Item -LiteralPath $BuiltBinary -Destination $DestBinary -Force
-Copy-Item -LiteralPath $BuiltThemeBinary -Destination (Join-Path $VersionedDir $ThemeBinaryName) -Force
 $DestUiaBinary = Join-Path $VersionedDir $UiaBinaryName
 if (Test-Path -LiteralPath $BuiltUiaBinary) {
     Copy-Item -LiteralPath $BuiltUiaBinary -Destination $DestUiaBinary -Force
@@ -319,10 +312,6 @@ if (-not $NoPathUpdate) {
     Write-Step "skipping User PATH update (-NoPathUpdate)"
 }
 
-# Agent skill pack symlinks: NOT auto-created. Run
-# `cua-driver skills install --local` to symlink agent dirs to the
-# staged copy at $StagedSkills above.
-
 # ---------- Done -----------------------------------------------------------
 
 Write-Host ""
@@ -380,7 +369,7 @@ if ($AutoStart) {
 # Unified post-install hints come from a single shared text file so the
 # 4 Rust installers (this script + install-local.sh + install.ps1 +
 # _install-rust.sh) never drift. The .txt holds the OS-agnostic bulk
-# (Try-it / skill pack / MCP setup / docs link) with {{BINARY}}
+# (agent setup / permissions / docs link) with {{BINARY}}
 # placeholders; OS-specific bits stay inline below.
 $installedBinary = Join-Path $VisibleBinDir $BinaryName
 $HintsTxt = Join-Path $ScriptDir "post-install-hints.txt"
@@ -396,7 +385,7 @@ if (Test-Path -LiteralPath $HintsTxt) {
 } else {
     # Repo layout changed or .txt missing — fall back to one-line
     # essentials so users still know what to do next.
-    Write-Host "Next steps: $installedBinary --version  |  $installedBinary mcp-config  |  $installedBinary skills install"
+    Write-Host "Next steps: cua connect setup --cua-driver  |  $installedBinary doctor"
     Write-Host "Docs: https://github.com/trycua/cua/tree/main/libs/cua-driver/rust"
 }
 
@@ -410,8 +399,8 @@ if (-not (Test-Path -LiteralPath $releaseBinary -PathType Leaf)) {
     Write-Host ""
     Write-Host "Migration note: the published cua-driver CLI is not installed at $releaseBinary." -ForegroundColor Yellow
     Write-Host "  Existing MCP clients configured for 'cua-driver' will not use this local build." -ForegroundColor Yellow
-    Write-Host "  To configure Codex for the local build, run:"
-    Write-Host "    $installedBinary mcp-config --client codex"
+    Write-Host "  To connect your agents to the local build, run:"
+    Write-Host "    cua connect setup --cua-driver --mcp-command `"$installedBinary`""
     Write-Host "  To restore the published product instead, run:"
     Write-Host "    irm https://cua.ai/driver/install.ps1 | iex"
 }

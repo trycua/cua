@@ -90,7 +90,6 @@ func guestStoppedVMIsNotCountedAsRunning() async throws {
     os: "macOS", cpuCount: 1, memorySize: 1024, diskSize: 1024, display: "1024x768")
   config.setMacAddress("00:11:22:33:44:56")
   try vmDir.saveConfig(config)
-  defer { SharedVM.shared.removeVM(name: name) }
 
   let run = Task { @MainActor in
     try await controller.runVM(
@@ -110,5 +109,5 @@ func guestStoppedVMIsNotCountedAsRunning() async throws {
   try await run.value
 
   #expect(try controller.runningVMs(storage: storage.path).isEmpty)
-  #expect(SharedVM.shared.getVM(name: name) == nil)
+  #expect(SharedVM.shared.liveVMs(named: name).isEmpty)
 }

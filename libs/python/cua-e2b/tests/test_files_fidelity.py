@@ -399,6 +399,23 @@ async def test_write_streams_a_local_file(guest, tmp_path):
     assert guest.nodes["/tmp/dst"]["data"] == b"\x00\x01"
 
 
+async def test_a_refused_move_leaves_no_staged_file(guest, monkeypatch):
+    if isinstance(guest, NativeGuest):
+        pytest.skip("the native guest writes as root and stages nothing")
+    guest.add("/etc", "dir", owner="root")
+    guest.locked.add("/etc")
+    m = machine(guest)
+
+    async def refuse(user, argv):
+        assert any(".cua-e2b-" in p for p in guest.nodes)
+        raise PermissionError("read-only file system")
+
+    monkeypatch.setattr(m, "_as", refuse)
+    with pytest.raises(PermissionError, match="read-only"):
+        await m.upload("/etc/token", b"secret", None)
+    assert not [p for p in guest.nodes if ".cua-e2b-" in p]
+
+
 async def test_reads_removes_and_stats_run_as_root_when_refused(guest):
     guest.add("/secret", data=b"s", owner="root")
     guest.locked.add("/secret")

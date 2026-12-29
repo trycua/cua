@@ -5,23 +5,25 @@
  * The computers' desktops a person hid from Home (Hide on a desktop tile's hover). A per-viewer convenience: kept
  * on this device, for each account apart (and once for signed out), so hiding one on a shared Mac, or under
  * another account, never hides it for someone else. Every way to hide has a way back: "N hidden · Show" under
- * Home's computers, the computer's own "Show on Home" switch, and turning a desktop's sharing on.
+ * Home's computers, the computer's own "Show on Home" switch, and turning a desktop's sharing on. Signing out forgets them.
  */
 
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 import { useSession } from "@/bridge";
 
+import { hiddenDesktopsKey, onAccountLeft, SIGNED_OUT } from "./account-storage";
+
 /** The key before hiding was kept per account; read once, into the first account that looks. */
 const LEGACY_KEY = "cua.hiddenDesktops";
-const PREFIX = "cua.hiddenDesktops:";
-/** The account a key belongs to: the signed-in identity, or `signed-out`. */
-const scope = (account: string | null | undefined) => account || "signed-out";
-const keyOf = (account: string | null | undefined) => `${PREFIX}${scope(account)}`;
+/** The key of the signed-in identity, or of `signed-out`. */
+const keyOf = (account: string | null | undefined) => hiddenDesktopsKey(account || SIGNED_OUT);
 
 const NONE: ReadonlySet<string> = new Set();
 const listeners = new Set<() => void>();
 const cache = new Map<string, ReadonlySet<string>>();
+// Signing out removes the account's entry: read it again.
+onAccountLeft((who) => cache.delete(keyOf(who)));
 
 function parse(raw: string | null | undefined): string[] | null {
   if (!raw) return null;

@@ -124,7 +124,7 @@ pub struct StreamOptions {
 }
 
 /// A minted media session: everything a client needs to attach.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct StreamTicket {
     /// Space id.
     pub space: String,
@@ -155,6 +155,24 @@ pub struct StreamTicket {
     /// The whole `OpenMediaResponse` minus the ticket.
     #[serde(skip)]
     pub raw: pb::OpenMediaResponse,
+}
+
+/// Hand-written so that the ticket never reaches a log or an error text.
+impl std::fmt::Debug for StreamTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamTicket")
+            .field("space", &self.space)
+            .field("media_session_id", &self.media_session_id)
+            .field("ws_url", &"<redacted>")
+            .field("ticket", &"<redacted>")
+            .field("ticket_expires_at", &self.ticket_expires_at)
+            .field("codec", &self.codec)
+            .field("wire_version", &self.wire_version)
+            .field("frame_size", &self.frame_size)
+            .field("needs_gateway_headers", &self.needs_gateway_headers)
+            .field("quic", &self.quic)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A direct QUIC media listener (MEDIA.md §12.6): the same ticket attaches
@@ -521,12 +539,10 @@ impl Space {
             media_session_id: raw.media_session_id.clone(),
             ws_url: self.websocket_url(&ws_path)?,
             ticket: raw.ticket.clone(),
-            ticket_expires_at: raw.ticket_expires_at.as_ref().map(|t| {
-                humantime::format_rfc3339_seconds(
-                    std::time::UNIX_EPOCH + Duration::from_secs(t.seconds.max(0) as u64),
-                )
-                .to_string()
-            }),
+            ticket_expires_at: raw
+                .ticket_expires_at
+                .as_ref()
+                .and_then(|t| crate::space::rfc3339(t.seconds)),
             codec: codec_name(raw.codec),
             wire_version: raw.wire_version,
             frame_size: size,
@@ -1040,5 +1056,39 @@ mod quic_media_host_tests {
             machine_id: "m-1".into(),
         };
         assert_eq!(quic_media_host(&relay, Some(&host_route)), None);
+    }
+}
+
+#[cfg(test)]
+mod ticket_debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_tickets_debug_text_does_not_carry_the_ticket() {
+        let ticket = StreamTicket {
+            space: "local:a".into(),
+            media_session_id: "m1".into(),
+            ws_url: "ws://127.0.0.1:1/media?ticket=t0psecret".into(),
+            ticket: "t0psecret".into(),
+            ticket_expires_at: None,
+            codec: "h264".into(),
+            wire_version: 2,
+            frame_size: [1, 1],
+            needs_gateway_headers: false,
+            quic: None,
+            raw: Default::default(),
+        };
+        let request = crate::operator::WindowStreamRequest {
+            space_id: ticket.space.clone(),
+            window_id: "1".into(),
+            app_name: String::new(),
+            title: String::new(),
+            media_url: ticket.ws_url.clone(),
+            media_session_id: ticket.media_session_id.clone(),
+        };
+        for text in [format!("{ticket:?}"), format!("{request:?}")] {
+            assert!(text.contains("local:a") && text.contains("m1"), "{text}");
+            assert!(!text.contains("t0psecret"), "{text}");
+        }
     }
 }

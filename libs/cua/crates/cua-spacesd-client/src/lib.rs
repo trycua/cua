@@ -29,6 +29,7 @@
 //!   `x-cua-env-authorization`.
 //! - Errors: `google.rpc.Status` + `cua.env.v1.ErrorInfo` → [`Error`].
 
+pub mod accept;
 #[cfg(unix)]
 mod bulk;
 mod client;
@@ -40,6 +41,7 @@ mod endpoint;
 pub mod error;
 pub mod expect;
 mod fs;
+mod host_path;
 mod http;
 pub mod manifest;
 pub mod old_host;
@@ -65,6 +67,7 @@ pub use fs::{
     DownloadOptions, DownloadResult, DownloadSink, FileAccess, RUN_AS_FEATURE, UploadOptions,
     UploadResult, UploadSource, XATTR_FEATURE,
 };
+pub use host_path::{check_host_component, check_host_relative_path, create_host_dir_under};
 pub use http::{
     DEFAULT_HTTP_RESPONSE_LIMIT, DEFAULT_HTTP_TIMEOUT, HttpCall, HttpReply, MAX_HTTP_REQUEST_BYTES,
 };

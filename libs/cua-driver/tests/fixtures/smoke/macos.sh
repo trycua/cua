@@ -119,7 +119,7 @@ run_tool get_agent_cursor_state "{\"session\":\"$SMOKE_SESSION\"}"
 echo ""
 echo "=== group 2: setters ==="
 run_tool set_config '{"max_image_dimension":1024}'
-run_tool set_agent_cursor "{\"session\":\"$SMOKE_SESSION\",\"enabled\":true,\"theme\":{\"theme_id\":\"cua.default\"},\"motion\":{\"style\":\"classic\"}}"
+run_tool set_agent_cursor "{\"session\":\"$SMOKE_SESSION\",\"enabled\":true}"
 run_tool stop_recording '{}'
 
 # ── group 3: app lifecycle ──────────────────────────────────────────────────
@@ -147,7 +147,7 @@ fi
 # ── group 5: input synthesis ────────────────────────────────────────────────
 echo ""
 echo "=== group 5: input synthesis (against harness) ==="
-run_tool click "{\"session\":\"$SMOKE_SESSION\",\"button\":\"none\",\"x\":400,\"y\":400}"
+run_tool hover "{\"session\":\"$SMOKE_SESSION\",\"x\":400,\"y\":400}"
 if [[ -z "$WIN_ID" ]]; then
     for t in click drag scroll type_text press_key set_value bring_to_front; do
         record "$t" SKIP "no window_id"

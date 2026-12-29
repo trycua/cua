@@ -19,6 +19,15 @@ struct HTTPRequest {
         self.body = body
     }
 
+    var pathWithoutQuery: String { String(path.prefix { $0 != "?" }) }
+
+    /// The value of header `name`, matched without case. Repeated headers are
+    /// joined with ", ", so a second value is never silently dropped.
+    func header(_ name: String) -> String? {
+        let values = headers.filter { $0.key.caseInsensitiveCompare(name) == .orderedSame }.values
+        return values.isEmpty ? nil : values.joined(separator: ", ")
+    }
+
     init?(data: Data) {
         guard let requestString = String(data: data, encoding: .utf8) else { return nil }
         let components = requestString.components(separatedBy: "\r\n\r\n")
@@ -34,13 +43,24 @@ struct HTTPRequest {
         self.method = requestLine[0]
         self.path = requestLine[1]
         
-        // Parse headers
+        // Parse headers, joining duplicates (case-insensitively) with ", " so a
+        // second header never overwrites the first.
         var headers: [String: String] = [:]
         for line in headerLines.dropFirst() {
-            let headerComponents = line.split(separator: ":", maxSplits: 1).map(String.init)
+            let headerComponents = line.split(
+                separator: ":", maxSplits: 1, omittingEmptySubsequences: false
+            ).map(String.init)
             if headerComponents.count == 2 {
-                headers[headerComponents[0].trimmingCharacters(in: .whitespaces)] = 
-                    headerComponents[1].trimmingCharacters(in: .whitespaces)
+                let name = headerComponents[0].trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty else { continue }
+                let value = headerComponents[1].trimmingCharacters(in: .whitespaces)
+                if let existing = headers.keys.first(where: {
+                    $0.caseInsensitiveCompare(name) == .orderedSame
+                }) {
+                    headers[existing] = "\(headers[existing]!), \(value)"
+                } else {
+                    headers[name] = value
+                }
             }
         }
         self.headers = headers
@@ -59,8 +79,12 @@ struct HTTPResponse {
         case ok = 200
         case accepted = 202
         case badRequest = 400
+        case unauthorized = 401
+        case forbidden = 403
         case conflict = 409
         case notFound = 404
+        case payloadTooLarge = 413
+        case unsupportedMediaType = 415
         case internalServerError = 500
         
         var description: String {
@@ -68,8 +92,12 @@ struct HTTPResponse {
             case .ok: return "OK"
             case .accepted: return "Accepted"
             case .badRequest: return "Bad Request"
+            case .unauthorized: return "Unauthorized"
+            case .forbidden: return "Forbidden"
             case .conflict: return "Conflict"
             case .notFound: return "Not Found"
+            case .payloadTooLarge: return "Payload Too Large"
+            case .unsupportedMediaType: return "Unsupported Media Type"
             case .internalServerError: return "Internal Server Error"
             }
         }

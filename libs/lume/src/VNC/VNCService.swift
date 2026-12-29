@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Dynamic
 import Virtualization
@@ -8,7 +9,9 @@ import Network
 @MainActor
 protocol VNCService {
     var url: String? { get }
-    func start(port: Int, password: String?, virtualMachine: VZVirtualMachine?) async throws
+    func start(
+        port: Int, password: String?, listen: VNCListen, virtualMachine: VZVirtualMachine?
+    ) async throws
     func stop()
     func openClient(url: String) async throws
     /// The VM directory moved (the VM was renamed while running): its
@@ -77,8 +80,12 @@ final class DefaultVNCService: VNCService {
         }
     }
     
-    func start(port: Int, password: String? = nil, virtualMachine: VZVirtualMachine?) async throws {
-        let password = password ?? Array(PassphraseGenerator().prefix(4)).joined(separator: "-")
+    func start(
+        port: Int, password: String? = nil, listen: VNCListen = .loopback,
+        virtualMachine: VZVirtualMachine?
+    ) async throws {
+        let password = password ?? VNCPassword.generate()
+        guard !password.isEmpty else { throw VNCPasswordError.empty }
         let securityConfiguration = Dynamic._VZVNCAuthenticationSecurityConfiguration(password: password)
 
         // Store password for later VNC client connection
@@ -92,57 +99,57 @@ final class DefaultVNCService: VNCService {
             server.virtualMachine = virtualMachine
             _virtualMachine = virtualMachine
         }
-        server.start()
 
-        vncServer = server
-
-        // Wait for port to be assigned (both for auto-assign and specific port)
-        var attempts = 0
-        let maxAttempts = 20  // 1 second total wait time
-        while true {
-            if let assignedPort: UInt16 = server.port.asUInt16 {
-                // If we got a non-zero port, check if it matches our request
-                if assignedPort != 0 {
-                    // For specific port requests, verify we got the requested port
-                    if port != 0 && Int(assignedPort) != port {
-                        throw VMError.vncPortBindingFailed(requested: port, actual: Int(assignedPort))
-                    }
-
-                    // Store port for later VNC client connection
-                    self.vncPort = assignedPort
-
-                    // Get the local IP address for the URL - prefer IPv4
-                    let hostIP = try getLocalIPAddress() ?? "127.0.0.1"
-                    let url = "vnc://:\(password)@127.0.0.1:\(assignedPort)"  // Use localhost for local connections
-                    let externalUrl = "vnc://:\(password)@\(hostIP):\(assignedPort)"  // External URL for remote connections
-
-                    Logger.info("VNC server started", metadata: [
-                        "local": url,
-                        "external": externalUrl
-                    ])
-
-                    // Save session information with local URL for the client
-                    let session = VNCSession(url: url)
-                    try vmDirectory.saveSession(session)
-                    break
+        do {
+            let assignedPort = try await VNCListenerBinding.withBinding(listen) {
+                server.start()
+                let assignedPort = try await self.waitForPort(of: server, requested: port)
+                if listen == .loopback {
+                    try VNCListenerBinding.requireLoopback(port: assignedPort)
                 }
+                return assignedPort
             }
+            vncServer = server
+            vncPort = assignedPort
 
-            attempts += 1
-            if attempts >= maxAttempts {
-                // If we've timed out and we requested a specific port, it likely means binding failed
-                vncServer = nil
-                if port != 0 {
-                    throw VMError.vncPortBindingFailed(requested: port, actual: -1)
-                }
-                throw VMError.internalError("Timeout waiting for VNC server to start")
+            // Addresses only: the password never reaches the log.
+            var addresses = ["local": "127.0.0.1:\(assignedPort)"]
+            if listen == .all {
+                addresses["external"] = "\(getLocalIPAddress() ?? "0.0.0.0"):\(assignedPort)"
             }
-            try await Task.sleep(nanoseconds: 50_000_000)  // 50ms delay between checks
+            Logger.info("VNC server started", metadata: addresses)
+
+            // Save session information with local URL for the client
+            try vmDirectory.saveSession(
+                VNCSession(url: VNCPassword.sessionURL(password: password, port: assignedPort)))
+        } catch {
+            server.stop()
+            vncServer = nil
+            vncPort = 0
+            throw error
         }
     }
-    
+
+    /// Waits up to a second for the server to listen, and returns its port.
+    private func waitForPort(of server: Dynamic, requested port: Int) async throws -> UInt16 {
+        for _ in 0..<20 {
+            if let assignedPort: UInt16 = server.port.asUInt16, assignedPort != 0 {
+                if port != 0 && Int(assignedPort) != port {
+                    throw VMError.vncPortBindingFailed(requested: port, actual: Int(assignedPort))
+                }
+                return assignedPort
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        // If we've timed out and we requested a specific port, it likely means binding failed
+        if port != 0 {
+            throw VMError.vncPortBindingFailed(requested: port, actual: -1)
+        }
+        throw VMError.internalError("Timeout waiting for VNC server to start")
+    }
+
     // Modified to prefer IPv4 addresses
-    private func getLocalIPAddress() throws -> String? {
+    private func getLocalIPAddress() -> String? {
         var address: String?
         
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -190,20 +197,28 @@ final class DefaultVNCService: VNCService {
         vmDirectory.clearSession()
     }
 
+    /// The URL holds the password, so it goes to Launch Services in a message
+    /// rather than to `open` in its arguments, which every local user can read.
     func openClient(url: String) async throws {
-        let processRunner = DefaultProcessRunner()
-        do {
+        guard let sessionURL = URL(string: url) else { throw VMError.vncNotConfigured }
+        let workspace = NSWorkspace.shared
+        if let screenSharing = workspace.urlForApplication(
+            withBundleIdentifier: "com.apple.ScreenSharing")
+        {
             // Force a fresh Screen Sharing instance to avoid stale/paused sessions.
-            try processRunner.run(
-                executable: "/usr/bin/open",
-                arguments: ["-n", "-a", "Screen Sharing", url]
-            )
-        } catch {
-            Logger.info("Failed to open Screen Sharing explicitly, falling back to default URL open", metadata: [
-                "error": "\(error)"
-            ])
-            try processRunner.run(executable: "/usr/bin/open", arguments: [url])
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            do {
+                _ = try await workspace.open(
+                    [sessionURL], withApplicationAt: screenSharing, configuration: configuration)
+                return
+            } catch {
+                Logger.info(
+                    "Failed to open Screen Sharing explicitly, falling back to default URL open",
+                    metadata: ["error": "\((error as NSError).domain) \((error as NSError).code)"])
+            }
         }
+        guard workspace.open(sessionURL) else { throw AttachError.failedToOpenVNC }
     }
 
     /// Connect a VNC client to the server for sending input events

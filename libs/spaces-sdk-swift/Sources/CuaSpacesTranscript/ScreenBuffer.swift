@@ -8,8 +8,16 @@ import Foundation
 /// composer marks its placeholder. Throwing attributes away at the emulator
 /// would make those distinctions unrecoverable downstream.
 public struct ScreenCell: Sendable, Hashable {
+    /// Everything drawn in this cell: a character and the zero-width marks
+    /// that followed it. `" "` for an untouched cell. This is not always one
+    /// `Character`: a zero-width space or a direction mark takes no cell of
+    /// its own, yet never joins the grapheme before it.
+    public internal(set) var text: String
     /// The grapheme drawn in this cell. `" "` for an untouched cell.
-    public var character: Character
+    public var character: Character {
+        get { text.first ?? " " }
+        set { text = String(newValue) }
+    }
     public var attributes: CellAttributes
     /// True for the second half of a double-width character. Such a cell
     /// carries no character of its own and is skipped when reading text.
@@ -18,12 +26,51 @@ public struct ScreenCell: Sendable, Hashable {
     public init(character: Character = " ",
                 attributes: CellAttributes = .default,
                 isWideContinuation: Bool = false) {
-        self.character = character
+        self.text = String(character)
         self.attributes = attributes
         self.isWideContinuation = isWideContinuation
     }
 
     public static let blank = ScreenCell()
+
+    mutating func append(_ mark: Character) {
+        var run = text.unicodeScalars.reversed().prefix(String.maxMarkRun).prefix { $0.isReorderedMark }.count
+        text.appendStreamSafe(String(mark), markRun: &run)
+    }
+}
+
+extension Unicode.Scalar {
+    /// Whether normalization sorts this scalar among its neighbours.
+    var isReorderedMark: Bool { properties.canonicalCombiningClass != .notReordered }
+}
+
+extension String {
+    static let maxMarkRun = 30
+
+    /// Appends `other` in Unicode's Stream-Safe Text Format (UAX #15): an
+    /// invisible U+034F splits any run of more than 30 combining marks.
+    /// Comparing or hashing a `Character` sorts each run of marks, in time
+    /// quadratic in its length, so without the split a short stream stalls
+    /// everything that reads the screen. `markRun` is how many marks this
+    /// string ends with.
+    mutating func appendStreamSafe(_ other: String, markRun: inout Int) {
+        if other.utf8.count == 1 {
+            append(other)
+            markRun = 0
+            return
+        }
+        for scalar in other.unicodeScalars {
+            if !scalar.isReorderedMark {
+                markRun = 0
+            } else if markRun == Self.maxMarkRun {
+                append("\u{34f}")
+                markRun = 1
+            } else {
+                markRun += 1
+            }
+            append(Character(scalar))
+        }
+    }
 }
 
 /// SGR state, reduced to what can be read back off a frame.
@@ -61,6 +108,17 @@ public enum TerminalColor: Sendable, Hashable {
 /// the honesty rule (`FRICTION.md` §93) has a precise meaning: if it is not
 /// on the grid, it is not observed.
 public struct ScreenBuffer: Sendable, Hashable {
+    /// Most columns, and most rows, a screen has.
+    public static let maxSide = 4096
+    /// Most cells a screen has (a 4K display full of tiny text is about half).
+    /// Every cell costs memory, so a recording's header cannot ask for more.
+    public static let maxCells = 1 << 19
+
+    /// Whether a screen of this size can be rendered.
+    public static func supports(columns: Int, rows: Int) -> Bool {
+        columns <= maxSide && rows <= maxSide && max(0, columns) * max(0, rows) <= maxCells
+    }
+
     public let columns: Int
     public let rows: Int
     public private(set) var cells: [ScreenCell]
@@ -73,9 +131,10 @@ public struct ScreenBuffer: Sendable, Hashable {
     /// taken while this is false is the shell's scrollback, not the agent UI.
     public var isAlternateScreen: Bool
 
+    /// A blank screen. A size outside the supported range is clamped to it.
     public init(columns: Int, rows: Int) {
-        self.columns = max(1, columns)
-        self.rows = max(1, rows)
+        self.columns = min(max(1, columns), Self.maxSide)
+        self.rows = min(max(1, rows), Self.maxSide, Self.maxCells / self.columns)
         self.cells = Array(repeating: .blank, count: self.columns * self.rows)
         self.cursorRow = 0
         self.cursorColumn = 0
@@ -97,11 +156,9 @@ public struct ScreenBuffer: Sendable, Hashable {
     /// One row as text, with trailing blanks removed.
     public func line(_ row: Int) -> String {
         guard row >= 0, row < rows else { return "" }
-        var out = ""
-        for column in 0..<columns {
-            let cell = self[row, column]
-            if cell.isWideContinuation { continue }
-            out.append(cell.character)
+        var out = "", markRun = 0
+        for cell in cells[row * columns..<(row + 1) * columns] where !cell.isWideContinuation {
+            out.appendStreamSafe(cell.text, markRun: &markRun)
         }
         while out.hasSuffix(" ") { out.removeLast() }
         return out
@@ -123,38 +180,34 @@ public struct ScreenBuffer: Sendable, Hashable {
     // MARK: - Mutation used by the emulator
 
     mutating func clearRow(_ row: Int, from: Int, through: Int, blank: ScreenCell) {
-        guard row >= 0, row < rows else { return }
-        for column in max(0, from)...min(columns - 1, max(0, through)) where from <= through {
-            cells[row * columns + column] = blank
-        }
+        let first = max(0, from), last = min(columns - 1, through)
+        guard row >= 0, row < rows, first <= last else { return }
+        for column in first...last { cells[row * columns + column] = blank }
+    }
+
+    /// Adds a zero-width mark to a cell in place. Copying the cell instead
+    /// makes a run of marks quadratic. The second half of a wide character
+    /// holds no text, so a mark on it belongs to the first half.
+    mutating func append(_ mark: Character, row: Int, column: Int) {
+        guard row >= 0, row < rows, column >= 0, column < columns else { return }
+        var index = row * columns + column
+        if column > 0, cells[index].isWideContinuation { index -= 1 }
+        cells[index].append(mark)
     }
 
     mutating func scrollUp(top: Int, bottom: Int, count: Int, blank: ScreenCell) {
-        guard count > 0, top < bottom else { return }
+        guard count > 0, top <= bottom else { return }
         let n = min(count, bottom - top + 1)
-        for row in top...(bottom - n) {
-            let source = (row + n) * columns
-            let dest = row * columns
-            for column in 0..<columns { cells[dest + column] = cells[source + column] }
-        }
-        for row in (bottom - n + 1)...bottom {
-            for column in 0..<columns { cells[row * columns + column] = blank }
-        }
+        cells.removeSubrange(top * columns..<(top + n) * columns)
+        cells.insert(contentsOf: repeatElement(blank, count: n * columns),
+                     at: (bottom + 1 - n) * columns)
     }
 
     mutating func scrollDown(top: Int, bottom: Int, count: Int, blank: ScreenCell) {
-        guard count > 0, top < bottom else { return }
+        guard count > 0, top <= bottom else { return }
         let n = min(count, bottom - top + 1)
-        var row = bottom
-        while row >= top + n {
-            let source = (row - n) * columns
-            let dest = row * columns
-            for column in 0..<columns { cells[dest + column] = cells[source + column] }
-            row -= 1
-        }
-        for row in top...(top + n - 1) {
-            for column in 0..<columns { cells[row * columns + column] = blank }
-        }
+        cells.removeSubrange((bottom + 1 - n) * columns..<(bottom + 1) * columns)
+        cells.insert(contentsOf: repeatElement(blank, count: n * columns), at: top * columns)
     }
 
     mutating func fillAll(_ blank: ScreenCell) {

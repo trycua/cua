@@ -25,6 +25,7 @@
 //! [`HostEffects`] ([`RealHost`] refuses under `cfg(test)` or
 //! `CUA_ENV_TEST_SANDBOX=1`; tests inject [`FakeHost`]).
 
+pub mod backups;
 pub mod cookies;
 pub mod firefox_items;
 pub mod host;
@@ -33,6 +34,7 @@ pub mod keychain;
 pub mod ledger;
 pub mod logins;
 mod receiver;
+pub mod rows;
 
 pub use cua_teleport_bundle::{
     bundle, layout, AppRef, LaunchSpec, Platform, Result, TeleportError, TransferScope,
@@ -41,9 +43,10 @@ pub use cua_teleport_bundle::{
 pub use host::{
     default_host, EffectKind, FakeHost, HostCommand, HostEffects, HostOutput, RealHost, StdinBytes,
 };
-pub use ledger::{ImportRecord, KeychainRef, Ledger, LedgerStore, WipeReport};
+pub use ledger::{FileOrigin, FileRef, ImportRecord, KeychainRef, Ledger, LedgerStore, WipeReport};
 pub use receiver::{
-    conflict_free_path, validate_relative_path, IgnoreRules, ImportError, ImportOutcome, Receiver,
+    conflict_free_path, validate_relative_path, Delivery, IgnoreRules, ImportError, ImportOutcome,
+    Receiver,
 };
 
 use std::io::Read;
@@ -63,10 +66,11 @@ pub trait ImportProvider: Send + Sync {
     /// describe how to relaunch the app there. Entries are checksum-verified
     /// as they are read; a bad entry aborts before it is written.
     ///
-    /// Every file written, directory created and Keychain item installed is
-    /// reported in `record` as it happens (also on failure, so a partial
-    /// import can be undone). That is what the import ledger and
-    /// `WipeImport` act on.
+    /// Every file is written through `record` ([`ImportRecord::write_file`]),
+    /// which keeps what it replaces and refuses symlinks. Created directories
+    /// and installed Keychain items are reported there as they happen (also on
+    /// failure, so a partial import can be undone). That is what the import
+    /// ledger and `WipeImport` act on.
     fn import_recorded(
         &self,
         bundle: &mut dyn Read,

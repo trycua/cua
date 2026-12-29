@@ -1206,3 +1206,86 @@ async fn the_next_drive_starts_on_the_machine_that_ran_the_last_when_it_has_room
     assert_eq!(second, first, "{v:?}");
     lab.stop();
 }
+
+/// The coordinator could not see the driver for a while: that time is not
+/// the driver's silence, and a healthy one is not cancelled at the first look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn time_a_driver_was_out_of_sight_is_not_its_silence() {
+    let lab = Lab::with(&["a"], |c| c.node_down_after = Duration::from_secs(60)).await;
+    // Quiet for 9 s, then done; the limit is 5 s of silence.
+    lab.coord
+        .session_start("work", stalling("1=sleep:9000;2=hang", 5), 0)
+        .await
+        .unwrap();
+    lab.until("work", "the driver is watched", T, |v| {
+        v.last_output_age_secs.is_some()
+    })
+    .await;
+    lab.hosts[0].partition();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    lab.hosts[0].heal();
+    let v = lab
+        .until("work", "the drive ended", T, |v| v.state != sstate::RUNNING)
+        .await;
+    assert_eq!((v.state.as_str(), v.attempts), (sstate::DONE, 1), "{v:?}");
+    assert!(lab.execs[0].canceled().is_empty());
+    lab.stop();
+}
+
+/// A session that fails for good before its next drive gives back the Space it
+/// leased for the drive before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_fails_between_drives_gives_its_space_back() {
+    let hook = Arc::new(FakeSetup {
+        fail: vec![2],
+        ..Default::default()
+    });
+    let lab = Lab::with(&["a"], move |c| c.space_setup = Some(SetupHook(hook))).await;
+    lab.coord
+        .durable_create("shared", DurableSpec::default())
+        .await
+        .unwrap();
+    let mut s = driver("1=crashafter:1500");
+    s.space = "shared".into();
+    lab.coord.session_start("work", s, 0).await.unwrap();
+    lab.until("work", "epoch 1 running", T, |v| v.epoch == 1)
+        .await;
+    // The next copy's setup fails.
+    lab.hosts[0].spaces.0.lock().unwrap().spaces.clear();
+    let v = lab
+        .until("work", "failed", T, |v| v.state == sstate::FAILED)
+        .await;
+    assert_eq!((v.reason.as_str(), v.epoch), ("permanent", 1), "{v:?}");
+    wait_for(
+        "the Space is free again",
+        Duration::from_secs(5),
+        async || {
+            lab.coord
+                .durable_acquire("shared", "someone", Duration::from_secs(60))
+                .await
+                .ok()
+        },
+    )
+    .await;
+    lab.stop();
+}
+
+/// A session whose driver can never be submitted is refused, and its name
+/// stays free for the corrected one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_can_never_run_is_refused_not_recorded() {
+    let lab = Lab::new(&["a"]).await;
+    let bad = SessionSpec {
+        bundle: "not base64!".into(),
+        ..driver("1=hang")
+    };
+    let e = lab.coord.session_start("work", bad, 0).await.unwrap_err();
+    assert!(e.to_string().contains("base64"), "{e}");
+    let v = lab
+        .coord
+        .session_start("work", driver("1=hang"), 0)
+        .await
+        .unwrap();
+    assert_eq!(v.epoch, 1, "{v:?}");
+    lab.stop();
+}

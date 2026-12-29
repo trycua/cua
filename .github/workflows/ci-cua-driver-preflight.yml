@@ -11,6 +11,7 @@ on:
     paths:
       - "scripts/ci/linux/preflight-rust-e2e.sh"
       - "scripts/ci/windows/preflight-rust-e2e.ps1"
+      - "scripts/ci/windows/setup-ffmpeg.ps1"
       - "scripts/ci/windows/verify-user-session.ps1"
       - ".github/actions/cua-sandbox/**"
       - ".github/actions/build-cua-under-test/**"
@@ -24,10 +25,12 @@ on:
     paths:
       - "scripts/ci/linux/preflight-rust-e2e.sh"
       - "scripts/ci/windows/preflight-rust-e2e.ps1"
+      - "scripts/ci/windows/setup-ffmpeg.ps1"
       - "scripts/ci/windows/verify-user-session.ps1"
       - ".github/actions/cua-sandbox/**"
       - ".github/actions/build-cua-under-test/**"
       - "libs/cua-driver/rust/crates/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver-live/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
       - "libs/cua-driver/rust/crates/platform-linux/**"
       - ".github/workflows/ci-cua-driver-preflight.yml"

@@ -273,11 +273,7 @@ impl Clouds {
                     conn.region
                 ))
             } else {
-                let mut there = conn.clone();
-                if !rec.region.is_empty() && rec.region != conn.region {
-                    there.region = rec.region.clone();
-                    there.zone = String::new();
-                }
+                let there = conn.at(&rec);
                 match p.describe(&there, &rec).await {
                     Ok(Some((state, _))) if state != "terminated" => None,
                     Ok(_) => continue,
@@ -301,7 +297,7 @@ impl Clouds {
         &self,
         provider: Option<&str>,
         dry_run: bool,
-        all: bool,
+        scope: sweep::Scope,
         actor: &str,
     ) -> Result<Vec<CloudSweepItem>> {
         if let Some(n) = provider {
@@ -343,9 +339,8 @@ impl Clouds {
             };
             let opts = sweep::SweepOpts {
                 dry_run,
-                all,
+                scope,
                 actor,
-                forget_missing: actor != sweep::AUTO_ACTOR,
             };
             match sweep::sweep_provider(p.as_ref(), &conn, &self.store, opts).await {
                 Ok(r) => rows.extend(r),
@@ -636,6 +631,12 @@ impl CloudManager for Clouds {
         conn.connected_at = model::rfc3339(model::now());
         p.persist_secret()?;
         drop(_staged);
+        // Linking again keeps the spending limits: they change only when
+        // someone sets others.
+        if let Some(prev) = self.store.connection(p.name()).map_err(Error::Io)? {
+            conn.budget_usd_month = prev.budget_usd_month;
+            conn.max_size = prev.max_size;
+        }
         self.store.connect(conn.clone()).map_err(Error::Io)?;
         let mut a = audit::entry("connect", p.name(), "user");
         a.detail = format!("{} ttl {}h", conn.label(p.title()), conn.ttl_hours);
@@ -679,7 +680,7 @@ impl CloudManager for Clouds {
             } else if delete {
                 // 1. Delete everything Cua created there.
                 let rows = self
-                    .sweep_as(Some(p.name()), false, true, "disconnect")
+                    .sweep_as(Some(p.name()), false, sweep::Scope::All, "disconnect")
                     .await?;
                 deleted = rows
                     .iter()
@@ -778,7 +779,12 @@ impl CloudManager for Clouds {
         dry_run: bool,
         all: bool,
     ) -> Result<CloudSweepReport> {
-        let rows = self.sweep_as(provider, dry_run, all, "sweep").await?;
+        let scope = if all {
+            sweep::Scope::All
+        } else {
+            sweep::Scope::Orphans
+        };
+        let rows = self.sweep_as(provider, dry_run, scope, "sweep").await?;
         Ok(sweep::report(dry_run, rows))
     }
 
@@ -811,7 +817,9 @@ impl CloudManager for Clouds {
     }
 
     async fn auto_sweep(&self) -> Result<CloudSweepReport> {
-        let rows = self.sweep_as(None, false, false, sweep::AUTO_ACTOR).await?;
+        let rows = self
+            .sweep_as(None, false, sweep::Scope::Auto, sweep::AUTO_ACTOR)
+            .await?;
         // The daemon's regular pass is also when budgets are checked.
         crate::alerts::check_all(&self.store, model::now());
         Ok(sweep::report(false, rows))

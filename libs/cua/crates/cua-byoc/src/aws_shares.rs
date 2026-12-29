@@ -89,7 +89,7 @@ impl ShareNetApi for Aws {
         port: u16,
         cidrs: &[String],
         tags: &BTreeMap<String, String>,
-    ) -> Result<String> {
+    ) -> Result<Vec<String>> {
         let c = self.clients(conn, Purpose::Manage).await?;
         let mut perm = IpPermission::builder()
             .ip_protocol("tcp")
@@ -121,12 +121,19 @@ impl ShareNetApi for Aws {
             .send()
             .await;
         match out {
-            Ok(o) => o
-                .security_group_rules()
-                .first()
-                .and_then(|r| r.security_group_rule_id())
-                .map(str::to_owned)
-                .ok_or_else(|| Error::Cloud("AWS returned no rule id".into())),
+            // One rule per source.
+            Ok(o) => {
+                let ids: Vec<String> = o
+                    .security_group_rules()
+                    .iter()
+                    .filter_map(|r| r.security_group_rule_id())
+                    .map(str::to_owned)
+                    .collect();
+                if ids.is_empty() {
+                    return Err(Error::Cloud("AWS returned no rule id".into()));
+                }
+                Ok(ids)
+            }
             Err(e) if e.as_service_error().is_some_and(duplicate) => Err(Error::InvalidArgument(
                 format!("port {port} of that computer is already open"),
             )),

@@ -89,5 +89,9 @@
   "spaces.power.suspend": "Suspend",
   "spaces.power.resume": "Resume",
   "spaces.power.turn_off": "Turn off",
-  "spaces.power.turn_on": "Turn on"
+  "spaces.power.turn_on": "Turn on",
+  "spaces.update.ready": "Cua Spaces {version} is ready. It installs when you restart the app.",
+  "spaces.update.failed": "Cua Spaces {version} could not be installed. Try again, or keep using this version.",
+  "spaces.update.restart": "Restart to update",
+  "spaces.update.installing": "Installing\u2026"
 }

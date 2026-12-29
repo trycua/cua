@@ -44,6 +44,8 @@
     { "type": "confirm" },
     { "type": "acknowledge-relay-plaintext", "value": true },
     { "type": "confirm" },
+    { "type": "domains-loaded", "inventory": { "provider_id": "slack", "app_display": "Slack", "domains": [{ "domain": "slack.com", "cookies": 12, "session_cookies": 0, "local_storage": 0, "passwords": 0, "signin": true, "identity_provider": false, "unavailable": 0, "unavailable_reason": "" }], "notes": [] }, "remembered": null },
+    { "type": "confirm" },
     { "type": "progress", "event": { "step": 0, "steps": 3, "kind": "install", "phase": "finished", "detail": "", "doneBytes": 0, "totalBytes": 0 } },
     { "type": "progress", "event": { "step": 1, "steps": 3, "kind": "state", "phase": "progress", "detail": "", "doneBytes": 7864960, "totalBytes": 15729920 } },
     { "type": "finished", "report": { "appId": "slack", "installed": ["slack"], "sent": [], "imported": ["Cookies", "Local Storage"], "skipped": [], "launched": true } }

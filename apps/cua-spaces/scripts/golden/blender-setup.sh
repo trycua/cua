@@ -6,110 +6,70 @@
 # blender-setup.sh — non-interactive Blender + blender-mcp setup.
 # Target: macOS 26.x, Apple Silicon (arm64)
 #
-# Installs (all pinned, no GUI dialogs):
-#   - Blender 4.5.13 LTS (macos-arm64) via direct .dmg download -> /Applications
-#   - uv / uvx via the official standalone installer (NOT brew)
-#   - ahujasid/blender-mcp addon (addon.py) into Blender's user addons dir,
-#     enabled headlessly via `blender --background --python-expr`
-#   - the blender-mcp server package, pre-warmed into the uv cache
-#
-# Verified against:
-#   https://github.com/ahujasid/blender-mcp  (addon.py, PyPI blender-mcp)
-#   https://download.blender.org/release/Blender4.5/
-#   https://docs.astral.sh/uv/getting-started/installation/
-#
+# Installs (all pinned in golden-pins.env, no GUI dialogs):
+#   - Blender from the official disk image, checked by SHA-256 and by the
+#     Blender Foundation's Apple signature -> /Applications
+#   - uv from its release archive, checked by SHA-256
+#   - the blender-mcp add-on at a pinned commit, checked by SHA-256, into
+#     Blender's user add-ons dir, enabled headlessly
+#   - the blender-mcp server, with every dependency pinned by hash, in its own
+#     venv (write-agent-mcp.sh points at the installed binary)
 set -euo pipefail
 
-# --------------------------------------------------------------------------
-# Pinned versions — change here only
-# --------------------------------------------------------------------------
-BLENDER_VER="4.5.13"
-BLENDER_SERIES="4.5"
-BLENDER_DMG="blender-${BLENDER_VER}-macos-arm64.dmg"
-BLENDER_MD5="99682cd8ab958436209ac116d9f3b649"
-UV_VER="0.12.13"
-BLENDER_MCP_PIP="blender-mcp==1.9.1"
-
-# Primary = official host; mirror = fallback if it 403s or egress-blocks.
-DL_PRIMARY="https://download.blender.org/release/Blender${BLENDER_SERIES}/${BLENDER_DMG}"
-DL_MIRROR="https://mirrors.ocf.berkeley.edu/blender/release/Blender${BLENDER_SERIES}/${BLENDER_DMG}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_verify.sh
+. "$HERE/_verify.sh"
+# shellcheck source=golden-pins.env
+. "$HERE/golden-pins.env"
 
 BLENDER_APP="/Applications/Blender.app"
 BLENDER_BIN="${BLENDER_APP}/Contents/MacOS/Blender"
 ADDONS_DIR="${HOME}/Library/Application Support/Blender/${BLENDER_SERIES}/scripts/addons"
 WORK="$(mktemp -d)"
-REPO_DIR="${WORK}/blender-mcp"
+BIN="${HOME}/.local/bin"
+BLENDER_MCP_VENV="${HOME}/.local/share/blender-mcp/venv"
 
 log(){ printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 cleanup(){ rm -rf "${WORK}" 2>/dev/null || true; }
 trap cleanup EXIT
 
 install_blender(){
-  if [ -x "${BLENDER_BIN}" ]; then
-    have="$("${BLENDER_BIN}" --version 2>/dev/null | head -1 || true)"
-    if printf '%s' "${have}" | grep -q "${BLENDER_VER}"; then
-      log "Blender ${BLENDER_VER} already installed: ${have}"; return 0
-    fi
-    log "Different Blender present (${have}); replacing with ${BLENDER_VER}"
-    rm -rf "${BLENDER_APP}"
+  # Only an app that passes the signature check is run to ask its version.
+  if [ -d "${BLENDER_APP}" ] &&
+    verify_apple_signature "${BLENDER_APP}" "${BLENDER_TEAM}" "${BLENDER_BUNDLE_ID}" &&
+    "${BLENDER_BIN}" --version 2>/dev/null | grep -Fx "Blender ${BLENDER_VERSION} LTS" >/dev/null; then
+    log "Blender ${BLENDER_VERSION} already installed"; return 0
   fi
 
-  local dmg="${WORK}/${BLENDER_DMG}"
-  log "Downloading ${BLENDER_DMG}"
-  if ! curl -fL --retry 3 --retry-delay 2 -o "${dmg}" "${DL_PRIMARY}"; then
-    log "Primary host failed, using mirror"
-    curl -fL --retry 3 --retry-delay 2 -o "${dmg}" "${DL_MIRROR}"
-  fi
+  local dmg="${WORK}/blender.dmg"
+  log "Downloading Blender ${BLENDER_VERSION}"
+  fetch_verified "${BLENDER_URL}" "${BLENDER_SHA256}" "${dmg}" || exit 1
 
-  log "Verifying MD5"
-  got="$(md5 -q "${dmg}")"
-  if [ "${got}" != "${BLENDER_MD5}" ]; then
-    echo "MD5 mismatch: expected ${BLENDER_MD5}, got ${got}" >&2; exit 1
-  fi
-
-  log "Mounting DMG (non-interactive) and copying Blender.app -> /Applications"
-  # NOTE: do not pipe `yes` into hdiutil. When hdiutil exits, `yes` is killed by
-  # SIGPIPE, and under `set -o pipefail` that surfaces as exit 141 and fails the
-  # whole build even though the mount succeeded. These images carry no EULA
-  # prompt, so attach directly and parse the output afterwards.
-  local attach mnt
-  attach="$(hdiutil attach -nobrowse -noverify -noautoopen "${dmg}" 2>&1)" || {
-    echo "hdiutil attach failed:" >&2; echo "${attach}" >&2; exit 1; }
-  mnt="$(printf '%s\n' "${attach}" | grep -Eo '/Volumes/[^"]+' | tail -1)"
-  [ -n "${mnt}" ] || { echo "Failed to mount DMG" >&2; exit 1; }
-  cp -R "${mnt}/Blender.app" /Applications/
-  hdiutil detach "${mnt}" -quiet || hdiutil detach "${mnt}" -force
-
-  # Strip Gatekeeper quarantine so Blender runs without an "unidentified
-  # developer" prompt — unanswerable inside a Space.
-  xattr -dr com.apple.quarantine "${BLENDER_APP}" 2>/dev/null || true
+  log "Installing Blender.app -> /Applications"
+  install_dmg_app "${dmg}" "${BLENDER_APP}" "${BLENDER_TEAM}" "${BLENDER_BUNDLE_ID}" "${WORK}" || exit 1
 
   [ -x "${BLENDER_BIN}" ] || { echo "Blender binary missing after copy" >&2; exit 1; }
   log "Installed: $("${BLENDER_BIN}" --version | head -1)"
 }
 
 install_uv(){
-  export PATH="${HOME}/.local/bin:${PATH}"
-  if command -v uvx >/dev/null 2>&1 && uv --version 2>/dev/null | grep -q "${UV_VER}"; then
-    log "uv ${UV_VER} already present"; return 0
-  fi
-  log "Installing uv ${UV_VER} (pinned standalone installer)"
-  curl -LsSf "https://astral.sh/uv/${UV_VER}/install.sh" | env INSTALLER_NO_MODIFY_PATH=1 sh
-  hash -r 2>/dev/null || true
-  command -v uvx >/dev/null 2>&1 || { echo "uvx not on PATH after install" >&2; exit 1; }
-  log "uv installed: $(uv --version)"
+  export PATH="${BIN}:${PATH}"
+  local archive="${WORK}/uv.tar.gz" dir="${WORK}/uv"
+  log "Installing uv ${UV_VERSION}"
+  fetch_verified "${UV_URL}" "${UV_SHA256}" "${archive}" || exit 1
+  mkdir -p "${dir}" "${BIN}"
+  tar -xzf "${archive}" -C "${dir}" --strip-components 1
+  install -m 755 "${dir}/uv" "${dir}/uvx" "${BIN}/"
+  log "uv installed: $("${BIN}/uv" --version)"
 }
 
 install_addon(){
-  log "Cloning ahujasid/blender-mcp"
-  git clone --depth 1 https://github.com/ahujasid/blender-mcp.git "${REPO_DIR}"
-
-  local src="${REPO_DIR}/addon.py"
-  [ -f "${src}" ] || { echo "addon.py not found in repo root" >&2; exit 1; }
+  log "Installing the blender-mcp add-on (${BLENDER_MCP_COMMIT})"
+  fetch_verified "${BLENDER_MCP_ADDON_URL}" "${BLENDER_MCP_ADDON_SHA256}" "${WORK}/addon.py" || exit 1
 
   # Install as module name 'blender_mcp' (file stem == addon_enable module id)
   mkdir -p "${ADDONS_DIR}"
-  cp "${src}" "${ADDONS_DIR}/blender_mcp.py"
+  cp "${WORK}/addon.py" "${ADDONS_DIR}/blender_mcp.py"
   log "Copied addon.py -> ${ADDONS_DIR}/blender_mcp.py"
 
   log "Enabling addon (pass 1: from factory settings, non-interactive)"
@@ -156,23 +116,30 @@ if not enabled or splash:
   log "Addon 'MCP for Blender' installed and enabled; splash suppressed"
 }
 
-prime_server(){
-  export PATH="${HOME}/.local/bin:${PATH}"
-  log "Pre-fetching ${BLENDER_MCP_PIP} into the uv cache"
-  uvx --from "${BLENDER_MCP_PIP}" blender-mcp --help >/dev/null 2>&1 || true
-  log "blender-mcp server cached"
+install_server(){
+  log "Installing blender-mcp ${BLENDER_MCP_VERSION} -> ${BLENDER_MCP_VENV}"
+  "${BIN}/uv" venv --no-config --managed-python --python "${PYTHON_VERSION}" --clear "${BLENDER_MCP_VENV}"
+  "${BIN}/uv" pip install --no-config --python "${BLENDER_MCP_VENV}/bin/python" \
+    --require-hashes --only-binary :all: -r "${HERE}/blender-mcp-requirements.txt"
+  "${BLENDER_MCP_VENV}/bin/python" -c '
+import importlib.metadata, sys
+got = importlib.metadata.version("blender-mcp")
+sys.exit(None if got == sys.argv[1] else f"blender-mcp is {got}, expected {sys.argv[1]}")
+' "${BLENDER_MCP_VERSION}"
+  [ -x "${BLENDER_MCP_VENV}/bin/blender-mcp" ] || { echo "blender-mcp binary missing" >&2; exit 1; }
+  log "blender-mcp server installed"
 }
 
 main(){
   install_blender
   install_uv
   install_addon
-  prime_server
+  install_server
 
   cat <<EOF
 
 ============================================================================
- DONE. Blender ${BLENDER_VER} + blender-mcp installed (Apple Silicon).
+ DONE. Blender ${BLENDER_VERSION} + blender-mcp installed (Apple Silicon).
 ============================================================================
 
 STARTING THE SOCKET SERVER (port 9876)
@@ -194,8 +161,9 @@ and nothing on 9876 while the skill text claimed otherwise.
 
 THE MCP SERVER (what the agent talks to)
 ----------------------------------------
-Register \`uvx blender-mcp\` with the agent (see the golden's
-write-agent-mcp.sh); do not run it by hand in a terminal.
+Register ${BLENDER_MCP_VENV}/bin/blender-mcp
+with the agent (see the golden's write-agent-mcp.sh); do not run it by hand in
+a terminal.
 ============================================================================
 EOF
 }

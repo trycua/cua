@@ -1,109 +1,61 @@
 // Hook for making agent requests
 // Adapted from cloud/src/website/app/hooks/playground/useAgentRequest.ts
 
-import { useRef, useCallback } from 'react';
+import { useRef, useCallback, useEffect } from 'react';
 import { usePlayground, useChat, useChatDispatch } from './usePlayground';
 import { classifyTrajectoryError, usePlaygroundTelemetry } from '../telemetry';
-import type { AgentMessage, UserMessage } from '../types';
-import { isVM, isCustomComputer } from '../types';
+import type { ComputerInfo } from '../adapters/types';
+import type { AgentRun, UnresolvedStep } from '../context/agentRuns';
+import type { AgentMessage, ChatAction, Computer, UserMessage } from '../types';
+import { getComputerId, getComputerName, isVM } from '../types';
+import {
+  AgentRequestRejectedError,
+  createAgentResponse,
+  type AgentResponse,
+} from '../utils/agentClient';
+import { requireSecureAgentUrl } from '../utils/endpointUrl';
+import { getErrorMessage } from '../utils/errors';
 
-const CUA_VERSION_HEADERS: Record<string, string> = {
-  'X-Cua-Client-Version': `playground:${__CUA_VERSION__}`,
-};
+type Messages = (UserMessage | AgentMessage)[];
 
-// Agent client interface for making requests
-interface AgentClientOptions {
-  timeout?: number;
-  retries?: number;
-  signal?: AbortSignal;
-  apiKey?: string;
-  onRetry?: (attempt: number, maxRetries: number) => void;
-}
+const OUTCOME_UNKNOWN_NOTE =
+  'The agent may already have carried out this step. Check the screen before you try again.';
 
-interface AgentResponse {
-  status?: string;
-  error?: string;
-  output?: AgentMessage[];
+function matchesComputerId(info: ComputerInfo, id: string): boolean {
+  if (info.id === id) return true;
+  const vmId = 'vmId' in info ? (info as { vmId?: string | number }).vmId : undefined;
+  return vmId !== undefined && vmId !== null && vmId.toString() === id;
 }
 
 /**
- * Simple client for an agent endpoint (a server exposing `POST /responses`,
- * such as a cua-agent proxy). The legacy computer-server that used to host this
- * endpoint inside every sandbox has been removed.
- * TODO(cua-sdk): run the agent loop through @trycua/cua (spacesd) instead.
+ * The listed record a chat's requests use for both their destination and their credentials, or
+ * undefined if the computer is no longer listed.
+ * Matches via getComputerId (vmId for cloud VMs, matching useSelectedComputer) first, falling back
+ * to computer.id for non-custom records keyed by database id.
+ * The URL saved in the chat is never used: the user may have removed that computer since.
+ * TODO(cua-sdk): drive the sandbox through @trycua/cua.
  */
-class AgentClient {
-  constructor(
-    private baseUrl: string,
-    private options: AgentClientOptions & { env?: Record<string, string> } = {}
-  ) {}
+function findChatComputer(computer: Computer, computers: ComputerInfo[]): ComputerInfo | undefined {
+  const computerId = getComputerId(computer);
+  return (
+    (computerId ? computers.find((c) => matchesComputerId(c, computerId)) : undefined) ??
+    (computerId !== computer.id && computer.id
+      ? computers.find((c) => !c.isCustom && c.id === computer.id)
+      : undefined)
+  );
+}
 
-  async health(): Promise<{ status: 'ok' | 'unreachable' }> {
-    try {
-      // Daemon-agnostic reachability check: any HTTP response means the host is up.
-      await fetch(`${this.baseUrl}/health`, {
-        method: 'GET',
-        headers: { ...CUA_VERSION_HEADERS },
-        signal: this.options.signal || AbortSignal.timeout(5000),
-      });
-      // Consider server reachable if we get any response (even 4xx means server is up)
-      return { status: 'ok' };
-    } catch {
-      return { status: 'unreachable' };
-    }
-  }
+/** Most agent steps one message or retry may run, unless `maxAgentSteps` says otherwise. */
+export const DEFAULT_MAX_AGENT_STEPS = 100;
 
-  responses = {
-    create: async (params: {
-      model: string;
-      input: (UserMessage | AgentMessage)[];
-      agent_kwargs?: Record<string, unknown>;
-      env?: Record<string, string>;
-    }): Promise<AgentResponse> => {
-      const { timeout = 120000, retries = 3, signal, onRetry } = this.options;
+/** Longest one agent step may take, including retries while the server is busy. */
+export const REQUEST_TIMEOUT_SECONDS = 60;
 
-      let lastError: Error | null = null;
-
-      for (let attempt = 0; attempt <= retries; attempt++) {
-        try {
-          if (attempt > 0) {
-            onRetry?.(attempt, retries);
-          }
-
-          const headers: Record<string, string> = {
-            'Content-Type': 'application/json',
-            ...CUA_VERSION_HEADERS,
-          };
-          if (this.options.apiKey) {
-            headers['X-API-Key'] = this.options.apiKey;
-          }
-
-          const response = await fetch(`${this.baseUrl}/responses`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              model: params.model,
-              input: params.input,
-              agent_kwargs: params.agent_kwargs,
-              env: { ...this.options.env, ...params.env },
-            }),
-            signal: signal || AbortSignal.timeout(timeout),
-          });
-
-          if (!response.ok) {
-            throw new Error(`Request failed: ${response.status}`);
-          }
-
-          return await response.json();
-        } catch (error) {
-          lastError = error instanceof Error ? error : new Error(String(error));
-          if (signal?.aborted) throw lastError;
-        }
-      }
-
-      throw lastError || new Error('Request failed');
-    },
-  };
+// Anything but a positive integer (0, NaN, Infinity) would switch the limit off or block every run
+function resolveMaxSteps(maxSteps: number | undefined): number {
+  return maxSteps !== undefined && Number.isSafeInteger(maxSteps) && maxSteps > 0
+    ? maxSteps
+    : DEFAULT_MAX_AGENT_STEPS;
 }
 
 /**
@@ -113,7 +65,13 @@ class AgentClient {
  * @returns Object with sendMessage, stopResponse, and retry handlers
  */
 export function useAgentRequest() {
-  const { adapters, state, dispatch: playgroundDispatch } = usePlayground();
+  const {
+    adapters,
+    state,
+    dispatch: playgroundDispatch,
+    agentRuns,
+    maxAgentSteps,
+  } = usePlayground();
   const chatState = useChat();
   const chatDispatch = useChatDispatch();
   const {
@@ -123,20 +81,21 @@ export function useAgentRequest() {
     trackTrajectoryStopped,
   } = usePlaygroundTelemetry();
 
-  const shouldStopResponseRef = useRef(false);
-  const abortReasonRef = useRef<'manual' | 'timeout' | null>(null);
-  const currentRequestRef = useRef<{
-    chatId: string;
-    messages: (UserMessage | AgentMessage)[];
-    abortController?: AbortController;
-    startTime?: number;
-    iterationCount?: number;
-  } | null>(null);
-
   // Keep a ref to the latest chat state to avoid stale closure issues
   // Update synchronously during render (not in useEffect) to ensure it's always current
   const chatStateRef = useRef(chatState);
   chatStateRef.current = chatState;
+
+  // Runs started by an earlier instance of this hook report to whichever one shows the chat now
+  useEffect(
+    () => agentRuns.attachView(chatState.id, chatDispatch),
+    [agentRuns, chatState.id, chatDispatch]
+  );
+
+  const dispatchToChat = useCallback(
+    (chatId: string, action: ChatAction) => agentRuns.dispatchToChat(chatId, action),
+    [agentRuns]
+  );
 
   // Helper to set generating state globally
   const setGlobalGenerating = useCallback(
@@ -151,26 +110,41 @@ export function useAgentRequest() {
 
   // Helper to update messages in BOTH local and global state
   const setMessages = useCallback(
-    (chatId: string, messages: (UserMessage | AgentMessage)[]) => {
-      chatDispatch({ type: 'SET_MESSAGES', payload: messages as AgentMessage[] });
+    (chatId: string, messages: Messages) => {
+      dispatchToChat(chatId, { type: 'SET_MESSAGES', payload: messages as AgentMessage[] });
       playgroundDispatch({
         type: 'SET_CHAT_MESSAGES',
         payload: { id: chatId, messages: messages as AgentMessage[] },
       });
     },
-    [chatDispatch, playgroundDispatch]
+    [dispatchToChat, playgroundDispatch]
+  );
+
+  // Report whether the latest save worked, so the user knows when a chat would not survive a reload
+  const reportSave = useCallback(
+    (error?: unknown) => {
+      playgroundDispatch({
+        type: 'SET_PERSISTENCE_ERROR',
+        payload: error === undefined ? null : getErrorMessage(error),
+      });
+    },
+    [playgroundDispatch]
   );
 
   // Persist messages via adapter
   const persistMessages = useCallback(
-    async (chatId: string, messages: (UserMessage | AgentMessage)[]) => {
+    async (chatId: string, messages: Messages) => {
       try {
-        await adapters.persistence.saveMessages(chatId, messages as AgentMessage[]);
+        await agentRuns.enqueueSave(chatId, () =>
+          adapters.persistence.saveMessages(chatId, messages as AgentMessage[])
+        );
+        reportSave();
       } catch (error) {
         console.error('Failed to persist messages:', error);
+        reportSave(error);
       }
     },
-    [adapters.persistence]
+    [adapters.persistence, agentRuns, reportSave]
   );
 
   // Persist title via adapter
@@ -179,239 +153,241 @@ export function useAgentRequest() {
       try {
         const chat = state.chats.find((c) => c.id === chatId);
         if (chat) {
-          await adapters.persistence.saveChat({ ...chat, name: title });
+          await agentRuns.enqueueSave(chatId, () =>
+            adapters.persistence.saveChat({ ...chat, name: title })
+          );
+          reportSave();
         }
       } catch (error) {
         console.error('Failed to persist title:', error);
+        reportSave(error);
       }
     },
-    [adapters.persistence, state.chats]
+    [adapters.persistence, agentRuns, state.chats, reportSave]
   );
 
-  const sendAgentRequest = useCallback(
-    async (messages: (UserMessage | AgentMessage)[], abortController: AbortController) => {
-      // Use ref to get the latest chat state to avoid stale closure issues
-      const latestChatState = chatStateRef.current;
-      const { model, computer } = latestChatState;
+  const showError = useCallback(
+    (chatId: string, message: string) => {
+      dispatchToChat(chatId, { type: 'SET_ERROR', payload: { message, timestamp: new Date() } });
+    },
+    [dispatchToChat]
+  );
 
-      if (!model || !computer) {
-        return;
+  // Clear a run's progress state. Does nothing if the run has already ended.
+  const endRun = useCallback(
+    (run: AgentRun) => {
+      if (!agentRuns.end(run)) return;
+      setGlobalGenerating(run.chatId, false);
+      dispatchToChat(run.chatId, { type: 'SET_WAITING', payload: false });
+      dispatchToChat(run.chatId, { type: 'SET_RETRY_STATE', payload: null });
+    },
+    [agentRuns, dispatchToChat, setGlobalGenerating]
+  );
+
+  const stopRun = useCallback(
+    (chatId: string, reason: 'manual' | 'timeout') => {
+      const run = agentRuns.abort(chatId, reason);
+      if (run) endRun(run);
+    },
+    [agentRuns, endRun]
+  );
+
+  // Send one agent step and return its reply
+  const sendStep = useCallback(
+    async (run: AgentRun, messages: Messages): Promise<AgentResponse> => {
+      const { chatId, model } = run;
+      const { signal } = run.abortController;
+
+      // Ask the adapter each time: the computer may have been removed since the chat was saved, in
+      // another tab, or while this run was going.
+      const computer = findChatComputer(run.computer, await adapters.computer.listComputers());
+      signal.throwIfAborted();
+      if (!computer) {
+        throw new Error(
+          `The sandbox "${getComputerName(run.computer)}" has been removed, so the request was not sent. Select another sandbox to continue.`
+        );
+      }
+      if (!computer.agentUrl) {
+        throw new Error(
+          'This computer has no agent endpoint. Configure an agent URL (a server exposing POST /responses).'
+        );
+      }
+      const agentUrl = requireSecureAgentUrl(computer.agentUrl);
+
+      const inferenceConfig = await adapters.inference.getConfig(computer, model);
+      signal.throwIfAborted();
+
+      // The inference API URL goes in env, not as the agent server URL
+      const env: Record<string, string> = { ...inferenceConfig.env };
+      if (inferenceConfig.baseUrl) {
+        env.CUA_BASE_URL = inferenceConfig.baseUrl;
+      }
+      if (inferenceConfig.apiKey) {
+        env.CUA_API_KEY = inferenceConfig.apiKey;
       }
 
-      // Reset request start time for each iteration
-      const chatId = currentRequestRef.current?.chatId;
-      if (chatId) {
-        playgroundDispatch({
-          type: 'RESET_REQUEST_START_TIME',
-          payload: { chatId },
-        });
-      }
-
-      // Clear retry state
-      chatDispatch({ type: 'SET_RETRY_STATE', payload: null });
+      // Repeating an unresolved step keeps its key, so a server that supports idempotency keys can
+      // recognize it. Any other step gets a new one.
+      const unresolved = agentRuns.unresolvedSteps.get(chatId);
+      const step: UnresolvedStep =
+        unresolved?.messages === messages &&
+        unresolved.modelId === model.id &&
+        unresolved.computerId === computer.id
+          ? unresolved
+          : {
+              idempotencyKey: crypto.randomUUID(),
+              messages,
+              modelId: model.id,
+              computerId: computer.id,
+            };
+      agentRuns.unresolvedSteps.set(chatId, step);
 
       try {
-        // Resolve the agent endpoint, in order of preference:
-        // 1. ComputerInfo.agentUrl from state.computers (set by the adapter)
-        // 2. computer.url from the chat's Computer object (set to agentUrl when selected)
-        // There is no port-guessing fallback: sandboxes no longer run an in-guest
-        // agent server. TODO(cua-sdk): drive the sandbox through @trycua/cua.
-        const computerInfo = state.computers.find((c) => c.id === computer.id);
-        let agentUrl = computerInfo?.agentUrl || '';
-
-        if (!agentUrl && isCustomComputer(computer) && computer.url) {
-          agentUrl = computer.url;
-        }
-
-        if (!agentUrl) {
-          throw new Error(
-            'This computer has no agent endpoint. Configure an agent URL (a server exposing POST /responses).'
-          );
-        }
-
-        // Get inference config from adapter (for env vars like CUA_BASE_URL)
-        const currentComputer = state.computers.find((c) => c.id === state.currentComputerId);
-        const inferenceConfig = currentComputer
-          ? await adapters.inference.getConfig(currentComputer)
-          : { baseUrl: '', env: {} };
-
-        // Build environment variables for the agent
-        // The inference API URL goes in env, not as the agent server URL
-        const env: Record<string, string> = { ...inferenceConfig.env };
-        if (inferenceConfig.baseUrl) {
-          env.CUA_BASE_URL = inferenceConfig.baseUrl;
-        }
-        if (inferenceConfig.apiKey) {
-          env.CUA_API_KEY = inferenceConfig.apiKey;
-        }
-
-        const agentClient = new AgentClient(agentUrl, {
-          apiKey: inferenceConfig.apiKey,
-          timeout: 120000,
-          retries: 3,
-          signal: abortController.signal,
-          env,
-          onRetry: (attempt, maxRetries) => {
-            chatDispatch({
-              type: 'SET_RETRY_STATE',
-              payload: { attempt, maxRetries },
-            });
+        const response = await createAgentResponse(
+          agentUrl,
+          {
+            // Handle backward compatibility: add "cua/" prefix if not already present
+            model: model.id.startsWith('cua/') ? model.id : `cua/${model.id}`,
+            input: messages,
+            agent_kwargs: {
+              use_prompt_caching: false,
+              only_n_most_recent_images: 3,
+            },
+            env,
           },
-        });
-
-        if (shouldStopResponseRef.current) {
-          const chatId = currentRequestRef.current?.chatId;
-          if (chatId) setGlobalGenerating(chatId, false);
-          chatDispatch({ type: 'SET_WAITING', payload: false });
-          chatDispatch({ type: 'SET_RETRY_STATE', payload: null });
-          currentRequestRef.current = null;
-          return;
+          {
+            idempotencyKey: step.idempotencyKey,
+            apiKey: inferenceConfig.apiKey,
+            signal,
+            onRetry: (attempt, maxRetries) => {
+              if (agentRuns.get(chatId) !== run) return;
+              dispatchToChat(chatId, {
+                type: 'SET_RETRY_STATE',
+                payload: { attempt, maxRetries },
+              });
+            },
+          }
+        );
+        signal.throwIfAborted();
+        if (agentRuns.get(chatId) === run && agentRuns.unresolvedSteps.get(chatId) === step) {
+          agentRuns.unresolvedSteps.delete(chatId);
         }
-
-        // Handle backward compatibility: add "cua/" prefix if not already present
-        let modelId = model.id;
-        if (!modelId.startsWith('cua/')) {
-          modelId = `cua/${modelId}`;
+        return response;
+      } catch (error) {
+        if (
+          error instanceof AgentRequestRejectedError &&
+          agentRuns.get(chatId) === run &&
+          agentRuns.unresolvedSteps.get(chatId) === step
+        ) {
+          agentRuns.unresolvedSteps.delete(chatId);
         }
+        throw error;
+      }
+    },
+    [adapters.computer, adapters.inference, agentRuns, dispatchToChat]
+  );
 
-        const res = await agentClient.responses.create({
-          model: modelId,
-          input: messages,
-          agent_kwargs: {
-            use_prompt_caching: false,
-            only_n_most_recent_images: 3,
-          },
-          env,
-        });
+  // Run the agent loop until the agent replies with a message, fails, is stopped, or runs out of steps
+  const runAgent = useCallback(
+    async (run: AgentRun, initialMessages: Messages) => {
+      const { chatId, model } = run;
+      let messages = initialMessages;
 
-        if (shouldStopResponseRef.current) {
-          const chatId = currentRequestRef.current?.chatId;
-          if (chatId) setGlobalGenerating(chatId, false);
-          chatDispatch({ type: 'SET_WAITING', payload: false });
-          chatDispatch({ type: 'SET_RETRY_STATE', payload: null });
-          currentRequestRef.current = null;
-          return;
-        }
+      try {
+        for (;;) {
+          // Reset request start time for each iteration
+          playgroundDispatch({ type: 'RESET_REQUEST_START_TIME', payload: { chatId } });
+          dispatchToChat(chatId, { type: 'SET_RETRY_STATE', payload: null });
 
-        // Increment iteration count
-        if (currentRequestRef.current) {
-          currentRequestRef.current.iterationCount =
-            (currentRequestRef.current.iterationCount || 0) + 1;
-        }
+          // Enforced here and not by the countdown on screen, which stops when another chat is open
+          const timer = setTimeout(() => {
+            if (agentRuns.get(chatId) === run) stopRun(chatId, 'timeout');
+          }, REQUEST_TIMEOUT_SECONDS * 1000);
+          let res: AgentResponse;
+          try {
+            res = await sendStep(run, messages);
+          } finally {
+            clearTimeout(timer);
+          }
+          run.iterationCount += 1;
 
-        // Check if response failed
-        if (res?.status === 'failed' && res?.error) {
-          trackTrajectoryFailed({ model, errorType: 'agent_error' });
-          const chatId = currentRequestRef.current?.chatId;
-          if (chatId) setGlobalGenerating(chatId, false);
-          chatDispatch({ type: 'SET_WAITING', payload: false });
-          chatDispatch({ type: 'SET_RETRY_STATE', payload: null });
-          currentRequestRef.current = null;
-          chatDispatch({
-            type: 'SET_ERROR',
-            payload: { message: res.error, timestamp: new Date() },
-          });
-          return;
-        }
-
-        let isRunning = true;
-        if (res?.output && res.output.at(-1)?.type === 'message') {
-          isRunning = false;
-        }
-
-        if (res?.output) {
-          const newMessages = [...messages, ...res.output];
-          const chatId = currentRequestRef.current?.chatId;
-
-          if (currentRequestRef.current) {
-            currentRequestRef.current.messages = newMessages;
+          if (res?.status === 'failed' && res.error) {
+            trackTrajectoryFailed({ model, errorType: 'agent_error' });
+            endRun(run);
+            if (!agentRuns.isSuperseded(run)) {
+              showError(chatId, res.error);
+            }
+            return;
           }
 
-          // Update both local and global state
-          if (chatId) {
-            setMessages(chatId, newMessages);
-            persistMessages(chatId, newMessages);
+          if (!res?.output) {
+            endRun(run);
+            return;
           }
 
-          if (isRunning && !shouldStopResponseRef.current) {
-            // Continue the conversation
-            await sendAgentRequest(newMessages, abortController);
-          } else {
-            // Completed
-            const chatId = currentRequestRef.current?.chatId;
-            const iterationCount = currentRequestRef.current?.iterationCount || 0;
-            const startTime = currentRequestRef.current?.startTime || Date.now();
-            const durationMs = Date.now() - startTime;
+          messages = [...messages, ...res.output];
+          setMessages(chatId, messages);
+          persistMessages(chatId, messages);
 
-            // Track trajectory completion
+          if (res.output.at(-1)?.type === 'message') {
             trackTrajectoryCompleted({
               model,
-              iterationCount,
-              durationMs,
+              iterationCount: run.iterationCount,
+              durationMs: Date.now() - run.startTime,
             });
-
-            if (chatId) setGlobalGenerating(chatId, false);
-            chatDispatch({ type: 'SET_WAITING', payload: false });
-            chatDispatch({ type: 'SET_RETRY_STATE', payload: null });
-            currentRequestRef.current = null;
+            endRun(run);
+            return;
           }
-        } else {
-          const chatId = currentRequestRef.current?.chatId;
-          if (chatId) setGlobalGenerating(chatId, false);
-          chatDispatch({ type: 'SET_WAITING', payload: false });
-          chatDispatch({ type: 'SET_RETRY_STATE', payload: null });
-          currentRequestRef.current = null;
+
+          if (run.iterationCount >= run.maxSteps) {
+            trackTrajectoryFailed({ model, errorType: 'step_limit' });
+            endRun(run);
+            if (!agentRuns.isSuperseded(run)) {
+              showError(
+                chatId,
+                `Stopped at the limit of ${run.maxSteps} steps before the agent finished. Try again to let it continue.`
+              );
+            }
+            return;
+          }
         }
       } catch (error) {
-        console.error('Agent request error:', error);
-        const chatId = currentRequestRef.current?.chatId;
-        if (chatId) setGlobalGenerating(chatId, false);
-        chatDispatch({ type: 'SET_WAITING', payload: false });
-        chatDispatch({ type: 'SET_RETRY_STATE', payload: null });
+        endRun(run);
+        const isSuperseded = agentRuns.isSuperseded(run);
 
-        const wasAborted =
-          error instanceof Error &&
-          (error.message.includes('aborted') || error.name === 'AbortError');
-
-        if (wasAborted && abortReasonRef.current === 'manual') {
+        if (run.stopReason === 'manual') {
+          if (!isSuperseded && agentRuns.unresolvedSteps.get(chatId)?.messages === messages) {
+            agentRuns.unresolvedSteps.delete(chatId);
+          }
           trackTrajectoryStopped({ model });
-          abortReasonRef.current = null;
-          currentRequestRef.current = null;
           return;
         }
 
-        let errorMessage = 'Unknown error';
-        const timedOut = wasAborted && abortReasonRef.current === 'timeout';
-        if (error instanceof Error) {
-          if (timedOut) {
-            errorMessage = 'Request timed out.';
-          } else if (wasAborted) {
-            abortReasonRef.current = null;
-            currentRequestRef.current = null;
-            return;
-          } else {
-            errorMessage = error.message;
-          }
+        console.error('Agent request error:', error);
+        const timedOut = run.stopReason === 'timeout';
+        let message = getErrorMessage(error);
+        if (timedOut) {
+          message = 'Request timed out.';
+        }
+        if (agentRuns.unresolvedSteps.get(chatId)?.messages === messages) {
+          message = `${message.replace(/\.$/, '')}. ${OUTCOME_UNKNOWN_NOTE}`;
         }
 
         // Telemetry gets a fixed classification only, never the message.
         trackTrajectoryFailed({ model, errorType: classifyTrajectoryError(error, timedOut) });
-        abortReasonRef.current = null;
-        currentRequestRef.current = null;
-        chatDispatch({
-          type: 'SET_ERROR',
-          payload: { message: errorMessage, timestamp: new Date() },
-        });
+        if (!isSuperseded) {
+          showError(chatId, message);
+        }
       }
     },
     [
-      // Note: chatState is accessed via chatStateRef to avoid stale closures
-      state.computers,
-      state.currentComputerId,
-      adapters.inference,
-      chatDispatch,
       playgroundDispatch,
-      setGlobalGenerating,
+      dispatchToChat,
+      sendStep,
+      agentRuns,
+      endRun,
+      stopRun,
+      showError,
       setMessages,
       persistMessages,
       trackTrajectoryCompleted,
@@ -420,40 +396,49 @@ export function useAgentRequest() {
     ]
   );
 
-  const handleSendMessage = useCallback(async () => {
-    const latestState = chatStateRef.current;
-    const { currentInput, model, computer, messages, id: chatId } = latestState;
+  // Start a run for the current chat. Returns null, with an error shown, if it is not ready.
+  const startRun = useCallback((): AgentRun | null => {
+    const { id: chatId, model, computer, messages } = chatStateRef.current;
 
-    if (!currentInput.trim()) return;
-    if (!model) {
-      console.warn('[useAgentRequest] No model selected. Chat state:', { chatId, model, computer });
-      chatDispatch({
-        type: 'SET_ERROR',
-        payload: {
-          message: 'Please select a model before sending a message.',
-          timestamp: new Date(),
-        },
-      });
-      return;
+    if (!model || !computer) {
+      const missing = model ? 'sandbox' : 'model';
+      console.warn(`[useAgentRequest] No ${missing} selected.`);
+      showError(chatId, `Please select a ${missing} before sending a message.`);
+      return null;
     }
-    if (!computer) {
-      console.warn('[useAgentRequest] No computer selected. Chat state:', {
+
+    if (agentRuns.isUnloaded({ id: chatId, messages })) {
+      showError(
         chatId,
-        model,
-        computer,
-      });
-      chatDispatch({
-        type: 'SET_ERROR',
-        payload: {
-          message: 'Please select a sandbox before sending a message.',
-          timestamp: new Date(),
-        },
-      });
-      return;
+        'The saved messages in this chat have not loaded, so nothing was sent. Open the chat again to load them.'
+      );
+      return null;
     }
 
-    shouldStopResponseRef.current = false;
-    chatDispatch({ type: 'SET_ERROR', payload: null });
+    const run = agentRuns.start({
+      chatId,
+      model,
+      computer,
+      maxSteps: resolveMaxSteps(maxAgentSteps),
+      abortController: new AbortController(),
+      startTime: Date.now(),
+      iterationCount: 0,
+      stopReason: null,
+    });
+    dispatchToChat(chatId, { type: 'SET_ERROR', payload: null });
+    setGlobalGenerating(chatId, true);
+    dispatchToChat(chatId, { type: 'SET_WAITING', payload: true });
+    return run;
+  }, [agentRuns, maxAgentSteps, dispatchToChat, setGlobalGenerating, showError]);
+
+  const handleSendMessage = useCallback(async () => {
+    const { currentInput, computer, messages, id: chatId } = chatStateRef.current;
+
+    // One run per chat: a second one would act on the same screen at the same time
+    if (!currentInput.trim() || agentRuns.get(chatId)) return;
+
+    const run = startRun();
+    if (!run) return;
 
     const userMessage: UserMessage = {
       content: currentInput,
@@ -462,9 +447,10 @@ export function useAgentRequest() {
     };
 
     const updatedMessages = [...(messages || []), userMessage];
+    const isFirstMessage = (messages?.length || 0) === 0;
 
     // Update chat name if first message
-    if ((messages?.length || 0) === 0) {
+    if (isFirstMessage) {
       const base = currentInput.trim().replace(/\s+/g, ' ');
       const maxLen = 60;
       const newName = base.length > maxLen ? `${base.slice(0, maxLen)}…` : base || 'New Chat';
@@ -477,79 +463,40 @@ export function useAgentRequest() {
     chatDispatch({ type: 'CLEAR_INPUT' });
     persistMessages(chatId, updatedMessages);
 
-    const abortController = new AbortController();
-    currentRequestRef.current = {
-      chatId,
-      messages: updatedMessages,
-      abortController,
-      startTime: Date.now(),
-      iterationCount: 0,
-    };
-
-    setGlobalGenerating(chatId, true);
-    chatDispatch({ type: 'SET_WAITING', payload: true });
-
     // Track message sent for telemetry
-    const isFirstMessage = (messages?.length || 0) === 0;
     trackMessageSent({
-      model,
+      model: run.model,
       isFirstMessage,
-      sandboxType: isVM(computer) ? 'vm' : 'custom',
+      sandboxType: computer && isVM(computer) ? 'vm' : 'custom',
     });
 
-    await sendAgentRequest(updatedMessages, abortController);
+    await runAgent(run, updatedMessages);
   }, [
+    agentRuns,
     chatDispatch,
     setMessages,
-    setGlobalGenerating,
     persistMessages,
     persistTitle,
-    sendAgentRequest,
+    startRun,
+    runAgent,
     trackMessageSent,
   ]);
 
-  const handleStopResponse = useCallback(() => {
-    shouldStopResponseRef.current = true;
-    abortReasonRef.current = 'manual';
-    const chatId = currentRequestRef.current?.chatId;
-    if (currentRequestRef.current?.abortController) {
-      currentRequestRef.current.abortController.abort();
-    }
-    if (chatId) setGlobalGenerating(chatId, false);
-    chatDispatch({ type: 'SET_WAITING', payload: false });
-    chatDispatch({ type: 'SET_RETRY_STATE', payload: null });
-    currentRequestRef.current = null;
-  }, [chatDispatch, setGlobalGenerating]);
-
-  const handleTimeout = useCallback(() => {
-    shouldStopResponseRef.current = true;
-    abortReasonRef.current = 'timeout';
-    const chatId = currentRequestRef.current?.chatId;
-    if (currentRequestRef.current?.abortController) {
-      currentRequestRef.current.abortController.abort();
-    }
-    if (chatId) setGlobalGenerating(chatId, false);
-    chatDispatch({ type: 'SET_WAITING', payload: false });
-    currentRequestRef.current = null;
-  }, [chatDispatch, setGlobalGenerating]);
+  const handleStopResponse = useCallback(
+    () => stopRun(chatStateRef.current.id, 'manual'),
+    [stopRun]
+  );
+  const handleTimeout = useCallback(() => stopRun(chatStateRef.current.id, 'timeout'), [stopRun]);
 
   const handleRetry = useCallback(async () => {
-    const latestState = chatStateRef.current;
-    const { messages, id: chatId } = latestState;
+    const { messages, id: chatId } = chatStateRef.current;
 
-    if (!messages || messages.length === 0) return;
+    if (!messages || messages.length === 0 || agentRuns.get(chatId)) return;
 
-    const abortController = new AbortController();
-    currentRequestRef.current = {
-      chatId,
-      messages,
-      abortController,
-    };
-
-    setGlobalGenerating(chatId, true);
-    chatDispatch({ type: 'SET_WAITING', payload: true });
-    await sendAgentRequest(messages, abortController);
-  }, [chatDispatch, setGlobalGenerating, sendAgentRequest]);
+    const run = startRun();
+    if (!run) return;
+    await runAgent(run, messages);
+  }, [agentRuns, startRun, runAgent]);
 
   return {
     handleSendMessage,

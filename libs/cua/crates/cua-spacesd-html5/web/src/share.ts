@@ -85,13 +85,16 @@ export async function ensurePermission(handle: FileSystemDirectoryHandle): Promi
   return (await h.requestPermission?.({ mode: "readwrite" })) === "granted";
 }
 
-/** Starts (or resumes) a share and keeps its record up to date. */
+/** Starts (or resumes) a share and keeps its record up to date. `created` gets
+ * the share before anything runs: the first sync can take minutes, and the
+ * caller must be able to stop it. */
 export async function startShare(
   api: Api,
   handle: FileSystemDirectoryHandle,
   guestPath: string,
   saved: SavedShare | null,
   events: ShareEvents,
+  created: (share: FolderShare) => void,
 ): Promise<FolderShare> {
   const key = `${api.endpoint.baseUrl}|${guestPath}`;
   const record: SavedShare = saved ?? {
@@ -104,12 +107,13 @@ export async function startShare(
   };
   const share = new FolderShare(new LocalSide(handle), new RemoteSide(api, guestPath), loadBase(record.base), {
     ...events,
-    onSynced: (base, applied) => {
+    onSynced: async (base, applied) => {
       record.base = storeBase(base);
-      void saveShare(record);
-      events.onSynced?.(base, applied);
+      await saveShare(record);
+      await events.onSynced?.(base, applied);
     },
   });
+  created(share);
   await saveShare(record);
   await share.start();
   return share;

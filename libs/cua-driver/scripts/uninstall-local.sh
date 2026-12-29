@@ -265,6 +265,8 @@ if [[ -e "$LOCAL_HOME_MARKER" || -L "$LOCAL_HOME_MARKER" ]]; then
         "$HOME_DIR/.telemetry_install_channel" \
         "$HOME_DIR/.telemetry_lifecycle.lock" \
         "$HOME_DIR/.telemetry_retry_after" \
+        "$HOME_DIR/.telemetry_rollup.lock" \
+        "$HOME_DIR/telemetry_rollup.json" \
         "$HOME_DIR/.tcc-signing-identity" \
         "$HOME_DIR/config.json" \
         "$HOME_DIR/serve.err.log" \

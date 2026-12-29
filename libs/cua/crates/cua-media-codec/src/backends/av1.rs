@@ -102,6 +102,7 @@ mod encoder {
         }
         fn encode(&mut self, frame: &VideoFrame<'_>) -> Result<Vec<AccessUnit>> {
             let started = Instant::now();
+            frame.validate()?;
             if frame.width != self.config.width || frame.height != self.config.height {
                 let mut next = self.config.clone();
                 next.width = frame.width;

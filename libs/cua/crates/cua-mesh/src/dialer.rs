@@ -25,7 +25,7 @@ pub const SPACESD_SERVICE: &str = "spacesd";
 pub const SESSION_HEADER: &str = "x-cua-mesh-session";
 
 /// Where to reach one machine.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Route {
     /// Loopback address (TCP for spacesd; UDP on the same port reaches the
     /// machine's QUIC media port when it was free).
@@ -34,6 +34,17 @@ pub struct Route {
     pub session: Option<String>,
     /// The machine's node key.
     pub peer: crate::PublicKey,
+}
+
+impl std::fmt::Debug for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The session key is a credential: only whether there is one.
+        f.debug_struct("Route")
+            .field("local", &self.local)
+            .field("session", &self.session.as_ref().map(|_| "<redacted>"))
+            .field("peer", &self.peer)
+            .finish()
+    }
 }
 
 struct Entry {
@@ -223,5 +234,20 @@ impl Dialer {
 async fn close(forward: Arc<Forward>) {
     if let Ok(forward) = Arc::try_unwrap(forward) {
         forward.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_route_never_prints_its_session_key() {
+        let r = Route {
+            local: "127.0.0.1:1".parse().unwrap(),
+            session: Some("s3cret".into()),
+            peer: crate::PublicKey([1; 32]),
+        };
+        assert!(!format!("{r:?}").contains("s3cret"));
     }
 }

@@ -3442,3 +3442,99 @@ async fn an_old_service_name_moves_to_the_home_own_one() {
         ["retire", "install", "start"]
     );
 }
+
+/// Nothing that holds a code, a session or a token shows it in `{:?}`, which
+/// is how values reach logs and error reports.
+#[test]
+fn debug_output_never_shows_a_secret() {
+    const SECRET: &str = "S3CR3T-value";
+    let s = || SECRET.to_string();
+    let mut opts = SetupOptions::relay("https://relay.example");
+    opts.device_session = Some(s());
+    let shown = [
+        format!(
+            "{:?}",
+            RelayClient::new("https://relay.example")
+                .unwrap()
+                .with_device_session(Some(s()))
+        ),
+        format!("{opts:?}"),
+        format!(
+            "{:?}",
+            Enrollment {
+                code: Some(s()),
+                ..Default::default()
+            }
+        ),
+        format!(
+            "{:?}",
+            crate::relay::DeviceSession {
+                session: s(),
+                expires_at: 1,
+            }
+        ),
+        format!(
+            "{:?}",
+            PairingCode {
+                code: Some(s()),
+                ..Default::default()
+            }
+        ),
+        format!(
+            "{:?}",
+            PendingCode {
+                relay: "https://relay.example".into(),
+                device_id: "dev_1".into(),
+                code: s(),
+                expires_at: 1,
+            }
+        ),
+        format!(
+            "{:?}",
+            crate::spaces_api::ApiPairing {
+                code: s(),
+                ..Default::default()
+            }
+        ),
+    ];
+    for text in shown {
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+    }
+    // A code with one wrong character is still most of a code.
+    let e = PairingCodeToken::parse("K7QM-4XPB-2RH!").err().unwrap();
+    assert!(!e.to_string().contains("4XPB-2RH!"), "{e}");
+}
+
+/// A removal queued while others are being finished is kept.
+#[tokio::test]
+async fn a_removal_queued_during_a_retry_is_not_lost() {
+    use std::sync::Mutex;
+    let f = fixture();
+    let queue = |url: &str, id: &str| {
+        serde_json::json!({
+            "relay_url": url, "machine_id": id, "machine_token": "cmt_x", "since_ms": 0,
+        })
+    };
+    let host = Arc::new(f.host());
+    let path = host.paths().driver_data.join("pending-removals.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // The relay queues another removal while it answers the first.
+    let during: Arc<Mutex<Option<String>>> = Arc::default();
+    let (write, to) = (during.clone(), path.clone());
+    let app = axum::Router::new().fallback(move || {
+        if let Some(text) = write.lock().unwrap().take() {
+            std::fs::write(&to, text).unwrap();
+        }
+        async { axum::Json(serde_json::json!({})) }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let (one, two) = (queue(&url, "machine-one"), queue(&url, "machine-two"));
+    std::fs::write(&path, serde_json::json!([one]).to_string()).unwrap();
+    *during.lock().unwrap() = Some(serde_json::json!([one, two]).to_string());
+    host.finish_removals(None).await;
+    assert_eq!(host.pending_removals(), vec![(url, "machine-two".into())]);
+}

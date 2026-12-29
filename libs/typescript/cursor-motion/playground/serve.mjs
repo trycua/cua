@@ -17,8 +17,15 @@ const types = {
   '.svg': 'image/svg+xml',
 };
 
-createServer(async (req, res) => {
-  let path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
+const server = createServer(async (req, res) => {
+  let path;
+  try {
+    path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
+  } catch {
+    // Not a URL, or invalid percent-encoding.
+    res.writeHead(400).end('bad request');
+    return;
+  }
   if (path === '/' || path === '/playground') path = '/playground/';
   if (path.endsWith('/')) path += 'index.html';
   const file = normalize(join(root, path));
@@ -33,6 +40,7 @@ createServer(async (req, res) => {
   } catch {
     res.writeHead(404).end('not found');
   }
-}).listen(port, host, () =>
-  console.log(`Cua Cursor Motion playground: http://${host}:${port}/playground/`)
+});
+server.listen(port, host, () =>
+  console.log(`Cua Cursor Motion playground: http://${host}:${server.address().port}/playground/`)
 );

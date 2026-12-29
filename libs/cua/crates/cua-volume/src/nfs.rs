@@ -6,9 +6,16 @@
 //! extension, no approval step. This is the macOS mount until the FSKit
 //! module ships signed (see the Cua Volume guide).
 //!
-//! A Space's server binds `127.0.0.1` on a random port. This machine's
-//! own mount ([`NfsServer::start_host`]) asks for the port and file handle
-//! generation it had before (kept in the cua home), so a daemon that
+//! NFSv3 believes whatever user a client claims, and a loopback port is
+//! open to every user and program on the machine, so neither says who is
+//! asking. This machine's own mount ([`NfsServer::start_host`]) connects to
+//! a UNIX socket in a private folder, which takes only the kernel's NFS
+//! client and passes calls only for the user running this process (and
+//! root). A Space's guest ([`NfsServer::start_for_guest`]) gets streams of
+//! its own ([`NfsServer::connect`]) and nothing to connect to.
+//!
+//! The host's server listens on the same socket and takes the
+//! [`HandleKey`] it had before (kept in the cua home), so a daemon that
 //! restarted after a crash serves the mount the last one left, and the
 //! kernel's client reconnects to it instead of reporting the server gone
 //! ("Server connections interrupted"). Each serves one
@@ -16,7 +23,9 @@
 //! [`crate::vfs::UPLOAD_IDLE`] without writes; unmounting (or stopping
 //! the server) uploads whatever is left first.
 
-use std::sync::Arc;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nfsserve::nfs::{
@@ -25,7 +34,13 @@ use nfsserve::nfs::{
 };
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinSet;
 
+use crate::nfs_gate::Gate;
 use crate::vfs::{Attr, OP_DEADLINE, Vfs, errno, libc_errno};
 use crate::{Error, Result};
 
@@ -39,6 +54,51 @@ pub const EXPORT_PREFIX: &str = "cua-volume-";
 /// Largest read or write the client is told to use.
 const IO_SIZE: u32 = 1024 * 1024;
 
+/// What makes a server's file handles its own: every handle it hands out
+/// carries both halves. This machine's mount keeps it across restarts (see
+/// [`NfsServer::start_host`]).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandleKey {
+    /// Unique per server in this process (nfsserve's default is one per
+    /// process), so a client never mistakes one view's handles or cached
+    /// listings for another's: two Spaces, or a Space's view after an
+    /// agent's, get different handles for the same file. Also the server's
+    /// file system id.
+    generation: u64,
+    /// Random, so a handle is never guessed: NFS asks nothing else of
+    /// whoever presents one.
+    secret: String,
+}
+
+impl std::fmt::Debug for HandleKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandleKey")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HandleKey {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> HandleKey {
+        HandleKey {
+            generation: next_generation(),
+            secret: random_key(),
+        }
+    }
+}
+
+/// 128 random bits, in hex.
+fn random_key() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
+/// Compares in a time that does not depend on where the two differ.
+fn same_key(a: &[u8], b: &[u8]) -> bool {
+    use subtle::ConstantTimeEq as _;
+    a.ct_eq(b).into()
+}
+
 struct NfsFs {
     vfs: Arc<Vfs>,
     uid: u32,
@@ -46,14 +106,9 @@ struct NfsFs {
     /// Writable entries are writable by anyone (a guest's client, whose
     /// uid is not the host's; the access rules are enforced here).
     shared: bool,
-    /// This server's generation: the first half of every file handle it
-    /// hands out, and its file system id. Unique per server in this process
-    /// (nfsserve's default is one per process), so a client never mistakes
-    /// one view's handles or cached listings for another's: two Spaces, or
-    /// a Space's view after an agent's, get different handles for the same
-    /// file. This machine's mount keeps it across restarts (see
-    /// [`NfsServer::start_host`]).
-    generation: u64,
+    key: HandleKey,
+    /// What a MOUNT path starts with; only [`Gate::relay`] adds it.
+    mount_key: Arc<str>,
     /// This process's server instance: the readdir cookie and write
     /// verifier. Unlike the generation it always changes with a restart, so
     /// a client that reconnects to a restarted server knows its earlier
@@ -68,12 +123,6 @@ struct NfsFs {
 /// survives any JSON reader.
 pub fn ino_floor() -> u64 {
     crate::now_ms().saturating_mul(1024)
-}
-
-/// A file handle generation for a new host server (see
-/// [`NfsServer::start_host`]).
-pub fn new_generation() -> u64 {
-    next_generation()
 }
 
 /// A generation no other server in this process has had: the time in
@@ -120,6 +169,24 @@ fn time(ms: u64) -> nfstime3 {
 }
 
 impl NfsFs {
+    /// The entry at `path`, whose first component may be a per-mount export
+    /// name (see [`EXPORT_PREFIX`]).
+    async fn resolve(&self, path: &[u8]) -> std::result::Result<fileid3, nfsstat3> {
+        let mut parts = path.split(|&b| b == b'/').filter(|p| !p.is_empty());
+        let mut rest = parts.clone();
+        if parts
+            .next()
+            .is_some_and(|p| p.starts_with(EXPORT_PREFIX.as_bytes()))
+        {
+            rest = parts;
+        }
+        let mut id = self.root_dir();
+        for part in rest {
+            id = self.lookup(id, &part.into()).await?;
+        }
+        Ok(id)
+    }
+
     /// Runs one operation on the filesystem within [`OP_DEADLINE`]: a
     /// store that does not answer (sync stalled) fails the request with
     /// EIO instead of leaving the kernel's client waiting.
@@ -144,7 +211,7 @@ impl NfsFs {
     /// the server, as if it keeps the fsid in 32 bits in one place and 64
     /// in another.
     fn fsid(&self) -> u64 {
-        self.generation % 0x7fff_fff0 + 1
+        self.key.generation % 0x7fff_fff0 + 1
     }
 
     fn fattr(&self, a: &Attr) -> fattr3 {
@@ -188,49 +255,44 @@ impl NFSFileSystem for NfsFs {
         crate::vfs::ROOT
     }
 
-    /// MOUNT's path: `/`, or `/cua-volume-<id>` for the root (see
-    /// [`EXPORT_PREFIX`]), followed by an optional subpath.
+    /// MOUNT's path: `/<mount key>`, then the path the client asked for.
     async fn path_to_id(&self, path: &[u8]) -> std::result::Result<fileid3, nfsstat3> {
-        let mut parts: Vec<Vec<u8>> = path
-            .split(|&b| b == b'/')
-            .filter(|p| !p.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect();
-        if parts
-            .first()
-            .is_some_and(|p| p.starts_with(EXPORT_PREFIX.as_bytes()))
-        {
-            parts.remove(0);
+        let path = path.strip_prefix(b"/").unwrap_or(path);
+        let end = path.iter().position(|&b| b == b'/').unwrap_or(path.len());
+        let (key, rest) = path.split_at(end);
+        if !same_key(key, self.mount_key.as_bytes()) {
+            tracing::warn!("nfs: refused a mount that did not come through the gate");
+            return Err(nfsstat3::NFS3ERR_ACCES);
         }
-        let mut id = self.root_dir();
-        for part in parts {
-            id = self.lookup(id, &part.into()).await?;
-        }
-        Ok(id)
+        self.resolve(rest).await
     }
 
+    /// `[generation: u64][inode: u64][secret]`, 48 of NFSv3's 64 bytes.
     fn id_to_fh(&self, id: fileid3) -> nfs_fh3 {
-        let mut data = Vec::with_capacity(16);
-        data.extend_from_slice(&self.generation.to_le_bytes());
+        let mut data = Vec::with_capacity(16 + self.key.secret.len());
+        data.extend_from_slice(&self.key.generation.to_le_bytes());
         data.extend_from_slice(&id.to_le_bytes());
+        data.extend_from_slice(self.key.secret.as_bytes());
         nfs_fh3 { data }
     }
 
     fn fh_to_id(&self, fh: &nfs_fh3) -> std::result::Result<fileid3, nfsstat3> {
-        let (Some(generation), Some(id)) = (fh.data.get(..8), fh.data.get(8..16)) else {
+        let (Some(generation), Some(id), Some(secret)) =
+            (fh.data.get(..8), fh.data.get(8..16), fh.data.get(16..))
+        else {
             return Err(nfsstat3::NFS3ERR_BADHANDLE);
         };
-        if fh.data.len() != 16 {
-            return Err(nfsstat3::NFS3ERR_BADHANDLE);
-        }
         let generation = u64::from_le_bytes(generation.try_into().expect("8 bytes"));
-        match generation.cmp(&self.generation) {
+        match generation.cmp(&self.key.generation) {
             // Another server's handle (an earlier view, or a restart).
             std::cmp::Ordering::Less => Err(nfsstat3::NFS3ERR_STALE),
             std::cmp::Ordering::Greater => Err(nfsstat3::NFS3ERR_BADHANDLE),
+            std::cmp::Ordering::Equal if !same_key(secret, self.key.secret.as_bytes()) => {
+                Err(nfsstat3::NFS3ERR_BADHANDLE)
+            }
             std::cmp::Ordering::Equal => {
                 let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
-                // Same generation, inode unknown: a handle from before this
+                // Same key, inode unknown: a handle from before this
                 // daemon restarted (the root stays valid, the rest is
                 // looked up again).
                 if self.vfs.knows(id) {
@@ -329,16 +391,23 @@ impl NFSFileSystem for NfsFs {
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
         let n = name(filename)?;
         let size = match attr.size {
-            set_size3::size(s) => s,
-            set_size3::Void => 0,
+            set_size3::size(s) => Some(s),
+            set_size3::Void => None,
         };
         let a = self
             .op("create", move |v| async move {
+                // Without a size, a file that is there keeps its content: the
+                // client asked for the file, not for an empty one.
+                if size.is_none()
+                    && let Ok(a) = v.lookup(dirid, &n).await
+                    && !a.is_dir
+                {
+                    return Ok(a);
+                }
                 let a = v.create(dirid, &n).await?;
-                if size > 0 {
-                    v.truncate(a.ino, size).await
-                } else {
-                    Ok(a)
+                match size {
+                    Some(s) if s > 0 => v.truncate(a.ino, s).await,
+                    _ => Ok(a),
                 }
             })
             .await?;
@@ -399,13 +468,6 @@ impl NFSFileSystem for NfsFs {
     ) -> std::result::Result<(), nfsstat3> {
         let (from, to) = (name(from_filename)?, name(to_filename)?);
         self.op("rename", move |v| async move {
-            // Replacing an existing file (an editor's safe save): remove it
-            // first so the rename lands as the new current version.
-            if let Ok(existing) = v.lookup(to_dirid, &to).await
-                && !existing.is_dir
-            {
-                let _ = v.unlink(to_dirid, &to).await;
-            }
             v.rename(from_dirid, &from, to_dirid, &to).await
         })
         .await
@@ -483,88 +545,222 @@ fn parent_key(key: &str) -> String {
     }
 }
 
-/// Binds a server for `fs()` on the first of `ports` that is free, else
-/// on a random port. (tokio sets SO_REUSEADDR, so a port whose previous
-/// daemon's connections are still in TIME_WAIT binds.)
-async fn bind(fs: impl Fn() -> NfsFs, ports: &[u16]) -> Result<NFSTcpListener<NfsFs>> {
-    for &port in ports.iter().filter(|p| **p != 0) {
-        match NFSTcpListener::bind(&format!("127.0.0.1:{port}"), fs()).await {
-            Ok(l) => return Ok(l),
-            Err(e) => tracing::info!(port, error = %e, "nfs: the usual port is taken"),
+/// The name of the host server's socket, in a folder of its own.
+#[cfg(unix)]
+const SOCKET: &str = "sock";
+
+/// Where the server of the mount kept in `state` listens: beside its state,
+/// or in this user's temporary folder when that path does not fit a socket
+/// address or a `mount_nfs` option.
+#[cfg(unix)]
+fn socket_path(state: &Path) -> std::io::Result<PathBuf> {
+    use sha2::Digest as _;
+    // `sun_path` on macOS, with its NUL.
+    const MAX: usize = 104;
+    let state = std::path::absolute(state)?;
+    let path = state.join("nfs").join(SOCKET);
+    if path
+        .to_str()
+        .is_some_and(|p| p.len() < MAX && !p.contains([',', '<', '>']))
+    {
+        return Ok(path);
+    }
+    let id = hex::encode(sha2::Sha256::digest(state.as_os_str().as_encoded_bytes()));
+    Ok(std::env::temp_dir()
+        .join(format!("cua-volume-{}", &id[..16]))
+        .join(SOCKET))
+}
+
+/// Makes `dir` a folder only this user can enter. The folder is checked and
+/// changed through one descriptor, and a link in its place is refused: no
+/// other folder is ever changed.
+#[cfg(unix)]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{
+        DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    // One that was there already may be another user's, or a link.
+    let folder = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+    // SAFETY: geteuid never fails.
+    if folder.metadata()?.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not this user's folder", dir.display()),
+        ));
+    }
+    folder.set_permissions(std::fs::Permissions::from_mode(0o700))
+}
+
+/// Listens at `path`, in place of a socket a crashed daemon left. While
+/// another daemon still answers there, waits a little for it to stop.
+#[cfg(unix)]
+async fn listen(path: &Path) -> std::io::Result<UnixListener> {
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    cua_home::guard_write(dir)?;
+    private_dir(dir)?;
+    // From here on only this user changes what is in the folder, so this
+    // holds for the connect and the bind below.
+    cua_home::guard_write(path)?;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is a link", path.display()),
+        ));
+    }
+    let mut tries = 0;
+    while UnixStream::connect(path).await.is_ok() {
+        tries += 1;
+        if tries == 20 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "another Cua daemon is serving this volume",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => UnixListener::bind(path),
+    }
+}
+
+/// Takes the kernel's connections on `listener` through `gate`, for calls
+/// `owner` or root makes, and closes everyone else's.
+#[cfg(unix)]
+async fn accept_kernel(listener: UnixListener, gate: Gate, owner: u32) {
+    const KERNEL: u32 = 0;
+    let mut clients = JoinSet::new();
+    loop {
+        while clients.try_join_next().is_some() {}
+        let client = match listener.accept().await {
+            Ok((c, _)) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "nfs: could not take a connection");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        match client.peer_cred().map(|c| c.uid()) {
+            Ok(KERNEL) => {
+                let gate = gate.clone();
+                clients.spawn(async move {
+                    if let Err(e) = gate.relay(client, Some(owner)).await {
+                        tracing::debug!(error = %e, "nfs: a connection ended");
+                    }
+                });
+            }
+            Ok(uid) => tracing::info!(uid, "nfs: refused a connection from a program"),
+            Err(e) => tracing::warn!(error = %e, "nfs: refused an unknown connection"),
         }
     }
-    NFSTcpListener::bind("127.0.0.1:0", fs())
-        .await
-        .map_err(|e| Error::Backend(format!("nfs listen: {e}")))
+}
+
+/// Where this machine's mount reaches its server.
+#[cfg(unix)]
+struct Front {
+    socket: PathBuf,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Drop for Front {
+    /// The file goes while the socket still answers: once it does not, the
+    /// next daemon may have put its own there.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+        self.accept.abort();
+    }
+}
+
+/// The user and group this process runs as.
+fn owner() -> (u32, u32) {
+    #[cfg(unix)]
+    // SAFETY: getuid/getgid never fail.
+    return unsafe { (libc::getuid(), libc::getgid()) };
+    #[cfg(not(unix))]
+    (0, 0)
 }
 
 /// A running NFS server for one [`Vfs`].
 pub struct NfsServer {
-    port: u16,
-    generation: u64,
+    key: HandleKey,
     vfs: Arc<Vfs>,
-    accept: tokio::task::JoinHandle<()>,
+    gate: Gate,
+    /// `None` for a guest's server.
+    #[cfg(unix)]
+    front: Option<Front>,
+    /// The streams made by [`NfsServer::connect`].
+    streams: Mutex<JoinSet<()>>,
+    /// nfsserve, behind `gate`.
+    server: tokio::task::JoinHandle<()>,
     uploader: tokio::task::JoinHandle<()>,
 }
 
 impl std::fmt::Debug for NfsServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NfsServer")
-            .field("port", &self.port)
-            .finish()
+        f.debug_struct("NfsServer").field("vfs", &self.vfs).finish()
     }
 }
 
 impl NfsServer {
-    /// Serves `vfs` on `127.0.0.1:<random port>`.
-    pub async fn start(vfs: Arc<Vfs>) -> Result<NfsServer> {
-        Self::start_with(vfs, false, &[], next_generation()).await
-    }
-
-    /// Serves this machine's mount of `vfs` with file handle `generation`
-    /// on the first of `ports` it can bind, else a random port. A restarted
-    /// daemon that gets its previous port and generation serves the mount
+    /// Serves this machine's mount of `vfs`, whose state is kept in the
+    /// folder `state`, with file handles of `key`. Only the kernel's NFS
+    /// client can connect, and only for this process's user and root. A
+    /// restarted daemon with the same `state` and `key` serves the mount
     /// the previous one left: the kernel reconnects, the root handle is
     /// valid again and any other handle it cached is stale (looked up
-    /// again), so the mount keeps working. Call [`Vfs::start_inos_above`]
-    /// with [`ino_floor`] on `vfs` first, so a cached handle never names
-    /// another file.
-    pub async fn start_host(vfs: Arc<Vfs>, ports: &[u16], generation: u64) -> Result<NfsServer> {
-        Self::start_with(vfs, false, ports, generation).await
+    /// again), so the mount keeps working. Call
+    /// [`Vfs::start_inos_above`] with [`ino_floor`] on `vfs` first, so a
+    /// cached handle never names another file.
+    #[cfg(unix)]
+    pub async fn start_host(vfs: Arc<Vfs>, state: &Path, key: HandleKey) -> Result<NfsServer> {
+        let failed = |e: std::io::Error| Error::Backend(format!("nfs listen: {e}"));
+        let socket = socket_path(state).map_err(failed)?;
+        let listener = listen(&socket).await.map_err(failed)?;
+        let mut server = Self::start_with(vfs, false, key).await?;
+        let accept = tokio::spawn(accept_kernel(listener, server.gate.clone(), owner().0));
+        server.front = Some(Front { socket, accept });
+        Ok(server)
     }
 
-    /// Serves a Space's view for its guest. The guest's NFS client is
+    /// Serves a Space's view for its guest, over streams made by
+    /// [`NfsServer::connect`]. The guest's NFS client is
     /// not the host's user (Windows mounts anonymously, as uid -2), so
     /// writable entries carry the write bits for everyone: its client
     /// would refuse a write on its own otherwise. The access rules stay
     /// here, and refuse what the view may not write.
     pub async fn start_for_guest(vfs: Arc<Vfs>) -> Result<NfsServer> {
-        Self::start_with(vfs, true, &[], next_generation()).await
+        Self::start_with(vfs, true, HandleKey::new()).await
     }
 
-    async fn start_with(
-        vfs: Arc<Vfs>,
-        shared: bool,
-        ports: &[u16],
-        generation: u64,
-    ) -> Result<NfsServer> {
-        #[cfg(unix)]
-        // SAFETY: getuid/getgid never fail.
-        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        #[cfg(not(unix))]
-        let (uid, gid) = (0, 0);
-        let boot = next_generation();
-        let fs = || NfsFs {
+    async fn start_with(vfs: Arc<Vfs>, shared: bool, key: HandleKey) -> Result<NfsServer> {
+        let (uid, gid) = owner();
+        let mount_key: Arc<str> = random_key().into();
+        let fs = NfsFs {
             vfs: vfs.clone(),
             uid,
             gid,
             shared,
-            generation,
-            boot,
+            key: key.clone(),
+            mount_key: mount_key.clone(),
+            boot: next_generation(),
         };
-        let listener = bind(fs, ports).await?;
-        let port = listener.get_listen_port();
-        let accept = tokio::spawn(async move {
+        let listener = NFSTcpListener::bind("127.0.0.1:0", fs)
+            .await
+            .map_err(|e| Error::Backend(format!("nfs listen: {e}")))?;
+        let gate = Gate {
+            port: listener.get_listen_port(),
+            mount_key,
+        };
+        let server = tokio::spawn(async move {
             let _ = listener.handle_forever().await;
         });
         let v = vfs.clone();
@@ -575,50 +771,81 @@ impl NfsServer {
             }
         });
         Ok(NfsServer {
-            port,
-            generation,
+            key,
             vfs,
-            accept,
+            gate,
+            #[cfg(unix)]
+            front: None,
+            streams: Mutex::default(),
+            server,
             uploader,
         })
     }
 
-    pub fn port(&self) -> u16 {
-        self.port
+    /// A new stream to this server, for a client this process vouches for.
+    pub async fn connect(&self) -> std::io::Result<TcpStream> {
+        let (client, far) = crate::loopback::pair().await?;
+        let gate = self.gate.clone();
+        let mut streams = self.streams.lock().unwrap();
+        while streams.try_join_next().is_some() {}
+        streams.spawn(async move {
+            if let Err(e) = gate.relay(far, None).await {
+                tracing::debug!(error = %e, "nfs: a guest's connection ended");
+            }
+        });
+        Ok(client)
     }
 
-    /// The generation in every file handle this server hands out.
-    pub fn generation(&self) -> u64 {
-        self.generation
+    /// What every file handle this server hands out carries.
+    pub fn handle_key(&self) -> &HandleKey {
+        &self.key
     }
 
     pub fn vfs(&self) -> &Arc<Vfs> {
         &self.vfs
     }
 
-    /// The `mount_nfs` options for this server.
-    pub fn mount_options(&self) -> String {
-        format!(
-            "port={p},mountport={p},vers=3,tcp,nolocks,locallocks,rsize={IO_SIZE},wsize={IO_SIZE},readahead=16,actimeo=1,soft,timeo=100,retrans=3,intr,noowners",
-            p = self.port
-        )
+    /// What `mount_nfs` takes to mount this server on this machine: its
+    /// options and the source. `None` for a guest's server.
+    #[cfg(unix)]
+    pub fn mount_args(&self) -> Option<(String, String)> {
+        let socket = self.front.as_ref()?.socket.display();
+        Some((
+            format!(
+                "proto=ticotsord,port={socket},mountport={socket},vers=3,nolocks,locallocks,rsize={IO_SIZE},wsize={IO_SIZE},readahead=16,actimeo=1,soft,timeo=100,retrans=3,intr,noowners"
+            ),
+            format!("<{socket}>:/"),
+        ))
+    }
+
+    /// Whether `source`, as the mount table has it, is this server's mount
+    /// or one an earlier daemon with the same state left. Those before the
+    /// socket mounted a loopback port's root. Nothing else on this machine
+    /// is: another export of a local NFS server and the socket of another
+    /// cua home are someone else's mounts, which are never unmounted.
+    #[cfg(unix)]
+    pub fn is_mount_source(&self, source: &str) -> bool {
+        const BEFORE_SOCKETS: &str = "127.0.0.1:/";
+        self.mount_args()
+            .is_some_and(|(_, own)| source == own || source == BEFORE_SOCKETS)
     }
 
     /// Uploads what is pending and stops serving.
     pub async fn stop(mut self) -> Result<()> {
         self.uploader.abort();
         let r = self.vfs.flush_all().await;
-        self.accept.abort();
-        // The listener is closed when this returns: a server started next
-        // (the same mount again) gets the same port.
-        let _ = (&mut self.accept).await;
+        #[cfg(unix)]
+        drop(self.front.take());
+        self.streams.get_mut().unwrap().abort_all();
+        self.server.abort();
+        let _ = (&mut self.server).await;
         r
     }
 }
 
 impl Drop for NfsServer {
     fn drop(&mut self) {
-        self.accept.abort();
+        self.server.abort();
         self.uploader.abort();
     }
 }
@@ -636,7 +863,8 @@ mod tests {
             uid: 0,
             gid: 0,
             shared: true,
-            generation: next_generation(),
+            key: HandleKey::new(),
+            mount_key: random_key().into(),
             boot: next_generation(),
         }
     }
@@ -674,13 +902,13 @@ mod tests {
         // Any per-mount export name mounts the root; the rest of the path
         // resolves as usual.
         for p in ["/", "", "/cua-volume-vol-abc", "/cua-volume-x/", "/."] {
-            assert_eq!(code(space.path_to_id(p.as_bytes()).await), Ok(root), "{p}");
+            assert_eq!(code(space.resolve(p.as_bytes()).await), Ok(root), "{p}");
         }
-        let spaces = code(space.path_to_id(b"/cua-volume-vol-abc/spaces").await).unwrap();
-        assert_eq!(code(space.path_to_id(b"/spaces").await), Ok(spaces));
+        let spaces = code(space.resolve(b"/cua-volume-vol-abc/spaces").await).unwrap();
+        assert_eq!(code(space.resolve(b"/spaces").await), Ok(spaces));
         assert_ne!(spaces, root);
         assert_eq!(
-            code(space.path_to_id(b"/cua-volume-x/agents").await),
+            code(space.resolve(b"/cua-volume-x/agents").await),
             Err(nfsstat3::NFS3ERR_NOENT as u32),
             "a Space's view has no agents/"
         );
@@ -694,7 +922,7 @@ mod tests {
             ),
             ("/spaces/local-lab", "done.txt", "final.txt"),
         ] {
-            let dir = code(space.path_to_id(export.as_bytes()).await).unwrap();
+            let dir = code(space.resolve(export.as_bytes()).await).unwrap();
             if from == "out.txt" {
                 let (f, _) = space
                     .create(dir, &b"out.txt".to_vec().into(), sattr3::default())
@@ -743,16 +971,16 @@ mod tests {
     #[tokio::test]
     async fn a_restarted_host_server_takes_the_root_handle_back() {
         let dir = tempfile::tempdir().unwrap();
-        let generation = new_generation();
+        let key = HandleKey::new();
         let host = |sub: &str| {
             let mut f = fs(dir.path(), Context::user(), sub);
-            f.generation = generation;
+            f.key = key.clone();
             f.vfs.start_inos_above(ino_floor());
             f
         };
         let code = |r: std::result::Result<fileid3, nfsstat3>| r.map_err(|e| e as u32);
         let before = host("a");
-        let public = code(before.path_to_id(b"/public").await).unwrap();
+        let public = code(before.resolve(b"/public").await).unwrap();
         assert!(public > ino_floor() - 1_000_000, "numbered above the floor");
         let (root_fh, public_fh) = (before.id_to_fh(ROOT), before.id_to_fh(public));
         std::thread::sleep(Duration::from_millis(5));
@@ -762,7 +990,7 @@ mod tests {
             code(after.fh_to_id(&public_fh)),
             Err(nfsstat3::NFS3ERR_STALE as u32)
         );
-        let again = code(after.path_to_id(b"/public").await).unwrap();
+        let again = code(after.resolve(b"/public").await).unwrap();
         assert!(again > public, "a new number, never an earlier one");
         assert_eq!(code(after.fh_to_id(&after.id_to_fh(again))), Ok(again));
         assert_ne!(before.serverid(), after.serverid());
@@ -774,35 +1002,268 @@ mod tests {
         );
     }
 
-    /// The host server binds the port it asks for, and another one when
-    /// that is taken.
+    /// The host's socket is in a folder only its user can enter, one server
+    /// at a time, and there again after a crash or a stop.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn the_host_server_keeps_its_port_or_falls_back() {
+    async fn the_host_server_keeps_its_socket() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
-        let vfs = || fs(dir.path(), Context::user(), "v").vfs;
-        let first = NfsServer::start_host(vfs(), &[], new_generation())
-            .await
-            .unwrap();
-        let port = first.port();
-        first.stop().await.unwrap();
-        let again = NfsServer::start_host(vfs(), &[port], new_generation())
-            .await
-            .unwrap();
-        assert_eq!(again.port(), port, "the same port after a restart");
-        // Taken (here by the running server): the next candidate, else any.
-        let other = NfsServer::start_host(vfs(), &[port], new_generation())
-            .await
-            .unwrap();
-        assert_ne!(other.port(), port);
-        let g = new_generation();
-        let third = NfsServer::start_host(vfs(), &[port, 0], g).await.unwrap();
-        assert_ne!(third.port(), port);
-        assert_eq!(third.generation(), g);
-        let opts = again.mount_options();
+        let state = dir.path().join("volume");
+        let start = async || {
+            let vfs = fs(dir.path(), Context::user(), "v").vfs;
+            NfsServer::start_host(vfs, &state, HandleKey::new()).await
+        };
+        let socket = socket_path(&state).unwrap();
+        let folder = socket.parent().unwrap();
+        // One left open to others is closed to them.
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let first = start().await.unwrap();
+        let mode = std::fs::metadata(folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let (options, source) = first.mount_args().unwrap();
+        let at = socket.display();
+        assert_eq!(source, format!("<{at}>:/"));
+        assert!(first.is_mount_source(&source));
         assert!(
-            opts.starts_with(&format!("port={port},mountport={port},")),
-            "{opts}"
+            options.contains(&format!("port={at},mountport={at},")),
+            "{options}"
         );
+        let e = start().await.unwrap_err();
+        assert!(e.to_string().contains("another Cua daemon"), "{e}");
+        assert!(UnixStream::connect(&socket).await.is_ok(), "still served");
+        first.stop().await.unwrap();
+        assert!(!socket.exists());
+        // A crash leaves the file.
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        assert!(socket.exists());
+        let old = start().await.unwrap();
+        // The next daemon waits for this one, and keeps its own socket.
+        let (next, stopped) = tokio::join!(start(), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            old.stop().await
+        });
+        stopped.unwrap();
+        let next = next.unwrap();
+        assert!(UnixStream::connect(&socket).await.is_ok(), "served again");
+        next.stop().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_path_always_fits() {
+        let short = Path::new("/home/ada/.cua/volume");
+        assert_eq!(
+            socket_path(short).unwrap(),
+            Path::new("/home/ada/.cua/volume/nfs/sock")
+        );
+        let long = PathBuf::from(format!("/{}", "x".repeat(120)));
+        for state in [long.as_path(), Path::new("/a,b/volume")] {
+            let p = socket_path(state).unwrap();
+            assert!(p.starts_with(std::env::temp_dir()), "{p:?}");
+            assert_eq!(p, socket_path(state).unwrap(), "the same every start");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_this_homes_mounts_are_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = async |home: &str| {
+            let vfs = fs(dir.path(), Context::user(), home).vfs;
+            NfsServer::start_host(vfs, &dir.path().join(home), HandleKey::new())
+                .await
+                .unwrap()
+        };
+        let (mine, other) = (start("a").await, start("b").await);
+        let source = |s: &NfsServer| s.mount_args().unwrap().1;
+        assert!(mine.is_mount_source(&source(&mine)));
+        assert!(mine.is_mount_source("127.0.0.1:/"), "an older daemon's");
+        for foreign in [
+            source(&other).as_str(),
+            "</home/ada/.cua/volume/nfs/sock>:/",
+            "</tmp/sock>:/",
+            "127.0.0.1:/other-export",
+            "127.0.0.1:/cua-volume-ab",
+            "127.0.0.1:",
+            "localhost:/",
+            "nas.local:/share",
+            "/dev/disk3s1",
+            "",
+        ] {
+            assert!(!mine.is_mount_source(foreign), "{foreign}");
+        }
+        // A guest's server is never mounted here.
+        let vfs = fs(dir.path(), Context::user(), "g").vfs;
+        let guest = NfsServer::start_for_guest(vfs).await.unwrap();
+        assert!(!guest.is_mount_source("127.0.0.1:/"));
+    }
+
+    /// A link where the socket or its folder belongs is refused, and what it
+    /// points to is left as it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_the_socket_or_its_folder_is_refused() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let theirs = dir.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let folder = dir.path().join("nfs");
+        symlink(&theirs, &folder).unwrap();
+        assert!(private_dir(&folder).is_err());
+        assert!(listen(&folder.join(SOCKET)).await.is_err());
+        assert_eq!(mode(&theirs), 0o755);
+        assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 0);
+        // Neither is a file, or a link to nothing.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"kept").unwrap();
+        assert!(private_dir(&file).is_err());
+        let dangling = dir.path().join("dangling");
+        symlink(dir.path().join("nothing"), &dangling).unwrap();
+        assert!(private_dir(&dangling).is_err());
+        assert!(!dir.path().join("nothing").exists());
+
+        // A link for the socket: to a file, to nothing, to a live socket.
+        let folder = dir.path().join("own");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let live = dir.path().join("live");
+        let _live = UnixListener::bind(&live).unwrap();
+        let socket = folder.join(SOCKET);
+        for to in [&file, &dir.path().join("nothing"), &live] {
+            symlink(to, &socket).unwrap();
+            let e = listen(&socket).await.unwrap_err();
+            assert!(e.to_string().contains("is a link"), "{e}");
+            assert_eq!(
+                mode(&folder),
+                0o700,
+                "closed before the socket is looked at"
+            );
+            assert_eq!(std::fs::read_link(&socket).unwrap(), *to);
+            std::fs::remove_file(&socket).unwrap();
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+        listen(&socket).await.unwrap();
+    }
+
+    #[test]
+    fn keys_compare_whole() {
+        assert!(same_key(b"", b"") && same_key(b"abc", b"abc"));
+        for other in [&b"abd"[..], b"xbc", b"ab", b"abcd", b""] {
+            assert!(!same_key(b"abc", other), "{other:?}");
+        }
+    }
+
+    /// The port nfsserve itself listens on is no way in: it mounts nothing
+    /// without the key, and a handle has to carry the secret.
+    #[tokio::test]
+    async fn the_server_behind_the_gate_answers_no_one_else() {
+        use crate::nfs_gate::testing::{getattr, mount};
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = fs(dir.path(), Context::user(), "v").vfs;
+        let server = NfsServer::start_for_guest(vfs).await.unwrap();
+        let me = Some(owner().0);
+        let mut guest = server.connect().await.unwrap();
+        let root = mount(&mut guest, me, "/").await.unwrap();
+        assert_eq!(getattr(&mut guest, me, &root).await, Some(0));
+
+        let behind = (std::net::Ipv4Addr::LOCALHOST, server.gate.port);
+        let mut other = TcpStream::connect(behind).await.unwrap();
+        for path in [
+            "/",
+            "/cua-volume-ab",
+            "/public",
+            &format!("/{}", random_key()),
+        ] {
+            assert!(mount(&mut other, me, path).await.is_err(), "{path}");
+        }
+        let bad = Some(nfsstat3::NFS3ERR_BADHANDLE as u32);
+        let mut guessed = root.clone();
+        *guessed.last_mut().unwrap() ^= 1;
+        assert_eq!(getattr(&mut other, me, &guessed).await, bad);
+        assert_eq!(getattr(&mut other, me, &root[..16]).await, bad);
+        server.stop().await.unwrap();
+    }
+
+    /// The host's socket hangs up on a program, even one of the same user:
+    /// it goes through the mount like everyone else.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_host_socket_takes_only_the_kernels_client() {
+        use crate::nfs_gate::testing::{GETATTR, NFS, ask, call};
+        if owner().0 == 0 {
+            eprintln!("skipped: root's sockets look like the kernel's");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = fs(dir.path(), Context::user(), "v").vfs;
+        let server = NfsServer::start_host(vfs, &dir.path().join("s"), HandleKey::new())
+            .await
+            .unwrap();
+        let socket = &server.front.as_ref().unwrap().socket;
+        for uid in [owner().0, 0] {
+            let mut s = UnixStream::connect(socket).await.unwrap();
+            let got = ask(&mut s, &call(1, NFS, GETATTR, Some(uid), &[])).await;
+            assert!(got.is_err(), "{got:?}");
+        }
+    }
+
+    /// On the kernel's own connection, another user's calls are refused and
+    /// the connection goes on.
+    #[tokio::test]
+    async fn another_users_calls_are_refused() {
+        use crate::nfs_gate::testing::{getattr, mount};
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = fs(dir.path(), Context::user(), "v").vfs;
+        let server = NfsServer::start_for_guest(vfs).await.unwrap();
+        let (mut kernel, far) = crate::loopback::pair().await.unwrap();
+        let gate = server.gate.clone();
+        tokio::spawn(async move { gate.relay(far, Some(501)).await });
+        // macOS mounts as root for any user...
+        let root = mount(&mut kernel, Some(0), "/").await.unwrap();
+        // ...and then asks as them.
+        assert_eq!(getattr(&mut kernel, Some(502), &root).await, None);
+        assert_eq!(getattr(&mut kernel, None, &root).await, None);
+        assert_eq!(getattr(&mut kernel, Some(501), &root).await, Some(0));
+        assert_eq!(getattr(&mut kernel, Some(0), &root).await, Some(0));
+    }
+
+    /// A rename that fails leaves the file it would have replaced.
+    #[tokio::test]
+    async fn a_failed_rename_keeps_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = fs(dir.path(), Context::user(), "v");
+        let public = fs.resolve(b"/public").await.map_err(|e| e as u32).unwrap();
+        let name = |n: &str| filename3::from(n.as_bytes().to_vec());
+        for (n, body) in [("a.txt", "one"), ("b.txt", "two")] {
+            let made = fs.create(public, &name(n), sattr3::default()).await;
+            let (f, _) = made.map_err(|e| e as u32).unwrap();
+            let wrote = fs.write(f, 0, body.as_bytes()).await;
+            wrote.map_err(|e| e as u32).unwrap();
+            fs.vfs.flush_all().await.unwrap();
+        }
+        let missing = fs
+            .rename(public, &name("nope.txt"), public, &name("b.txt"))
+            .await;
+        assert_eq!(
+            missing.map_err(|e| e as u32),
+            Err(nfsstat3::NFS3ERR_NOENT as u32)
+        );
+        let read = async || {
+            let f = fs.lookup(public, &name("b.txt")).await;
+            let f = f.map_err(|e| e as u32).unwrap();
+            fs.read(f, 0, 10).await.map_err(|e| e as u32).unwrap().0
+        };
+        assert_eq!(read().await, b"two");
+        // A plain rename still replaces.
+        let done = fs
+            .rename(public, &name("a.txt"), public, &name("b.txt"))
+            .await;
+        done.map_err(|e| e as u32).unwrap();
+        assert_eq!(read().await, b"one");
     }
 
     /// A store that never answers: the other computer while sync has
@@ -849,7 +1310,8 @@ mod tests {
             uid: 0,
             gid: 0,
             shared: true,
-            generation: next_generation(),
+            key: HandleKey::new(),
+            mount_key: random_key().into(),
             boot: next_generation(),
         };
         // The root answers without the store: the client sees a live server.
@@ -872,5 +1334,28 @@ mod tests {
             OP_DEADLINE < Duration::from_secs(5),
             "below the guest's timeo"
         );
+    }
+
+    /// A CREATE that names no size opens the file that is there: only one
+    /// that asks for size 0 empties it.
+    #[tokio::test]
+    async fn a_create_without_a_size_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = fs(dir.path(), Context::user(), "u");
+        let public = user.vfs.lookup(ROOT, "public").await.unwrap().ino;
+        let f = user.vfs.create(public, "a.txt").await.unwrap();
+        user.vfs.write(f.ino, 0, b"kept").await.unwrap();
+        let name = filename3::from(&b"a.txt"[..]);
+        let made = async |size| {
+            let attr = sattr3 {
+                size,
+                ..Default::default()
+            };
+            let r = user.create(public, &name, attr).await;
+            r.map_err(|e| e as u32).unwrap().1.size
+        };
+        assert_eq!(made(set_size3::Void).await, 4);
+        assert_eq!(user.vfs.read(f.ino, 0, 10).await.unwrap().0, b"kept");
+        assert_eq!(made(set_size3::size(0)).await, 0);
     }
 }

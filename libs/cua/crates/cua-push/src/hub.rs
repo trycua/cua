@@ -3,16 +3,18 @@
 
 //! The registry and a provider together.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future as _;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use serde::Serialize;
 
-use crate::event::PushEvent;
+use crate::event::{Payload, PushEvent};
 use crate::provider::{ProviderError, PushProvider};
-use crate::registry::{Registry, RegistryError};
+use crate::registry::{Registration, Registry, RegistryError};
 
-/// Events remembered to send each once.
+/// Events remembered to send each once to a phone.
 const SEEN_MAX: usize = 2048;
 
 /// What became of one event.
@@ -31,11 +33,12 @@ pub struct Delivery {
     pub skipped: Option<&'static str>,
 }
 
-/// The events sent lately, as `(account, event id)`: in order, and as a set.
+/// The events sent lately, as `(account, event id)`: in order, and for each
+/// the ids of the phones that got it or are being sent it now.
 #[derive(Default)]
 struct Seen {
     order: VecDeque<(String, String)>,
-    set: std::collections::HashSet<(String, String)>,
+    phones: HashMap<(String, String), HashSet<String>>,
 }
 
 pub struct PushHub {
@@ -57,34 +60,36 @@ impl PushHub {
         self.provider.name()
     }
 
-    /// Whether `(account, id)` is new; remembers it.
-    fn first_time(&self, account: &str, id: &str) -> bool {
+    /// Claims the send of `(account, id)` to `phone`; `None` when it got the
+    /// event already, or another call is sending it now.
+    fn claim<'a>(&'a self, account: &str, id: &str, phone: &'a str) -> Option<Claim<'a>> {
         let key = (account.to_string(), id.to_string());
         let mut seen = self.seen.lock().expect("push seen");
-        if seen.set.contains(&key) {
-            return false;
+        let seen = &mut *seen;
+        let phones = seen.phones.entry(key.clone()).or_insert_with(|| {
+            seen.order.push_back(key.clone());
+            HashSet::new()
+        });
+        if !phones.insert(phone.to_string()) {
+            return None;
         }
-        seen.set.insert(key.clone());
-        seen.order.push_back(key);
         while seen.order.len() > SEEN_MAX {
             if let Some(old) = seen.order.pop_front() {
-                seen.set.remove(&old);
+                seen.phones.remove(&old);
             }
         }
-        true
+        Some(Claim {
+            hub: self,
+            key,
+            phone,
+            sent: false,
+        })
     }
 
-    /// Forgets that `(account, id)` was seen, so a send that did not reach
-    /// anyone can be tried again.
-    fn forget(&self, account: &str, id: &str) {
-        let key = (account.to_string(), id.to_string());
-        let mut seen = self.seen.lock().expect("push seen");
-        if seen.set.remove(&key) {
-            seen.order.retain(|k| *k != key);
-        }
-    }
-
-    /// Sends `event` to the phones of `account` that want it.
+    /// Sends `event` to the phones of `account` that want it and have not got
+    /// it, all at the same time: one the provider is slow for does not hold
+    /// up the others. A phone that did not get it, also because the caller
+    /// stopped waiting, gets it when the event is reported again.
     pub async fn notify(&self, account: &str, event: &PushEvent) -> Delivery {
         if !self.registry.preferences(account).wants(event.kind) {
             return Delivery {
@@ -104,42 +109,115 @@ impl PushHub {
                 ..Default::default()
             };
         }
-        if !self.first_time(account, &event.id) {
+        let payload = event.payload();
+        let mut sends: Vec<_> = phones
+            .iter()
+            .filter_map(|phone| {
+                let claim = self.claim(account, &event.id, &phone.id)?;
+                Some(Box::pin(self.send_one(account, phone, &payload, claim)))
+            })
+            .collect();
+        if sends.is_empty() {
             return Delivery {
                 skipped: Some("duplicate"),
                 ..Default::default()
             };
         }
-        let payload = event.payload();
         let mut out = Delivery::default();
         let mut not_configured = false;
-        for phone in &phones {
-            match self.provider.send(phone, &payload).await {
-                Ok(()) => out.sent += 1,
-                Err(ProviderError::InvalidToken) => {
-                    if self
-                        .registry
-                        .unregister_token(account, &phone.token)
-                        .unwrap_or(false)
-                    {
-                        out.dropped += 1;
-                    }
+        std::future::poll_fn(|cx| {
+            sends.retain_mut(|send| {
+                let Poll::Ready(result) = send.as_mut().poll(cx) else {
+                    return true;
+                };
+                match result {
+                    Sent::Yes => out.sent += 1,
+                    Sent::Dropped => out.dropped += 1,
+                    Sent::AlreadyGone => {}
+                    Sent::NotConfigured => not_configured = true,
+                    Sent::Failed => out.failed += 1,
                 }
-                Err(ProviderError::NotConfigured) => not_configured = true,
-                Err(e) => {
-                    tracing::warn!(provider = self.provider.name(), error = %e, "push not sent");
-                    out.failed += 1;
-                }
+                false
+            });
+            if sends.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
             }
-        }
-        if out.sent == 0 {
-            // Nobody got it: a retry of the same event may try again.
-            self.forget(account, &event.id);
-            if not_configured {
-                out.skipped = Some("not_configured");
-            }
+        })
+        .await;
+        if out.sent == 0 && not_configured {
+            out.skipped = Some("not_configured");
         }
         out
+    }
+
+    async fn send_one(
+        &self,
+        account: &str,
+        phone: &Registration,
+        payload: &Payload,
+        mut claim: Claim<'_>,
+    ) -> Sent {
+        match self.provider.send(phone, payload).await {
+            Ok(()) => {
+                claim.sent = true;
+                Sent::Yes
+            }
+            Err(ProviderError::InvalidToken) => {
+                if self
+                    .registry
+                    .unregister_token(account, &phone.token)
+                    .unwrap_or(false)
+                {
+                    Sent::Dropped
+                } else {
+                    Sent::AlreadyGone
+                }
+            }
+            Err(ProviderError::NotConfigured) => Sent::NotConfigured,
+            Err(e) => {
+                tracing::warn!(provider = self.provider.name(), error = %e, "push not sent");
+                Sent::Failed
+            }
+        }
+    }
+}
+
+/// What became of one phone's alert.
+enum Sent {
+    Yes,
+    /// Its token is dead and its registration was removed.
+    Dropped,
+    /// Its token is dead and its registration was gone already.
+    AlreadyGone,
+    NotConfigured,
+    Failed,
+}
+
+/// One phone's send of an event. Dropped before it was sent, also when the
+/// send was cancelled, the phone may be tried again.
+struct Claim<'a> {
+    hub: &'a PushHub,
+    key: (String, String),
+    phone: &'a str,
+    sent: bool,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.sent {
+            return;
+        }
+        let mut seen = self.hub.seen.lock().expect("push seen");
+        let Some(phones) = seen.phones.get_mut(&self.key) else {
+            return;
+        };
+        phones.remove(self.phone);
+        if phones.is_empty() {
+            seen.phones.remove(&self.key);
+            seen.order.retain(|k| *k != self.key);
+        }
     }
 }
 
@@ -284,6 +362,121 @@ mod tests {
         let d = h.notify("a", &ev("n1", EventKind::TaskFailed)).await;
         assert_eq!(d.failed, 1);
         assert_ne!(d.skipped, Some("duplicate"));
+    }
+
+    /// Never answers the first send.
+    #[derive(Default)]
+    struct HangsOnce(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl PushProvider for HangsOnce {
+        fn name(&self) -> &'static str {
+            "hangs"
+        }
+        fn serves(&self, _: &crate::registry::Registration) -> bool {
+            true
+        }
+        async fn send(
+            &self,
+            _: &crate::registry::Registration,
+            _: &crate::event::Payload,
+        ) -> Result<(), ProviderError> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_whose_send_was_cancelled_can_be_sent_again() {
+        let h = PushHub::new(Registry::in_memory(), Arc::new(HangsOnce::default()));
+        add(&h, "a", 1);
+        let e = ev("n1", EventKind::ApprovalNeeded);
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(50), h.notify("a", &e)).await;
+        assert!(cancelled.is_err());
+        let again = h.notify("a", &e).await;
+        assert_eq!((again.sent, again.skipped), (1, None));
+        // Once somebody got it, it is a duplicate.
+        assert_eq!(h.notify("a", &e).await.skipped, Some("duplicate"));
+    }
+
+    /// Never answers for one token, and keeps the tokens it sent to.
+    struct HangsFor {
+        token: String,
+        sent: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PushProvider for HangsFor {
+        fn name(&self) -> &'static str {
+            "hangs-for"
+        }
+        fn serves(&self, _: &Registration) -> bool {
+            true
+        }
+        async fn send(&self, reg: &Registration, _: &Payload) -> Result<(), ProviderError> {
+            if reg.token == self.token {
+                std::future::pending::<()>().await;
+            }
+            self.sent.lock().unwrap().push(reg.token.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phone_the_provider_hangs_for_does_not_hold_up_the_others() {
+        let provider = Arc::new(HangsFor {
+            token: tok(1),
+            sent: Mutex::default(),
+        });
+        let h = PushHub::new(Registry::in_memory(), provider.clone());
+        for n in 1..=3 {
+            add(&h, "a", n);
+        }
+        let e = ev("n1", EventKind::ApprovalNeeded);
+        for _ in 0..2 {
+            let waited =
+                tokio::time::timeout(std::time::Duration::from_millis(50), h.notify("a", &e)).await;
+            assert!(waited.is_err());
+            // Reported again, only the phone that has not got it is tried.
+            assert_eq!(*provider.sent.lock().unwrap(), [tok(2), tok(3)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_missed_an_event_gets_it_when_it_is_reported_again() {
+        /// Busy for one token until told otherwise.
+        struct BusyFor(String, std::sync::atomic::AtomicBool, MockProvider);
+        #[async_trait::async_trait]
+        impl PushProvider for BusyFor {
+            fn name(&self) -> &'static str {
+                "busy"
+            }
+            fn serves(&self, _: &Registration) -> bool {
+                true
+            }
+            async fn send(&self, reg: &Registration, p: &Payload) -> Result<(), ProviderError> {
+                if reg.token == self.0 && self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(ProviderError::Transient("503".into()));
+                }
+                self.2.send(reg, p).await
+            }
+        }
+        let provider = Arc::new(BusyFor(tok(2), true.into(), MockProvider::new()));
+        let h = PushHub::new(Registry::in_memory(), provider.clone());
+        add(&h, "a", 1);
+        add(&h, "a", 2);
+        let e = ev("n1", EventKind::ApprovalNeeded);
+        let d = h.notify("a", &e).await;
+        assert_eq!((d.sent, d.failed), (1, 1));
+        provider.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        let d = h.notify("a", &e).await;
+        assert_eq!((d.sent, d.failed, d.skipped), (1, 0, None));
+        let got: Vec<_> = provider.2.sent().into_iter().map(|s| s.0.token).collect();
+        assert_eq!(got, [tok(1), tok(2)], "each phone once");
+        assert_eq!(h.notify("a", &e).await.skipped, Some("duplicate"));
     }
 
     #[tokio::test]

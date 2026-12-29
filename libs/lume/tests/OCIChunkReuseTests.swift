@@ -41,7 +41,8 @@ struct OCIChunkReuseTests {
       makeLayer(digest: "sha256:zero", part: 3, offset: 12_582_912),
     ]
 
-    let groups = groupOCIChunksByDigest(layers)
+    let groups = groupOCIChunksByDigest(
+      layers, offsets: [0, 4_194_304, 8_388_608, 12_582_912])
 
     #expect(groups.count == 2)
     #expect(groups[0].layer.digest == "sha256:nonzero")

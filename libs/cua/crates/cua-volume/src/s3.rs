@@ -28,7 +28,7 @@ use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Backend, Condition, ObjectMeta, VersionInfo};
+use crate::backend::{Backend, Condition, ObjectMeta, VersionInfo, has_version_id};
 use crate::{Error, Result, now_ms};
 
 /// Objects listed at most by one `list` (a guard against runaway listings).
@@ -171,7 +171,9 @@ fn map_err<E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static>(
     let status = http_status(&e);
     let code = e.as_service_error().and_then(|s| s.code()).unwrap_or("");
     match (status, code) {
-        (_, "NoSuchBucket") => Error::NotFound(format!(
+        // Not `NotFound`: that is a file that is not there, and a caller may
+        // take a whole folder of those for deleted.
+        (_, "NoSuchBucket") => Error::Backend(format!(
             "NoSuchBucket: the bucket does not exist ({what} {key})"
         )),
         (Some(404), _) | (_, "NoSuchKey") | (_, "NotFound") | (_, "NoSuchVersion") => {
@@ -529,34 +531,41 @@ impl Backend for S3Backend {
         Ok(out)
     }
 
-    async fn copy(&self, from: &str, to: &str) -> Result<ObjectMeta> {
-        let src = self
-            .head(from)
-            .await?
-            .ok_or_else(|| Error::NotFound(from.to_string()))?;
-        let source = format!(
-            "{}/{}{}",
-            self.config.bucket,
-            urlencode_key(&self.full(from)),
-            if src.version.is_empty() || src.version == "null" {
-                String::new()
-            } else {
-                format!("?versionId={}", src.version)
+    async fn copy_version(
+        &self,
+        src: &ObjectMeta,
+        to: &str,
+        cond: Condition,
+    ) -> Result<ObjectMeta> {
+        if cond != Condition::None {
+            if src.size <= MULTIPART_THRESHOLD {
+                return crate::backend::copy_through(self, src, to, cond).await;
             }
-        );
+            // Too large to pass through here, and stores that predate a
+            // precondition on CopyObject ignore it. Copied by parts instead,
+            // the object appears whole, and only if the precondition holds
+            // when the copy completes: the one [`S3Backend::put_file`] relies
+            // on for a file of this size. A store without it keeps only the
+            // check below, which a name taken during the copy gets past.
+            if cond == Condition::IfNoneMatch && self.head(to).await?.is_some() {
+                return Err(Error::Precondition(format!("{to} already exists")));
+            }
+            return self.multipart_copy(src, to, cond).await;
+        }
         if src.size > COPY_LIMIT {
             // One CopyObject reaches 5 GiB; larger objects go part by part.
-            return self.multipart_copy(&source, to, src.size).await;
+            return self.multipart_copy(src, to, cond).await;
         }
         let out = self
             .client
             .copy_object()
             .bucket(&self.config.bucket)
             .key(self.full(to))
-            .copy_source(source)
+            .copy_source(self.copy_source(src))
+            .set_copy_source_if_match(copy_source_if_match(src))
             .send()
             .await
-            .map_err(|e| map_err("copy", from, e))?;
+            .map_err(|e| map_err("copy", &src.key, e))?;
         Ok(ObjectMeta {
             key: to.to_string(),
             size: src.size,
@@ -702,7 +711,23 @@ fn urlencode_key(k: &str) -> String {
     out
 }
 
+/// What holds a copy to the content of `src` where no version id does.
+fn copy_source_if_match(src: &ObjectMeta) -> Option<String> {
+    (!has_version_id(&src.version) && !src.etag.is_empty()).then(|| src.etag.clone())
+}
+
 impl S3Backend {
+    /// The version `src` names, as a copy request does.
+    fn copy_source(&self, src: &ObjectMeta) -> String {
+        let version = if has_version_id(&src.version) {
+            format!("?versionId={}", src.version)
+        } else {
+            String::new()
+        };
+        let key = urlencode_key(&self.full(&src.key));
+        format!("{}/{key}{version}", self.config.bucket)
+    }
+
     /// A multipart upload of `file`, aborted on any failure so no parts are
     /// left behind. The precondition is sent with the completion (S3
     /// conditional writes cover CompleteMultipartUpload).
@@ -834,8 +859,16 @@ impl S3Backend {
         result
     }
 
-    async fn multipart_copy(&self, source: &str, to: &str, size: u64) -> Result<ObjectMeta> {
+    /// A copy by parts, inside the store. The precondition is sent with the
+    /// completion, as in [`S3Backend::multipart`].
+    async fn multipart_copy(
+        &self,
+        src: &ObjectMeta,
+        to: &str,
+        cond: Condition,
+    ) -> Result<ObjectMeta> {
         use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+        let (source, size) = (self.copy_source(src), src.size);
         let full = self.full(to);
         let created = self
             .client
@@ -859,7 +892,8 @@ impl S3Backend {
                     .key(&full)
                     .upload_id(&upload_id)
                     .part_number((i + 1) as i32)
-                    .copy_source(source)
+                    .copy_source(&source)
+                    .set_copy_source_if_match(copy_source_if_match(src))
                     .copy_source_range(format!("bytes={start}-{end}"))
                     .send()
                     .await
@@ -875,7 +909,7 @@ impl S3Backend {
                         .build(),
                 );
             }
-            let out = self
+            let mut req = self
                 .client
                 .complete_multipart_upload()
                 .bucket(&self.config.bucket)
@@ -885,10 +919,13 @@ impl S3Backend {
                     CompletedMultipartUpload::builder()
                         .set_parts(Some(parts))
                         .build(),
-                )
-                .send()
-                .await
-                .map_err(|e| map_err("copy", to, e))?;
+                );
+            match &cond {
+                Condition::None => {}
+                Condition::IfNoneMatch => req = req.if_none_match("*"),
+                Condition::IfMatch(etag) => req = req.if_match(etag),
+            }
+            let out = req.send().await.map_err(|e| map_err("copy", to, e))?;
             Ok(ObjectMeta {
                 key: to.to_string(),
                 size,
@@ -948,5 +985,142 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A bucket holding `from` that answers a copy by parts: with `taken`,
+    /// another creator gets the name while the parts are copied. Returns its
+    /// address and the requests it saw (`METHOD target if-none-match`).
+    async fn copying_bucket(
+        size: u64,
+        taken: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut s = BufReader::new(stream);
+                    let mut lines = vec![];
+                    loop {
+                        let mut line = String::new();
+                        if s.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        lines.push(line.trim_end().to_string());
+                    }
+                    let header = |name: &str| {
+                        lines[1..].iter().find_map(|l| {
+                            let (n, v) = l.split_once(": ").or_else(|| l.split_once(':'))?;
+                            n.eq_ignore_ascii_case(name).then(|| v.to_string())
+                        })
+                    };
+                    let len = header("content-length").map_or(0, |v| v.parse().unwrap());
+                    let mut body = vec![0u8; len];
+                    s.read_exact(&mut body).await.unwrap();
+                    let (method, target) = lines[0].split_once(' ').unwrap();
+                    let target = target.rsplit_once(' ').unwrap().0;
+                    let only_new = header("if-none-match").unwrap_or_default();
+                    log.lock()
+                        .unwrap()
+                        .push(format!("{method} {target} {only_new}"));
+                    let xml = |b: &str| (200, b.len() as u64, b.to_string());
+                    let (status, len, body) = match method {
+                        "HEAD" if target.contains("/from") => (200, size, String::new()),
+                        "HEAD" => (404, 0, String::new()),
+                        "POST" if target.contains("uploadId") && taken => (412, 0, String::new()),
+                        "POST" if target.contains("uploadId") => xml(
+                            "<CompleteMultipartUploadResult><ETag>e</ETag></CompleteMultipartUploadResult>",
+                        ),
+                        "POST" => xml(
+                            "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>",
+                        ),
+                        "PUT" => xml("<CopyPartResult><ETag>p</ETag></CopyPartResult>"),
+                        _ => (204, 0, String::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(format!("{head}{body}").as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (at, seen)
+    }
+
+    /// A copy too large to pass through here takes a free name only: the
+    /// store decides when the copy completes, and nothing is at the name
+    /// before that.
+    #[tokio::test]
+    async fn a_large_copy_only_creates() {
+        for taken in [false, true] {
+            let size = MULTIPART_THRESHOLD + 1;
+            let (at, seen) = copying_bucket(size, taken).await;
+            let b = S3Backend::new(
+                S3Config {
+                    endpoint: Some(at),
+                    region: "us-east-1".into(),
+                    bucket: "b".into(),
+                    root: String::new(),
+                    path_style: true,
+                },
+                Arc::new(StaticCredentials(S3Credentials {
+                    access_key_id: "a".into(),
+                    secret_access_key: "s".into(),
+                    session_token: None,
+                    expires_ms: None,
+                })),
+            )
+            .unwrap();
+            let copied = b.copy_new("from", "to").await;
+            let seen = seen.lock().unwrap().clone();
+            // Only the parts are written before the completion, which carries
+            // the precondition.
+            let puts: Vec<_> = seen.iter().filter(|r| r.starts_with("PUT")).collect();
+            assert!(puts.iter().all(|r| r.contains("partNumber=")), "{seen:?}");
+            assert_eq!(puts.len(), 1, "{seen:?}");
+            let done: Vec<_> = seen
+                .iter()
+                .filter(|r| r.starts_with("POST") && r.contains("uploadId=u1"))
+                .collect();
+            assert!(done.len() == 1 && done[0].ends_with(" *"), "{seen:?}");
+            let dropped = seen
+                .iter()
+                .any(|r| r.starts_with("DELETE") && r.contains("uploadId=u1"));
+            assert_eq!(dropped, taken, "{seen:?}");
+            match copied {
+                Ok(m) => assert!(!taken && m.size == size && m.key == "to", "{m:?}"),
+                Err(e) => assert!(taken && e.tag() == "precondition_failed", "{e}"),
+            }
+        }
+    }
+
+    /// A bucket that is gone says nothing about a file: it must not pass for
+    /// a file (or a folder of them) that was deleted.
+    #[test]
+    fn a_missing_bucket_is_not_a_missing_file() {
+        use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
+        let failed = |code: &str| {
+            let e = aws_smithy_types::error::ErrorMetadata::builder().code(code);
+            let raw = aws_sdk_s3::config::http::HttpResponse::new(
+                404.try_into().unwrap(),
+                aws_smithy_types::body::SdkBody::empty(),
+            );
+            let e = SdkError::service_error(ListObjectsV2Error::generic(e.build()), raw);
+            map_err("list", "agents/ada/", e)
+        };
+        let gone = failed("NoSuchBucket");
+        assert!(
+            matches!(&gone, Error::Backend(m) if m.contains("NoSuchBucket")),
+            "{gone:?}"
+        );
+        assert!(matches!(failed("NoSuchKey"), Error::NotFound(_)));
     }
 }

@@ -50,25 +50,24 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
         }
         return;
     }
-    rec.run_effectful(
-        "volume.mount",
-        &[VOLUME],
-        Duration::from_secs(90),
-        mount_round_trip(&ctx.client, &ctx.nonce),
-    )
+    rec.run_undoing("volume.mount", &[VOLUME], Duration::from_secs(90), |work| {
+        mount_round_trip(&ctx.client, &ctx.nonce, work)
+    })
     .await;
 }
 
-/// Mounts a throwaway volume in the guest and uses it like any program.
-pub async fn mount_round_trip(client: &SpacesdClient, nonce: &str) -> Check {
+/// Mounts a throwaway volume in the guest and uses it like any program. Works
+/// for at most `work`, then detaches it.
+pub async fn mount_round_trip(client: &SpacesdClient, nonce: &str, work: Duration) -> Check {
     let id = "volume.mount";
+    let deadline = tokio::time::Instant::now() + work;
+    let late = || format!("timed out after {} ms", work.as_millis());
     let mut volume = client.volume();
-    let before = match volume
-        .get_volume_status(pb::GetVolumeStatusRequest {})
-        .await
-    {
-        Ok(r) => r.into_inner(),
-        Err(s) => {
+    let status = volume.get_volume_status(pb::GetVolumeStatusRequest {});
+    let before = match tokio::time::timeout_at(deadline, status).await {
+        Err(_) => return Check::new(id, Status::Fail, late()),
+        Ok(Ok(r)) => r.into_inner(),
+        Ok(Err(s)) => {
             return Check::new(
                 id,
                 Status::Fail,
@@ -103,13 +102,18 @@ pub async fn mount_round_trip(client: &SpacesdClient, nonce: &str) -> Check {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o1777));
     }
-    let result = round_trip(client, dir.path(), nonce).await;
+    // Serves the volume until it is detached (stopped on drop): unmounting
+    // one whose server is gone can hang.
+    let mut peers = tokio::task::JoinSet::new();
+    let mut attached = None;
+    let trip = round_trip(client, dir.path(), nonce, &mut peers, &mut attached);
+    let result = tokio::time::timeout_at(deadline, trip)
+        .await
+        .unwrap_or_else(|_| Err(late()));
     // Always leave nothing behind.
-    let _ = volume
-        .detach_volume(pb::DetachVolumeRequest {
-            volume_id: String::new(),
-        })
-        .await;
+    let detach = detach_own(client, attached, dir.path());
+    let _ = tokio::time::timeout(2 * crate::TIDY_TIME, detach).await;
+    drop(peers);
     match result {
         Ok((backend, ms)) => Check::new(
             id,
@@ -122,10 +126,41 @@ pub async fn mount_round_trip(client: &SpacesdClient, nonce: &str) -> Check {
     }
 }
 
+/// Detaches the volume this check attached, and no other: a client may have
+/// attached the user's meanwhile. `attached` is its id; when AttachVolume was
+/// never answered, it is known by its mount point in `dir`.
+async fn detach_own(client: &SpacesdClient, attached: Option<String>, dir: &std::path::Path) {
+    let mut volume = client.volume();
+    let volume_id = match attached {
+        Some(id) => id,
+        None => {
+            let Ok(current) = volume
+                .get_volume_status(pb::GetVolumeStatusRequest {})
+                .await
+            else {
+                return;
+            };
+            let current = current.into_inner();
+            if current.volume_id.is_empty()
+                || !std::path::Path::new(&current.mount_path).starts_with(dir)
+            {
+                return;
+            }
+            current.volume_id
+        }
+    };
+    let _ = volume
+        .detach_volume(pb::DetachVolumeRequest { volume_id })
+        .await;
+}
+
+/// `attached` gets the id of the volume as soon as there is one.
 async fn round_trip(
     client: &SpacesdClient,
     dir: &std::path::Path,
     nonce: &str,
+    peers: &mut tokio::task::JoinSet<()>,
+    attached_id: &mut Option<String>,
 ) -> Result<(String, u128), String> {
     use cua_volume::{Condition, Context, Drive};
     let t0 = std::time::Instant::now();
@@ -158,6 +193,7 @@ async fn round_trip(
         .await
         .map_err(|s| format!("AttachVolume: {}", s.message()))?
         .into_inner();
+    *attached_id = Some(attached.volume_id.clone()).filter(|id| !id.is_empty());
     let ws_path = if attached.ws_path.is_empty() {
         format!(
             "{}?ticket={}",
@@ -181,7 +217,7 @@ async fn round_trip(
             _ => None,
         }
     });
-    let peer = tokio::spawn(cua_hotspot::peer::serve_egress(
+    peers.spawn(cua_hotspot::peer::serve_egress(
         Box::pin(source),
         Box::pin(sink),
         servers.dialer(),
@@ -240,7 +276,7 @@ async fn round_trip(
             volume_id: attached.volume_id.clone(),
         })
         .await;
-    peer.abort();
+    peers.abort_all();
     outcome?;
     // Detaching must leave no mount behind.
     for _ in 0..50 {

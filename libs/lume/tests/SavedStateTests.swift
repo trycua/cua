@@ -157,3 +157,25 @@ func stopDuringRestoreWaits() async throws {
   #expect(service.stopCallCount == 1)
   #expect(service.state == .stopped)
 }
+
+@MainActor
+@Test("A stop that arrives while the VNC server starts leaves no guest running")
+func stopDuringVNCStartWaits() async throws {
+  let (root, context) = try makeStateTestDirectory()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let service = MockVMVirtualizationService()
+  let (vm, _) = makeVM(context, services: [service])
+  let vnc = try #require(vm.vncService as? MockVNCService)
+  vnc.startDelayNanos = 300_000_000
+  let run = Task { try await vm.run(displayMode: .none, sharedDirectories: [], mount: nil) }
+  try await waitFor { vnc.startCallCount == 1 }
+  #expect(service.startCallCount == 0)
+  try await vm.stop()
+  try await run.value
+
+  #expect(service.startCallCount == 1)
+  #expect(service.state == .stopped)
+  #expect(!vnc.isRunning)
+  #expect(!vm.isRunActive)
+}

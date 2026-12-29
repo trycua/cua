@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import httpx
+from cua_sandbox._atomic import atomic_file
 from cua_sandbox._config import get_api_key, get_base_url
 from cua_sandbox._paths import cua_home, patched_or
 
@@ -62,13 +63,6 @@ def whoami(*, api_key: Optional[str] = None) -> Dict[str, Any]:
 
 
 def _save_credentials(*, api_key: str) -> None:
-    """Write credentials to ~/.cua/credentials."""
-    cua_dir = _cua_dir()
-    cua_dir.mkdir(parents=True, exist_ok=True)
-    credentials = cua_dir / "credentials"
-    credentials.write_text(f"api_key={api_key}\n")
-    # Restrict permissions on Unix
-    try:
-        credentials.chmod(0o600)
-    except OSError:
-        pass
+    """Write credentials to ~/.cua/credentials, never readable by other users."""
+    with atomic_file(_cua_dir() / "credentials") as credentials:
+        credentials.write_text(f"api_key={api_key}\n")

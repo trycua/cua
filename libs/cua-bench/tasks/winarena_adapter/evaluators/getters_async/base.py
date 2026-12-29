@@ -9,24 +9,33 @@ The session provides async methods that make HTTP calls to cua-computer-server:
 - session.read_text(path) -> str
 - session.file_exists(path) -> bool
 - session.get_accessibility_tree() -> dict
+- session.new_file(name) -> Path, a private local file of this run
 - etc.
+
+A missing file on the VM reads as None. Any other failure raises: a getter
+must not turn an error into a value that would be graded.
 """
 
-import logging
-import tempfile
-from pathlib import Path
 from typing import Any, Dict, Optional
 
-logger = logging.getLogger("winarena.getters_async")
 
-# Cache directory for downloaded files
-CACHE_DIR = Path(tempfile.gettempdir()) / "waa_cache"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
+def require(config: Dict[str, Any], key: str) -> Any:
+    """``config[key]``; a getter without its parameters cannot answer."""
+    value = config.get(key)
+    if not value:
+        raise ValueError(f"the {config.get('type')!r} getter needs {key!r}")
+    return value
 
 
-def get_cache_path(filename: str) -> Path:
-    """Get a cache file path."""
-    return CACHE_DIR / filename
+def parse_bool(result: Dict[str, Any]) -> bool:
+    """The true/false a script printed; anything else means that it failed."""
+    answer = result["stdout"].strip().lower()
+    if answer not in ("true", "false"):
+        raise RuntimeError(
+            f"expected true or false, got {result['stdout']!r} "
+            f"(exit code {result['exit_code']}): {result['stderr']}"
+        )
+    return answer == "true"
 
 
 async def run_powershell(session, script: str) -> Dict[str, Any]:
@@ -119,27 +128,3 @@ async def get_registry_binary(session, key_path: str, value_name: str) -> Option
         except (ValueError, TypeError):
             return None
     return None
-
-
-async def download_file_from_vm(session, vm_path: str, local_dest: str) -> Optional[str]:
-    """Download a file from the VM to local cache.
-
-    Args:
-        session: cua-bench DesktopSession
-        vm_path: Path to file on VM
-        local_dest: Filename in cache directory
-
-    Returns:
-        Local path to downloaded file, or None if failed
-    """
-    try:
-        content = await session.read_bytes(vm_path)
-        if content is None:
-            return None
-
-        local_path = get_cache_path(local_dest)
-        local_path.write_bytes(content)
-        return str(local_path)
-    except Exception as e:
-        logger.error(f"Failed to download {vm_path}: {e}")
-        return None

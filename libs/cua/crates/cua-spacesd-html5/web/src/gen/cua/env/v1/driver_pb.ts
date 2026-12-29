@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file cua/env/v1/driver.proto.
  */
 export const file_cua_env_v1_driver: GenFile = /*@__PURE__*/
-  fileDesc("ChdjdWEvZW52L3YxL2RyaXZlci5wcm90bxIKY3VhLmVudi52MSISChBMaXN0VG9vbHNSZXF1ZXN0IowBCghUb29sSW5mbxIMCgRuYW1lGAEgASgJEhMKC2Rlc2NyaXB0aW9uGAIgASgJEhkKEWlucHV0X3NjaGVtYV9qc29uGAMgASgJEhoKEm91dHB1dF9zY2hlbWFfanNvbhgEIAEoCRIRCglyZWFkX29ubHkYBSABKAgSEwoLZGVzdHJ1Y3RpdmUYBiABKAgiUgoRTGlzdFRvb2xzUmVzcG9uc2USIwoFdG9vbHMYASADKAsyFC5jdWEuZW52LnYxLlRvb2xJbmZvEhgKEGNvbnRyYWN0X3ZlcnNpb24YAiABKAkiYwoPQ2FsbFRvb2xSZXF1ZXN0EgwKBG5hbWUYASABKAkSFgoOYXJndW1lbnRzX2pzb24YAiABKAkSKgoHdGltZW91dBgDIAEoCzIZLmdvb2dsZS5wcm90b2J1Zi5EdXJhdGlvbiIsCglUb29sSW1hZ2USDAoEZGF0YRgBIAEoDBIRCgltaW1lX3R5cGUYAiABKAkiYAoLVG9vbENvbnRlbnQSDgoEdGV4dBgBIAEoCUgAEiYKBWltYWdlGAIgASgLMhUuY3VhLmVudi52MS5Ub29sSW1hZ2VIABIOCgRqc29uGAMgASgJSABCCQoHY29udGVudCJnChBDYWxsVG9vbFJlc3BvbnNlEigKB2NvbnRlbnQYASADKAsyFy5jdWEuZW52LnYxLlRvb2xDb250ZW50EhcKD3N0cnVjdHVyZWRfanNvbhgCIAEoCRIQCghpc19lcnJvchgDIAEoCDKgAQoNRHJpdmVyU2VydmljZRJICglMaXN0VG9vbHMSHC5jdWEuZW52LnYxLkxpc3RUb29sc1JlcXVlc3QaHS5jdWEuZW52LnYxLkxpc3RUb29sc1Jlc3BvbnNlEkUKCENhbGxUb29sEhsuY3VhLmVudi52MS5DYWxsVG9vbFJlcXVlc3QaHC5jdWEuZW52LnYxLkNhbGxUb29sUmVzcG9uc2ViBnByb3RvMw", [file_google_protobuf_duration]);
+  fileDesc("ChdjdWEvZW52L3YxL2RyaXZlci5wcm90bxIKY3VhLmVudi52MSISChBMaXN0VG9vbHNSZXF1ZXN0IowBCghUb29sSW5mbxIMCgRuYW1lGAEgASgJEhMKC2Rlc2NyaXB0aW9uGAIgASgJEhkKEWlucHV0X3NjaGVtYV9qc29uGAMgASgJEhoKEm91dHB1dF9zY2hlbWFfanNvbhgEIAEoCRIRCglyZWFkX29ubHkYBSABKAgSEwoLZGVzdHJ1Y3RpdmUYBiABKAgiUgoRTGlzdFRvb2xzUmVzcG9uc2USIwoFdG9vbHMYASADKAsyFC5jdWEuZW52LnYxLlRvb2xJbmZvEhgKEGNvbnRyYWN0X3ZlcnNpb24YAiABKAkiYwoPQ2FsbFRvb2xSZXF1ZXN0EgwKBG5hbWUYASABKAkSFgoOYXJndW1lbnRzX2pzb24YAiABKAkSKgoHdGltZW91dBgDIAEoCzIZLmdvb2dsZS5wcm90b2J1Zi5EdXJhdGlvbiJYChVDYWxsU2VhbGVkVG9vbFJlcXVlc3QSEwoLc2VhbGVkX2NhbGwYASABKAwSKgoHdGltZW91dBgCIAEoCzIZLmdvb2dsZS5wcm90b2J1Zi5EdXJhdGlvbiIvChZDYWxsU2VhbGVkVG9vbFJlc3BvbnNlEhUKDXNlYWxlZF9yZXN1bHQYASABKAwiLAoJVG9vbEltYWdlEgwKBGRhdGEYASABKAwSEQoJbWltZV90eXBlGAIgASgJImAKC1Rvb2xDb250ZW50Eg4KBHRleHQYASABKAlIABImCgVpbWFnZRgCIAEoCzIVLmN1YS5lbnYudjEuVG9vbEltYWdlSAASDgoEanNvbhgDIAEoCUgAQgkKB2NvbnRlbnQiZwoQQ2FsbFRvb2xSZXNwb25zZRIoCgdjb250ZW50GAEgAygLMhcuY3VhLmVudi52MS5Ub29sQ29udGVudBIXCg9zdHJ1Y3R1cmVkX2pzb24YAiABKAkSEAoIaXNfZXJyb3IYAyABKAgy+QEKDURyaXZlclNlcnZpY2USSAoJTGlzdFRvb2xzEhwuY3VhLmVudi52MS5MaXN0VG9vbHNSZXF1ZXN0Gh0uY3VhLmVudi52MS5MaXN0VG9vbHNSZXNwb25zZRJFCghDYWxsVG9vbBIbLmN1YS5lbnYudjEuQ2FsbFRvb2xSZXF1ZXN0GhwuY3VhLmVudi52MS5DYWxsVG9vbFJlc3BvbnNlElcKDkNhbGxTZWFsZWRUb29sEiEuY3VhLmVudi52MS5DYWxsU2VhbGVkVG9vbFJlcXVlc3QaIi5jdWEuZW52LnYxLkNhbGxTZWFsZWRUb29sUmVzcG9uc2ViBnByb3RvMw", [file_google_protobuf_duration]);
 
 /**
  * Request for `DriverService.ListTools`.
@@ -150,6 +150,63 @@ export const CallToolRequestSchema: GenMessage<CallToolRequest> = /*@__PURE__*/
   messageDesc(file_cua_env_v1_driver, 3);
 
 /**
+ * Request for `DriverService.CallSealedTool`.
+ *
+ * @generated from message cua.env.v1.CallSealedToolRequest
+ */
+export type CallSealedToolRequest = Message<"cua.env.v1.CallSealedToolRequest"> & {
+  /**
+   * A `cua-machine-seal` envelope with purpose `keyvault.site_login`, bound to
+   * `GetCapabilitiesResponse.machine_seal_guest_id`. It holds the call as
+   * JSON text: `{"name": "browser_cdp", "arguments": {...}}`; no other tool
+   * runs. An envelope that is stale, replayed, altered or sealed to another
+   * key or guest is refused.
+   *
+   * @generated from field: bytes sealed_call = 1;
+   */
+  sealedCall: Uint8Array;
+
+  /**
+   * Abort the call after this long. Unset means the tool's own default.
+   *
+   * @generated from field: google.protobuf.Duration timeout = 2;
+   */
+  timeout?: Duration | undefined;
+};
+
+/**
+ * Describes the message cua.env.v1.CallSealedToolRequest.
+ * Use `create(CallSealedToolRequestSchema)` to create a new message.
+ */
+export const CallSealedToolRequestSchema: GenMessage<CallSealedToolRequest> = /*@__PURE__*/
+  messageDesc(file_cua_env_v1_driver, 4);
+
+/**
+ * Response for `DriverService.CallSealedTool`. A result can repeat an argument
+ * (a page's own error text, a refusal), so all of it is sealed; a call that
+ * could not be dispatched is a gRPC error with no text from the tool.
+ *
+ * @generated from message cua.env.v1.CallSealedToolResponse
+ */
+export type CallSealedToolResponse = Message<"cua.env.v1.CallSealedToolResponse"> & {
+  /**
+   * The result, sealed with a key only the sender of the call has (a
+   * `cua-machine-seal` answer). It holds JSON text:
+   * `{"is_error": <bool>, "structured": <structured result or null>}`.
+   *
+   * @generated from field: bytes sealed_result = 1;
+   */
+  sealedResult: Uint8Array;
+};
+
+/**
+ * Describes the message cua.env.v1.CallSealedToolResponse.
+ * Use `create(CallSealedToolResponseSchema)` to create a new message.
+ */
+export const CallSealedToolResponseSchema: GenMessage<CallSealedToolResponse> = /*@__PURE__*/
+  messageDesc(file_cua_env_v1_driver, 5);
+
+/**
  * An image produced by a tool.
  *
  * @generated from message cua.env.v1.ToolImage
@@ -175,7 +232,7 @@ export type ToolImage = Message<"cua.env.v1.ToolImage"> & {
  * Use `create(ToolImageSchema)` to create a new message.
  */
 export const ToolImageSchema: GenMessage<ToolImage> = /*@__PURE__*/
-  messageDesc(file_cua_env_v1_driver, 4);
+  messageDesc(file_cua_env_v1_driver, 6);
 
 /**
  * One part of a tool result, mirroring MCP content parts.
@@ -220,7 +277,7 @@ export type ToolContent = Message<"cua.env.v1.ToolContent"> & {
  * Use `create(ToolContentSchema)` to create a new message.
  */
 export const ToolContentSchema: GenMessage<ToolContent> = /*@__PURE__*/
-  messageDesc(file_cua_env_v1_driver, 5);
+  messageDesc(file_cua_env_v1_driver, 7);
 
 /**
  * Response for `DriverService.CallTool`. Tool-level failures are reported
@@ -257,7 +314,7 @@ export type CallToolResponse = Message<"cua.env.v1.CallToolResponse"> & {
  * Use `create(CallToolResponseSchema)` to create a new message.
  */
 export const CallToolResponseSchema: GenMessage<CallToolResponse> = /*@__PURE__*/
-  messageDesc(file_cua_env_v1_driver, 6);
+  messageDesc(file_cua_env_v1_driver, 8);
 
 /**
  * Passthrough to the full cua-driver tool registry.
@@ -289,6 +346,19 @@ export const DriverService: GenService<{
     methodKind: "unary";
     input: typeof CallToolRequestSchema;
     output: typeof CallToolResponseSchema;
+  },
+  /**
+   * Invokes one tool with a call only this guest can read: it is sealed to
+   * `GetCapabilitiesResponse.machine_seal_public_key`, so whatever carries the
+   * connection sees ciphertext. The Keyvault types saved passwords with it
+   * (feature `driver.sealed_call`).
+   *
+   * @generated from rpc cua.env.v1.DriverService.CallSealedTool
+   */
+  callSealedTool: {
+    methodKind: "unary";
+    input: typeof CallSealedToolRequestSchema;
+    output: typeof CallSealedToolResponseSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_cua_env_v1_driver, 0);

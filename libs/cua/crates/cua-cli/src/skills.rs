@@ -3,20 +3,38 @@
 //! plus `trajectory/` (video, `events.json`, `trajectory.json`, frames).
 //!
 //! `record` serves a loopback WebSocket, opens the HTML5 viewer in recording
-//! mode (`autorecord=true&record_format=mp4&record_url=ws://…`), receives
-//! `[u32 BE json length][json {events, metadata}][mp4]`, extracts one frame
-//! per event with `ffmpeg` and captions it with a vision model.
+//! mode (`#autorecord=true&record_format=mp4&record_url=ws://...?token=...`),
+//! receives `[u32 BE json length][json {events, metadata}][mp4]`, extracts one
+//! frame per event with `ffmpeg` and captions it with a vision model.
+//!
+//! Any local process or web page can reach that WebSocket, and what it
+//! receives becomes instructions for agents. So the handshake must carry the
+//! session's random token and the Origin of the viewer page; see
+//! [`RecorderAuth`].
 
 use crate::util::{self, hint_line, internal, line};
 use cua_sdk::CuaError;
 use std::{
+    collections::VecDeque,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
+};
+use tokio_tungstenite::tungstenite::{
+    self,
+    http::{self, HeaderMap, StatusCode, header},
 };
 
 /// Upper bound on a received recording.
 const MAX_RECORDING_BYTES: usize = 1 << 30;
+
+/// How long a connection may take to finish the WebSocket handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Handshakes in progress at once. One more evicts the oldest, so idle
+/// connections can neither pile up nor keep the viewer out.
+const MAX_PENDING_HANDSHAKES: usize = 32;
 
 /// `~/.cua/skills`.
 pub fn dir() -> PathBuf {
@@ -69,12 +87,26 @@ pub fn list() -> Vec<serde_json::Value> {
 
 /// A skill directory by name (no path traversal).
 pub fn skill_path(name: &str) -> Result<PathBuf, CuaError> {
-    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+    // `:` would name a drive or an alternate data stream on Windows.
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(|c: char| matches!(c, '/' | '\\' | ':') || c.is_control())
+    {
         return Err(CuaError::InvalidArgument(format!(
             "bad skill name {name:?}"
         )));
     }
     Ok(dir().join(name))
+}
+
+/// Whether a new skill may have this name: it becomes a directory, a file name
+/// and a front matter value.
+fn is_new_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// A skill as JSON (`read --format json` and the MCP `skills_read`).
@@ -239,27 +271,132 @@ impl std::fmt::Debug for Captioner {
     }
 }
 
+/// Where the captioning key comes from. Never the command line itself: other
+/// users of the computer can read a running command's arguments, and the
+/// shell keeps them in its history.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct KeyArgs {
+    /// Read the captioning provider's API key from this file (default: the
+    /// `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` environment variable).
+    #[arg(long, value_name = "PATH", conflicts_with = "api_key_stdin")]
+    api_key_file: Option<PathBuf>,
+    /// Read the captioning provider's API key from the first line of stdin.
+    #[arg(long)]
+    api_key_stdin: bool,
+    /// Removed: refused with what to use instead.
+    #[arg(
+        short = 'k',
+        long,
+        hide = true,
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_parser = |_: &str| Ok::<_, std::convert::Infallible>(ArgvKey)
+    )]
+    api_key: Option<ArgvKey>,
+}
+
+/// That a key was passed on the command line; the key itself is dropped, so
+/// nothing can print it.
+#[derive(Debug, Clone, Copy)]
+struct ArgvKey;
+
+fn key_env(provider: &str) -> &'static str {
+    if provider == "openai" {
+        "OPENAI_API_KEY"
+    } else {
+        "ANTHROPIC_API_KEY"
+    }
+}
+
+/// The largest key file read.
+const MAX_KEY_BYTES: u64 = 16 * 1024;
+
+impl KeyArgs {
+    /// Refuses the removed `--api-key <key>`.
+    pub fn refuse_argv(&self, provider: &str) -> Result<(), CuaError> {
+        match self.api_key {
+            None => Ok(()),
+            Some(ArgvKey) => Err(CuaError::InvalidArgument(format!(
+                "--api-key (-k) was removed: other users of this computer can read a command's \
+                 arguments. Set {}, or pass --api-key-file <PATH> or --api-key-stdin. Replace a \
+                 key you passed this way",
+                key_env(provider)
+            ))),
+        }
+    }
+
+    /// The key: the file or stdin when asked for, else the environment.
+    fn read(
+        &self,
+        provider: &str,
+        stdin: impl FnOnce() -> Result<String, CuaError>,
+        env: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<String, CuaError> {
+        self.refuse_argv(provider)?;
+        if let Some(path) = &self.api_key_file {
+            return only_key(&read_key_file(path)?, &path.display().to_string());
+        }
+        if self.api_key_stdin {
+            return only_key(&stdin()?, "stdin");
+        }
+        let var = key_env(provider);
+        env(var).filter(|k| !k.is_empty()).ok_or_else(|| {
+            CuaError::ProviderNotConfigured(format!(
+                "no {} API key; set {var}, or pass --api-key-file <PATH> or --api-key-stdin",
+                provider.to_uppercase()
+            ))
+        })
+    }
+}
+
+/// The text of key file `path`; warns when other users can read it.
+fn read_key_file(path: &Path) -> Result<String, CuaError> {
+    use std::io::Read as _;
+    let bad = |e: std::io::Error| {
+        CuaError::InvalidArgument(format!("--api-key-file {}: {e}", path.display()))
+    };
+    let file = std::fs::File::open(path).map_err(bad)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = file.metadata().map_err(bad)?;
+        if meta.is_file() && meta.permissions().mode() & 0o044 != 0 {
+            eprintln!(
+                "warning: other users of this computer can read {}; chmod 600 it",
+                path.display()
+            );
+        }
+    }
+    let mut text = String::new();
+    file.take(MAX_KEY_BYTES)
+        .read_to_string(&mut text)
+        .map_err(bad)?;
+    Ok(text)
+}
+
+/// `text` as one key, without the whitespace around it. What is wrong never
+/// quotes the text.
+fn only_key(text: &str, source: &str) -> Result<String, CuaError> {
+    let key = text.trim();
+    if key.is_empty() {
+        return Err(CuaError::InvalidArgument(format!("no API key in {source}")));
+    }
+    if !key.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(CuaError::InvalidArgument(format!(
+            "{source} must hold only the API key"
+        )));
+    }
+    Ok(key.into())
+}
+
 impl Captioner {
     /// From flags and the environment.
-    pub fn resolve(
-        provider: &str,
-        model: Option<String>,
-        api_key: Option<String>,
-    ) -> Result<Self, CuaError> {
-        let env = if provider == "openai" {
-            "OPENAI_API_KEY"
-        } else {
-            "ANTHROPIC_API_KEY"
-        };
-        let api_key = api_key
-            .or_else(|| std::env::var(env).ok())
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| {
-                CuaError::ProviderNotConfigured(format!(
-                    "no {} API key; set {env} or pass --api-key",
-                    provider.to_uppercase()
-                ))
-            })?;
+    pub fn resolve(provider: &str, model: Option<String>, key: &KeyArgs) -> Result<Self, CuaError> {
+        let api_key = key.read(
+            provider,
+            || crate::providers::read_secret("Captioning API key: "),
+            |var| std::env::var(var).ok(),
+        )?;
         let model = model.unwrap_or_else(|| {
             if provider == "openai" {
                 "gpt-4o-mini".into()
@@ -412,6 +549,24 @@ fn frame_at(video: &Path, seconds: f64, dest: &Path) -> bool {
         && dest.is_file()
 }
 
+/// Creates the directory of a new skill and its `trajectory/`, which it
+/// returns. Fails on anything already at `skill`, a symlink included, so what
+/// is written inside cannot land elsewhere.
+fn create_skill_dirs(skill: &Path) -> Result<PathBuf, CuaError> {
+    if let Some(parent) = skill.parent() {
+        std::fs::create_dir_all(parent).map_err(internal)?;
+    }
+    std::fs::create_dir(skill).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            CuaError::InvalidArgument(format!("skill already exists: {}", skill.display()))
+        }
+        _ => internal(e),
+    })?;
+    let traj = skill.join("trajectory");
+    std::fs::create_dir(&traj).map_err(internal)?;
+    Ok(traj)
+}
+
 /// Turns a received recording into a skill. Returns the step count.
 pub async fn process_recording(
     data: &[u8],
@@ -426,8 +581,7 @@ pub async fn process_recording(
         .cloned()
         .unwrap_or(serde_json::json!({}));
     let skill = skill_path(name)?;
-    let traj = skill.join("trajectory");
-    std::fs::create_dir_all(&traj).map_err(internal)?;
+    let traj = create_skill_dirs(&skill)?;
     let video = traj.join(format!("{name}.mp4"));
     std::fs::write(&video, mp4).map_err(internal)?;
     std::fs::write(
@@ -509,27 +663,169 @@ pub async fn process_recording(
     Ok(steps.len())
 }
 
-/// Receives one recording on a loopback WebSocket.
+/// Who may deliver the recording: the page at the viewer's origin, with the
+/// token of this session, on a loopback Host.
+struct RecorderAuth {
+    port: u16,
+    origin: String,
+    token: String,
+}
+
+impl RecorderAuth {
+    /// A new session, with a fresh 256-bit token, for the viewer at `viewer`.
+    fn new(viewer: &url::Url, port: u16) -> Result<Self, CuaError> {
+        use base64::Engine;
+        use rand::RngCore;
+        if !matches!(viewer.scheme(), "http" | "https") {
+            return Err(CuaError::InvalidArgument(
+                "viewer URL: must be http or https".into(),
+            ));
+        }
+        let mut token = [0u8; 32];
+        rand::rng().fill_bytes(&mut token);
+        Ok(Self {
+            port,
+            origin: viewer.origin().ascii_serialization(),
+            token: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token),
+        })
+    }
+
+    /// The URL the recorder connects to. An address, not `localhost`: that can
+    /// resolve to `::1`, where another process may be listening.
+    fn record_url(&self) -> String {
+        format!("ws://127.0.0.1:{}/?token={}", self.port, self.token)
+    }
+
+    /// Checks an upgrade request; the error is the HTTP status to refuse with.
+    fn check(&self, request: &http::Request<()>) -> Result<(), StatusCode> {
+        let host = single(request.headers(), header::HOST);
+        let host_ok = ["127.0.0.1", "localhost"]
+            .iter()
+            .any(|h| host == Some(format!("{h}:{}", self.port).as_bytes()));
+        // The recorder is a web page, and browsers always send Origin.
+        let origin = single(request.headers(), header::ORIGIN);
+        if !host_ok || origin != Some(self.origin.as_bytes()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let query = request.uri().query().unwrap_or_default();
+        let mut tokens = url::form_urlencoded::parse(query.as_bytes())
+            .filter(|(k, _)| k == "token")
+            .map(|(_, v)| v);
+        match (tokens.next(), tokens.next()) {
+            (Some(t), None) if same_token(&t, &self.token) => Ok(()),
+            _ => Err(StatusCode::UNAUTHORIZED),
+        }
+    }
+}
+
+/// Constant-time comparison.
+fn same_token(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+/// The value of a header sent exactly once.
+fn single(headers: &HeaderMap, name: header::HeaderName) -> Option<&[u8]> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(v), None) => Some(v.as_bytes()),
+        _ => None,
+    }
+}
+
+type RecorderSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+/// The WebSocket handshake of one connection; `None` when it was refused,
+/// malformed or too slow.
+async fn handshake(stream: tokio::net::TcpStream, auth: &RecorderAuth) -> Option<RecorderSocket> {
+    #[allow(clippy::result_large_err)] // tungstenite's callback signature
+    let callback = |request: &tungstenite::handshake::server::Request,
+                    response: tungstenite::handshake::server::Response| {
+        match auth.check(request) {
+            Ok(()) => Ok(response),
+            Err(status) => {
+                tracing::debug!(%status, "refused a connection to the skill recorder");
+                let mut refusal = http::Response::new(None);
+                *refusal.status_mut() = status;
+                refusal.headers_mut().insert(
+                    header::CONNECTION,
+                    header::HeaderValue::from_static("close"),
+                );
+                Err(refusal)
+            }
+        }
+    };
+    let upgrade = tokio_tungstenite::accept_hdr_async(stream, callback);
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, upgrade)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Accepts connections until one passes `auth`. Handshakes run side by side,
+/// so a stray or stalled connection neither ends the session nor delays the
+/// viewer.
+async fn accept_recorder(
+    listener: tokio::net::TcpListener,
+    auth: Arc<RecorderAuth>,
+) -> RecorderSocket {
+    // Dropping the set aborts what is still pending.
+    let mut handshakes = tokio::task::JoinSet::new();
+    let mut pending: VecDeque<tokio::task::AbortHandle> = VecDeque::new();
+    loop {
+        tokio::select! {
+            // Finished handshakes first: a flood of connections must not evict
+            // or outrun the viewer.
+            biased;
+            Some(done) = handshakes.join_next() => {
+                if let Ok(Some(ws)) = done {
+                    return ws;
+                }
+                pending.retain(|h| !h.is_finished());
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    if pending.len() >= MAX_PENDING_HANDSHAKES
+                        && let Some(oldest) = pending.pop_front()
+                    {
+                        oldest.abort();
+                    }
+                    let auth = auth.clone();
+                    pending.push_back(
+                        handshakes.spawn(async move { handshake(stream, &auth).await }),
+                    );
+                }
+                // The peer went away before the accept, or file descriptors
+                // ran out: neither is a reason to end the session.
+                Err(e) => {
+                    tracing::debug!(error = %e, "skill recorder accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+        }
+    }
+}
+
+/// Receives one recording from the authenticated viewer on a loopback
+/// WebSocket.
 async fn receive_recording(
     listener: tokio::net::TcpListener,
+    auth: RecorderAuth,
     timeout: Duration,
 ) -> Result<Vec<u8>, CuaError> {
     use futures_util::StreamExt;
     let fut = async {
-        let (stream, _) = listener.accept().await.map_err(internal)?;
-        let mut ws = tokio_tungstenite::accept_async(stream)
-            .await
-            .map_err(internal)?;
+        let mut ws = accept_recorder(listener, Arc::new(auth)).await;
         let mut data = vec![];
         while let Some(msg) = ws.next().await {
             match msg {
-                Ok(tokio_tungstenite::tungstenite::Message::Binary(b)) => {
+                Ok(tungstenite::Message::Binary(b)) => {
                     if data.len() + b.len() > MAX_RECORDING_BYTES {
                         return Err(CuaError::InvalidArgument("recording exceeds 1 GiB".into()));
                     }
                     data.extend_from_slice(&b);
                 }
-                Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => break,
+                Ok(tungstenite::Message::Close(_)) | Err(_) => break,
                 Ok(_) => {}
             }
         }
@@ -540,17 +836,38 @@ async fn receive_recording(
         .map_err(|_| CuaError::Timeout("recording timeout (30 minutes)".into()))?
 }
 
+/// The viewer URL in recording mode. The options go in the fragment, which the
+/// viewer reads like the query: `record_url` holds the session token, and a
+/// fragment is never sent to the viewer's server.
+fn recording_viewer_url(mut viewer: url::Url, auth: &RecorderAuth) -> url::Url {
+    let options = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("autorecord", "true")
+        .append_pair("record_format", "mp4")
+        .append_pair("record_url", &auth.record_url())
+        .finish();
+    let fragment = match viewer.fragment() {
+        Some(f) if !f.is_empty() => format!("{f}&{options}"),
+        _ => options,
+    };
+    viewer.set_fragment(Some(&fragment));
+    viewer
+}
+
 /// `cua skills record`.
-#[allow(clippy::too_many_arguments)]
 pub async fn cmd_record(
     viewer_url: String,
-    provider: String,
-    model: Option<String>,
-    api_key: Option<String>,
+    cap: Captioner,
     name: Option<String>,
     description: Option<String>,
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
+    if let Some(n) = name.as_deref().filter(|n| !is_new_skill_name(n)) {
+        return Err(CuaError::InvalidArgument(format!(
+            "bad skill name {n:?}: use only letters, numbers, hyphens, and underscores"
+        )));
+    }
+    let viewer = url::Url::parse(&viewer_url)
+        .map_err(|e| CuaError::InvalidArgument(format!("viewer URL: {e}")))?;
     if std::process::Command::new("ffmpeg")
         .arg("-version")
         .stdout(std::process::Stdio::null())
@@ -563,17 +880,12 @@ pub async fn cmd_record(
                 .into(),
         ));
     }
-    let cap = Captioner::resolve(&provider, model, api_key)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(internal)?;
     let port = listener.local_addr().map_err(internal)?.port();
-    let mut u = url::Url::parse(&viewer_url)
-        .map_err(|e| CuaError::InvalidArgument(format!("viewer URL: {e}")))?;
-    u.query_pairs_mut()
-        .append_pair("autorecord", "true")
-        .append_pair("record_format", "mp4")
-        .append_pair("record_url", &format!("ws://localhost:{port}"));
+    let auth = RecorderAuth::new(&viewer, port)?;
+    let u = recording_viewer_url(viewer, &auth);
     line(out, format!("Recording server started on port {port}"));
     line(
         out,
@@ -582,7 +894,7 @@ pub async fn cmd_record(
     line(out, format!("Viewer: {u}"));
     let _ = out.flush();
     util::open_browser(u.as_str());
-    let data = receive_recording(listener, Duration::from_secs(30 * 60)).await?;
+    let data = receive_recording(listener, auth, Duration::from_secs(30 * 60)).await?;
     if data.is_empty() {
         return Err(CuaError::InvalidArgument(
             "no recording data received".into(),
@@ -596,10 +908,7 @@ pub async fn cmd_record(
         Some(n) => n,
         None => loop {
             let n = util::prompt_line("Enter skill name: ").unwrap_or_default();
-            if !n.is_empty()
-                && n.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
+            if is_new_skill_name(&n) {
                 break n;
             }
             eprintln!("Use only letters, numbers, hyphens, and underscores.");
@@ -607,7 +916,8 @@ pub async fn cmd_record(
     };
     let mut final_name = base.clone();
     let mut i = 1;
-    while skill_path(&final_name)?.exists() {
+    // Not `exists`, which misses a dangling symlink.
+    while skill_path(&final_name)?.symlink_metadata().is_ok() {
         final_name = format!("{base}-{i}");
         i += 1;
     }
@@ -643,6 +953,71 @@ pub async fn cmd_record(
 mod tests {
     use super::*;
 
+    /// `cua skills record <flags>` as the key it would use.
+    fn key(flags: &[&str], stdin: &str, env: Option<&str>) -> Result<String, CuaError> {
+        #[derive(clap::Parser)]
+        struct P {
+            #[command(flatten)]
+            key: KeyArgs,
+        }
+        <P as clap::Parser>::parse_from([&["record"], flags].concat())
+            .key
+            .read(
+                "anthropic",
+                || Ok(stdin.into()),
+                |var| {
+                    assert_eq!(var, "ANTHROPIC_API_KEY");
+                    env.map(str::to_string)
+                },
+            )
+    }
+
+    #[test]
+    fn the_captioning_key_comes_from_a_file_stdin_or_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        let file = ["--api-key-file", path.to_str().unwrap()];
+        std::fs::write(&path, "  sk-file\r\n").unwrap();
+        assert_eq!(key(&file, "", Some("sk-env")).unwrap(), "sk-file");
+        assert_eq!(
+            key(&["--api-key-stdin"], "sk-stdin\n", Some("sk-env")).unwrap(),
+            "sk-stdin"
+        );
+        assert_eq!(key(&[], "sk-stdin", Some("sk-env")).unwrap(), "sk-env");
+        assert_eq!(key_env("openai"), "OPENAI_API_KEY");
+
+        // An explicit source never falls back to the environment.
+        for text in ["", " \n", "sk-one\nsk-two\n", "KEY = sk-one"] {
+            std::fs::write(&path, text).unwrap();
+            let e = key(&file, "", Some("sk-env")).unwrap_err().to_string();
+            assert!(!e.contains("sk-"), "{e}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(key(&file, "", Some("sk-env")).is_err());
+        assert!(key(&["--api-key-stdin"], "", Some("sk-env")).is_err());
+        for env in [None, Some("")] {
+            let e = key(&[], "sk-stdin", env).unwrap_err();
+            assert!(matches!(e, CuaError::ProviderNotConfigured(_)), "{e:?}");
+            assert!(e.to_string().contains("--api-key-file"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_captioning_key_on_the_command_line_is_refused_and_never_repeated() {
+        for flags in [
+            &["--api-key", "sk-argv"][..],
+            &["--api-key=sk-argv"],
+            &["-k", "sk-argv"],
+            &["-ksk-argv"],
+            &["--api-key"],
+        ] {
+            let e = key(flags, "sk-stdin", Some("sk-env")).unwrap_err();
+            assert!(matches!(e, CuaError::InvalidArgument(_)), "{e:?}");
+            let e = e.to_string();
+            assert!(e.contains("--api-key-file") && !e.contains("sk-"), "{e}");
+        }
+    }
+
     #[test]
     fn front_matter() {
         let (n, d, b) =
@@ -666,6 +1041,254 @@ mod tests {
     #[test]
     fn skill_names_cannot_escape() {
         assert!(skill_path("../x").is_err());
+        for bad in ["", ".", "..", "/x", "a/b", "a\\b", "C:x", "a\nb", "a\0b"] {
+            assert!(skill_path(bad).is_err(), "{bad:?}");
+        }
         assert!(skill_path("ok-name").is_ok());
+        assert!(is_new_skill_name("ok-name_1"));
+        for bad in ["", "..", "a b", "a.b", "a\nb", "caf\u{e9}"] {
+            assert!(!is_new_skill_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_skill_never_writes_into_something_already_there() {
+        let home = tempfile::tempdir().unwrap();
+        let skill = home.path().join("skills/demo");
+        assert!(create_skill_dirs(&skill).unwrap().is_dir());
+        assert!(create_skill_dirs(&skill).is_err());
+        #[cfg(unix)]
+        {
+            let outside = home.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            for target in [outside.clone(), home.path().join("missing")] {
+                let link = home.path().join("skills/link");
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                assert!(create_skill_dirs(&link).is_err());
+                std::fs::remove_file(&link).unwrap();
+            }
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+            assert!(!home.path().join("missing").exists());
+        }
+    }
+
+    const VIEWER: &str = "https://viewer.test";
+
+    fn auth(port: u16) -> RecorderAuth {
+        let viewer = url::Url::parse(&format!("{VIEWER}/viewer/#ticket=abc")).unwrap();
+        RecorderAuth::new(&viewer, port).unwrap()
+    }
+
+    #[test]
+    fn viewer_url_carries_the_session_in_the_fragment() {
+        let viewer = url::Url::parse("https://viewer.test/viewer/?a=1#ticket=abc").unwrap();
+        let auth = RecorderAuth::new(&viewer, 4321).unwrap();
+        assert_eq!(auth.token.len(), 43, "32 bytes, base64url without padding");
+        assert_ne!(
+            auth.token,
+            RecorderAuth::new(&viewer, 4321).unwrap().token,
+            "one token per session"
+        );
+        let u = recording_viewer_url(viewer, &auth);
+        assert_eq!(u.query(), Some("a=1"), "the server never sees the token");
+        let options: Vec<(String, String)> =
+            url::form_urlencoded::parse(u.fragment().unwrap().as_bytes())
+                .into_owned()
+                .collect();
+        let expected = [
+            ("ticket", "abc".to_string()),
+            ("autorecord", "true".to_string()),
+            ("record_format", "mp4".to_string()),
+            (
+                "record_url",
+                format!("ws://127.0.0.1:4321/?token={}", auth.token),
+            ),
+        ];
+        assert_eq!(options, expected.map(|(k, v)| (k.to_string(), v)));
+    }
+
+    #[test]
+    fn origin_is_the_one_a_browser_sends() {
+        for (viewer, origin) in [
+            ("http://127.0.0.1:3211/viewer/", "http://127.0.0.1:3211"),
+            ("http://[::1]:3211/viewer/", "http://[::1]:3211"),
+            ("https://GW.example:443/a/viewer/", "https://gw.example"),
+        ] {
+            let viewer = url::Url::parse(viewer).unwrap();
+            assert_eq!(RecorderAuth::new(&viewer, 1).unwrap().origin, origin);
+        }
+        // These have no origin of their own: their pages send `Origin: null`.
+        for viewer in ["file:///tmp/viewer.html", "data:text/html,x"] {
+            assert!(RecorderAuth::new(&url::Url::parse(viewer).unwrap(), 1).is_err());
+        }
+    }
+
+    /// Sends one upgrade request and returns the status line's code.
+    async fn upgrade_status(port: u16, target: &str, headers: &[(&str, &str)]) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut request = format!(
+            "GET {target} HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        );
+        for (k, v) in headers {
+            request.push_str(&format!("{k}: {v}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        // A refused connection is closed, so this ends.
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or_else(|| panic!("no status in {response:?}"))
+    }
+
+    /// Delivers a recording the way the viewer does.
+    async fn deliver(url: &str, chunks: &[&[u8]]) {
+        use futures_util::SinkExt;
+        use tungstenite::client::IntoClientRequest;
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, VIEWER.parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        for chunk in chunks {
+            ws.send(tungstenite::Message::Binary(chunk.to_vec().into()))
+                .await
+                .unwrap();
+        }
+        ws.close(None).await.unwrap();
+    }
+
+    type Receiving = tokio::task::JoinHandle<Result<Vec<u8>, CuaError>>;
+
+    /// A session that is waiting for its recording: port, token, record URL.
+    async fn session(timeout: Duration) -> (u16, String, String, Receiving) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let auth = auth(port);
+        let (token, url) = (auth.token.clone(), auth.record_url());
+        let task = tokio::spawn(receive_recording(listener, auth, timeout));
+        (port, token, url, task)
+    }
+
+    #[tokio::test]
+    async fn bad_tokens_are_refused_and_the_viewer_still_delivers() {
+        let (port, token, url, task) = session(Duration::from_secs(30)).await;
+        let host = format!("127.0.0.1:{port}");
+        let headers = [("Host", host.as_str()), ("Origin", VIEWER)];
+        let other = auth(port).token;
+        for target in [
+            "/".to_string(),
+            "/?token=".to_string(),
+            format!("/?token={other}"),
+            format!("/?token={}", &token[..42]),
+            format!("/?token={token}A"),
+            format!("/?TOKEN={token}"),
+            format!("/{token}"),
+            // Twice, whichever comes first, and however it is spelled.
+            format!("/?token={token}&token={token}"),
+            format!("/?token={other}&token={token}"),
+            format!("/?token={token}&%74oken={other}"),
+        ] {
+            assert_eq!(
+                upgrade_status(port, &target, &headers).await,
+                401,
+                "{target}"
+            );
+        }
+        deliver(&url, &[b"one", b"two"]).await;
+        assert_eq!(task.await.unwrap().unwrap(), b"onetwo");
+    }
+
+    #[tokio::test]
+    async fn bad_hosts_and_origins_are_refused_and_the_viewer_still_delivers() {
+        let (port, token, url, task) = session(Duration::from_secs(30)).await;
+        let target = format!("/?token={token}");
+        let host = format!("127.0.0.1:{port}");
+        let host = host.as_str();
+        let rebound = format!("evil.test:{port}");
+        let suffixed = format!("localhost.evil.test:{port}");
+        let cases: Vec<Vec<(&str, &str)>> = vec![
+            vec![("Host", host)],
+            vec![("Host", host), ("Origin", "null")],
+            vec![("Host", host), ("Origin", "https://evil.test")],
+            vec![("Host", host), ("Origin", "http://viewer.test")],
+            vec![("Host", host), ("Origin", "https://viewer.test:8443")],
+            vec![("Host", host), ("Origin", "https://viewer.test.evil.test")],
+            vec![("Host", host), ("Origin", VIEWER), ("Origin", VIEWER)],
+            vec![
+                ("Host", host),
+                ("Origin", VIEWER),
+                ("Origin", "https://evil.test"),
+            ],
+            vec![("Origin", VIEWER)],
+            vec![("Host", "127.0.0.1"), ("Origin", VIEWER)],
+            vec![("Host", "127.0.0.1:1"), ("Origin", VIEWER)],
+            vec![("Host", &rebound), ("Origin", VIEWER)],
+            vec![("Host", &suffixed), ("Origin", VIEWER)],
+            vec![("Host", host), ("Host", host), ("Origin", VIEWER)],
+            vec![("Host", host), ("Host", &rebound), ("Origin", VIEWER)],
+        ];
+        for headers in cases {
+            assert_eq!(
+                upgrade_status(port, &target, &headers).await,
+                403,
+                "{headers:?}"
+            );
+        }
+        // `localhost` names the same listener.
+        deliver(&url.replace("127.0.0.1", "localhost"), &[b"ok"]).await;
+        assert_eq!(task.await.unwrap().unwrap(), b"ok");
+    }
+
+    #[tokio::test]
+    async fn stalled_connections_do_not_keep_the_viewer_out() {
+        use tokio::io::AsyncWriteExt;
+        let (port, _, url, task) = session(Duration::from_secs(30)).await;
+        let mut stalled = vec![];
+        for i in 0..MAX_PENDING_HANDSHAKES * 2 {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            if i % 2 == 0 {
+                s.write_all(b"GET / HTTP/1.1\r\nHost:").await.unwrap();
+            }
+            stalled.push(s);
+        }
+        // Garbage, and a peer that leaves at once.
+        let mut garbage = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        garbage.write_all(b"\x16\x03\x01\r\n\r\n").await.unwrap();
+        drop(garbage);
+        tokio::time::timeout(HANDSHAKE_TIMEOUT / 2, deliver(&url, &[b"ok"]))
+            .await
+            .expect("the viewer does not wait for stalled handshakes");
+        assert_eq!(task.await.unwrap().unwrap(), b"ok");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_handshake_is_dropped() {
+        use tokio::io::AsyncReadExt;
+        let (port, _, _, task) = session(Duration::from_secs(30)).await;
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let read = tokio::time::timeout(HANDSHAKE_TIMEOUT * 2, s.read(&mut [0u8; 1])).await;
+        assert_eq!(read.expect("closed by the server").unwrap(), 0);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn refused_connections_do_not_extend_the_deadline() {
+        let (port, _, _, task) = session(Duration::from_millis(500)).await;
+        assert_eq!(upgrade_status(port, "/", &[]).await, 403);
+        assert!(matches!(task.await.unwrap(), Err(CuaError::Timeout(_))));
     }
 }

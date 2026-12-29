@@ -315,7 +315,8 @@ pub enum CloudCmd {
     #[command(after_help = "Examples:
   cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6
   cua cloud add aws --list
-  cua cloud add aws --down")]
+  cua cloud add aws --down --name aws-1
+  cua cloud add aws --down --all")]
     Add {
         #[command(subcommand)]
         cloud: AddCloud,
@@ -337,7 +338,8 @@ pub enum CloudCmd {
     Hosts(HostsCmd),
     /// The elastic pool's budget: a $/hour cap, a monthly cap, the
     /// autoscale switch. Without flags, shows them and what the clouds cost
-    /// now.
+    /// now. Only a person can change them: in an agent's shell it only shows
+    /// them.
     #[command(after_help = "Examples:
   cua cloud budget
   cua cloud budget --max-per-hour 2 --monthly 40
@@ -423,7 +425,7 @@ pub struct PlanArgs {
     /// Only your own devices.
     #[arg(long)]
     pub devices_only: bool,
-    /// A $/hour cap for this plan.
+    /// A $/hour cap for this plan, below the budget's.
     #[arg(long = "max-per-hour")]
     pub max_usd_per_hour: Option<f64>,
     /// Add the machines the plan needs.
@@ -512,7 +514,8 @@ pub enum AddCloud {
   cua cloud add aws --count 2 --type c7i.large
   cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6 --tag team=ml
   cua cloud add aws --list
-  cua cloud add aws --down")]
+  cua cloud add aws --down --name aws-1
+  cua cloud add aws --down --all")]
     Aws(crate::onboard::AwsArgs),
 }
 
@@ -1831,6 +1834,15 @@ mod tests {
             CloudCmd::Add { cloud: AddCloud::Aws(a) } if a.down && a.name.as_deref() == Some("aws-3")
         ));
         assert!(parse_err(&["add", "aws", "--list", "--down"]));
+        assert!(matches!(
+            parse(&["add", "aws", "--down", "--all", "-y"]),
+            CloudCmd::Add { cloud: AddCloud::Aws(a) } if a.down && a.all && a.yes && a.name.is_none()
+        ));
+        assert!(parse_err(&[
+            "add", "aws", "--down", "--all", "--name", "aws-3"
+        ]));
+        assert!(parse_err(&["add", "aws", "--all"]));
+        assert!(parse_err(&["add", "aws", "--yes"]));
         assert!(matches!(
             parse(&["disconnect", "AWS"]),
             CloudCmd::Disconnect { provider, delete: false } if provider == "AWS"

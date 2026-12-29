@@ -1,5 +1,4 @@
-// The TypeScript port must reproduce the Rust crate's golden trajectories:
-// libs/cua-driver/rust/crates/cua-cursor-motion/fixtures/golden.json.
+// The planner must reproduce the golden trajectories in fixtures/golden.json.
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
@@ -16,15 +15,7 @@ import {
   type Trajectory,
 } from '../src/index';
 
-const golden = JSON.parse(
-  readFileSync(
-    new URL(
-      '../../../cua-driver/rust/crates/cua-cursor-motion/fixtures/golden.json',
-      import.meta.url
-    ),
-    'utf8'
-  )
-);
+const golden = JSON.parse(readFileSync(new URL('./fixtures/golden.json', import.meta.url), 'utf8'));
 
 /** Positions and times agree to a micro-point; the fixture rounds to 1e-9. */
 const TOL = 1e-6;

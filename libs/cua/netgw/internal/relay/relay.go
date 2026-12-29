@@ -19,7 +19,6 @@ package relay
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -31,6 +30,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/events"
+	"github.com/trycua/cua/libs/cua/netgw/internal/serve"
 	"github.com/trycua/cua/libs/cua/netgw/internal/tree"
 )
 
@@ -128,20 +128,28 @@ func Run(ctx context.Context, path string) error {
 		}
 	}
 	go tree.Serve(in, peers, dial, dialTimeout)
-	for {
-		c, err := out.Accept()
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			return err
+	links := tree.NewLinks(tree.MaxLinks, tree.MaxLinks)
+	peers.OnChange(func() {
+		links.EndUnless(func(m netip.Addr) bool { _, ok := peers.Socket(m); return ok })
+	})
+	slots := make(chan struct{}, tree.MaxLinks)
+	serve.Accept(out, func(c net.Conn) {
+		select {
+		case slots <- struct{}{}:
+		default:
+			reset(c)
+			return
 		}
-		go carry(c, peers, sink)
-	}
+		go func() {
+			defer func() { <-slots }()
+			carry(c, peers, links, sink)
+		}()
+	})
+	return nil
 }
 
 // carry takes one redirected connection of the guest to its tree member.
-func carry(c net.Conn, peers *tree.Peers, sink *events.Sink) {
+func carry(c net.Conn, peers *tree.Peers, links *tree.Links, sink *events.Sink) {
 	dst, err := originalDst(c)
 	if err != nil || !tree.Range.Contains(dst.Addr()) {
 		// Not a redirected tree connection (something that dialled the
@@ -149,17 +157,28 @@ func carry(c net.Conn, peers *tree.Peers, sink *events.Sink) {
 		c.Close()
 		return
 	}
+	link, ok := links.Add(dst.Addr())
+	if !ok {
+		reset(c)
+		return
+	}
+	defer link.End()
 	sock, ok := peers.Socket(dst.Addr())
 	if !ok {
 		sink.Emit(events.Blocked, tree.ReasonOtherTree, "tcp", dst)
 		reset(c)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	ctx, cancel := context.WithTimeout(link.Ctx, dialTimeout)
 	m, err := tree.Dial(ctx, sock, peers.Self(), dst.Port())
 	cancel()
 	if err != nil {
 		log.Debugf("tree member %s: %v", dst, err)
+		reset(c)
+		return
+	}
+	defer m.Close()
+	if !link.Attach(m) || !link.Attach(c) {
 		reset(c)
 		return
 	}

@@ -133,15 +133,16 @@ def explode_task(task: CuaTask, modality: str) -> list[PreparedExample]:
 
 def crop_element_image(screenshot_path: str, frame: tuple[float, float, float, float] | None):
     """Crop one element out of its task's screenshot, falling back to the
-    whole image if the frame is missing or degenerate."""
+    whole image if the frame is missing or degenerate. `frame` is
+    `[x0, y0, x1, y1]`, like every `CuaTask` element frame."""
     if Image is None:
         raise RuntimeError("cropping screenshots requires the 'pillow' package")
     image = Image.open(screenshot_path).convert("RGB")
     if frame is None:
         return image
-    x, y, w, h = frame
-    x0, y0 = max(0, int(x)), max(0, int(y))
-    x1, y1 = min(image.width, int(x + w)), min(image.height, int(y + h))
+    left, top, right, bottom = frame
+    x0, y0 = max(0, int(left)), max(0, int(top))
+    x1, y1 = min(image.width, int(right)), min(image.height, int(bottom))
     if x1 <= x0 or y1 <= y0:
         return image
     return image.crop((x0, y0, x1, y1))
@@ -217,11 +218,10 @@ class NanoPreparedDataset(Dataset):
         if modality not in ("text", "multimodal"):
             raise ValueError(f"unknown modality: {modality!r}")
         self.modality = modality
-        self.rows = [
-            json.loads(line)
-            for line in Path(jsonl_path).read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        # Not str.splitlines(): it also splits on U+2028 and friends, which
+        # `build_split` writes unescaped inside JSON strings.
+        with Path(jsonl_path).open(encoding="utf-8") as handle:
+            self.rows = [json.loads(line) for line in handle if line.strip()]
         if not self.rows:
             raise ValueError(f"no rows in {jsonl_path}")
         self.features = None

@@ -40,6 +40,9 @@ pub const LAST_LOG_LEN: usize = 100;
 
 const SPOOL_FILE: &str = "spool.jsonl";
 const LAST_FILE: &str = "last_events.jsonl";
+/// Largest spool or `show-last` log read back (far above what
+/// [`MAX_SPOOL`] and [`LAST_LOG_LEN`] events take).
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const FIRST_RUN_FILE: &str = "first_run_recorded";
 const FUNNEL_DIR: &str = "funnel";
 const HOURLY_DIR: &str = "hourly";
@@ -85,6 +88,9 @@ pub enum NoticeMode {
 struct Queue {
     events: VecDeque<Value>,
     in_flight: bool,
+    /// The events being sent, oldest first, until each is settled (delivered,
+    /// refused or spooled). An exiting process spools them.
+    sending: VecDeque<Value>,
     flush_requested: bool,
     spool_loaded: bool,
 }
@@ -102,6 +108,9 @@ struct Inner {
     notice_mode: Mutex<NoticeMode>,
     sink: Arc<dyn Sink>,
     queue: Mutex<Queue>,
+    /// Held to read, change and replace the spool or the `show-last` log, so
+    /// the sender thread and an exiting process do not undo each other.
+    files: Mutex<()>,
     cond: Condvar,
     identity: Mutex<Option<Identity>>,
     session_id: String,
@@ -204,9 +213,11 @@ impl Builder {
                 queue: Mutex::new(Queue {
                     events: VecDeque::new(),
                     in_flight: false,
+                    sending: VecDeque::new(),
                     flush_requested: false,
                     spool_loaded: false,
                 }),
+                files: Mutex::new(()),
                 cond: Condvar::new(),
                 identity: Mutex::new(None),
                 session_id: hex::encode(id),
@@ -227,6 +238,13 @@ impl Builder {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Prints a line to stderr. `eprintln!` panics when stderr is a pipe nobody
+/// reads any more, and telemetry must never fail the product call it is in.
+fn say(text: &str) -> bool {
+    use std::io::Write as _;
+    writeln!(std::io::stderr(), "{text}").is_ok()
 }
 
 static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
@@ -332,6 +350,7 @@ impl Telemetry {
         if !enabled {
             lock(&self.inner.queue).events.clear();
             if let Some(dir) = self.state_dir() {
+                let _files = lock(&self.inner.files);
                 fsutil::remove(&dir.join(SPOOL_FILE))?;
                 // Off also stops linking; the next sign-in offers it again.
                 fsutil::remove(&dir.join(link::ACCOUNT_FILE))?;
@@ -565,13 +584,17 @@ impl Telemetry {
             return false;
         }
         if !self.notice_shown() {
-            eprintln!("{}", notice::TEXT);
+            if !say(notice::TEXT) {
+                return false;
+            }
             self.acknowledge_notice();
             self.inner.notice_shown_here.store(true, Ordering::SeqCst);
             return true;
         }
         if self.link_notice_due() {
-            eprintln!("{}", link::NOTICE_TEXT);
+            if !say(link::NOTICE_TEXT) {
+                return false;
+            }
             self.acknowledge_link_notice();
             self.inner
                 .link_notice_shown_here
@@ -583,10 +606,15 @@ impl Telemetry {
 
     pub(crate) fn identity(&self) -> Identity {
         let mut g = lock(&self.inner.identity);
-        if let Some(i) = g.as_ref() {
+        let dir = self.state_dir();
+        // Another process may have started over with a new install id (a
+        // sign-out, `reset-id`): this one must not go on with the old one.
+        if let Some(i) = g.as_ref()
+            && (!i.persisted || dir.as_deref().and_then(Identity::peek).as_ref() == Some(&i.id))
+        {
             return i.clone();
         }
-        let i = match self.state_dir() {
+        let i = match dir {
             Some(d) => Identity::load_or_create(&d),
             None => Identity::ephemeral(),
         };
@@ -774,7 +802,7 @@ impl Telemetry {
             .and_then(config::parse_bool)
             .unwrap_or(false)
         {
-            eprintln!("[cua telemetry] {payload}");
+            say(&format!("[cua telemetry] {payload}"));
         }
         self.enqueue(payload);
         Captured::Queued
@@ -981,7 +1009,8 @@ impl Telemetry {
             "status": status,
             "payload": payload,
         });
-        let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        let _files = lock(&self.inner.files);
+        let mut lines: Vec<String> = fsutil::read_text_capped(&path, MAX_FILE_BYTES)
             .map(|t| t.lines().map(str::to_string).collect())
             .unwrap_or_default();
         lines.push(line.to_string());
@@ -999,7 +1028,8 @@ impl Telemetry {
         let Some(dir) = self.state_dir() else {
             return vec![];
         };
-        let text = std::fs::read_to_string(dir.join(LAST_FILE)).unwrap_or_default();
+        let text =
+            fsutil::read_text_capped(&dir.join(LAST_FILE), MAX_FILE_BYTES).unwrap_or_default();
         let mut order: Vec<String> = Vec::new();
         let mut by_id: std::collections::HashMap<String, Value> = Default::default();
         for l in text.lines() {
@@ -1069,6 +1099,7 @@ impl Telemetry {
             let n = q.events.len().min(BATCH_SIZE);
             let batch: Vec<Value> = q.events.drain(..n).collect();
             q.in_flight = true;
+            q.sending = batch.iter().cloned().collect();
             (batch, load_spool)
         };
         let mut batch = batch;
@@ -1076,17 +1107,15 @@ impl Telemetry {
             batch.extend(self.take_spool());
         }
         let mut delivered = 0;
-        if !batch.is_empty() {
-            // Re-check the switch: a user who turned telemetry off since
-            // these were queued gets nothing sent.
-            if !self.is_enabled() {
-                batch.clear();
-            }
-        }
-        // No project for this `CUA_ENV`: `is_enabled` is already false, so
-        // the batch is empty; never fall back to production's key.
+        // No project for this `CUA_ENV`: telemetry is off, so nothing is
+        // sent below; never fall back to production's key.
         let api_key = config::posthog_key(&*self.inner.env).unwrap_or_default();
         for chunk in batch.chunks(BATCH_SIZE) {
+            // Re-check the switch, uncached: a user who turned telemetry off
+            // since these were queued gets nothing sent.
+            if !self.is_enabled_now() {
+                break;
+            }
             let body = serde_json::json!({
                 "api_key": api_key,
                 "batch": chunk,
@@ -1094,24 +1123,39 @@ impl Telemetry {
             match self.inner.sink.send(&body) {
                 Ok(()) => {
                     delivered += chunk.len();
+                    if !self.settle(chunk) {
+                        self.unspool(chunk);
+                    }
                     for e in chunk {
                         self.log_last(e, "sent");
                     }
                 }
                 Err(SendError::Forbidden) => {
+                    if !self.settle(chunk) {
+                        self.unspool(chunk);
+                    }
                     for e in chunk {
                         self.log_last(e, "refused");
                     }
                 }
                 Err(SendError::Failed(_)) => {
-                    self.spool(chunk);
-                    for e in chunk {
-                        self.log_last(e, "spooled");
+                    // `shutdown` may have spooled them already.
+                    let files = lock(&self.inner.files);
+                    let spooled = self.settle(chunk) && self.spool_locked(chunk, &files);
+                    drop(files);
+                    if spooled {
+                        for e in chunk {
+                            self.log_last(e, "spooled");
+                        }
                     }
                 }
             }
         }
-        lock(&self.inner.queue).in_flight = false;
+        {
+            let mut q = lock(&self.inner.queue);
+            q.in_flight = false;
+            q.sending.clear();
+        }
         self.inner.cond.notify_all();
         delivered
     }
@@ -1152,14 +1196,33 @@ impl Telemetry {
         }
     }
 
+    /// Takes `chunk` off the events being sent. False when `shutdown` took
+    /// them first: they are in the spool.
+    fn settle(&self, chunk: &[Value]) -> bool {
+        let mut q = lock(&self.inner.queue);
+        let before = q.sending.len();
+        q.sending
+            .retain(|e| !chunk.iter().any(|c| c["uuid"] == e["uuid"]));
+        q.sending.len() < before
+    }
+
     /// Process exit: flushes for at most `budget`, then moves anything
-    /// still queued to the offline spool so it is sent by a later process.
-    /// Never waits longer than `budget`.
+    /// still queued or on its way to the offline spool so it is sent by a
+    /// later process. Never waits longer than `budget`.
     pub fn shutdown(&self, budget: Duration) {
         self.flush(budget);
-        let rest: Vec<Value> = lock(&self.inner.queue).events.drain(..).collect();
-        if !rest.is_empty() && self.is_enabled() {
-            self.spool(&rest);
+        let files = lock(&self.inner.files);
+        let rest: Vec<Value> = {
+            let mut q = lock(&self.inner.queue);
+            let mut rest: Vec<Value> = q.sending.drain(..).collect();
+            rest.extend(q.events.drain(..));
+            rest
+        };
+        // Taken and spooled under one lock, so a send that ends meanwhile
+        // finds its events in the spool ([`Self::unspool`]).
+        let kept = !rest.is_empty() && self.spool_locked(&rest, &files);
+        drop(files);
+        if kept {
             for e in &rest {
                 self.log_last(e, "spooled");
             }
@@ -1171,10 +1234,27 @@ impl Telemetry {
         lock(&self.inner.queue).events.len()
     }
 
-    fn spool(&self, events: &[Value]) {
-        let Some(dir) = self.state_dir() else { return };
+    /// [`Self::is_enabled`] as the switches are now, not as they were up to
+    /// 5 s ago.
+    fn is_enabled_now(&self) -> bool {
+        self.refresh();
+        self.is_enabled()
+    }
+
+    /// Keeps `events` for a later process. Returns false, keeping nothing,
+    /// when telemetry is off by now: off means nothing is kept for later.
+    /// The caller holds the files lock, and took `events` off the queue under
+    /// it, so another thread finds them in one place or the other.
+    fn spool_locked(&self, events: &[Value], _files: &std::sync::MutexGuard<'_, ()>) -> bool {
+        let Some(dir) = self.state_dir() else {
+            return false;
+        };
         let path = dir.join(SPOOL_FILE);
-        let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        // Under the lock: turning telemetry off deletes the spool under it.
+        if !self.is_enabled_now() {
+            return false;
+        }
+        let mut lines: Vec<String> = fsutil::read_text_capped(&path, MAX_FILE_BYTES)
             .map(|t| t.lines().map(str::to_string).collect())
             .unwrap_or_default();
         lines.extend(events.iter().map(Value::to_string));
@@ -1182,33 +1262,66 @@ impl Telemetry {
             let cut = lines.len() - MAX_SPOOL;
             lines.drain(..cut);
         }
-        let _ = fsutil::write_atomic(&path, (lines.join("\n") + "\n").as_bytes());
+        fsutil::write_atomic(&path, (lines.join("\n") + "\n").as_bytes()).is_ok()
     }
 
+    /// Takes `events` (delivered or refused after `shutdown` spooled them)
+    /// out of the spool again.
+    fn unspool(&self, events: &[Value]) {
+        let Some(dir) = self.state_dir() else { return };
+        let path = dir.join(SPOOL_FILE);
+        let _files = lock(&self.inner.files);
+        let Ok(text) = fsutil::read_text_capped(&path, MAX_FILE_BYTES) else {
+            return;
+        };
+        let sent: std::collections::HashSet<&str> =
+            events.iter().filter_map(|e| e["uuid"].as_str()).collect();
+        let left: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                serde_json::from_str::<Value>(l)
+                    .ok()
+                    .and_then(|v| v["uuid"].as_str().map(|u| !sent.contains(u)))
+                    .unwrap_or(true)
+            })
+            .collect();
+        let _ = if left.is_empty() {
+            fsutil::remove(&path)
+        } else {
+            fsutil::write_atomic(&path, (left.join("\n") + "\n").as_bytes())
+        };
+    }
+
+    /// Moves the spool's events to the ones being sent and returns them.
     fn take_spool(&self) -> Vec<Value> {
         let Some(dir) = self.state_dir() else {
             return vec![];
         };
         let path = dir.join(SPOOL_FILE);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return vec![];
-        };
+        // Held to the end: `shutdown` finds the events in the spool or among
+        // the ones being sent, never in neither.
+        let _files = lock(&self.inner.files);
+        let text = fsutil::read_text_capped(&path, MAX_FILE_BYTES).unwrap_or_default();
         let _ = fsutil::remove(&path);
         let oldest = SystemTime::now()
             .checked_sub(SPOOL_MAX_AGE)
             .map(rfc3339)
             .unwrap_or_default();
-        text.lines()
+        let events: Vec<Value> = text
+            .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|v| {
-                v["timestamp"]
-                    .as_str()
-                    .is_some_and(|t| t >= oldest.as_str())
-                    && v["event"]
+                payload_ok(v)
+                    && v["timestamp"]
                         .as_str()
-                        .is_some_and(|e| e == "$identify" || schema::spec(e).is_some())
+                        .is_some_and(|t| t >= oldest.as_str())
             })
-            .collect()
+            .take(MAX_SPOOL)
+            .collect();
+        lock(&self.inner.queue)
+            .sending
+            .extend(events.iter().cloned());
+        events
     }
 
     /// The sink's endpoint.
@@ -1219,7 +1332,7 @@ impl Telemetry {
     /// Whether the offline spool holds events.
     pub fn spooled(&self) -> usize {
         self.state_dir()
-            .and_then(|d| std::fs::read_to_string(d.join(SPOOL_FILE)).ok())
+            .and_then(|d| fsutil::read_text_capped(&d.join(SPOOL_FILE), MAX_FILE_BYTES).ok())
             .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
             .unwrap_or(0)
     }
@@ -1275,6 +1388,56 @@ pub struct Status {
     pub config_path: String,
     /// Events waiting in the offline spool.
     pub spooled: usize,
+}
+
+/// Whether `payload` is one this client could have built. The spool is a
+/// plain file, so what comes back from it is checked like a fresh event: only
+/// declared properties with values from their vocabulary, and ids and a time
+/// of the right shape. Anything else never leaves the machine.
+fn payload_ok(payload: &Value) -> bool {
+    let Some(p) = payload.as_object() else {
+        return false;
+    };
+    let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or_default();
+    let shaped = |s: &str, like: &str| {
+        s.len() == like.len()
+            && s.bytes().zip(like.bytes()).all(|(c, l)| match l {
+                b'0' => c.is_ascii_digit(),
+                b'f' => c.is_ascii_hexdigit(),
+                l => c == l,
+            })
+    };
+    let install_id = |s: &str| schema::value_ok(schema::Kind::RandomId, &Value::from(s));
+    let Some(props) = p.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    if p.len() != 5
+        || !shaped(text("uuid"), "ffffffff-ffff-ffff-ffff-ffffffffffff")
+        || !shaped(text("timestamp"), "0000-00-00T00:00:00Z")
+    {
+        return false;
+    }
+    let linked = link::valid_account_id(text("distinct_id"));
+    if text("event") == "$identify" {
+        let prop = |k: &str| props.get(k).and_then(Value::as_str).unwrap_or_default();
+        return linked
+            && props.len() == 5
+            && install_id(prop("$anon_distinct_id"))
+            && schema::PRODUCTS.contains(&prop("product"))
+            && props.get("$geoip_disable") == Some(&Value::Bool(true))
+            && prop("$lib") == "cua-telemetry"
+            && schema::is_strict_version(prop("$lib_version"));
+    }
+    // A linked event belongs to the account's person (see `capture_inner`);
+    // the schema declares the anonymous form.
+    if !(linked || install_id(text("distinct_id")))
+        || props.get("$process_person_profile") != Some(&Value::Bool(linked))
+    {
+        return false;
+    }
+    let mut anonymous = props.clone();
+    anonymous.insert("$process_person_profile".into(), Value::Bool(false));
+    schema::validate(text("event"), &anonymous).is_ok()
 }
 
 fn random_uuid() -> String {

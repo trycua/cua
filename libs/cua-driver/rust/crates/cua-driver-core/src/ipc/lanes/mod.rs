@@ -306,9 +306,8 @@ impl<R: AsyncBufRead + Unpin> Receiver<R> {
 }
 
 impl Client {
-    /// None only for an older daemon's positive, unversioned session ack.
-    /// Never downgrade on an auth error, a malformed ack or a partial call.
-    pub async fn connect(path: &str, surface: Surface) -> Result<Option<Self>> {
+    /// Refuses a daemon from before this protocol instead of downgrading.
+    pub async fn connect(path: &str, surface: Surface) -> Result<Self> {
         let stream = LocalIpcStream::connect(path, ConnectPolicy::STARTUP).await?;
         tokio::time::timeout(
             std::time::Duration::from_secs(4),
@@ -318,35 +317,11 @@ impl Client {
         .context("daemon session acknowledgement timed out")?
     }
 
-    async fn open(stream: LocalIpcStream, surface: Surface) -> Result<Option<Self>> {
+    async fn open(mut stream: LocalIpcStream, surface: Surface) -> Result<Self> {
+        // Ask for the pipe server's kernel session before splitting the stream.
         #[cfg(windows)]
-        {
-            // Query the pipe server's kernel session before splitting the stream,
-            // but defer raising any query error until after the legacy unversioned
-            // ack check so pre-v1 daemons still downgrade cleanly.
-            let server_session = os::pipe_server_session_id(&stream.0);
-            Self::open_with_session(stream, surface, server_session).await
-        }
-        #[cfg(unix)]
-        {
-            Self::open_inner(stream, surface).await
-        }
-    }
-
-    #[cfg(windows)]
-    async fn open_with_session(
-        stream: LocalIpcStream,
-        surface: Surface,
-        server_session: Result<u32>,
-    ) -> Result<Option<Self>> {
-        Self::open_inner(stream, surface, server_session).await
-    }
-
-    async fn open_inner(
-        mut stream: LocalIpcStream,
-        surface: Surface,
-        #[cfg(windows)] server_session: Result<u32>,
-    ) -> Result<Option<Self>> {
+        let server_session =
+            os::pipe_server_session_id(&stream.0).context("could not resolve daemon session id")?;
         let begin = json!({"method":"session_begin","args":Hello{version:VERSION, surface}});
         send(&mut stream, &begin).await?;
         #[cfg(unix)]
@@ -372,10 +347,10 @@ impl Client {
             result["session_begin"] == true,
             "invalid session acknowledgement"
         );
-        if result.get("version").is_none() {
-            return Ok(None);
-        }
-        ensure!(result["version"] == VERSION, "incompatible daemon protocol");
+        ensure!(
+            result["version"] == VERSION,
+            "the running daemon speaks another protocol version. Stop it with `cua-driver stop` and retry"
+        );
         let session: WindowSessionId = serde_json::from_value(result["session"].clone())?;
         ensure!(!session.0.is_empty(), "missing session id");
         #[cfg(unix)]
@@ -387,16 +362,15 @@ impl Client {
                     .as_str()
                     .context("missing frame mapping")?,
             )?;
-            let server_session = server_session.context("could not resolve daemon session id")?;
             Some(os::ReadHandle::for_session(id, server_session))
         };
         let frames = handle.as_ref().map(FrameReader::open).transpose()?;
-        Ok(Some(Self {
+        Ok(Self {
             session,
             frames,
             reader,
             writer,
-        }))
+        })
     }
 }
 

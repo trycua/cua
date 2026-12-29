@@ -13,7 +13,7 @@ use std::sync::Arc;
 use clap::{Args, Subcommand};
 use cua_sdk::{Cua, CuaError, DriveView};
 
-use crate::util::{hint_line, line};
+use crate::util::{boxed, hint_line, line};
 
 /// Whose view of the drive a command takes.
 #[derive(Args, Debug, Clone, Default)]
@@ -286,7 +286,7 @@ pub async fn run(
     let spaces = cua.spaces();
     match cmd {
         DriveCmd::Ls { path, view } => {
-            let l = spaces.volume_ls(path, view.view()).await?;
+            let l = boxed(|| spaces.volume_ls(path, view.view())).await?;
             if json {
                 let entries: Vec<_> = l
                     .entries
@@ -324,7 +324,7 @@ pub async fn run(
             }
         }
         DriveCmd::Named(NamedCmd::Ls) => {
-            let vols = spaces.volumes().await?;
+            let vols = boxed(|| spaces.volumes()).await?;
             if json {
                 let v: Vec<_> = vols
                     .iter()
@@ -350,7 +350,7 @@ pub async fn run(
             }
         }
         DriveCmd::Named(NamedCmd::Create { name }) => {
-            let v = spaces.create_volume(name).await?;
+            let v = boxed(|| spaces.create_volume(name)).await?;
             if json {
                 line(out, json!({"name": v.name}).to_string());
             } else {
@@ -358,7 +358,7 @@ pub async fn run(
             }
         }
         DriveCmd::Named(NamedCmd::Rm { name, force }) => {
-            let files = spaces.delete_volume(name.clone(), force).await?;
+            let files = boxed(|| spaces.delete_volume(name.clone(), force)).await?;
             if json {
                 line(out, json!({"deleted": name, "files": files}).to_string());
             } else {
@@ -370,7 +370,7 @@ pub async fn run(
             version,
             view,
         } => {
-            let f = spaces.volume_read(path, version, view.view()).await?;
+            let f = boxed(|| spaces.volume_read(path, version, view.view())).await?;
             if json {
                 let text = String::from_utf8(f.content.clone());
                 line(
@@ -403,8 +403,7 @@ pub async fn run(
                 std::fs::read(&source)
                     .map_err(|e| CuaError::InvalidArgument(format!("{source}: {e}")))?
             };
-            let o = spaces
-                .volume_write(path, bytes, if_etag, create_only, view.view())
+            let o = boxed(|| spaces.volume_write(path, bytes, if_etag, create_only, view.view()))
                 .await?;
             if json {
                 line(
@@ -424,9 +423,7 @@ pub async fn run(
             if_etag,
             view,
         } => {
-            spaces
-                .volume_delete(path.clone(), if_etag, view.view())
-                .await?;
+            boxed(|| spaces.volume_delete(path.clone(), if_etag, view.view())).await?;
             if json {
                 line(out, json!({"deleted": path}).to_string());
             } else {
@@ -434,7 +431,7 @@ pub async fn run(
             }
         }
         DriveCmd::History { path, view } => {
-            let vs = spaces.volume_history(path, view.view()).await?;
+            let vs = boxed(|| spaces.volume_history(path, view.view())).await?;
             if json {
                 let rows: Vec<_> = vs
                     .iter()
@@ -470,9 +467,7 @@ pub async fn run(
             version,
             view,
         } => {
-            let o = spaces
-                .volume_restore(path, version.clone(), view.view())
-                .await?;
+            let o = boxed(|| spaces.volume_restore(path, version.clone(), view.view())).await?;
             if json {
                 line(
                     out,
@@ -498,17 +493,16 @@ pub async fn run(
         } => {
             let secs = duration_secs(&duration)?;
             let mode = if rw { "rw" } else { "r" };
-            let g = spaces
-                .volume_grant(principal, prefix, mode.into(), secs, note)
-                .await?;
+            let g =
+                boxed(|| spaces.volume_grant(principal, prefix, mode.into(), secs, note)).await?;
             print_grants(&[g], json, out);
         }
         DriveCmd::Revoke { grant_id } => {
-            let g = spaces.volume_revoke(grant_id).await?;
+            let g = boxed(|| spaces.volume_revoke(grant_id)).await?;
             print_grants(&[g], json, out);
         }
         DriveCmd::Grants { all } => {
-            let gs = spaces.volume_grants(all).await?;
+            let gs = boxed(|| spaces.volume_grants(all)).await?;
             if !json && gs.is_empty() {
                 line(out, "no grants: every agent has only its defaults");
             } else {
@@ -516,7 +510,7 @@ pub async fn run(
             }
         }
         DriveCmd::Requests => {
-            let rs = spaces.volume_requests().await?;
+            let rs = boxed(|| spaces.volume_requests()).await?;
             if json {
                 let rows: Vec<_> = rs
                     .iter()
@@ -544,13 +538,12 @@ pub async fn run(
             request_id,
             duration,
         } => {
-            let g = spaces
-                .volume_approve(request_id, duration_secs(&duration)?)
-                .await?;
+            let secs = duration_secs(&duration)?;
+            let g = boxed(|| spaces.volume_approve(request_id, secs)).await?;
             print_grants(&[g], json, out);
         }
         DriveCmd::Deny { request_id } => {
-            spaces.volume_deny(request_id.clone()).await?;
+            boxed(|| spaces.volume_deny(request_id.clone())).await?;
             if json {
                 line(out, json!({"denied": request_id}).to_string());
             } else {
@@ -559,9 +552,9 @@ pub async fn run(
         }
         DriveCmd::Mount | DriveCmd::Unmount => {
             let m = if matches!(cmd, DriveCmd::Mount) {
-                spaces.volume_mount().await?
+                boxed(|| spaces.volume_mount()).await?
             } else {
-                spaces.volume_unmount().await?
+                boxed(|| spaces.volume_unmount()).await?
             };
             if json {
                 line(
@@ -578,30 +571,31 @@ pub async fn run(
             }
         }
         DriveCmd::Status => {
-            let m = spaces.volume_mount_status().await?;
-            let s = spaces.volume_sync_status().await?;
-            let c = spaces.volume_cache_stats().await?;
+            let m = boxed(|| spaces.volume_mount_status()).await?;
+            let s = boxed(|| spaces.volume_sync_status()).await?;
+            let c = boxed(|| spaces.volume_cache_stats()).await?;
             // Spaces that connected without a volume, and why (the tool's
             // `volume_errors`).
-            let volume_errors: Vec<(String, String)> = spaces
-                .call_tool_json("volume_sync_status".into(), None)
-                .await
-                .ok()
-                .filter(|r| !r.is_error)
-                .and_then(|r| {
-                    serde_json::from_str::<serde_json::Value>(
-                        r.structured_json.as_deref().unwrap_or(&r.text),
-                    )
+            let volume_errors: Vec<(String, String)> =
+                boxed(|| spaces.call_tool_json("volume_sync_status".into(), None))
+                    .await
                     .ok()
-                })
-                .and_then(|v| v.get("volume_errors").and_then(|e| e.as_array()).cloned())
-                .unwrap_or_default()
-                .iter()
-                .map(|e| {
-                    let f = |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    (f("space"), f("error"))
-                })
-                .collect();
+                    .filter(|r| !r.is_error)
+                    .and_then(|r| {
+                        serde_json::from_str::<serde_json::Value>(
+                            r.structured_json.as_deref().unwrap_or(&r.text),
+                        )
+                        .ok()
+                    })
+                    .and_then(|v| v.get("volume_errors").and_then(|e| e.as_array()).cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|e| {
+                        let f =
+                            |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        (f("space"), f("error"))
+                    })
+                    .collect();
             if json {
                 let devices: Vec<_> = s
                     .devices
@@ -675,7 +669,7 @@ pub async fn run(
             }
         }
         DriveCmd::Audit { limit } => {
-            let a = spaces.volume_audit(Some(limit)).await?;
+            let a = boxed(|| spaces.volume_audit(Some(limit))).await?;
             if json {
                 let rows: Vec<_> = a
                     .events

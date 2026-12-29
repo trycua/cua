@@ -22,14 +22,20 @@
 //! `META:` for an origin that has none and `VERSION` for a new database;
 //! [`delete`] takes written keys out again.
 //!
-//! Nothing here reads or writes anything outside the directory it is given.
+//! Nothing here reads or writes anything outside the directory it is given:
+//! names that lead out of it and symlinks in it are refused, and a damaged or
+//! crafted store is an error, never a panic.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+mod check;
 pub mod dpapi;
+mod env;
 
 use base64::Engine as _;
-use rusty_leveldb::{DB, LdbIterator, Options};
+use rusty_leveldb::{DB, LdbIterator, Options, StatusCode, WriteBatch};
 
 pub use cua_teleport_bundle::local_storage::{LOCAL_STORAGE_ENTRY, LocalStorageItem};
 
@@ -45,12 +51,16 @@ pub enum Error {
     /// The store is bigger than this build reads into memory.
     #[error("localStorage is {0} MiB, more than the {1} MiB this build reads")]
     TooLarge(u64, u64),
+    /// An item that no browser stores.
+    #[error("localStorage item: {0}")]
+    Item(&'static str),
 }
 
 /// A result.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The most a read copies and holds (the database's files, in MiB).
+/// The most a read copies (the database's files) and holds (its keys and
+/// values), in MiB.
 pub const MAX_STORE_MIB: u64 = 256;
 
 /// `<profile>/Local Storage/leveldb`.
@@ -64,6 +74,55 @@ const VERSION_KEY: &[u8] = b"VERSION";
 
 fn db_err(e: rusty_leveldb::Status) -> Error {
     Error::Db(e.to_string())
+}
+
+fn io_err(e: std::io::Error) -> Error {
+    Error::Io(e.to_string())
+}
+
+/// Whether there is a store to look at in `dir`. A symlink in its place is an
+/// error: what it names is not this browser's store.
+fn is_store(dir: &Path) -> Result<bool> {
+    match dir.symlink_metadata() {
+        Ok(m) if m.is_symlink() => Err(Error::Io(format!("{} is a symlink", dir.display()))),
+        Ok(m) => Ok(m.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::Io(format!("{}: {e}", dir.display()))),
+    }
+}
+
+/// Opens the database in `dir`, runs `f` on it and closes it. The store is
+/// checked first ([`check`]); what that lets through and the library still
+/// gives up on (it asserts what it expects) is an error too.
+fn with_db<T>(
+    dir: &Path,
+    create_if_missing: bool,
+    f: impl FnOnce(&mut DB) -> Result<T>,
+) -> Result<T> {
+    let root = dir.canonicalize().map_err(io_err)?;
+    if root.to_str().is_none() {
+        return Err(Error::Io(format!("{}: not UTF-8", root.display())));
+    }
+    let run = || {
+        let opts = Options {
+            create_if_missing,
+            // Written into new files: what is appended after a write that a
+            // crash cut short is never read back.
+            reuse_logs: false,
+            reuse_manifest: false,
+            env: Rc::new(Box::new(env::StoreEnv::new(root.clone()))),
+            ..Options::default()
+        };
+        let mut db = DB::open(&root, opts).map_err(|e| match e.code {
+            StatusCode::Corruption => db_err(e),
+            _ => Error::Db(format!("{e}; close the browser that uses it and try again")),
+        })?;
+        let out = f(&mut db)?;
+        db.close().map_err(db_err)?;
+        Ok(out)
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|_| Err(Error::Db("damaged files".into())))
 }
 
 fn b64() -> base64::engine::general_purpose::GeneralPurpose {
@@ -108,25 +167,30 @@ fn encode_text(text: &str) -> Vec<u8> {
     }
 }
 
+/// The bytes stored for a key or a value: exactly `raw` when it is given.
+fn stored(raw: Option<&str>, text: &str) -> Result<Vec<u8>> {
+    match raw {
+        Some(raw) => b64()
+            .decode(raw)
+            .map_err(|_| Error::Item("its exact bytes are not base64")),
+        None => Ok(encode_text(text)),
+    }
+}
+
 /// `_<origin>\0<fmt><key>` for an item (its exact stored key bytes when it
 /// carries them).
-fn data_key(item: &LocalStorageItem) -> Vec<u8> {
+fn data_key(item: &LocalStorageItem) -> Result<Vec<u8>> {
+    // The NUL ends the origin: one inside it would store the item for another
+    // site than the one it names.
+    if item.origin.contains('\0') {
+        return Err(Error::Item("its origin has a NUL"));
+    }
     let mut k = Vec::with_capacity(item.origin.len() + item.key.len() + 4);
     k.push(DATA_PREFIX);
     k.extend_from_slice(item.origin.as_bytes());
     k.push(0);
-    match item.key_raw.as_deref().and_then(|r| b64().decode(r).ok()) {
-        Some(raw) => k.extend_from_slice(&raw),
-        None => k.extend_from_slice(&encode_text(&item.key)),
-    }
-    k
-}
-
-fn value_bytes(item: &LocalStorageItem) -> Vec<u8> {
-    match item.value_raw.as_deref().and_then(|r| b64().decode(r).ok()) {
-        Some(raw) => raw,
-        None => encode_text(&item.value),
-    }
+    k.extend_from_slice(&stored(item.key_raw.as_deref(), &item.key)?);
+    Ok(k)
 }
 
 /// Parses a data key: the origin and the stored key bytes (format byte
@@ -140,60 +204,73 @@ fn parse_data_key(k: &[u8]) -> Option<(String, &[u8])> {
 
 /// A private copy of `dir` (every file but `LOCK`), removed on drop.
 fn private_copy(dir: &Path) -> Result<tempfile::TempDir> {
-    let mut total = 0u64;
-    let mut files = Vec::new();
-    for e in std::fs::read_dir(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))? {
-        let e = e.map_err(|e| Error::Io(e.to_string()))?;
-        let meta = e.metadata().map_err(|e| Error::Io(e.to_string()))?;
-        if meta.is_file() && e.file_name() != "LOCK" {
-            total += meta.len();
-            files.push(e.path());
-        }
-    }
-    if total > MAX_STORE_MIB * 1024 * 1024 {
-        return Err(Error::TooLarge(total / (1024 * 1024), MAX_STORE_MIB));
-    }
     let tmp = tempfile::Builder::new()
         .prefix("cua-localstorage-")
         .tempdir()
-        .map_err(|e| Error::Io(e.to_string()))?;
-    for f in files {
-        let name = f.file_name().unwrap_or_default();
-        std::fs::copy(&f, tmp.path().join(name)).map_err(|e| Error::Io(e.to_string()))?;
+        .map_err(io_err)?;
+    let limit = MAX_STORE_MIB * 1024 * 1024;
+    let mut total = 0u64;
+    for e in std::fs::read_dir(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))? {
+        let e = e.map_err(io_err)?;
+        if !e.file_type().map_err(io_err)?.is_file() || e.file_name() == "LOCK" {
+            continue;
+        }
+        let from = env::open_regular(&e.path()).map_err(io_err)?;
+        let len = from.metadata().map_err(io_err)?.len();
+        if total + len > limit {
+            return Err(Error::TooLarge(
+                (total + len) / (1024 * 1024),
+                MAX_STORE_MIB,
+            ));
+        }
+        // A file that grows meanwhile is copied as long as it was: its log is
+        // whole up to there.
+        let mut to = std::fs::File::create_new(tmp.path().join(e.file_name())).map_err(io_err)?;
+        total += std::io::copy(&mut from.take(len), &mut to).map_err(io_err)?;
     }
     Ok(tmp)
+}
+
+/// Calls `each` with every localStorage key and value stored in `dir`, read
+/// from a private copy. A directory that is not there has none.
+fn for_each(dir: &Path, mut each: impl FnMut(String, &[u8], &[u8]) -> Result<()>) -> Result<()> {
+    if !is_store(dir)? {
+        return Ok(());
+    }
+    let copy = private_copy(dir)?;
+    with_db(copy.path(), false, |db| {
+        let mut it = db.new_iter().map_err(db_err)?;
+        while let Some((k, v)) = it.next() {
+            if let Some((origin, key)) = parse_data_key(&k) {
+                each(origin, key, &v)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Every localStorage value in `dir` (a `Local Storage/leveldb` directory),
 /// read from a private copy. A directory that is not there is no items.
 pub fn read(dir: &Path) -> Result<Vec<LocalStorageItem>> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let copy = private_copy(dir)?;
-    let opts = Options {
-        create_if_missing: false,
-        ..Options::default()
-    };
-    let mut db = DB::open(copy.path(), opts).map_err(db_err)?;
-    let mut it = db.new_iter().map_err(db_err)?;
     let mut out = Vec::new();
-    while let Some((k, v)) = it.next() {
-        let Some((origin, key_bytes)) = parse_data_key(&k) else {
-            continue;
-        };
+    // The files are compressed: what they expand to has the same limit.
+    let mut held = 0u64;
+    for_each(dir, |origin, key_bytes, v| {
+        held += (origin.len() + key_bytes.len() + v.len()) as u64;
+        if held > MAX_STORE_MIB * 1024 * 1024 {
+            return Err(Error::TooLarge(held / (1024 * 1024), MAX_STORE_MIB));
+        }
         let (key, key_exact) = decode_text(key_bytes);
-        let (value, value_exact) = decode_text(&v);
+        let (value, value_exact) = decode_text(v);
         out.push(LocalStorageItem {
             origin,
             key,
             value,
             key_raw: (!key_exact).then(|| b64().encode(key_bytes)),
-            value_raw: (!value_exact).then(|| b64().encode(&v)),
+            value_raw: (!value_exact).then(|| b64().encode(v)),
         });
-    }
-    drop(it);
-    let _ = db.close();
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -201,23 +278,10 @@ pub fn read(dir: &Path) -> Result<Vec<LocalStorageItem>> {
 /// shows before anything is saved). Read from a private copy.
 pub fn count_by_origin(dir: &Path) -> Result<std::collections::BTreeMap<String, u32>> {
     let mut counts = std::collections::BTreeMap::new();
-    if !dir.is_dir() {
-        return Ok(counts);
-    }
-    let copy = private_copy(dir)?;
-    let opts = Options {
-        create_if_missing: false,
-        ..Options::default()
-    };
-    let mut db = DB::open(copy.path(), opts).map_err(db_err)?;
-    let mut it = db.new_iter().map_err(db_err)?;
-    while let Some((k, _)) = it.next() {
-        if let Some((origin, _)) = parse_data_key(&k) {
-            *counts.entry(origin).or_insert(0) += 1;
-        }
-    }
-    drop(it);
-    let _ = db.close();
+    for_each(dir, |origin, _, _| {
+        *counts.entry(origin).or_insert(0) += 1;
+        Ok(())
+    })?;
     Ok(counts)
 }
 
@@ -252,48 +316,44 @@ pub struct Written {
     pub meta_keys: Vec<Vec<u8>>,
 }
 
-/// Writes `items` into `dir`, creating the database when there is none. The
-/// destination browser must not be running: LevelDB's lock is exclusive, so
-/// a running browser makes this fail rather than corrupt anything.
+/// Writes `items` into `dir`, creating the database when there is none (for
+/// its owner only). All of them or, when this fails, none. The destination
+/// browser must not be running: LevelDB's lock is exclusive, so a running
+/// browser makes this fail rather than corrupt anything.
 /// `now_chrome_micros` stamps a new origin's `META:`.
 pub fn write(dir: &Path, items: &[LocalStorageItem], now_chrome_micros: i64) -> Result<Written> {
     if items.is_empty() {
         return Ok(Written::default());
     }
-    std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
-    let opts = Options {
-        create_if_missing: true,
-        ..Options::default()
-    };
-    let mut db = DB::open(dir, opts).map_err(|e| {
-        Error::Db(format!(
-            "{e}; close the browser in the destination and try again"
-        ))
-    })?;
+    let mut batch = WriteBatch::default();
     let mut written = Written::default();
-    if db.get(VERSION_KEY).is_none() {
-        db.put(VERSION_KEY, b"1").map_err(db_err)?;
-    }
     let mut sizes: std::collections::BTreeMap<&str, u64> = Default::default();
     for item in items {
-        let key = data_key(item);
-        let value = value_bytes(item);
+        let key = data_key(item)?;
+        let value = stored(item.value_raw.as_deref(), &item.value)?;
         *sizes.entry(item.origin.as_str()).or_default() += (key.len() + value.len()) as u64;
-        db.put(&key, &value).map_err(db_err)?;
+        batch.put(&key, &value);
         written.keys.push(key);
     }
-    for (origin, size) in sizes {
-        let mut meta = META_PREFIX.to_vec();
-        meta.extend_from_slice(origin.as_bytes());
-        if db.get(&meta).is_none() {
-            db.put(&meta, &meta_value(now_chrome_micros, size))
-                .map_err(db_err)?;
-            written.meta_keys.push(meta);
-        }
+    if !is_store(dir)? {
+        cua_home::create_private_dir(dir)
+            .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     }
-    db.flush().map_err(db_err)?;
-    db.close().map_err(db_err)?;
-    Ok(written)
+    with_db(dir, true, |db| {
+        if db.get(VERSION_KEY).is_none() {
+            batch.put(VERSION_KEY, b"1");
+        }
+        for (origin, size) in sizes {
+            let mut meta = META_PREFIX.to_vec();
+            meta.extend_from_slice(origin.as_bytes());
+            if db.get(&meta).is_none() {
+                batch.put(&meta, &meta_value(now_chrome_micros, size));
+                written.meta_keys.push(meta);
+            }
+        }
+        db.write(batch, true).map_err(db_err)?;
+        Ok(written)
+    })
 }
 
 /// Deletes `keys` (what [`write`] returned) from `dir`. Returns how many
@@ -301,24 +361,23 @@ pub fn write(dir: &Path, items: &[LocalStorageItem], now_chrome_micros: i64) -> 
 pub fn delete(dir: &Path, keys: &[Vec<u8>]) -> Result<usize> {
     // No database here (never created, or its files were removed): nothing
     // to delete out of.
-    if keys.is_empty() || !dir.join("CURRENT").is_file() {
+    if keys.is_empty() || !is_store(dir)? || !dir.join("CURRENT").is_file() {
         return Ok(0);
     }
-    let opts = Options {
-        create_if_missing: false,
-        ..Options::default()
-    };
-    let mut db = DB::open(dir, opts).map_err(db_err)?;
-    let mut n = 0;
-    for k in keys {
-        if db.get(k).is_some() {
-            db.delete(k).map_err(db_err)?;
-            n += 1;
+    with_db(dir, false, |db| {
+        let mut batch = WriteBatch::default();
+        let mut n = 0;
+        for k in keys {
+            if db.get(k).is_some() {
+                batch.delete(k);
+                n += 1;
+            }
         }
-    }
-    db.flush().map_err(db_err)?;
-    db.close().map_err(db_err)?;
-    Ok(n)
+        if n > 0 {
+            db.write(batch, true).map_err(db_err)?;
+        }
+        Ok(n)
+    })
 }
 
 #[cfg(test)]

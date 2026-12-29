@@ -9,6 +9,7 @@ import { useChildren } from "@/components/children/use-children";
 import { useSummonIn } from "@/components/ask-first/use-summon-in";
 import { dropQueue, enqueue, flushQueue, resolveQueue } from "@/components/space-thread/queued";
 import { useConnectors } from "@/hooks/use-connectors";
+import { accountWatch } from "@/lib/account-storage";
 import { containerHome } from "@/lib/agent-home/container";
 import { grantsFor, homeGrantsArg, homeMentionsArg } from "@/lib/agent-home/grants";
 import { homeForRequest, rememberHome } from "@/lib/agent-home/home-space";
@@ -149,6 +150,13 @@ export function useStartTask(): {
 
   const run = (id: string, target: TaskTarget, place?: { pendingId?: string; queued?: boolean; reuse?: string; onCreated?: (spaceId: string) => void }) =>
     void (async () => {
+      // The person who asked may sign out, or switch account, while this waits: the job stops there, so it neither
+      // runs nor is remembered under someone else.
+      const left = accountWatch();
+      const stop = () => {
+        if (place?.pendingId) dropQueue(place.pendingId);
+        movers.delete(id);
+      };
       try {
         let spaceId = target.kind === "space" ? target.spaceId : null;
         const task0 = askTask(id);
@@ -158,6 +166,7 @@ export function useStartTask(): {
           const status = await hostStatusWhenOnline(
             async () => ((await host?.call("host.status", {} as never).catch(() => null)) ?? null) as HostStatus | null,
           );
+          if (left()) return stop();
           spaceId = hostSpaceId(status);
           if (!spaceId) throw new Error(HOST_NOT_SHARED);
           updateAskTask(id, { spaceId, onHost: true });
@@ -170,6 +179,7 @@ export function useStartTask(): {
         // A Space that already exists, with an agent in it or not: its computer may have gone since it was picked.
         // Asked before anything is handed to it (a Space made below has just answered).
         if (spaceId && target.kind !== "host") await reachOrThrow(spaceId);
+        if (left()) return stop();
         if (!spaceId) {
           const os = target.kind === "create" ? target.os : "linux";
           const pendingId = place?.pendingId ?? newPendingId();
@@ -183,6 +193,7 @@ export function useStartTask(): {
               petName((n) => (spaces ?? []).some((x) => x.name === n)),
             );
             space = await createSpace({ ...config, os: "linux" }, pendingId);
+            if (left()) return stop();
             // The spawn capability, whatever the host did with `children` in the config.
             children.setChildrenOn(space.id, true);
             rememberHome(agent, space.id);
@@ -192,6 +203,7 @@ export function useStartTask(): {
             const on = target.kind === "create" && target.on ? { on: target.on } : {};
             space = await createSpace(offer ? { ...offer.args, os, ...on } : { os, ...on }, pendingId);
           }
+          if (left()) return stop();
           spaceId = space.id;
           updateAskTask(id, { spaceId, pendingId: null });
           place?.onCreated?.(spaceId);
@@ -246,6 +258,7 @@ export function useStartTask(): {
           posted.add(`${id}\u0000${spaceId}`);
           await postToSpaceThread(host, spaceId, prompt);
         }
+        if (left()) return stop();
         const started = await startRun({
           spaceId,
           agent,
@@ -255,6 +268,7 @@ export function useStartTask(): {
         });
         updateAskTask(id, { runId: started.run_id, inSpace: true });
       } catch (e) {
+        if (left()) return stop();
         if (place?.pendingId) dropQueue(place.pendingId);
         const raw = e instanceof Error ? e.message : String(e);
         // Its computer couldn't be reached: the job moves to the next one the pool picks, and the task says from where.

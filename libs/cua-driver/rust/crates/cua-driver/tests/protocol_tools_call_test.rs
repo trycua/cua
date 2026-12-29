@@ -109,12 +109,18 @@ fn launch_unknown_app_is_bounded_and_keeps_mcp_session_responsive() {
         "unknown app should fail: {:?}",
         launch.raw
     );
-    let error = launch.text().to_ascii_lowercase();
+    let refusal = launch.structured();
+    let (code, reason) = (refusal["code"].as_str(), refusal["reason"].as_str());
     assert!(
-        error.contains("not found") || error.contains("lookup") && error.contains("unavailable"),
-        "expected an explicit not-found or lookup-unavailable error, got: {}",
-        launch.text()
+        matches!(
+            (code, reason),
+            (Some("operation_failed"), Some("app_not_installed"))
+                | (Some("facility_unavailable"), Some("app_lookup_unavailable"))
+        ),
+        "expected a missing app or an unavailable lookup, got: {:?}",
+        launch.raw
     );
+    assert!(launch.text().contains(&missing_name), "{}", launch.text());
 
     let follow_up_started = std::time::Instant::now();
     let windows = driver.call("list_windows", serde_json::json!({}));
@@ -314,7 +320,7 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
         &mut d,
         3,
         "set_config",
-        serde_json::json!({"get_window_state.max_depth": 26, "cursor.halo": "off"}),
+        serde_json::json!({"get_window_state.max_depth": 26, "cursor.badges": "off"}),
     );
     assert_eq!(refused["isError"], true, "{refused}");
     assert_eq!(
@@ -323,9 +329,9 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
     );
     let unchanged = call(&mut d, 5, "get_config", serde_json::json!({}));
     assert_eq!(
-        unchanged["structuredContent"]["cursor"]["halo"],
-        built_in["structuredContent"]["cursor"]["halo"],
-        "a refused set_config saved cursor.halo"
+        unchanged["structuredContent"]["cursor"]["badges"],
+        built_in["structuredContent"]["cursor"]["badges"],
+        "a refused set_config saved cursor.badges"
     );
     assert_eq!(
         unchanged["structuredContent"]["get_window_state"],

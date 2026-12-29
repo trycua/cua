@@ -1,0 +1,277 @@
+import { act, type ReactNode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PlaygroundAdapters } from '../src/adapters/types';
+import { AddSandboxModal } from '../src/components/modals/AddSandboxModal';
+import ExportTrajectoryModal from '../src/components/modals/ExportTrajectoryModal';
+import ReplayTrajectoryModal from '../src/components/modals/ReplayTrajectoryModal';
+import TrajectoryViewer from '../src/components/TrajectoryViewer';
+import { PlaygroundProvider } from '../src/context/PlaygroundProvider';
+import type { AgentMessage } from '../src/types';
+
+type Pending = { url: string; init?: RequestInit; answer: (response: Response) => void };
+let pending: Pending[];
+let container: HTMLDivElement;
+let root: Root;
+
+const render = (node: ReactNode) => act(async () => root.render(node));
+const json = (value: unknown) => new Response(JSON.stringify(value));
+const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+async function answer(request: Pending, response: Response) {
+  await act(async () => request.answer(response));
+  await settle();
+}
+const button = (text: string) =>
+  [...document.querySelectorAll('button')].find((b) => b.textContent?.includes(text))!;
+const click = (text: string) => act(async () => button(text).click());
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  pending = [];
+  // Ignores aborts, like a response that is already on its way
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      (url: string, init?: RequestInit) =>
+        new Promise<Response>((resolve) => pending.push({ url, init, answer: resolve }))
+    )
+  );
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('ExportTrajectoryModal', () => {
+  const run = (index: number, userPromptPreview: string) => ({
+    index,
+    userPromptPreview,
+    screenshotCount: 1,
+    actionCount: 1,
+  });
+
+  it('never shows the runs of the chat it was opened for before', async () => {
+    const onClose = () => {};
+    await render(<ExportTrajectoryModal isOpen onClose={onClose} sessionId={1} />);
+    await render(<ExportTrajectoryModal isOpen onClose={onClose} sessionId={2} />);
+    const [first, second] = pending;
+    await answer(second, json({ success: true, chatTitle: 'Second', runs: [run(0, 'two')] }));
+    await answer(first, json({ success: true, chatTitle: 'First', runs: [run(0, 'one')] }));
+    expect(document.body.textContent).toContain('Second');
+    expect(document.body.textContent).not.toContain('First');
+  });
+
+  it('gives up on a server that never answers', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_url: string, init?: RequestInit) =>
+          new Promise((_resolve, reject) =>
+            init?.signal?.addEventListener('abort', () => reject(init.signal!.reason))
+          )
+      )
+    );
+    await render(<ExportTrajectoryModal isOpen onClose={() => {}} sessionId={1} />);
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(document.body.textContent).toContain('The server stopped responding.');
+  });
+});
+
+describe('exporting more than ten runs', () => {
+  it('keeps them in order', async () => {
+    const runs = Array.from({ length: 12 }, (_, index) => ({ index, userPromptPreview: 'p' }));
+    await render(<ExportTrajectoryModal isOpen onClose={() => {}} sessionId={1} />);
+    await answer(pending[0], json({ success: true, chatTitle: 'Chat', runs }));
+    await click('Export ZIP');
+    expect(JSON.parse(pending[1].init!.body as string).runIndices).toEqual(
+      runs.map((run) => run.index)
+    );
+  });
+});
+
+describe('ReplayTrajectoryModal', () => {
+  const messages = [
+    { type: 'message', role: 'user', content: 'go' },
+    { type: 'computer_call_output', call_id: '1', output: { image_url: '' } },
+  ] as unknown as AgentMessage[];
+  const replay = (text: string) =>
+    json({
+      trajectoryFolder: 'run',
+      turns: [
+        {
+          turnName: 'turn_001',
+          screenshotSignedUrl: null,
+          agentResponseJson: JSON.stringify({ response: { content: text } }),
+        },
+      ],
+    });
+
+  it('shows the chat it was reopened for when the previous answer arrives last', async () => {
+    const modal = (isOpen: boolean, sessionId: number) => (
+      <ReplayTrajectoryModal
+        isOpen={isOpen}
+        onClose={() => {}}
+        sessionId={sessionId}
+        messages={messages}
+      />
+    );
+    await render(modal(true, 1));
+    await render(modal(false, 1));
+    await render(modal(true, 2));
+    const first = pending.find((p) => p.url === '/api/chat/1/export')!;
+    const second = pending.find((p) => p.url === '/api/chat/2/export')!;
+    await answer(second, replay('second chat'));
+    await answer(first, replay('first chat'));
+    expect(container.textContent).toContain('second chat');
+    expect(container.textContent).not.toContain('first chat');
+  });
+});
+
+describe('AddSandboxModal', () => {
+  const adapters = {
+    persistence: { loadChats: async () => [] },
+    computer: { listComputers: async () => [] },
+    inference: { getAvailableModels: async () => [] },
+  } as unknown as PlaygroundAdapters;
+  const type = (value: string) =>
+    act(async () => {
+      const input = document.querySelector<HTMLInputElement>('#custom-agent-url')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+  it('does not report another address as connected', async () => {
+    await render(
+      <PlaygroundProvider adapters={adapters}>
+        <AddSandboxModal isOpen onClose={() => {}} />
+      </PlaygroundProvider>
+    );
+    await click('Custom URL');
+    await type('https://one.example.com');
+    await click('Test Connection');
+    await type('https://two.example.com');
+    await answer(pending[0], new Response('ok'));
+    expect(button('Connected')).toBeUndefined();
+
+    await click('Test Connection');
+    await answer(pending[1], new Response('ok'));
+    expect(button('Connected')).toBeDefined();
+    await type('https://three.example.com');
+    expect(button('Connected')).toBeUndefined();
+  });
+});
+
+describe('TrajectoryViewer', () => {
+  function file(path: string, content: string) {
+    const result = new File([content], path.split('/').pop()!);
+    Object.defineProperty(result, 'webkitRelativePath', { value: path });
+    return result;
+  }
+  const trajectory = (text: string) => [
+    file('run/turn_001/screenshot.png', text),
+    file(
+      'run/turn_001/turn_001_agent_response.json',
+      JSON.stringify({ response: { content: text } })
+    ),
+  ];
+
+  it('frees its screenshots when the trajectory changes and when it closes', async () => {
+    const live = new Set<string>();
+    let next = 0;
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+      const url = `blob:test/${next++}`;
+      live.add(url);
+      return url;
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation((url) => void live.delete(url));
+
+    await render(<TrajectoryViewer files={trajectory('one')} />);
+    expect([...live]).toEqual(['blob:test/0']);
+    await render(<TrajectoryViewer files={trajectory('two')} />);
+    expect([...live]).toEqual(['blob:test/1']);
+    await render(null);
+    expect(live.size).toBe(0);
+  });
+
+  it('is not replaced by a previous trajectory that was still being read', async () => {
+    const slow = trajectory('one');
+    let finish!: (text: string) => void;
+    slow[1].text = () => new Promise((resolve) => (finish = resolve));
+    await render(<TrajectoryViewer files={slow} />);
+    await render(<TrajectoryViewer files={trajectory('two')} />);
+    await settle();
+    await act(async () => finish(JSON.stringify({ response: { content: 'one' } })));
+    expect(container.textContent).toContain('two');
+  });
+
+  it('does not crash on a turn folder without a number', async () => {
+    await render(
+      <TrajectoryViewer
+        files={[...trajectory('one'), file('run/turn_final/screenshot.png', 'x')]}
+      />
+    );
+    await settle();
+    expect(container.textContent).toContain('one');
+  });
+
+  it('shows actions and models of the wrong shape instead of crashing', async () => {
+    const output = [
+      { type: 'computer_call', action: { type: 'hotkey' } },
+      { type: 'computer_call', action: { type: 'hotkey', keys: 'ctrl' } },
+      { type: 'computer_call', action: { type: 'type', text: { a: 1 } } },
+    ];
+    const response = JSON.stringify({ model: { name: 'x' }, response: { output } });
+    await render(
+      <TrajectoryViewer files={[file('run/turn_001/turn_001_agent_response.json', response)]} />
+    );
+    await settle();
+    expect(container.textContent).toContain('Press ctrl');
+    expect(container.textContent).toContain('Type "{"a":1}"');
+  });
+
+  it('does not let a turn name change the prototype of every object', async () => {
+    await render(
+      <TrajectoryViewer
+        mp4Url="https://x.example.com/v.mp4"
+        jsonUrl="https://x.example.com/v.json"
+      />
+    );
+    const agent_responses = [{ turn_name: '__proto__', content: '{}' }];
+    await answer(pending[0], new Response('video'));
+    await answer(pending[1], json({ agent_responses }));
+    const polluted = 'agentResponse' in {};
+    delete (Object.prototype as { agentResponse?: unknown }).agentResponse;
+    expect(polluted).toBe(false);
+  });
+
+  it('stops downloading an archive when it closes', async () => {
+    await render(<TrajectoryViewer zipUrl="https://x.example.com/t.zip" />);
+    await render(null);
+    expect(pending[0].init?.signal?.aborted).toBe(true);
+  });
+
+  it('refuses a video that is too large', async () => {
+    const cancel = vi.fn();
+    await render(
+      <TrajectoryViewer
+        mp4Url="https://x.example.com/v.mp4"
+        jsonUrl="https://x.example.com/v.json"
+      />
+    );
+    await answer(
+      pending[0],
+      new Response(new ReadableStream({ cancel }, { highWaterMark: 0 }), {
+        headers: { 'content-length': String(10 ** 10) },
+      })
+    );
+    expect(cancel).toHaveBeenCalled();
+  });
+});

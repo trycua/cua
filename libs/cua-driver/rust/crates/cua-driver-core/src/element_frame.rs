@@ -75,20 +75,6 @@ pub fn capture_scale(delivered: (u32, u32), captured: (u32, u32)) -> f64 {
     }
 }
 
-/// Delivered screenshot pixels per native-capture pixel (the inverse of
-/// [`capture_scale`]).
-pub fn delivered_scale(delivered: (u32, u32), captured: (u32, u32)) -> f64 {
-    let (dw, dh) = delivered;
-    let (cw, ch) = captured;
-    if dw > 0 && cw > 0 && dw != cw {
-        f64::from(dw) / f64::from(cw)
-    } else if dh > 0 && ch > 0 && dh != ch {
-        f64::from(dh) / f64::from(ch)
-    } else {
-        1.0
-    }
-}
-
 /// Publish `frame_scale` (delivered screenshot pixels per captured window
 /// pixel) and the captured width/height, only when the capture was downsized
 /// on either axis. A caller that reads no `frame_scale` can take screenshot
@@ -115,14 +101,6 @@ pub fn publish_frame_dimensions(
     if ch > 0 {
         structured["screenshot_original_height"] = json!(ch);
     }
-}
-
-/// Publish `frame_scale` (delivered screenshot pixels per captured window
-/// pixel) and the captured width, only when the capture was downsized. A
-/// caller that reads no `frame_scale` can take screenshot pixels as window
-/// pixels.
-pub fn publish_frame_scale(structured: &mut Value, delivered_width: u32, captured_width: u32) {
-    publish_frame_dimensions(structured, (delivered_width, 0), (captured_width, 0));
 }
 
 fn screenshot_frame(frame: &Value, (ox, oy): (f64, f64), scale: f64) -> Option<Value> {
@@ -171,13 +149,13 @@ mod tests {
     #[test]
     fn frame_scale_is_published_only_for_a_downsized_capture() {
         let mut downsized = json!({});
-        publish_frame_scale(&mut downsized, 1568, 2560);
+        publish_frame_dimensions(&mut downsized, (1568, 0), (2560, 0));
         assert_eq!(downsized["frame_scale"], json!(1568.0 / 2560.0));
         assert_eq!(downsized["screenshot_original_width"], 2560);
 
         for (delivered, captured) in [(1334, 1334), (100, 0)] {
             let mut native = json!({});
-            publish_frame_scale(&mut native, delivered, captured);
+            publish_frame_dimensions(&mut native, (delivered, 0), (captured, 0));
             assert_eq!(native, json!({}), "{delivered}/{captured}");
         }
     }
@@ -205,7 +183,6 @@ mod tests {
         assert_eq!(downsized["screenshot_original_width"], 2880);
         assert_eq!(downsized["screenshot_original_height"], 1824);
         assert_eq!(capture_scale((1099, 696), (2880, 1824)), 2880.0 / 1099.0);
-        assert_eq!(delivered_scale((1099, 696), (2880, 1824)), 1099.0 / 2880.0);
 
         // Height-only downscale (for example a 1-px-wide window).
         let mut tall = json!({});
@@ -214,13 +191,11 @@ mod tests {
         assert_eq!(tall["screenshot_original_width"], 1);
         assert_eq!(tall["screenshot_original_height"], 2000);
         assert_eq!(capture_scale((1, 1000), (1, 2000)), 2.0);
-        assert_eq!(delivered_scale((1, 1000), (1, 2000)), 0.5);
 
         let mut native = json!({});
         publish_frame_dimensions(&mut native, (800, 600), (800, 600));
         assert_eq!(native, json!({}));
         assert_eq!(capture_scale((800, 600), (800, 600)), 1.0);
-        assert_eq!(delivered_scale((800, 600), (800, 600)), 1.0);
 
         let mut space = json!({});
         publish_coordinate_space(&mut space, 1099, 696);

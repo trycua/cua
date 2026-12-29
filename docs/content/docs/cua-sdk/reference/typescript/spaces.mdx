@@ -467,7 +467,9 @@ chat(id): GroupChat | undefined;
 collectReplies(chatID): Promise<GroupMessage[]>;
 ```
 
-Folds what members said since the last poll into the transcript, attributed.
+Folds what members said since the last poll into the transcript,
+attributed. A member that cannot be read does not hold back the others:
+their lines are added first, then this rejects with its error.
 
 ###### Parameters
 
@@ -651,7 +653,7 @@ once on Pro. Close one or upgrade to Teams."
 
 | Property | Modifier | Type | Description | Inherited from |
 | ------ | ------ | ------ | ------ | ------ |
-| <a id="property-code-1"></a> `code` | `readonly` | [`SpacesErrorCode`](#spaceserrorcode) | - | [`SpacesError`](#spaceserror).[`code`](#property-code-2) |
+| <a id="property-code-1"></a> `code` | `readonly` | [`SpacesErrorCode`](#spaceserrorcode) | - | [`SpacesError`](#spaceserror).[`code`](#property-code-3) |
 | <a id="property-detail"></a> `detail` | `readonly` | `string` \| `undefined` | - | [`SpacesError`](#spaceserror).[`detail`](#property-detail-1) |
 | <a id="property-kind"></a> `kind` | `readonly` | [`PlanLimitKind`](#planlimitkind) | - | - |
 | <a id="property-limit"></a> `limit` | `readonly` | `number` | - | - |
@@ -1024,8 +1026,9 @@ new RoutineStore(storage, runner?): RoutineStore;
 
 | Property | Modifier | Type | Default value | Description |
 | ------ | ------ | ------ | ------ | ------ |
+| <a id="property-firetimeoutseconds"></a> `fireTimeoutSeconds` | `public` | `number` | `120` | Seconds a runner gets to start a Bot's turn, for routines without their own `timeoutSeconds`. |
 | <a id="property-log"></a> `log` | `public` | [`FiringRecord`](#firingrecord)[] | `[]` | What the scheduler did, newest first (at most 50). |
-| <a id="property-routines"></a> `routines` | `public` | [`Routine`](#routine-1)[] | `[]` | - |
+| <a id="property-routines"></a> `routines` | `public` | [`Routine`](#routine-1)[] | `[]` | The saved routines this version can read. Change them through the methods, which save. |
 | <a id="property-storage"></a> `storage` | `readonly` | [`RoutineStorage`](#routinestorage) | `undefined` | - |
 
 #### Accessors
@@ -1066,16 +1069,19 @@ attach(runner): void;
 create(input): Routine;
 ```
 
+Adds a routine. Throws a [RoutineStoreError](#routinestoreerror), with nothing added, when it could not be saved.
+
 ###### Parameters
 
 | Parameter | Type |
 | ------ | ------ |
-| `input` | \{ `botID`: `string`; `enabled?`: `boolean`; `now?`: `Date`; `prompt`: `string`; `schedule`: [`RoutineSchedule`](#routineschedule); `title`: `string`; \} |
+| `input` | \{ `botID`: `string`; `enabled?`: `boolean`; `now?`: `Date`; `prompt`: `string`; `schedule`: [`RoutineSchedule`](#routineschedule); `timeoutSeconds?`: `number`; `title`: `string`; \} |
 | `input.botID` | `string` |
 | `input.enabled?` | `boolean` |
 | `input.now?` | `Date` |
 | `input.prompt` | `string` |
 | `input.schedule` | [`RoutineSchedule`](#routineschedule) |
+| `input.timeoutSeconds?` | `number` |
 | `input.title` | `string` |
 
 ###### Returns
@@ -1087,6 +1093,8 @@ create(input): Routine;
 ```ts
 delete(id): void;
 ```
+
+Removes a routine. Throws a [RoutineStoreError](#routinestoreerror) when that could not be saved.
 
 ###### Parameters
 
@@ -1120,7 +1128,7 @@ due(now): Routine[];
 fire(routine, now?): Promise<FiringRecord>;
 ```
 
-Fires one routine now, whatever the clock says ("Run now", and the scheduler's step).
+Fires one routine now, whatever the clock says ("Run now").
 
 ###### Parameters
 
@@ -1139,7 +1147,8 @@ Fires one routine now, whatever the clock says ("Run now", and the scheduler's s
 load(): void;
 ```
 
-Reads the list back. A corrupt file starts empty, with a logged complaint.
+Reads the list back. When it cannot be read, `routines` stays as it was,
+the log says why, and every change throws until it can be.
 
 ###### Returns
 
@@ -1180,12 +1189,14 @@ routinesFor(botID): Routine[];
 ##### save()
 
 ```ts
-save(): boolean;
+save(): void;
 ```
+
+Writes the list. Every method that changes it already does. Throws a [RoutineStoreError](#routinestoreerror).
 
 ###### Returns
 
-`boolean`
+`void`
 
 ##### setEnabled()
 
@@ -1193,7 +1204,8 @@ save(): boolean;
 setEnabled(id, enabled): void;
 ```
 
-Enable or disable without deleting; the firing history is kept.
+Enable or disable without deleting; the firing history is kept. Throws a
+[RoutineStoreError](#routinestoreerror) when it could not be saved.
 
 ###### Parameters
 
@@ -1212,7 +1224,8 @@ Enable or disable without deleting; the firing history is kept.
 startScheduler(intervalMs?, clock?): void;
 ```
 
-One loop for every routine. Ticks never overlap.
+One loop for every routine. Ticks never overlap, and starting again ends
+the loop that was running.
 
 ###### Parameters
 
@@ -1230,6 +1243,8 @@ One loop for every routine. Ticks never overlap.
 ```ts
 stopScheduler(): void;
 ```
+
+Stops the loop. A firing already under way finishes; no other starts.
 
 ###### Returns
 
@@ -1260,6 +1275,7 @@ tick(now?): Promise<FiringRecord[]>;
 ```
 
 Evaluates the clock once and fires whatever is due; returns what it fired.
+Bots are served side by side, and one Bot's routines in turn.
 
 ###### Parameters
 
@@ -1277,6 +1293,10 @@ Evaluates the clock once and fires whatever is due; returns what it fired.
 update(routine): void;
 ```
 
+Replaces the routine with the same id. Its firing history only moves
+forward, so saving a copy taken before a firing does not fire it again.
+Throws a [RoutineStoreError](#routinestoreerror) when it could not be saved.
+
 ###### Parameters
 
 | Parameter | Type |
@@ -1286,6 +1306,22 @@ update(routine): void;
 ###### Returns
 
 `void`
+
+***
+
+### RoutineStoreError
+
+A change to the routines that did not happen.
+
+#### Extends
+
+- `Error`
+
+#### Properties
+
+| Property | Modifier | Type |
+| ------ | ------ | ------ |
+| <a id="property-code-2"></a> `code` | `readonly` | [`RoutineStoreErrorCode`](#routinestoreerrorcode) |
 
 ***
 
@@ -1303,7 +1339,7 @@ update(routine): void;
 
 | Property | Modifier | Type |
 | ------ | ------ | ------ |
-| <a id="property-code-2"></a> `code` | `readonly` | [`SpacesErrorCode`](#spaceserrorcode) |
+| <a id="property-code-3"></a> `code` | `readonly` | [`SpacesErrorCode`](#spaceserrorcode) |
 | <a id="property-detail-1"></a> `detail` | `readonly` | `string` \| `undefined` |
 | <a id="property-status-1"></a> `status` | `readonly` | `number` \| `undefined` |
 | <a id="property-target-1"></a> `target` | `readonly` | `string` \| `undefined` |
@@ -1503,7 +1539,9 @@ get id(): string;
 close(): Promise<void>;
 ```
 
-Stops the run and deletes a dedicated Space created for it.
+Stops the run and deletes a dedicated Space created for it. When the Space
+stays, this rejects unless the run was seen to stop: the agent would
+otherwise keep working in it unnoticed.
 
 ###### Returns
 
@@ -1959,11 +1997,13 @@ One routine. Dates are ISO 8601 (UTC, whole seconds).
 | <a id="property-createdat-1"></a> `createdAt` | `string` | - |
 | <a id="property-id-2"></a> `id` | `string` | - |
 | <a id="property-isenabled"></a> `isEnabled` | `boolean` | - |
+| <a id="property-lastclaimid"></a> `lastClaimID?` | `string` | Names the last firing: unique, and saved before the runner is called. A runner can use it to recognise a firing it already has. |
 | <a id="property-lastfiredat"></a> `lastFiredAt?` | `string` | When the scheduler last started a firing (persisted, so a restart does not re-fire the past). |
-| <a id="property-lastoutcome"></a> `lastOutcome?` | `string` | The scheduler's words about the last firing: started, refused, failed. |
+| <a id="property-lastoutcome"></a> `lastOutcome?` | `string` | The scheduler's words about the last firing: starting, started, refused, failed. |
 | <a id="property-lastrunid"></a> `lastRunID?` | `string` | The agent run the last firing produced. |
 | <a id="property-prompt-1"></a> `prompt` | `string` | The text handed to the Bot when it fires. |
 | <a id="property-schedule"></a> `schedule` | [`RoutineSchedule`](#routineschedule) | - |
+| <a id="property-timeoutseconds"></a> `timeoutSeconds?` | `number` | Seconds the runner gets to start the Bot's turn; unset or 0 is the store's `fireTimeoutSeconds`. |
 | <a id="property-title-2"></a> `title` | `string` | - |
 
 ***
@@ -1977,14 +2017,18 @@ Gives a Bot its routine turn. Never throws: a refusal is a result.
 ##### fire()
 
 ```ts
-fire(routine): Promise<RoutineFiring>;
+fire(routine, signal): Promise<RoutineFiring>;
 ```
+
+`signal` aborts when the routine's time limit passes. A runner that
+ignores it keeps running, and its routine does not fire again until it ends.
 
 ###### Parameters
 
 | Parameter | Type |
 | ------ | ------ |
 | `routine` | [`Routine`](#routine-1) |
+| `signal` | `AbortSignal` |
 
 ###### Returns
 
@@ -1994,7 +2038,9 @@ fire(routine): Promise<RoutineFiring>;
 
 ### RoutineStorage
 
-Where the routine list lives. `load` returns `undefined` when nothing was saved.
+Where the routine list lives. `load` returns `undefined` only when nothing
+was saved; anything else that keeps it from the text must throw, or the next
+save would replace a list nobody read.
 
 #### Methods
 
@@ -2287,6 +2333,16 @@ The three recurrence shapes. `weekday` is 1 = Sunday … 7 = Saturday.
 
 ***
 
+### RoutineStoreErrorCode
+
+```ts
+type RoutineStoreErrorCode = "unreadable" | "save" | "invalid";
+```
+
+Why the store could not change the saved list.
+
+***
+
 ### SpacesErrorCode
 
 ```ts
@@ -2408,7 +2464,7 @@ Where a thread's agent runs. There is no default; choosing is the point.
 
 | Name | Type | Description |
 | ------ | ------ | ------ |
-| `deleteOnClose?` | `boolean` | Delete the Space when the thread closes. Default true. |
+| `deleteOnClose?` | `boolean` | Delete the Space when the thread closes. Default true. A thread that fails to start always deletes the Space it created. |
 | `image?` | `string` | Image of the Space this thread creates (default: the canonical Linux image). |
 | `kind?` | `string` | `auto` (default), `container` or `vm`. |
 | `on?` | `string` | Where: `local` or `cloud` (default: the user's default location). |
@@ -3041,7 +3097,8 @@ SDK append) back out of an error's text. Undefined for any other text.
 function parseRoutines(json): Routine[];
 ```
 
-Parses a saved routine list. Throws on anything malformed rather than guessing.
+Parses a saved routine list. Entries this version cannot read are left out;
+text that is not a JSON array throws.
 
 #### Parameters
 
@@ -3166,7 +3223,9 @@ The one-line description of a schedule: `Every day at 8:00 AM`.
 function startThread(spaces, options): Promise<Thread>;
 ```
 
-Starts an agent thread. `placement` is required and has no default.
+Starts an agent thread. `placement` is required and has no default. If the
+start fails, a Space created for the thread is deleted before this rejects;
+a shared Space is left alone.
 
 #### Parameters
 

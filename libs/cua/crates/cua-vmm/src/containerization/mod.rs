@@ -452,14 +452,16 @@ impl ContainerizationRuntime {
             .map_or_else(|| id.to_string(), |(k, _)| k.clone())
     }
 
-    /// One container (by Space name), or [`VmmError::NotFound`].
+    /// One container cua created (by Space name), or [`VmmError::NotFound`]:
+    /// one the user put in this application root is no Space, so nothing
+    /// starts, stops or deletes it.
     pub async fn inspect(&self, name: &str) -> Result<ContainerInfo> {
         let id = self.id_of(name);
         let args = vec!["inspect".to_string(), id.clone()];
         match self.cli(&args, QUICK).await {
             Ok(out) => cli::parse_containers(&out)?
                 .into_iter()
-                .find(|c| c.id == id)
+                .find(|c| c.id == id && c.ours())
                 .ok_or_else(|| VmmError::NotFound(name.into())),
             Err(VmmError::Command { stderr, .. }) if cli::not_found(&stderr) => {
                 Err(VmmError::NotFound(name.into()))
@@ -578,14 +580,11 @@ impl ContainerizationRuntime {
         let staged = dir.join("cua-spacesd");
         if !staged.is_file() {
             std::fs::create_dir_all(&dir)?;
-            let tmp = dir.join("cua-spacesd.partial");
-            std::fs::copy(binary, &tmp)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))?;
-            }
-            std::fs::rename(&tmp, &staged)?;
+            let from = binary.to_path_buf();
+            let to = staged.clone();
+            tokio::task::spawn_blocking(move || stage_binary(&from, &to))
+                .await
+                .map_err(|e| VmmError::other(e.to_string()))??;
         }
         // The image's own command, user and working directory: pulled, then
         // read back from the image store.
@@ -662,7 +661,7 @@ impl ContainerizationRuntime {
         budget: Duration,
     ) -> Result<()> {
         let arch = spec.effective_arch();
-        let creds = spec.registry_auth.as_ref();
+        let creds = spec.bound_registry_auth();
         // A digest names one image for good: if the store has it, the
         // registry need not be asked (three requests, 0.7 s on every start).
         if image.contains("@sha256:") && self.image_present(image).await {
@@ -671,7 +670,7 @@ impl ContainerizationRuntime {
         // The layers go to the shared cache; the digest says which variant
         // the registry serves now.
         let t = std::time::Instant::now();
-        let layers = resolver.resolve_rootfs(image, arch, creds).await?;
+        let layers = resolver.resolve_rootfs(image, arch, creds.as_ref()).await?;
         let pulled = t.elapsed();
         if self.image_has(image, &layers.digest).await {
             return Ok(());
@@ -682,7 +681,7 @@ impl ContainerizationRuntime {
         let t = std::time::Instant::now();
         let loaded: Result<String> = async {
             let digest = resolver
-                .pull_oci_archive(image, arch, creds, &archive)
+                .pull_oci_archive(image, arch, creds.as_ref(), &archive)
                 .await?;
             let args: Vec<String> = vec![
                 "image".into(),
@@ -803,20 +802,12 @@ impl ContainerizationRuntime {
                 other => other,
             };
             // A half-made container would hold the name, unless another create owns it.
-            if let Some(want) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty()) {
-                if let Ok(c) = self.inspect(&spec.name).await
-                    && c.labels.get(LABEL_CREATE) == Some(want)
-                {
-                    let _ = self
-                        .cli(&["delete".into(), "--force".into(), c.id], QUICK)
-                        .await;
-                }
-            } else {
+            let want = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty());
+            if let Ok(c) = self.inspect(&spec.name).await
+                && want.is_none_or(|w| c.labels.get(LABEL_CREATE) == Some(w))
+            {
                 let _ = self
-                    .cli(
-                        &["delete".into(), "--force".into(), spec.name.clone()],
-                        QUICK,
-                    )
+                    .cli(&["delete".into(), "--force".into(), c.id], QUICK)
                     .await;
             }
             return Err(e);
@@ -829,6 +820,25 @@ impl ContainerizationRuntime {
 /// (the support table's words, [`crate::network::WHY_CONTAINERIZATION`]).
 pub const NO_PROTECTION_WHY: &str = crate::network::WHY_CONTAINERIZATION;
 
+/// Puts an executable copy of `binary` at `to`. Two creates may do it at once:
+/// each writes a file of its own, and `to` is always a whole one.
+fn stage_binary(binary: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = to.with_file_name(format!(".cua-spacesd.{}", crate::host::unique_suffix()));
+    let staged = (|| {
+        std::fs::copy(binary, &tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))?;
+        }
+        std::fs::rename(&tmp, to)
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    staged
+}
+
 /// What a person can do when `image` needs a registry sign-in: the reason
 /// the shared puller gave when it was asked first (the registry's own words),
 /// else how to give Cua the credential.
@@ -838,7 +848,8 @@ fn sign_in_hint(image: &str, through_cua: Option<VmmError>) -> VmmError {
         None => format!(
             "{image} is private or needs a registry sign-in. Cua pulls with the credentials \
              it holds (CUA_REGISTRY_USERNAME and CUA_REGISTRY_PASSWORD in the daemon's \
-             environment, `docker login`, or GITHUB_TOKEN for ghcr.io)"
+             environment, with CUA_REGISTRY_HOST for a registry other than ghcr.io, \
+             `docker login`, or GITHUB_TOKEN for ghcr.io)"
         ),
     })
 }
@@ -914,7 +925,7 @@ impl Runtime for ContainerizationRuntime {
                 if !self.ready.load(Ordering::SeqCst) =>
             {
                 let (resolver, reference) = (resolver.clone(), reference.clone());
-                let (arch, creds) = (spec.effective_arch(), spec.registry_auth.clone());
+                let (arch, creds) = (spec.effective_arch(), spec.bound_registry_auth());
                 // One download of an image at a time (the same lock as
                 // [`Self::ensure_image`]): two starts of the same image must
                 // not write one blob file together.
@@ -1303,5 +1314,32 @@ impl GuestExec for ContainerizationExec {
             sink,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_at_once_each_stage_a_whole_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let from = d.path().join("built");
+        let whole = vec![7u8; 1 << 20];
+        std::fs::write(&from, &whole).unwrap();
+        let dir = d.path().join("staged");
+        std::fs::create_dir(&dir).unwrap();
+        let to = dir.join("cua-spacesd");
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..25 {
+                        stage_binary(&from, &to).unwrap();
+                        assert!(std::fs::read(&to).unwrap() == whole);
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 }

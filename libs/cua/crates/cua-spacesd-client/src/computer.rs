@@ -180,7 +180,7 @@ impl SpacesdClient {
             .retry_policy()
             .run(|_| {
                 let req = req.clone();
-                async move { Ok(self.computer().screenshot(req).await?.into_inner()) }
+                async move { self.call(self.computer().screenshot(req)).await }
             })
             .await?;
         let size = raw.image_size.unwrap_or_default();
@@ -207,13 +207,11 @@ impl SpacesdClient {
         let screen_space = target.as_ref().is_none_or(|t| t.window.is_none());
         let positioned = pointer_positioned(&action);
         let resp = self
-            .computer()
-            .pointer(pb::PointerRequest {
+            .long_call(self.computer().pointer(pb::PointerRequest {
                 target,
                 action: Some(action),
-            })
-            .await?
-            .into_inner();
+            }))
+            .await?;
         if screen_space && positioned {
             check_pointer_delivered(resp.report.as_ref())?;
         }
@@ -304,14 +302,11 @@ impl SpacesdClient {
         target: Option<pb::InputTarget>,
         action: KbAction,
     ) -> Result<pb::KeyboardResponse> {
-        Ok(self
-            .computer()
-            .keyboard(pb::KeyboardRequest {
-                target,
-                action: Some(action),
-            })
-            .await?
-            .into_inner())
+        self.long_call(self.computer().keyboard(pb::KeyboardRequest {
+            target,
+            action: Some(action),
+        }))
+        .await
     }
 
     /// Types text.
@@ -357,10 +352,8 @@ impl SpacesdClient {
     /// Clipboard text (`None` when the clipboard has no text flavor).
     pub async fn get_clipboard(&self) -> Result<Option<String>> {
         Ok(self
-            .computer()
-            .get_clipboard(pb::GetClipboardRequest {})
+            .call(self.computer().get_clipboard(pb::GetClipboardRequest {}))
             .await?
-            .into_inner()
             .content
             .and_then(|c| c.text))
     }
@@ -368,26 +361,25 @@ impl SpacesdClient {
     /// Sets clipboard text.
     pub async fn set_clipboard(&self, text: &str) -> Result<u64> {
         Ok(self
-            .computer()
-            .set_clipboard(pb::SetClipboardRequest {
+            .call(self.computer().set_clipboard(pb::SetClipboardRequest {
                 content: Some(pb::ClipboardContent {
                     text: Some(text.into()),
                     file_paths: vec![],
                     image_png: None,
                 }),
-            })
+            }))
             .await?
-            .into_inner()
             .generation)
     }
 
     /// Pointer position in screen points.
     pub async fn cursor_position(&self) -> Result<(f64, f64)> {
         let p = self
-            .computer()
-            .get_cursor_position(pb::GetCursorPositionRequest {})
+            .call(
+                self.computer()
+                    .get_cursor_position(pb::GetCursorPositionRequest {}),
+            )
             .await?
-            .into_inner()
             .position
             .unwrap_or_default();
         Ok((p.x, p.y))
@@ -396,10 +388,8 @@ impl SpacesdClient {
     /// Attached displays.
     pub async fn displays(&self) -> Result<Vec<pb::Display>> {
         Ok(self
-            .computer()
-            .list_displays(pb::ListDisplaysRequest {})
+            .call(self.computer().list_displays(pb::ListDisplaysRequest {}))
             .await?
-            .into_inner()
             .displays)
     }
 
@@ -438,15 +428,25 @@ impl SpacesdClient {
     /// what is missing) when it is not, and with the underlying error when
     /// the guest has no desktop at all (`FeatureUnsupported`).
     pub async fn wait_desktop_ready(&self, timeout: Duration) -> Result<DesktopReadiness> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut last: String;
+        let started = tokio::time::Instant::now();
+        // A wait too long for the clock is a very long one.
+        let deadline = started
+            .checked_add(timeout)
+            .unwrap_or(started + Duration::from_secs(30 * 365 * 24 * 3600));
+        let mut last = String::new();
         loop {
-            match self.desktop_readiness().await {
-                Ok(r) if r.ready => return Ok(r),
-                Ok(r) => last = r.detail,
-                Err(e @ Error::FeatureUnsupported { .. }) => return Err(e),
-                Err(e) if e.is_retryable() => last = e.to_string(),
-                Err(e) => return Err(e),
+            // One check gets a second even when no time is left.
+            let check = deadline.max(tokio::time::Instant::now() + Duration::from_secs(1));
+            match tokio::time::timeout_at(check, self.desktop_readiness()).await {
+                Ok(Ok(r)) if r.ready => return Ok(r),
+                Ok(Ok(r)) => last = r.detail,
+                Ok(Err(e @ Error::FeatureUnsupported { .. })) => return Err(e),
+                Ok(Err(e)) if e.is_retryable() || matches!(e, Error::Timeout(_)) => {
+                    last = e.to_string();
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) if last.is_empty() => last = "no answer from the Space".into(),
+                Err(_) => {}
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(Error::DesktopNotReady(format!(
@@ -469,8 +469,7 @@ impl SpacesdClient {
             (None, d) => MediaTargetKind::DisplayId(d.unwrap_or_else(|| "primary".into())),
         };
         let raw = self
-            .stream()
-            .open_media(pb::OpenMediaRequest {
+            .call(self.stream().open_media(pb::OpenMediaRequest {
                 target: Some(pb::MediaTarget {
                     target: Some(target),
                 }),
@@ -485,9 +484,8 @@ impl SpacesdClient {
                 audio: options.audio,
                 disable_video: options.disable_video,
                 ..Default::default()
-            })
-            .await?
-            .into_inner();
+            }))
+            .await?;
         let ws_path = if raw.ws_path.is_empty() {
             format!(
                 "{}?ticket={}",

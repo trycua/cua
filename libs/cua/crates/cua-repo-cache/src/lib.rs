@@ -7,7 +7,7 @@
 //! - The daemon sees a `git clone <https url>` (a command it runs or relays,
 //!   or one reported by a Space's helper), asks the remote for its refs with
 //!   no credentials at all, and, when that works, keeps a bare **mirror** of
-//!   the repository under `$CUA_HOME/job-cache/repos`: filled by one normal clone,
+//!   the repository under `$CUA_HOME/repo-cache`: filled by one normal clone,
 //!   verified (`git fsck` connectivity and each pack's trailer), then
 //!   refreshed in the background. Repositories that need a credential, hosts
 //!   on a private network, and anything else that is not plainly public are
@@ -21,6 +21,11 @@
 //!   older than the remote; it copies the mirror's packs into the clone, so
 //!   the clone never depends on the mirror; and any failure runs the plain
 //!   `git remote-https` instead.
+//! - Only this crate writes to the directory. It is a directory of its own,
+//!   apart from the tool caches that cluster jobs write to (`job-cache`), and
+//!   no Space, job or runtime VM ever gets it writable. The daemon's own git
+//!   runs still take nothing from a mirror but its objects and refs: see
+//!   [`git::in_mirror`].
 //! - The cache is bounded ([`Config::cap_bytes`], default the smaller of 5 GB
 //!   and a tenth of the free disk), evicts the least recently used mirror
 //!   first, can be turned off and cleared.
@@ -44,6 +49,9 @@ pub use url::RepoUrl;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+/// The cache's directory in the cua home.
+pub const DIR_NAME: &str = "repo-cache";
 
 /// Where a Space sees the cache.
 pub const GUEST_ROOT: &str = "/cua/repo-cache";
@@ -167,6 +175,8 @@ impl Status {
 #[derive(Clone, Debug)]
 pub struct RepoCache {
     root: PathBuf,
+    /// Where an older version kept the cache (see [`store::retire_legacy`]).
+    legacy: Option<PathBuf>,
     cfg: Config,
     pub(crate) policy: Policy,
 }
@@ -177,11 +187,14 @@ pub struct RepoCache {
 pub(crate) struct Policy {
     pub allow: &'static str,
     pub check_host: bool,
+    /// The free bytes of the disk a path is on.
+    pub free_bytes: fn(&Path) -> Option<u64>,
 }
 
 pub(crate) const STRICT: Policy = Policy {
     allow: "https",
     check_host: true,
+    free_bytes: store::free_bytes,
 };
 
 pub(crate) struct State {
@@ -189,6 +202,9 @@ pub(crate) struct State {
     pub gate: tokio::sync::Mutex<()>,
     /// Repositories found not public (or unreachable), until when.
     pub negative: Mutex<std::collections::HashMap<(PathBuf, String), std::time::Instant>>,
+    /// Repositories [`RepoCache::learn`] is filling or refreshing, or has
+    /// waiting for the gate.
+    pub learning: Mutex<std::collections::HashSet<(PathBuf, String)>>,
     /// Roots whose leftovers were swept.
     pub swept: Mutex<std::collections::HashSet<PathBuf>>,
 }
@@ -198,8 +214,34 @@ pub(crate) fn state() -> &'static State {
     S.get_or_init(|| State {
         gate: tokio::sync::Mutex::new(()),
         negative: Mutex::new(Default::default()),
+        learning: Mutex::new(Default::default()),
         swept: Mutex::new(Default::default()),
     })
+}
+
+/// Repositories [`RepoCache::learn`] has in hand at most: they take turns, so
+/// more would only wait. One left out is learned the next time it is cloned.
+const MAX_LEARNING: usize = 64;
+
+/// One repository [`RepoCache::learn`] has in hand, until this is dropped.
+struct Learning((PathBuf, String));
+
+impl Learning {
+    /// `None` when it is in hand already, or too many are.
+    fn start(root: &Path, key: &str) -> Option<Self> {
+        let id = (root.to_path_buf(), key.to_string());
+        let mut all = state().learning.lock().unwrap_or_else(|e| e.into_inner());
+        let of_this_cache = all.iter().filter(|(r, _)| r == root).count();
+        // Built only when it is taken: dropping one takes this lock.
+        (of_this_cache < MAX_LEARNING && all.insert(id.clone())).then(|| Self(id))
+    }
+}
+
+impl Drop for Learning {
+    fn drop(&mut self) {
+        let mut all = state().learning.lock().unwrap_or_else(|e| e.into_inner());
+        all.remove(&self.0);
+    }
 }
 
 impl RepoCache {
@@ -207,6 +249,7 @@ impl RepoCache {
     pub fn new(root: impl Into<PathBuf>, cfg: Config) -> Self {
         Self {
             root: root.into(),
+            legacy: None,
             cfg,
             policy: STRICT,
         }
@@ -218,20 +261,33 @@ impl RepoCache {
         self.policy = Policy {
             allow: "file,https",
             check_host: false,
+            ..STRICT
         };
         self
     }
 
-    /// `$CUA_HOME/job-cache/repos`: under the one directory of the cua home
-    /// that the built-in Linux runtime of a Mac already shares into its VM
-    /// (a container there can only bind what the VM sees).
-    pub fn default_root() -> PathBuf {
-        cua_home::cua_home().join("job-cache").join("repos")
+    /// The cache's directory in the cua home `home`: its own, never inside a
+    /// directory a job may write to.
+    pub fn root_in(home: &Path) -> PathBuf {
+        home.join(DIR_NAME)
     }
 
-    /// The cache in [`RepoCache::default_root`].
+    /// [`RepoCache::root_in`] of this machine's cua home.
+    pub fn default_root() -> PathBuf {
+        Self::root_in(&cua_home::cua_home())
+    }
+
+    /// The cache of the cua home `home`.
+    pub fn in_home(home: &Path, cfg: Config) -> Self {
+        Self {
+            legacy: Some(home.join("job-cache").join("repos")),
+            ..Self::new(Self::root_in(home), cfg)
+        }
+    }
+
+    /// The cache of this machine's cua home.
     pub fn at_default(cfg: Config) -> Self {
-        Self::new(Self::default_root(), cfg)
+        Self::in_home(&cua_home::cua_home(), cfg)
     }
 
     pub fn root(&self) -> &Path {
@@ -262,22 +318,30 @@ impl RepoCache {
     /// Creates what a Space reads (the helper, the git config) and removes
     /// what an interrupted run left. Call before mounting.
     pub fn prepare(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(store::m_dir(&self.root))?;
-        std::fs::create_dir_all(store::home_dir(&self.root))?;
+        store::make_dirs(&self.root)?;
         let first = state()
             .swept
             .lock()
             .map(|mut s| s.insert(self.root.clone()))
             .unwrap_or(false);
         if first {
+            self.retire_legacy();
             store::sweep_leftovers(&self.root);
-            std::fs::create_dir_all(store::m_dir(&self.root))?;
         }
         shim::write_helper(&self.root)?;
         if !self.root.join("gitconfig").exists() || first {
             shim::write_config(&self.root)?;
         }
         Ok(())
+    }
+
+    /// Empties the directory an older version kept the cache in.
+    fn retire_legacy(&self) {
+        if let Some(dir) = &self.legacy
+            && let Err(e) = store::retire_legacy(dir)
+        {
+            tracing::debug!(error = %e, "repo cache: the old directory was not emptied");
+        }
     }
 
     /// The directory to mount read-only at [`GUEST_ROOT`] in a container
@@ -351,8 +415,12 @@ impl RepoCache {
             } else {
                 self.note_miss();
             }
+            let Some(learning) = Learning::start(&self.root, &r.key) else {
+                continue;
+            };
             let me = self.clone();
             rt.spawn(async move {
+                let _learning = learning;
                 let _ = me.ensure(&r).await;
             });
         }
@@ -429,12 +497,13 @@ impl RepoCache {
     /// and refreshes the ones used in the last week that were not refreshed
     /// for `older_than`, one at a time.
     pub async fn maintain(&self, older_than: Duration) {
+        self.retire_legacy();
         if !self.cfg.enabled {
             self.sync_config();
             return;
         }
         let _ = self.prepare();
-        fill::enforce_cap(self, None);
+        fill::enforce_cap(self);
         let now = store::now_ms();
         for e in store::entries(&self.root).into_iter().rev() {
             let used_recently = now.saturating_sub(e.used_ms) < 7 * 24 * 3600 * 1000;

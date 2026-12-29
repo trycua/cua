@@ -92,12 +92,23 @@ pub fn profile_for_shell(home: &Path, shell: Option<&str>, xdg_config: Option<&P
     }
 }
 
-/// The line that puts `dir` on PATH in `profile`.
+/// The line that puts `dir` on PATH in `profile`. The profile runs in every
+/// new shell, so what is special inside double quotes there is escaped.
 pub fn path_line(dir: &Path, profile: &Path) -> String {
+    let quoted = |special: &[char]| {
+        let mut out = String::new();
+        for c in dir.display().to_string().chars() {
+            if special.contains(&c) {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    };
     if profile.extension().is_some_and(|e| e == "fish") {
-        format!("fish_add_path \"{}\"", dir.display())
+        format!("fish_add_path \"{}\"", quoted(&['\\', '"', '$']))
     } else {
-        format!("export PATH=\"{}:$PATH\"", dir.display())
+        format!("export PATH=\"{}:$PATH\"", quoted(&['\\', '"', '$', '`']))
     }
 }
 
@@ -461,38 +472,207 @@ impl CliInstaller {
             return add_to_windows_user_path(&self.bin_dir);
         }
         let line = path_line(&self.bin_dir, &self.profile);
-        let existing = std::fs::read_to_string(&self.profile).unwrap_or_default();
-        if existing.lines().any(|l| l.trim() == line) {
-            return Ok(());
+        append_to_profile(&self.profile, &line).map_err(|e| {
+            format!(
+                "cannot add {} to PATH in {}, which was left as it is: {e}",
+                self.bin_dir.display(),
+                self.profile.display()
+            )
+        })
+    }
+}
+
+/// Adds `line` under [`PATH_MARKER`] to the shell profile at `profile`
+/// unless it is there already. The profile is the user's own file: it is
+/// handled as bytes, so a line in any encoding is kept, and only a missing
+/// one is empty. One that cannot be read is an error.
+#[cfg(feature = "installer")]
+fn append_to_profile(profile: &Path, line: &str) -> std::io::Result<()> {
+    let file = profile_target(profile)?;
+    let mut body = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    if body
+        .split(|b| *b == b'\n')
+        .any(|l| l.trim_ascii() == line.as_bytes())
+    {
+        return Ok(());
+    }
+    if !body.is_empty() && !body.ends_with(b"\n") {
+        body.push(b'\n');
+    }
+    body.extend_from_slice(format!("\n{PATH_MARKER}\n{line}\n").as_bytes());
+    replace_profile(&file, &body)
+}
+
+/// The file `profile` names: where it points when it is a symlink (dotfile
+/// managers), so replacing the file keeps the link. A link to nothing (an
+/// unmounted disk) is an error, not an empty profile.
+#[cfg(feature = "installer")]
+fn profile_target(profile: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(profile) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(profile),
+        Ok(_) => Ok(profile.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(profile.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Replaces the file at `path` with `data` in one step: a synced temporary
+/// file beside it is renamed over it, so a crash or a full disk leaves the
+/// old contents or the new ones, never a cut-off file. An existing file
+/// keeps its permissions and owner; a read-only one is refused.
+#[cfg(feature = "installer")]
+fn replace_profile(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let old = match std::fs::metadata(path) {
+        Ok(m) if m.permissions().readonly() => {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "the file is read-only",
+            ));
         }
-        if let Some(parent) = self.profile.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let (file, tmp) = create_beside(path, dir, old.is_some())?;
+    let written = write_as(file, data, old.as_ref()).and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Makes the rename itself durable. The new file is already in place, so
+    // a file system that cannot sync a directory is no failure.
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
+}
+
+/// A new temporary file in `dir` for `path`: created exclusively, so nothing
+/// already at the name (a planted link, another run's file) is opened.
+/// `private`: the owner's alone until it gets the old file's permissions.
+#[cfg(feature = "installer")]
+fn create_beside(
+    path: &Path,
+    dir: &Path,
+    private: bool,
+) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut n = 0;
+    loop {
+        let tmp = dir.join(format!(".{name}.cua-{}-{n}.tmp", std::process::id()));
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((file, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+            Err(e) => return Err(e),
         }
-        let mut body = existing;
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
+    }
+}
+
+/// Writes and syncs `data`, with the owner and permissions of `old`.
+#[cfg(feature = "installer")]
+fn write_as(
+    mut file: std::fs::File,
+    data: &[u8],
+    old: Option<&std::fs::Metadata>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    file.write_all(data)?;
+    if let Some(old) = old {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, fchown};
+            let new = file.metadata()?;
+            if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+                fchown(&file, Some(old.uid()), Some(old.gid()))?;
+            }
         }
-        body.push_str(&format!("\n{PATH_MARKER}\n{line}\n"));
-        std::fs::write(&self.profile, body)
-            .map_err(|e| format!("cannot update {}: {e}", self.profile.display()))
+        file.set_permissions(old.permissions())?;
+    }
+    file.sync_all()
+}
+
+/// A program Windows ships in its system directory (`relative` to it, for
+/// example `reg.exe`), by full path. A bare name would be looked up beside
+/// the app, in the current directory and on `PATH`, where another program
+/// can take its place. The directory comes from the system, not from the
+/// environment, which whoever starts the app controls.
+#[cfg(all(windows, feature = "installer"))]
+pub fn windows_system_program(relative: &str) -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: `buf` is writable for the length passed.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 {
+            return Err(format!(
+                "cannot find the Windows system directory: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // Longer than the buffer: `len` is the size it needs.
+        if len >= buf.len() {
+            buf.resize(len + 1, 0);
+            continue;
+        }
+        let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+        return program_in(&dir, relative);
+    }
+}
+
+/// The program at `relative` in the system directory `dir`: only a file
+/// that is there, by its absolute path, and nothing outside `dir`.
+#[cfg(all(any(windows, test), feature = "installer"))]
+fn program_in(dir: &Path, relative: &str) -> Result<PathBuf, String> {
+    let inside = !relative.is_empty()
+        && Path::new(relative)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    let program = dir.join(relative);
+    if dir.is_absolute() && inside && program.is_file() {
+        Ok(program)
+    } else {
+        Err(format!("{} is not a system program", program.display()))
     }
 }
 
 #[cfg(all(windows, feature = "installer"))]
 fn add_to_windows_user_path(dir: &Path) -> Result<(), String> {
     // HKCU\Environment Path through .NET, which also broadcasts the change.
-    let script = format!(
-        "$d='{}'; $p=[Environment]::GetEnvironmentVariable('Path','User'); \
-         $parts=@(if($p){{$p -split ';' | ? {{ $_ }}}}); \
-         if($parts -notcontains $d){{[Environment]::SetEnvironmentVariable('Path',(($parts+$d) -join ';'),'User')}}",
-        dir.display().to_string().replace('\'', "''")
-    );
-    let mut cmd = std::process::Command::new("powershell.exe");
+    // The directory goes in as a variable, never as script text: PowerShell
+    // ends a quoted string at typographic quotes too.
+    const SCRIPT: &str = "$d=$env:CUA_PATH_DIR; $p=[Environment]::GetEnvironmentVariable('Path','User'); \
+         $parts=@(if($p){$p -split ';' | ? { $_ }}); \
+         if($parts -notcontains $d){[Environment]::SetEnvironmentVariable('Path',(($parts+$d) -join ';'),'User')}";
+    let mut cmd = std::process::Command::new(windows_system_program(
+        r"WindowsPowerShell\v1.0\powershell.exe",
+    )?);
     // CREATE_NO_WINDOW: the app has no console, so PowerShell would open one (#7641).
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let status = cmd
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("CUA_PATH_DIR", dir)
         .status()
         .map_err(|e| format!("cannot run powershell: {e}"))?;
     status
@@ -679,13 +859,7 @@ fn rewrite_desktop_entry(entry: &Path, old_app: &Path, new_app: &Path) -> std::i
     let Some(updated) = rewrite_desktop_entry_content(&content, old, new) else {
         return Ok(());
     };
-    let tmp = entry.with_file_name(format!(".cua-spaces.desktop.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, updated)?;
-    if let Err(err) = std::fs::rename(&tmp, entry) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    replace_profile(entry, updated.as_bytes())
 }
 
 #[cfg(feature = "installer")]
@@ -771,6 +945,28 @@ pub fn keeps_installed(installed: Option<&str>, bundled: Option<&str>) -> bool {
 #[cfg(feature = "installer")]
 const ETXTBSY: i32 = 26;
 
+/// The most a `--version` may print. Whatever is called `cua` on PATH is
+/// asked, so what it prints is not read without a limit.
+#[cfg(feature = "installer")]
+const VERSION_MAX: u64 = 4096;
+
+/// Runs `cmd` to its end: what it printed, or `None` when it failed or
+/// printed more than [`VERSION_MAX`] (it is stopped then).
+#[cfg(feature = "installer")]
+async fn short_output(cmd: &mut tokio::process::Command) -> std::io::Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt as _;
+    let mut child = cmd.spawn()?;
+    let mut out = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout.take(VERSION_MAX + 1).read_to_end(&mut out).await?;
+    }
+    if out.len() as u64 > VERSION_MAX {
+        child.kill().await?;
+        return Ok(None);
+    }
+    Ok(child.wait().await?.success().then_some(out))
+}
+
 /// `cua --version`, first line, or `None` if it does not run.
 #[cfg(feature = "installer")]
 pub async fn cli_version(cli: &Path) -> Option<String> {
@@ -785,21 +981,21 @@ pub async fn cli_version(cli: &Path) -> Option<String> {
         let run = cmd
             .arg("--version")
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output();
-        match tokio::time::timeout(VERSION_TIMEOUT, run).await.ok()? {
+            .kill_on_drop(true);
+        match tokio::time::timeout(VERSION_TIMEOUT, short_output(run))
+            .await
+            .ok()?
+        {
             Err(e) if e.raw_os_error() == Some(ETXTBSY) && attempt < 10 => {
                 attempt += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            r => break r.ok()?,
+            r => break r.ok()??,
         }
     };
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
+    String::from_utf8_lossy(&out)
         .lines()
         .next()
         .map(|l| l.trim().to_string())
@@ -1262,6 +1458,177 @@ mod tests {
         );
     }
 
+    /// The names in `dir`, sorted: a write leaves no temporary file behind.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const LINE: &str = "export PATH=\"/h/.local/bin:$PATH\"";
+
+    #[test]
+    fn a_profile_that_is_not_utf8_keeps_every_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join(".zshrc");
+        // Latin-1 text, no newline at the end.
+        let before = b"# caf\xe9\nalias ll='ls -l'\r\nexport X=\xff\xfe";
+        std::fs::write(&rc, before).unwrap();
+        append_to_profile(&rc, LINE).unwrap();
+        let after = std::fs::read(&rc).unwrap();
+        assert!(after.starts_with(before));
+        assert_eq!(
+            &after[before.len()..],
+            format!("\n\n{PATH_MARKER}\n{LINE}\n").as_bytes()
+        );
+        // The line is found among such bytes too: added once.
+        append_to_profile(&rc, LINE).unwrap();
+        assert_eq!(std::fs::read(&rc).unwrap(), after);
+        assert_eq!(names_in(dir.path()), [".zshrc"]);
+    }
+
+    #[test]
+    fn a_missing_profile_is_created_with_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join("fish/config.fish");
+        append_to_profile(&rc, LINE).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&rc).unwrap(),
+            format!("\n{PATH_MARKER}\n{LINE}\n")
+        );
+        assert_eq!(names_in(rc.parent().unwrap()), ["config.fish"]);
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // A read error other than "not found", for any user.
+        let rc = dir.path().join(".zshrc");
+        std::fs::create_dir(&rc).unwrap();
+        std::fs::write(rc.join("inside"), "kept").unwrap();
+        assert!(append_to_profile(&rc, LINE).is_err());
+        assert_eq!(std::fs::read_to_string(rc.join("inside")).unwrap(), "kept");
+        assert_eq!(names_in(dir.path()), [".zshrc"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installing_reports_an_unreadable_profile_and_leaves_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = local_rig();
+        let rc = &r.local.profile;
+        std::fs::write(rc, "alias a=b\n").unwrap();
+        std::fs::set_permissions(rc, std::fs::Permissions::from_mode(0o200)).unwrap();
+        // Root reads it anyway: nothing to refuse.
+        if std::fs::read(rc).is_ok() {
+            return;
+        }
+        let e = r
+            .local
+            .install(&CliInstallRequest { modify_path: true })
+            .await
+            .unwrap_err();
+        assert!(e.contains(".zshrc") && e.contains("left as it is"), "{e}");
+        std::fs::set_permissions(rc, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(rc).unwrap(), "alias a=b\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_is_replaced_whole_and_keeps_its_mode() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join(".bashrc");
+        for mode in [0o600, 0o640, 0o644] {
+            std::fs::write(&rc, "alias a=b\n").unwrap();
+            std::fs::set_permissions(&rc, std::fs::Permissions::from_mode(mode)).unwrap();
+            // A reader that opened the old file still reads all of it: it
+            // was replaced, not truncated and rewritten.
+            let mut reader = std::fs::File::open(&rc).unwrap();
+            append_to_profile(&rc, LINE).unwrap();
+            let mut seen = String::new();
+            reader.read_to_string(&mut seen).unwrap();
+            assert_eq!(seen, "alias a=b\n");
+            let now = std::fs::metadata(&rc).unwrap().permissions().mode() & 0o777;
+            assert_eq!(now, mode, "{now:o}");
+        }
+        // Read-only: refused, although a rename could replace it.
+        std::fs::write(&rc, "alias a=b\n").unwrap();
+        std::fs::set_permissions(&rc, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(append_to_profile(&rc, LINE).is_err());
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), "alias a=b\n");
+        assert_eq!(names_in(dir.path()), [".bashrc"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_profile_is_edited_where_it_points() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, dotfiles) = (dir.path().join("home"), dir.path().join("dotfiles"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&dotfiles).unwrap();
+        let (link, real) = (home.join(".zshrc"), dotfiles.join("zshrc"));
+        symlink("../dotfiles/zshrc", &link).unwrap();
+
+        // A link to nothing is not an empty profile.
+        assert!(append_to_profile(&link, LINE).is_err());
+        assert!(names_in(&dotfiles).is_empty());
+
+        std::fs::write(&real, "alias a=b\n").unwrap();
+        append_to_profile(&link, LINE).unwrap();
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            Path::new("../dotfiles/zshrc")
+        );
+        let text = std::fs::read_to_string(&real).unwrap();
+        assert!(
+            text.starts_with("alias a=b\n") && text.contains(LINE),
+            "{text}"
+        );
+        assert_eq!(names_in(&home), [".zshrc"]);
+        assert_eq!(names_in(&dotfiles), ["zshrc"]);
+    }
+
+    #[test]
+    fn a_system_program_is_a_file_inside_the_system_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("System32");
+        std::fs::create_dir_all(system.join("sub")).unwrap();
+        std::fs::write(system.join("reg.exe"), "").unwrap();
+        std::fs::write(system.join("sub/tool.exe"), "").unwrap();
+        std::fs::write(dir.path().join("evil.exe"), "").unwrap();
+        assert_eq!(
+            program_in(&system, "reg.exe").unwrap(),
+            system.join("reg.exe")
+        );
+        assert!(program_in(&system, "sub/tool.exe").is_ok());
+        let outside = dir.path().join("evil.exe").display().to_string();
+        // Missing, a folder, or outside: refused, never a name for PATH.
+        for bad in ["missing.exe", "sub", "../evil.exe", "", outside.as_str()] {
+            assert!(program_in(&system, bad).is_err(), "{bad}");
+        }
+        assert!(program_in(Path::new("System32"), "reg.exe").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_programs_the_app_starts_are_in_the_system_directory() {
+        for program in [
+            "reg.exe",
+            "cmd.exe",
+            r"WindowsPowerShell\v1.0\powershell.exe",
+        ] {
+            let path = windows_system_program(program).unwrap();
+            assert!(path.is_absolute() && path.is_file(), "{}", path.display());
+        }
+        assert!(windows_system_program("not-a-windows-program.exe").is_err());
+    }
+
     #[test]
     fn keeps_installed_decides_by_version() {
         assert!(keeps_installed(Some("cua 0.7.99"), Some("cua 0.6.0")));
@@ -1526,6 +1893,86 @@ mod tests {
                 PathBuf::from("/d/applications/cua-spaces.desktop"),
                 PathBuf::from("/c/autostart/cua-spaces.desktop"),
             ]
+        );
+    }
+
+    /// The profile runs in every new shell: a folder name is only a name.
+    #[test]
+    fn a_path_line_never_runs_the_folder_name() {
+        let dir = Path::new(r#"/h/a"b$(id)`id`\c"#);
+        assert_eq!(
+            path_line(dir, Path::new("/h/.zshrc")),
+            r#"export PATH="/h/a\"b\$(id)\`id\`\\c:$PATH""#
+        );
+        // fish has no backtick substitution, and would keep that backslash.
+        assert_eq!(
+            path_line(dir, Path::new("/c/config.fish")),
+            r#"fish_add_path "/h/a\"b\$(id)`id`\\c""#
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sh_reads_a_path_line_back_as_the_folder() {
+        let dir = r#"/h/a"b$(echo no)`echo no`\c $HOME"#;
+        let line = path_line(Path::new(dir), Path::new("/h/.profile"));
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{line}; printf %s \"$PATH\"")])
+            .env("PATH", "/usr/bin")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{dir}:/usr/bin")
+        );
+    }
+
+    /// Whatever is called `cua` on PATH is asked for its version: one that
+    /// never stops printing is read for a line, not into memory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_that_never_stops_printing_is_not_read_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cua");
+        std::fs::write(&cli, "#!/bin/sh\nwhile :; do echo 'cua 1.2.3'; done\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let began = std::time::Instant::now();
+        assert_eq!(cli_version(&cli).await, None);
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "read until the timeout: {:?}",
+            began.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewritten_desktop_entry_keeps_its_mode_and_never_follows_a_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("cua-spaces.desktop");
+        std::fs::write(&entry, "[Desktop Entry]\nExec=/b/cua-spaces\n").unwrap();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        let guessed = format!(".cua-spaces.desktop.tmp.{}", std::process::id());
+        std::os::unix::fs::symlink(&victim, dir.path().join(guessed)).unwrap();
+        rewrite_desktop_entry(
+            &entry,
+            Path::new("/b/cua-spaces"),
+            Path::new("/b/cua-spaces-app"),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(
+            std::fs::read_to_string(&entry)
+                .unwrap()
+                .contains("Exec=/b/cua-spaces-app")
+        );
+        assert_eq!(
+            std::fs::metadata(&entry).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 }

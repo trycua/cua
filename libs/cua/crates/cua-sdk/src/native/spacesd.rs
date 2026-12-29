@@ -1,17 +1,12 @@
 //! `SpacesdClient`: the env module (cua-spacesd, `cua.env.v1`).
 
+use super::env_access::{EnvAccess, renewing, run_renewing};
 use super::run;
 use crate::json;
 use crate::types::*;
 use crate::{CuaError, Result};
 use cua_spacesd_client::pb;
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{path::PathBuf, sync::Arc};
 
 /// A loopback (or `bind`) TCP port that reaches a guest port through
 /// cua-spacesd's tunnel ([`SpacesdClient::forward_tcp`]). Stopped by `stop`
@@ -63,16 +58,38 @@ const DOWNLOAD_BUFFER_CHUNKS: usize = 8;
 /// A download in progress ([`SpacesdClient::open_download`]).
 #[derive(uniffi::Object)]
 pub struct SpacesdDownload {
-    rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>>>,
+    chunks: Arc<tokio::sync::Mutex<Chunks>>,
     task: tokio::task::AbortHandle,
+}
+
+/// The reader's end of a [`SpacesdDownload`]: chunks, then `None` when the
+/// whole file was sent. A transfer that stops before says no `None`.
+struct Chunks {
+    rx: tokio::sync::mpsc::Receiver<Result<Option<Vec<u8>>>>,
+    complete: bool,
+}
+
+impl Chunks {
+    async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.complete {
+            return Ok(None);
+        }
+        let next = self.rx.recv().await.unwrap_or_else(|| {
+            Err(CuaError::Closed(
+                "the download stopped before the whole file arrived".into(),
+            ))
+        })?;
+        self.complete = next.is_none();
+        Ok(next)
+    }
 }
 
 #[uniffi::export]
 impl SpacesdDownload {
     /// The next chunk, or `None` once the whole file arrived.
     pub async fn next_chunk(&self) -> Result<Option<Vec<u8>>> {
-        let rx = self.rx.clone();
-        run(async move { rx.lock().await.recv().await.transpose() }).await
+        let chunks = self.chunks.clone();
+        run(async move { chunks.lock().await.next().await }).await
     }
 
     /// Stops the transfer.
@@ -87,12 +104,12 @@ impl Drop for SpacesdDownload {
     }
 }
 
-struct ChannelSink(tokio::sync::mpsc::Sender<Result<Vec<u8>>>);
+struct ChannelSink(tokio::sync::mpsc::Sender<Result<Option<Vec<u8>>>>);
 
 impl cua_spacesd_client::DownloadSink for ChannelSink {
     async fn write(&mut self, chunk: bytes::Bytes) -> cua_spacesd_client::Result<()> {
         self.0
-            .send(Ok(chunk.to_vec()))
+            .send(Ok(Some(chunk.to_vec())))
             .await
             .map_err(|_| cua_spacesd_client::Error::Protocol("download reader closed".into()))
     }
@@ -196,6 +213,24 @@ pub enum ReplayMode {
     },
 }
 
+/// How the guest tells the chunks this process handle writes apart: it takes
+/// a writer's chunks in sequence order, drops one at or below the last it
+/// applied as a duplicate, and refuses one after a gap.
+struct InputWriter {
+    id: String,
+    /// The last chunk the guest applied.
+    applied: u64,
+}
+
+impl InputWriter {
+    fn new() -> Self {
+        Self {
+            id: format!("cua-sdk-{:016x}", rand_u64()),
+            applied: 0,
+        }
+    }
+}
+
 /// A guest process, from `spawn` or `attach`.
 #[derive(uniffi::Object)]
 pub struct SpacesdProcess {
@@ -203,8 +238,7 @@ pub struct SpacesdProcess {
     pid: u32,
     tag: Option<String>,
     handle: Arc<tokio::sync::Mutex<Option<cua_spacesd_client::ProcessHandle>>>,
-    writer_id: String,
-    sequence: AtomicU64,
+    input: Arc<tokio::sync::Mutex<InputWriter>>,
     /// Started through `sudo` (see `SpacesdClient::spawn` in the client).
     via_sudo: bool,
     /// Wakes a pending `next_event` when the caller detaches.
@@ -223,8 +257,7 @@ impl SpacesdProcess {
             detached: Arc::new(tokio::sync::Notify::new()),
             tag: h.tag().map(str::to_string),
             handle: Arc::new(tokio::sync::Mutex::new(Some(h))),
-            writer_id: format!("cua-sdk-{:016x}", rand_u64()),
-            sequence: AtomicU64::new(0),
+            input: Arc::new(tokio::sync::Mutex::new(InputWriter::new())),
         }
     }
 
@@ -407,16 +440,20 @@ impl SpacesdProcess {
 
 impl SpacesdProcess {
     async fn send_input(&self, input: pb::process_input::Input) -> Result<()> {
-        let seq = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        // One write at a time, in the order of the calls (the lock is fair,
+        // and taken before the work moves to the SDK's runtime): two at once
+        // could arrive in the other order, and the guest would drop the late
+        // one as a duplicate.
+        let mut writer = self.input.clone().lock_owned().await;
         let req = pb::SendInputRequest {
             process: Some(self.selector()),
             input: Some(pb::ProcessInput { input: Some(input) }),
-            sequence: seq,
-            writer_id: self.writer_id.clone(),
+            sequence: writer.applied + 1,
+            writer_id: writer.id.clone(),
         };
         let client = self.client.clone();
         run(async move {
-            client
+            let sent = client
                 .retry_policy()
                 .run(|_| {
                     let req = req.clone();
@@ -426,8 +463,14 @@ impl SpacesdProcess {
                         Ok(())
                     }
                 })
-                .await?;
-            Ok(())
+                .await;
+            match sent {
+                Ok(()) => writer.applied += 1,
+                // Whether the guest applied it is not known: the next write
+                // starts a sequence of its own.
+                Err(_) => *writer = InputWriter::new(),
+            }
+            Ok(sent?)
         })
         .await
     }
@@ -477,12 +520,23 @@ fn download_options(user: Option<String>, chunk_size: u32) -> cua_spacesd_client
 }
 
 /// One HTTP header (duplicates are kept in order).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SpacesdHttpHeader {
     /// Header name.
     pub name: String,
     /// Header value.
     pub value: String,
+}
+
+/// Hand-written so that the credential a header carries never reaches a log
+/// or an error text.
+impl std::fmt::Debug for SpacesdHttpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpacesdHttpHeader")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 /// A plain-HTTP request to the spacesd port (for example MCP at `/mcp`).
@@ -548,6 +602,8 @@ pub struct SpacesdClient {
     pub(crate) location: String,
     /// The Space's live route, for a client a Space handed out.
     pub(crate) route: Option<RouteSource>,
+    /// Renews the token of a client that goes through `cua daemon`.
+    pub(crate) access: Option<Arc<dyn EnvAccess>>,
 }
 
 impl SpacesdClient {
@@ -561,7 +617,14 @@ impl SpacesdClient {
             ws_refresh: None,
             location: "direct".into(),
             route: None,
+            access: None,
         }
+    }
+
+    /// A client whose token `access` renews.
+    pub(crate) fn with_access(mut self, access: Arc<dyn EnvAccess>) -> Self {
+        self.access = Some(access);
+        self
     }
 
     /// A client whose [`SpacesdClient::route`] asks `route` (the Space it
@@ -610,7 +673,7 @@ impl SpacesdClient {
 macro_rules! env_call {
     ($self:ident, |$c:ident| $body:expr) => {{
         let $c = $self.client.clone();
-        run(async move { $body }).await
+        run_renewing($self.access.clone(), async move { $body }).await
     }};
 }
 
@@ -855,17 +918,20 @@ impl SpacesdClient {
         chunk_size: Option<u32>,
         user: Option<String>,
     ) -> Result<Arc<SpacesdDownload>> {
-        let client = self.client.clone();
+        let (client, access) = (self.client.clone(), self.access.clone());
         let (tx, rx) = tokio::sync::mpsc::channel(DOWNLOAD_BUFFER_CHUNKS);
         let task = super::runtime().spawn(async move {
             let mut sink = ChannelSink(tx.clone());
             let options = download_options(user, chunk_size.unwrap_or(0));
-            if let Err(e) = client.download_with(&path, options, &mut sink).await {
-                let _ = tx.send(Err(e.into())).await;
-            }
+            let read = async { Ok(client.download_with(&path, options, &mut sink).await?) };
+            let end = renewing(access, read).await.map(|_| None);
+            let _ = tx.send(end).await;
         });
         Ok(Arc::new(SpacesdDownload {
-            rx: Arc::new(tokio::sync::Mutex::new(rx)),
+            chunks: Arc::new(tokio::sync::Mutex::new(Chunks {
+                rx,
+                complete: false,
+            })),
             task: task.abort_handle(),
         }))
     }
@@ -1200,7 +1266,10 @@ impl SpacesdClient {
     ) -> Result<Arc<super::MediaSession>> {
         let c = self.client.clone();
         let headers = self.current_ws_headers().await?;
-        run(async move { super::media::open(c, headers, options, frames, None).await }).await
+        run_renewing(self.access.clone(), async move {
+            super::media::open(c, headers, options, frames, None).await
+        })
+        .await
     }
 
     /// [`SpacesdClient::open_media`] that also delivers audio packets to
@@ -1216,7 +1285,10 @@ impl SpacesdClient {
     ) -> Result<Arc<super::MediaSession>> {
         let c = self.client.clone();
         let headers = self.current_ws_headers().await?;
-        run(async move { super::media::open(c, headers, options, frames, Some(audio)).await }).await
+        run_renewing(self.access.clone(), async move {
+            super::media::open(c, headers, options, frames, Some(audio)).await
+        })
+        .await
     }
 }
 
@@ -1260,6 +1332,7 @@ pub(crate) fn screenshot_reply(s: cua_spacesd_client::Screenshot) -> Screenshot 
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     struct Discard;

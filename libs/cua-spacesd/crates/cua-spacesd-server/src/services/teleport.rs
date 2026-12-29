@@ -5,18 +5,21 @@
 //! the guest's Downloads folder. Replaces the old `:8700` teleport server.
 
 use std::collections::HashMap;
+use std::io::{Read as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cua_proto::env::v1::teleport_service_server::{TeleportService, TeleportServiceServer};
 use cua_proto::env::v1::*;
-use cua_spacesd_teleport::ledger::{create_private_dir_all, now_ms};
+use cua_spacesd_teleport::bundle::DEFAULT_MAX_TOTAL_BYTES;
+use cua_spacesd_teleport::ledger::{create_private_dir_all, now_ms, LEGACY_ROOT};
 use cua_spacesd_teleport::{
-    conflict_free_path, validate_relative_path, IgnoreRules, Ledger, LedgerStore, Receiver,
+    conflict_free_path, validate_relative_path, Delivery, IgnoreRules, LedgerStore, Receiver,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Code, Request, Response, Status};
 
 use crate::config::MAX_CHUNK_BYTES;
@@ -35,13 +38,81 @@ pub const WIPE_FEATURE: &str = "teleport.wipe";
 /// How often partial uploads and expired ledgers are swept.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Most bytes one import may upload: the largest bundle the importer takes,
+/// plus room for its manifest and tar framing.
+pub const MAX_UPLOAD_BYTES: u64 = DEFAULT_MAX_TOTAL_BYTES + 128 * 1024 * 1024;
+
+/// Most imports that may be staged at once. An abandoned one counts until it
+/// expires ([`DEFAULT_TTL`]).
+pub const MAX_ACTIVE_UPLOADS: usize = 4;
+
+/// Most bytes of a sealed delivery, which has to be opened in memory: the
+/// largest plaintext, plus room for the envelope's own fields.
+const MAX_SEALED_BYTES: u64 = cua_machine_seal::MAX_PLAINTEXT_LEN as u64 + 1024 * 1024;
+
+/// Extension of a staged upload in the staging directory.
+const STAGING_EXTENSION: &str = "bundle";
+
+/// A staged upload on disk. It holds plaintext credentials, so it is deleted
+/// on drop, however the import ends.
+struct StagingFile(PathBuf);
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
+            tracing::warn!(path = %self.0.display(), error = %e, "staged teleport upload not removed");
+        }
+    }
+}
+
+/// What an import holds while its upload is in progress. Dropped in this
+/// order: the file is closed and deleted before its slot is free again.
+struct Staged {
+    file: tokio::fs::File,
+    path: StagingFile,
+    /// The import's place among [`MAX_ACTIVE_UPLOADS`].
+    _slot: OwnedSemaphorePermit,
+}
+
 struct Import {
     app: String,
-    staging: PathBuf,
-    file: tokio::fs::File,
     received: u64,
     hasher: Sha256,
     expires: Instant,
+    /// `None` once the import ended and left `imports`: a request that was
+    /// waiting for it must not write to it any more. That request (or the
+    /// sweep) still has a reference to the import, so the file and the slot
+    /// cannot wait for the last one to go.
+    staged: Option<Staged>,
+}
+
+impl Import {
+    fn file(&mut self) -> std::io::Result<&mut tokio::fs::File> {
+        match &mut self.staged {
+            Some(staged) => Ok(&mut staged.file),
+            None => Err(std::io::Error::other("the import has ended")),
+        }
+    }
+
+    /// Writes `data` at the end of what was received. Seeks first: a request
+    /// cancelled halfway may have left part of its chunk behind.
+    async fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let received = self.received;
+        let file = self.file()?;
+        file.seek(SeekFrom::Start(received)).await?;
+        file.write_all(data).await?;
+        file.flush().await?;
+        self.hasher.update(data);
+        self.received += data.len() as u64;
+        Ok(())
+    }
+
+    /// Cuts the staged file back to what was received and hashed: a cancelled
+    /// request may have left more.
+    async fn trim(&mut self) -> std::io::Result<()> {
+        let received = self.received;
+        self.file()?.set_len(received).await
+    }
 }
 
 struct Transfer {
@@ -55,6 +126,42 @@ struct Transfer {
     honor_gitignore: bool,
     ttl: Duration,
     expires: Instant,
+    /// Set once the transfer left `transfers`: a request that was waiting for
+    /// it must not touch its staging directory any more.
+    closed: bool,
+}
+
+impl Transfer {
+    /// Stores one chunk at the end of what entry `index` has. Blocking.
+    ///
+    /// The staged file is cut back to the received length first: a write that
+    /// failed halfway leaves part of its chunk, and appending the retried
+    /// chunk after it would publish a corrupt file under the right digest.
+    fn append(&mut self, index: usize, data: &[u8]) -> Result<(), Status> {
+        use std::io::{Seek as _, Write as _};
+        let path = self.staging.join(&self.accepted[index].relative_path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io_status(&e, parent))?;
+        }
+        let received = self.received[index];
+        let written = (|| {
+            let mut out = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)?;
+            if out.metadata()?.len() < received {
+                return Err(std::io::Error::other("the staged file lost data"));
+            }
+            out.set_len(received)?;
+            out.seek(SeekFrom::Start(received))?;
+            out.write_all(data)
+        })();
+        written.map_err(|e| io_status(&e, &path))?;
+        self.hashers[index].update(data);
+        self.received[index] = received + data.len() as u64;
+        Ok(())
+    }
 }
 
 /// The gRPC service.
@@ -65,24 +172,40 @@ pub struct TeleportServiceImpl {
     ledger: LedgerStore,
     imports: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Import>>>>>,
     transfers: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Transfer>>>>>,
+    /// One permit per upload that may be staged.
+    upload_slots: Arc<Semaphore>,
+    /// Bundles are held in memory while they are imported, so one at a time.
+    import_turn: Arc<Semaphore>,
+    max_upload_bytes: u64,
 }
 
 impl TeleportServiceImpl {
     /// Creates the service. `receiver` decides where imports land and how
     /// apps are launched (tests pass a fake host).
     pub fn new(ctx: ServerContext, receiver: Arc<Receiver>) -> Self {
-        let ledger_root = ctx
-            .config()
-            .teleport_ledger_dir
-            .clone()
-            .unwrap_or_else(|| LedgerStore::default_root(&ctx.config().data_dir));
+        let ledger = match &ctx.config().teleport_ledger_dir {
+            Some(dir) => LedgerStore::new(dir),
+            None => {
+                let store = LedgerStore::new(LedgerStore::default_root(&ctx.config().data_dir));
+                if let Err(e) = store.adopt(Path::new(LEGACY_ROOT)) {
+                    tracing::warn!(error = %e, "older teleport ledgers left in {LEGACY_ROOT}");
+                }
+                store
+            }
+        };
         let service = Self {
             ctx,
             receiver,
-            ledger: LedgerStore::new(ledger_root),
+            ledger,
             imports: Arc::default(),
             transfers: Arc::default(),
+            upload_slots: Arc::new(Semaphore::new(MAX_ACTIVE_UPLOADS)),
+            import_turn: Arc::new(Semaphore::new(1)),
+            max_upload_bytes: MAX_UPLOAD_BYTES,
         };
+        // Before the first upload can be staged: whatever is there now
+        // belongs to a process that is gone.
+        remove_stale_staging(&service.staging_dir());
         let sweeper = service.clone();
         let shutdown = service.ctx.shutdown_token();
         tokio::spawn(async move {
@@ -153,10 +276,9 @@ impl TeleportServiceImpl {
         for id in expired {
             let entry = self.imports.lock().expect("imports").get(&id).cloned();
             if let Some(entry) = entry {
-                let import = entry.lock().await;
-                if import.expires <= now {
-                    let _ = tokio::fs::remove_file(&import.staging).await;
-                    self.imports.lock().expect("imports").remove(&id);
+                let mut import = entry.lock().await;
+                if import.staged.is_some() && import.expires <= now {
+                    self.finish_import(&id, &mut import);
                 }
             }
         }
@@ -170,8 +292,9 @@ impl TeleportServiceImpl {
         for id in ids {
             let entry = self.transfers.lock().expect("transfers").get(&id).cloned();
             if let Some(entry) = entry {
-                let transfer = entry.lock().await;
-                if transfer.expires <= now {
+                let mut transfer = entry.lock().await;
+                if !transfer.closed && transfer.expires <= now {
+                    transfer.closed = true;
                     let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
                     self.transfers.lock().expect("transfers").remove(&id);
                 }
@@ -192,29 +315,65 @@ impl TeleportServiceImpl {
         self.ctx.config().data_dir.join("teleport")
     }
 
-    /// Records a committed import in its ledger, merged with an earlier
-    /// import under the same id.
-    fn write_ledger(
-        &self,
-        import_id: &str,
-        provider: &str,
-        record: &cua_spacesd_teleport::ImportRecord,
-        expires_at_ms: u64,
-    ) -> std::io::Result<()> {
-        let mut merged = record.clone();
-        if let Some(previous) = self.ledger.read(import_id)? {
-            let mut earlier = previous.record();
-            earlier.merge(&merged);
-            merged = earlier;
-        }
-        self.ledger.write(&Ledger::new(
-            import_id,
-            provider,
-            &merged,
-            expires_at_ms,
-            now_ms(),
-        ))
+    /// Forgets an import, and deletes its staged file and frees its upload
+    /// slot now, whoever still refers to it.
+    fn finish_import(&self, id: &str, import: &mut Import) {
+        self.imports.lock().expect("imports").remove(id);
+        import.staged = None;
     }
+}
+
+/// Deletes the uploads a crash or restart left in the staging directory. The
+/// ledgers next to them stay.
+fn remove_stale_staging(dir: &Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::warn!(path = %dir.display(), error = %e, "teleport staging not swept");
+            return;
+        }
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let result = entry.and_then(|entry| {
+            let path = entry.path();
+            let staged = path.extension().is_some_and(|e| e == STAGING_EXTENSION);
+            if staged && !entry.file_type()?.is_dir() {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            tracing::warn!(path = %dir.display(), error = %e, "stale teleport upload not removed");
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "stale teleport uploads removed");
+    }
+}
+
+/// The staged upload if it is a sealed delivery, or `None` for a plain
+/// bundle, of which only the first bytes are read.
+fn read_sealed(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut raw = Vec::new();
+    (&mut file)
+        .take(cua_machine_seal::MAGIC.len() as u64)
+        .read_to_end(&mut raw)?;
+    if !cua_machine_seal::looks_sealed(&raw) {
+        return Ok(None);
+    }
+    let size = file.metadata()?.len();
+    if size > MAX_SEALED_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("sealed delivery: {size} bytes, at most {MAX_SEALED_BYTES} are allowed"),
+        ));
+    }
+    file.take(MAX_SEALED_BYTES).read_to_end(&mut raw)?;
+    Ok(Some(raw))
 }
 
 fn log_wipe(import_id: &str, report: &cua_spacesd_teleport::WipeReport, why: &str) {
@@ -222,6 +381,7 @@ fn log_wipe(import_id: &str, report: &cua_spacesd_teleport::WipeReport, why: &st
         import_id,
         why,
         removed = report.removed_paths.len(),
+        restored = report.restored_paths.len(),
         keychain_items = report.keychain_items_removed,
         cookie_rows = report.cookie_rows_removed,
         "teleport import wiped"
@@ -350,23 +510,36 @@ impl TeleportService for TeleportServiceImpl {
                         format!("no teleport provider for {:?}", body.app),
                     ));
                 }
+                let slot = self.upload_slots.clone().try_acquire_owned().map_err(|_| {
+                    status(
+                        Code::ResourceExhausted,
+                        ErrorReason::LimitExceeded,
+                        "too many teleport imports are in progress; try again later",
+                    )
+                })?;
                 let dir = self.staging_dir();
                 let private = dir.clone();
                 tokio::task::spawn_blocking(move || create_private_dir_all(&private))
                     .await
                     .map_err(|e| crate::error::internal(e.to_string()))?
                     .map_err(|e| io_status(&e, &dir))?;
-                let staging = dir.join(format!("{}.bundle", crate::util::random_id(12)));
+                let staging = dir.join(format!(
+                    "{}.{STAGING_EXTENSION}",
+                    crate::util::random_id(12)
+                ));
                 let file = create_staging_file(&staging)
                     .await
                     .map_err(|e| io_status(&e, &staging))?;
                 let entry = Arc::new(tokio::sync::Mutex::new(Import {
                     app: body.app.clone(),
-                    staging,
-                    file,
                     received: 0,
                     hasher: Sha256::new(),
                     expires: Instant::now() + DEFAULT_TTL,
+                    staged: Some(Staged {
+                        file,
+                        path: StagingFile(staging),
+                        _slot: slot,
+                    }),
                 }));
                 self.imports
                     .lock()
@@ -377,16 +550,26 @@ impl TeleportService for TeleportServiceImpl {
             }
         };
         let mut import = entry.lock().await;
-        let end = body.offset + body.data.len() as u64;
+        let Some(staging) = import.staged.as_ref().map(|s| s.path.0.clone()) else {
+            return Err(session_not_found("import", &body.import_id));
+        };
+        let end = body
+            .offset
+            .checked_add(body.data.len() as u64)
+            .ok_or_else(|| offset_mismatch(import.received, body.offset))?;
         let duplicate = if body.offset == import.received {
-            let staging = import.staging.clone();
-            import
-                .file
-                .write_all(&body.data)
-                .await
-                .map_err(|e| io_status(&e, &staging))?;
-            import.hasher.update(&body.data);
-            import.received = end;
+            if end > self.max_upload_bytes {
+                self.finish_import(&body.import_id, &mut import);
+                return Err(status(
+                    Code::InvalidArgument,
+                    ErrorReason::LimitExceeded,
+                    format!("the upload is larger than {} bytes", self.max_upload_bytes),
+                ));
+            }
+            if let Err(e) = import.append(&body.data).await {
+                self.finish_import(&body.import_id, &mut import);
+                return Err(io_status(&e, &staging));
+            }
             false
         } else if end <= import.received && !body.commit {
             true
@@ -410,13 +593,8 @@ impl TeleportService for TeleportServiceImpl {
                 "sha256 is required on the final chunk",
             ));
         }
-        let staging = import.staging.clone();
         if !digest.eq_ignore_ascii_case(&body.sha256) {
-            let _ = tokio::fs::remove_file(&staging).await;
-            self.imports
-                .lock()
-                .expect("imports")
-                .remove(&body.import_id);
+            self.finish_import(&body.import_id, &mut import);
             return Err(StatusBuilder::new(
                 Code::FailedPrecondition,
                 ErrorReason::ChecksumMismatch,
@@ -424,11 +602,10 @@ impl TeleportService for TeleportServiceImpl {
             )
             .build());
         }
-        import
-            .file
-            .flush()
-            .await
-            .map_err(|e| io_status(&e, &staging))?;
+        if let Err(e) = import.trim().await {
+            self.finish_import(&body.import_id, &mut import);
+            return Err(io_status(&e, &staging));
+        }
         let options = body.options.unwrap_or_default();
         // Opt-in aggregate telemetry: a count per grant state, nothing else.
         crate::telemetry::counters().delivery(&options.broker_grant);
@@ -437,20 +614,35 @@ impl TeleportService for TeleportServiceImpl {
         let path = staging.clone();
         let import_id = body.import_id.clone();
         let ctx = self.ctx.clone();
+        let ledgers = self.ledger.clone();
+        let turn = self
+            .import_turn
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| crate::error::internal(e.to_string()))?;
         let outcome = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
             // S1: a sealed delivery (cua_machine_seal) is unsealed here,
             // before the bundle is parsed at all, so the importer below
             // never sees anything but the plaintext bundle it always has.
             // The guest's existing sha256 check (above, on the raw bytes
             // as received) already covers the sealed wire bytes.
-            let raw = std::fs::read(&path)?;
-            if cua_machine_seal::looks_sealed(&raw) {
+            let sealed = read_sealed(&path)?;
+            let delivery = Delivery {
+                ledgers: &ledgers,
+                import_id: &import_id,
+                expires_at_ms: options.expires_at_ms,
+            };
+            let launch = options.launch_after;
+            if let Some(raw) = sealed {
                 let envelope = cua_machine_seal::SealedEnvelope::from_bytes(&raw).map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("sealed delivery: {e}"),
                     )
                 })?;
+                drop(raw);
                 let Some(keypair) = ctx.machine_seal() else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -470,21 +662,21 @@ impl TeleportService for TeleportServiceImpl {
                         format!("sealed delivery: {e}"),
                     )
                 })?;
-                let cursor = std::io::Cursor::new(plaintext.to_vec());
-                Ok::<_, std::io::Error>(receiver.import_bundle(cursor, &app, options.launch_after))
+                drop(envelope);
+                let cursor = std::io::Cursor::new(&plaintext[..]);
+                Ok::<_, std::io::Error>(receiver.import_bundle(cursor, &app, launch, &delivery))
             } else {
                 let file = std::fs::File::open(&path)?;
-                Ok::<_, std::io::Error>(receiver.import_bundle(file, &app, options.launch_after))
+                Ok::<_, std::io::Error>(receiver.import_bundle(file, &app, launch, &delivery))
             }
         })
-        .await
-        .map_err(|e| crate::error::internal(e.to_string()))?
-        .map_err(|e| io_status(&e, &staging))?;
-        let _ = tokio::fs::remove_file(&staging).await;
-        self.imports
-            .lock()
-            .expect("imports")
-            .remove(&body.import_id);
+        .await;
+        // Whatever the outcome, the upload was used: a refused one must not
+        // keep its credentials on disk or its slot.
+        self.finish_import(&body.import_id, &mut import);
+        let outcome = outcome
+            .map_err(|e| crate::error::internal(e.to_string()))?
+            .map_err(|e| io_status(&e, &staging))?;
         if outcome.is_err() {
             crate::telemetry::counters().import_failed();
         }
@@ -499,32 +691,10 @@ impl TeleportService for TeleportServiceImpl {
             cua_spacesd_teleport::ImportError::Failed(m) => {
                 status(Code::Internal, ErrorReason::DeliveryFailed, m)
             }
+            cua_spacesd_teleport::ImportError::NotLedgered(_) => {
+                crate::error::internal(e.to_string())
+            }
         })?;
-        // Every committed import is ledgered. If that fails the import is
-        // undone: a session nobody can wipe must not stay in the guest.
-        let ledgered = {
-            let service = self.clone();
-            let import_id = body.import_id.clone();
-            let provider = outcome.provider_id.clone();
-            let record = outcome.record.clone();
-            let expires = options.expires_at_ms;
-            tokio::task::spawn_blocking(move || {
-                let result = service.write_ledger(&import_id, &provider, &record, expires);
-                if result.is_err() {
-                    let _ = service
-                        .receiver
-                        .wipe(&Ledger::new(&import_id, &provider, &record, 0, 0));
-                }
-                result
-            })
-            .await
-            .map_err(|e| crate::error::internal(e.to_string()))?
-        };
-        if let Err(e) = ledgered {
-            return Err(crate::error::internal(format!(
-                "could not record the import ledger, import undone: {e}"
-            )));
-        }
         let mut skipped = Vec::new();
         if options.close_running_app {
             skipped.push(
@@ -604,7 +774,13 @@ impl TeleportService for TeleportServiceImpl {
         // Staging inside the destination keeps the final renames on one
         // filesystem.
         let staging = root.join(format!(".cua-transfer-{}", crate::util::random_id(9)));
-        tokio::fs::create_dir_all(&staging)
+        // Private: a file gets its own mode only when it is published.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = tokio::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
+            .create(&staging)
             .await
             .map_err(|e| io_status(&e, &staging))?;
         let ttl = duration(body.ttl.as_ref())
@@ -614,7 +790,7 @@ impl TeleportService for TeleportServiceImpl {
         let count = accepted.len();
         let transfer = Transfer {
             root,
-            staging,
+            staging: staging.clone(),
             accepted,
             ignored,
             received: vec![0; count],
@@ -624,12 +800,26 @@ impl TeleportService for TeleportServiceImpl {
             honor_gitignore: body.honor_gitignore,
             ttl,
             expires: Instant::now() + ttl,
+            closed: false,
         };
         let response = progress(&body.transfer_id, &transfer);
-        self.transfers.lock().expect("transfers").insert(
-            body.transfer_id,
-            Arc::new(tokio::sync::Mutex::new(transfer)),
-        );
+        let existing = {
+            use std::collections::hash_map::Entry;
+            let mut transfers = self.transfers.lock().expect("transfers");
+            match transfers.entry(body.transfer_id.clone()) {
+                Entry::Occupied(entry) => Some(entry.get().clone()),
+                Entry::Vacant(entry) => {
+                    entry.insert(Arc::new(tokio::sync::Mutex::new(transfer)));
+                    None
+                }
+            }
+        };
+        // The same transfer was begun by another request meanwhile.
+        if let Some(existing) = existing {
+            let _ = tokio::fs::remove_dir(&staging).await;
+            let transfer = existing.lock().await;
+            return Ok(Response::new(progress(&body.transfer_id, &transfer)));
+        }
         Ok(Response::new(response))
     }
 
@@ -646,7 +836,10 @@ impl TeleportService for TeleportServiceImpl {
             .get(&body.transfer_id)
             .cloned()
             .ok_or_else(|| session_not_found("transfer", &body.transfer_id))?;
-        let mut transfer = entry.lock().await;
+        let mut transfer = entry.lock_owned().await;
+        if transfer.closed {
+            return Err(session_not_found("transfer", &body.transfer_id));
+        }
         let index = body.index as usize;
         let file = transfer
             .accepted
@@ -657,37 +850,33 @@ impl TeleportService for TeleportServiceImpl {
             return Err(crate::error::invalid("directories carry no content"));
         }
         let received = transfer.received[index];
-        let end = body.offset + body.data.len() as u64;
-        if end > file.size {
+        let end = body
+            .offset
+            .checked_add(body.data.len() as u64)
+            .filter(|end| *end <= file.size);
+        let Some(end) = end else {
             return Err(StatusBuilder::new(
                 Code::InvalidArgument,
                 ErrorReason::LimitExceeded,
                 format!(
-                    "{}: chunk ends at {end}, past the declared size {}",
-                    file.relative_path, file.size
+                    "{}: chunk of {} bytes at {} ends past the declared size {}",
+                    file.relative_path,
+                    body.data.len(),
+                    body.offset,
+                    file.size
                 ),
             )
             .build());
-        }
+        };
         let duplicate = if body.offset == received {
-            let path = transfer.staging.join(&file.relative_path);
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| io_status(&e, parent))?;
-            }
-            let mut out = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .await
-                .map_err(|e| io_status(&e, &path))?;
-            out.write_all(&body.data)
-                .await
-                .map_err(|e| io_status(&e, &path))?;
-            out.flush().await.map_err(|e| io_status(&e, &path))?;
-            transfer.hashers[index].update(&body.data);
-            transfer.received[index] = end;
+            // On a blocking thread that holds the transfer: a cancelled
+            // request ends with the chunk stored and counted, or neither.
+            transfer = tokio::task::spawn_blocking(move || {
+                transfer.append(index, &body.data)?;
+                Ok::<_, Status>(transfer)
+            })
+            .await
+            .map_err(|e| crate::error::internal(e.to_string()))??;
             false
         } else if end <= received {
             true
@@ -713,7 +902,10 @@ impl TeleportService for TeleportServiceImpl {
             .get(&body.transfer_id)
             .cloned()
             .ok_or_else(|| session_not_found("transfer", &body.transfer_id))?;
-        let transfer = entry.lock().await;
+        let mut transfer = entry.lock().await;
+        if transfer.closed {
+            return Err(session_not_found("transfer", &body.transfer_id));
+        }
         // Verify every file first; nothing is published on a mismatch.
         for (index, file) in transfer.accepted.iter().enumerate() {
             if file.directory {
@@ -785,9 +977,6 @@ impl TeleportService for TeleportServiceImpl {
             } else {
                 target.clone()
             };
-            tokio::fs::rename(&staged, &final_path)
-                .await
-                .map_err(|e| io_status(&e, &final_path))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -796,9 +985,12 @@ impl TeleportService for TeleportServiceImpl {
                 } else {
                     crate::filesystem::remote_mode(file.mode)
                 };
-                let _ =
-                    std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(mode));
+                // Before the rename: it may be a private file.
+                let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode));
             }
+            tokio::fs::rename(&staged, &final_path)
+                .await
+                .map_err(|e| io_status(&e, &final_path))?;
             if let Some(mtime) = &file.modified_at {
                 if let Ok(handle) = std::fs::File::options().write(true).open(&final_path) {
                     let _ = handle.set_modified(system_time(mtime));
@@ -812,6 +1004,7 @@ impl TeleportService for TeleportServiceImpl {
         }
         let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
         let destination = transfer.root.display().to_string();
+        transfer.closed = true;
         drop(transfer);
         self.transfers
             .lock()
@@ -842,7 +1035,8 @@ impl TeleportService for TeleportServiceImpl {
             .expect("transfers")
             .remove(&body.transfer_id)
             .ok_or_else(|| session_not_found("transfer", &body.transfer_id))?;
-        let transfer = entry.lock().await;
+        let mut transfer = entry.lock().await;
+        transfer.closed = true;
         let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
         Ok(Response::new(AbortReceiveFilesResponse {}))
     }
@@ -858,7 +1052,7 @@ impl TeleportServiceImpl {
         }
         let service = self.clone();
         let wiped = tokio::task::spawn_blocking(move || {
-            let ledgers = if body.all {
+            let import_ids = if body.all {
                 let (ledgers, unreadable) = service.ledger.list();
                 for bad in &unreadable {
                     tracing::warn!(
@@ -867,26 +1061,29 @@ impl TeleportServiceImpl {
                         "unreadable teleport ledger left in place"
                     );
                 }
-                ledgers
+                ledgers.into_iter().map(|l| l.import_id).collect()
             } else {
-                match service.ledger.read(&body.import_id) {
-                    Ok(Some(ledger)) => vec![ledger],
-                    Ok(None) => return Err(session_not_found("import", &body.import_id)),
-                    Err(e) => return Err(io_status(&e, service.ledger.root())),
-                }
+                vec![body.import_id]
             };
             let mut response = WipeImportResponse::default();
-            for ledger in ledgers {
+            for import_id in import_ids {
                 let report = service
                     .ledger
                     .wipe_and_forget(
-                        &ledger,
+                        &import_id,
                         &service.receiver.dest_home,
                         &*service.receiver.host,
                     )
                     .map_err(|e| io_status(&e, service.ledger.root()))?;
-                log_wipe(&ledger.import_id, &report, "requested");
-                response.wiped_import_ids.push(ledger.import_id.clone());
+                let Some(report) = report else {
+                    if body.all {
+                        // Expired and swept in the meantime.
+                        continue;
+                    }
+                    return Err(session_not_found("import", &import_id));
+                };
+                log_wipe(&import_id, &report, "requested");
+                response.wiped_import_ids.push(import_id);
                 response
                     .removed_paths
                     .extend(report.removed_paths.iter().map(|p| p.display().to_string()));
@@ -930,9 +1127,8 @@ mod tests {
         service: TeleportServiceImpl,
         ctx: ServerContext,
         home: PathBuf,
-        // Read by the Unix-only permission tests.
-        #[cfg_attr(not(unix), allow(dead_code))]
         data: PathBuf,
+        // Read by the Unix-only permission tests.
         #[cfg_attr(not(unix), allow(dead_code))]
         ledger: PathBuf,
         _dirs: Vec<tempfile::TempDir>,
@@ -1065,8 +1261,10 @@ mod tests {
         assert_eq!(ledger.provider, "chrome");
         // The cookies, and the note that a signed-in browser is available.
         assert_eq!(ledger.files.len(), 2, "{:?}", ledger.files);
-        assert!(ledger.files[0].ends_with("Default/Cookies"));
-        assert!(ledger.files[1].ends_with(".cua/teleport/signed-in-browser.json"));
+        assert!(ledger.files[0].path.ends_with("Default/Cookies"));
+        assert!(ledger.files[1]
+            .path
+            .ends_with(".cua/teleport/signed-in-browser.json"));
         #[cfg(unix)]
         {
             assert_eq!(mode(&h.ledger), 0o700);
@@ -1084,7 +1282,7 @@ mod tests {
         assert_eq!(response.wiped_import_ids, ["imp-1"]);
         assert!(response
             .removed_paths
-            .contains(&ledger.files[0].display().to_string()));
+            .contains(&ledger.files[0].path.display().to_string()));
         assert_eq!(response.keychain_items_removed, 0);
         assert_eq!(home_files(&h.home), vec![h.home.join("preexisting")]);
         assert_eq!(std::fs::read_dir(&h.home).unwrap().count(), 1);
@@ -1145,7 +1343,8 @@ mod tests {
         let wiped = h.service.sweep_ledgers(now + 2_000).await;
         assert_eq!(wiped, ["old"]);
         let files = home_files(&h.home);
-        assert_eq!(files.len(), 2, "{files:?}");
+        // Two cookie files, and the note the live imports still stand behind.
+        assert_eq!(files.len(), 3, "{files:?}");
         assert!(files.iter().all(|f| !f.to_string_lossy().contains("/Old/")));
         let store = h.service.ledger_store();
         assert!(store.read("old").unwrap().is_none());
@@ -1281,5 +1480,342 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), Code::InvalidArgument);
         assert!(home_files(&h.home).is_empty());
+    }
+
+    fn staged(h: &Harness) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(h.data.join("teleport")) else {
+            return Vec::new();
+        };
+        entries
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == STAGING_EXTENSION))
+            .collect()
+    }
+
+    async fn send_chunk(
+        h: &Harness,
+        id: &str,
+        offset: u64,
+        data: &[u8],
+        sha256: Option<String>,
+    ) -> Result<ImportSessionResponse, Status> {
+        h.service
+            .import_session(Request::new(ImportSessionRequest {
+                import_id: id.into(),
+                app: "chrome".into(),
+                offset,
+                data: data.to_vec(),
+                commit: sha256.is_some(),
+                sha256: sha256.unwrap_or_default(),
+                ..Default::default()
+            }))
+            .await
+            .map(Response::into_inner)
+    }
+
+    fn reason(status: &Status) -> Option<i32> {
+        crate::error::error_info(status).map(|i| i.reason)
+    }
+
+    #[tokio::test]
+    async fn an_upload_past_the_cap_is_refused_and_discarded() {
+        let mut h = harness();
+        h.service.max_upload_bytes = 100;
+        send_chunk(&h, "big", 0, &[1; 60], None).await.unwrap();
+        // Exactly the cap is fine.
+        send_chunk(&h, "big", 60, &[1; 40], None).await.unwrap();
+        assert_eq!(staged(&h).len(), 1);
+        let error = send_chunk(&h, "big", 100, &[1; 1], None).await.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(reason(&error), Some(ErrorReason::LimitExceeded as i32));
+        assert!(staged(&h).is_empty());
+        assert_eq!(
+            h.service.upload_slots.available_permits(),
+            MAX_ACTIVE_UPLOADS
+        );
+        let error = send_chunk(&h, "big", 100, &[1; 1], None).await.unwrap_err();
+        assert_eq!(error.code(), Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn an_offset_that_overflows_is_a_mismatch() {
+        let h = harness();
+        send_chunk(&h, "o", 0, &[1; 10], None).await.unwrap();
+        let error = send_chunk(&h, "o", u64::MAX, &[1; 10], None)
+            .await
+            .unwrap_err();
+        assert_eq!(reason(&error), Some(ErrorReason::OffsetMismatch as i32));
+    }
+
+    #[tokio::test]
+    async fn active_uploads_are_limited() {
+        let h = harness();
+        for i in 0..MAX_ACTIVE_UPLOADS {
+            send_chunk(&h, &format!("up-{i}"), 0, b"x", None)
+                .await
+                .unwrap();
+        }
+        let error = send_chunk(&h, "one-more", 0, b"x", None).await.unwrap_err();
+        assert_eq!(error.code(), Code::ResourceExhausted);
+        assert_eq!(reason(&error), Some(ErrorReason::LimitExceeded as i32));
+        assert_eq!(staged(&h).len(), MAX_ACTIVE_UPLOADS);
+        // The ones in progress go on, and one that ends makes room.
+        send_chunk(&h, "up-1", 1, b"y", None).await.unwrap();
+        send_chunk(&h, "up-0", 1, b"", Some("0".repeat(64)))
+            .await
+            .unwrap_err();
+        send_chunk(&h, "one-more", 0, b"x", None).await.unwrap();
+    }
+
+    /// The sweep and requests waiting for an import keep a reference to it
+    /// after it ended. Its slot and its plaintext file must not wait for them.
+    #[tokio::test]
+    async fn an_ended_upload_someone_still_refers_to_frees_its_slot_and_file() {
+        let h = harness();
+        for i in 0..MAX_ACTIVE_UPLOADS {
+            send_chunk(&h, &format!("up-{i}"), 0, b"x", None)
+                .await
+                .unwrap();
+        }
+        let held = h.service.imports.lock().unwrap()["up-0"].clone();
+        send_chunk(&h, "up-0", 1, b"", Some("0".repeat(64)))
+            .await
+            .unwrap_err();
+        assert_eq!(staged(&h).len(), MAX_ACTIVE_UPLOADS - 1);
+        assert_eq!(h.service.upload_slots.available_permits(), 1);
+        send_chunk(&h, "one-more", 0, b"x", None).await.unwrap();
+        drop(held);
+        assert_eq!(staged(&h).len(), MAX_ACTIVE_UPLOADS);
+    }
+
+    #[tokio::test]
+    async fn an_expired_upload_frees_its_slot_and_file() {
+        let h = harness();
+        send_chunk(&h, "idle", 0, b"x", None).await.unwrap();
+        let entry = h.service.imports.lock().unwrap()["idle"].clone();
+        entry.lock().await.expires = Instant::now();
+        h.service.sweep().await;
+        // Still referred to, as by a request that waits for it.
+        assert!(entry.lock().await.staged.is_none());
+        assert!(staged(&h).is_empty());
+        assert_eq!(
+            h.service.upload_slots.available_permits(),
+            MAX_ACTIVE_UPLOADS
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_and_refused_imports_leave_nothing_staged() {
+        let h = harness();
+        import(&h, "good", "Default", 0).await;
+        let sealed = [&cua_machine_seal::MAGIC[..], b"garbage"].concat();
+        for (id, bytes) in [("bad", &b"not a bundle"[..]), ("bad-seal", &sealed)] {
+            let sha = hex_digest(Sha256::digest(bytes));
+            let error = send_chunk(&h, id, 0, bytes, Some(sha)).await.unwrap_err();
+            assert_eq!(error.code(), Code::InvalidArgument, "{id}");
+        }
+        assert!(staged(&h).is_empty());
+        assert!(h.service.imports.lock().unwrap().is_empty());
+        assert_eq!(
+            h.service.upload_slots.available_permits(),
+            MAX_ACTIVE_UPLOADS
+        );
+    }
+
+    /// A request cancelled in the middle of a write leaves bytes behind that
+    /// were never acknowledged; the retry replaces them.
+    #[tokio::test]
+    async fn leftovers_of_a_cancelled_chunk_are_overwritten() {
+        let h = harness();
+        let bytes = bundle("Default");
+        let sha = hex_digest(Sha256::digest(&bytes));
+        send_chunk(&h, "c", 0, &bytes[..100], None).await.unwrap();
+        let entry = h.service.imports.lock().unwrap()["c"].clone();
+        {
+            let mut import = entry.lock().await;
+            let junk = vec![0xff; bytes.len() * 2];
+            import.file().unwrap().write_all(&junk).await.unwrap();
+        }
+        drop(entry);
+        let response = send_chunk(&h, "c", 100, &bytes[100..], Some(sha))
+            .await
+            .unwrap();
+        assert!(!response.result.unwrap().imported.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_sealed_delivery_is_refused_before_it_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sealed");
+        std::fs::write(&path, cua_machine_seal::MAGIC).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_len(MAX_SEALED_BYTES + 1).unwrap();
+        let error = read_sealed(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn startup_removes_uploads_a_crash_left_behind() {
+        let mut h = harness();
+        import(&h, "kept", "Default", 0).await;
+        let dir = h.data.join("teleport");
+        std::fs::create_dir_all(dir.join("ledger")).unwrap();
+        std::fs::write(dir.join("ledger").join("x.json"), b"{}").unwrap();
+        std::fs::write(dir.join("crashed.bundle"), b"cookies").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(h.data.join("outside"), b"keep").unwrap();
+            std::os::unix::fs::symlink(h.data.join("outside"), dir.join("link.bundle")).unwrap();
+        }
+        h.service = TeleportServiceImpl::new(h.ctx.clone(), h.service.receiver.clone());
+        // Gone as soon as the service exists, not at some later sweep.
+        assert!(staged(&h).is_empty());
+        assert!(dir.join("ledger").join("x.json").exists());
+        #[cfg(unix)]
+        assert!(h.data.join("outside").exists());
+        assert!(h.service.ledger_store().read("kept").unwrap().is_some());
+    }
+
+    fn transfer_of(name: &str, content: &[u8]) -> BeginReceiveFilesRequest {
+        BeginReceiveFilesRequest {
+            transfer_id: "t".into(),
+            entries: vec![TransferEntry {
+                relative_path: name.into(),
+                size: content.len() as u64,
+                sha256: hex_digest(Sha256::digest(content)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn part(offset: u64, data: &[u8]) -> Request<ReceiveFilesChunkRequest> {
+        Request::new(ReceiveFilesChunkRequest {
+            transfer_id: "t".into(),
+            offset,
+            data: data.to_vec(),
+            ..Default::default()
+        })
+    }
+
+    fn commit() -> Request<CommitReceiveFilesRequest> {
+        Request::new(CommitReceiveFilesRequest {
+            transfer_id: "t".into(),
+        })
+    }
+
+    /// The staging directories in the folder that transfers land in.
+    fn staging_dirs(h: &Harness) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(h.service.downloads()).unwrap().flatten();
+        entries
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".cua-transfer-")
+            })
+            .map(|e| e.path())
+            .collect()
+    }
+
+    fn receiving() -> Harness {
+        let mut h = harness();
+        let downloads = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            downloads_dir: Some(downloads.path().to_path_buf()),
+            ..h.ctx.config().clone()
+        };
+        h._dirs.push(downloads);
+        let ctx = ServerContext::new(config, None);
+        h.service = TeleportServiceImpl::new(ctx.clone(), h.service.receiver.clone());
+        h.ctx = ctx;
+        h
+    }
+
+    #[tokio::test]
+    async fn what_a_failed_chunk_left_behind_is_not_published() {
+        let h = receiving();
+        let begin = transfer_of("notes.txt", b"hello world");
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        h.service
+            .receive_files_chunk(part(0, b"hello"))
+            .await
+            .unwrap();
+        // The next chunk got half way when the disk filled up.
+        let mut file = std::fs::File::options()
+            .append(true)
+            .open(staging_dirs(&h)[0].join("notes.txt"))
+            .unwrap();
+        std::io::Write::write_all(&mut file, b" wo").unwrap();
+        h.service
+            .receive_files_chunk(part(5, b" world"))
+            .await
+            .unwrap();
+        let done = h.service.commit_receive_files(commit()).await.unwrap();
+        let path = &done.get_ref().files[0].path;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "hello world");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_past_every_offset_is_refused() {
+        let h = receiving();
+        let begin = transfer_of("f", b"content");
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        let refused = h.service.receive_files_chunk(part(u64::MAX, b"lost")).await;
+        assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn a_modification_time_that_does_not_exist_is_no_reason_to_stop() {
+        let h = receiving();
+        let mut begin = transfer_of("f", b"content");
+        begin.entries[0].modified_at = Some(cua_proto::wkt::Timestamp {
+            seconds: i64::MAX,
+            nanos: i32::MAX,
+        });
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        h.service
+            .receive_files_chunk(part(0, b"content"))
+            .await
+            .unwrap();
+        let done = h.service.commit_receive_files(commit()).await.unwrap();
+        assert_eq!(done.get_ref().files.len(), 1);
+        assert!(staging_dirs(&h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_transfer_begun_twice_at_once_stages_once() {
+        let h = receiving();
+        let begin = || {
+            let request = Request::new(transfer_of("f", b"content"));
+            h.service.begin_receive_files(request)
+        };
+        let (one, two) = tokio::join!(begin(), begin());
+        assert_eq!(one.unwrap().into_inner(), two.unwrap().into_inner());
+        assert_eq!(staging_dirs(&h).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_on_their_way_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let h = receiving();
+        let begin = transfer_of("f", b"content");
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&staging_dirs(&h)[0])
+            .unwrap()
+            .permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700);
     }
 }

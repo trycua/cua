@@ -14,7 +14,6 @@
     "bring_to_front",
     "browser_cdp",
     "browser_prepare",
-    "check_for_update",
     "check_permissions",
     "click",
     "clipboard_read",
@@ -25,12 +24,11 @@
     "get_browser_state",
     "get_config",
     "get_desktop_state",
-    "get_guide",
     "get_recording_state",
     "get_session",
     "get_window_state",
     "health_report",
-    "install_extension",
+    "hover",
     "invoke_menu",
     "kill_app",
     "launch_app",
@@ -39,7 +37,6 @@
     "list_windows",
     "parse_visual_regions",
     "press_key",
-    "run_script",
     "run_steps",
     "scroll",
     "set_agent_cursor",
@@ -49,8 +46,7 @@
     "start_recording",
     "start_session",
     "stop_recording",
-    "type_text",
-    "verify_state"
+    "type_text"
   ],
   "platformTools": {
     "darwin": [

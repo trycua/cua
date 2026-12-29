@@ -34,7 +34,7 @@ impl Setting {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::On => "on",
@@ -152,11 +152,12 @@ pub fn save(setting: Setting) -> anyhow::Result<()> {
 
 /// KWin rereads its desktop-entry cache on its own schedule after
 /// `kbuildsycoca6` exits, so `on` returns once a fresh connection is granted.
+/// Nothing announces the grant: KWin keeps its bus name and sends no signal,
+/// and an open connection never gains the globals. So this asks again.
 fn wait_until_kwin_lists_windows() {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while super::kwin_capture::list_windows().is_err() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    cua_driver_core::pacing::poll_until(Duration::from_secs(5), Duration::from_millis(100), || {
+        super::kwin_capture::list_windows().ok()
+    });
 }
 
 /// The executable the entry names. A release install's `packages/current` link
@@ -218,6 +219,15 @@ pub enum Entry {
 }
 
 impl Status {
+    /// Asks the portal only when the switch leaves the answer to it.
+    fn new(setting: Setting, entry: Entry, portal_denies: impl FnOnce() -> bool) -> Self {
+        Self {
+            setting,
+            kept_off: setting == Setting::On && portal_denies(),
+            entry,
+        }
+    }
+
     /// Whether the KWin adapter runs: the same answer as [`allowed`].
     pub fn on(&self) -> bool {
         self.setting != Setting::Off && !self.kept_off
@@ -257,14 +267,7 @@ pub fn kwin_version() -> Option<((u32, u32), String)> {
 }
 
 pub fn status() -> Status {
-    let setting = Setting::saved();
-    let kept_off = setting == Setting::On && portal_denies_screenshots();
-    let entry = entry_status();
-    Status {
-        setting,
-        kept_off,
-        entry,
-    }
+    Status::new(Setting::saved(), entry_status(), portal_denies_screenshots)
 }
 
 /// KWin `(major, minor)` release paired with its full reported version string.
@@ -312,15 +315,7 @@ fn doctor_status_with(
     if !confirmed && version.is_none() {
         return None;
     }
-    let kept_off = setting == Setting::On && portal_denies();
-    Some((
-        Status {
-            setting,
-            kept_off,
-            entry,
-        },
-        version,
-    ))
+    Some((Status::new(setting, entry, portal_denies), version))
 }
 
 /// Remediation hint after KWin withheld `org_kde_plasma_window_management`
@@ -482,10 +477,7 @@ fn exec_program<'a>(fields: &HashMap<&str, &'a str>) -> Option<&'a str> {
 }
 
 fn desktop_entry_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+    super::xdg_home("XDG_DATA_HOME", ".local/share")
         .map(|data| data.join("applications").join(DESKTOP_ENTRY))
 }
 
@@ -505,23 +497,13 @@ pub(crate) fn desktop_entry(exe: &Path) -> anyhow::Result<String> {
 
 /// KWin reads desktop entries through KSycoca; rebuild it so a change applies now.
 fn refresh_service_cache() {
-    let Ok(mut child) = std::process::Command::new("kbuildsycoca6")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
+    let mut command = std::process::Command::new("kbuildsycoca6");
+    let Ok(mut child) = super::silent(&mut command).spawn() else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ =
+        cua_driver_core::process::wait_or_kill(&mut child, deadline, Duration::from_millis(100));
 }
 
 #[cfg(test)]

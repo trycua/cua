@@ -1,0 +1,3421 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Window-crop fast path backed by a trusted, pre-captured main-display PNG.
+//!
+//! When a macOS daemon running on a custom socket receives a `get_window_state`
+//! request paired with a root-owned, non-writable staged PNG located inside a
+//! subdirectory of the socket directory, an unoccluded, normal-layer window
+//! wholly on the main display can be cropped directly from that frame instead
+//! of triggering a duplicate ScreenCaptureKit capture.
+//!
+//! Any mismatch, occlusion, non-main display placement, off-space window,
+//! parent/panel attachment, unsafe path/ownership, decode error, or concurrent
+//! window change returns `Err(SkipReason)` so the caller records a skipped
+//! `ShotAttempt` and falls through cleanly to the standard native capture route.
+
+use super::{displays, parent, sck};
+use crate::{
+    event_cache::{jittered_observer_ttl, Bounded, KeyedSingleFlight},
+    permissions::dock::Screen,
+    windows::{
+        executable_for_pid, is_description_indicator_shaped, is_open_save_panel, is_visible_window,
+        on_screen_descriptions_shared_within, window_sharing_indicator_ids,
+        window_sharing_indicator_ids_in, WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
+    },
+};
+use cua_driver_core::{
+    image_utils::{CapturedImage, RgbaFrame},
+    os::{backing_scale, AttemptOutcome, RawCapture, ShotAttempt},
+    single_flight::{Refusal as Turned, SingleFlight, Unanswered},
+};
+use image::ImageFormat;
+use std::{
+    collections::HashSet,
+    ffi::CString,
+    fmt,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
+    path::{Component, Path},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex, MutexGuard, Once, OnceLock,
+    },
+    time::{Duration, Instant},
+};
+
+/// Published backend name reported in [`ShotAttempt::backend`].
+pub(super) const BACKEND_NAME: &str = "shared_display";
+
+/// Upper bound on accepted staged display-frame PNG files (32 MiB).
+const MAX_DISPLAY_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Required owner UID for a staged display-frame file and its intermediate
+/// directories beneath the daemon socket directory.
+const REQUIRED_OWNER_UID: u32 = 0;
+/// Canonical executable path of macOS's Dock process.
+const DOCK_EXECUTABLE_PATH: &str = "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock";
+/// `kCGWindowOwnerName` and `kCGWindowName` of macOS's full-display Dock
+/// backing window.
+const DOCK_WINDOW_NAME: &str = "Dock";
+/// Safety TTL for the cached primary display's `NSScreen` geometry when
+/// `NSApplicationDidChangeScreenParametersNotification` cannot be relied upon
+/// (for example without an active AppKit `[NSApp run]` or host-owned `NSApp`
+/// event loop, such as bare `CFRunLoopRun` in `--no-overlay` mode, even if
+/// `NSApp` was previously initialized by a modal panel).
+const VISIBLE_FRAME_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Observer-backed TTL when display-reconfiguration, workspace, Space,
+/// screen-lock, and `NSApplicationDidChangeScreenParametersNotification`
+/// observers are installed and an active AppKit `[NSApp run]` or host-owned
+/// `NSApp` event loop is running without a stalled main queue (matching the
+/// active-display, Space, and window-parent caches).
+const VISIBLE_FRAME_CACHE_OBSERVER_TTL: Duration = Duration::from_secs(300);
+/// Maximum wait when reading the main screen's `visibleFrame` on thread 0 on a
+/// cache miss (always clamped to the caller's remaining capture deadline),
+/// leaving budget for native capture fallback if thread 0 is genuinely blocked.
+const VISIBLE_FRAME_MAX_WAIT: Duration = Duration::from_secs(2);
+/// Coordinate tolerance (points) when matching the full-display Dock backing
+/// window or `NSScreen.frame` against `CGDisplayBounds`.
+const FRAME_MATCH_EPSILON: f64 = 0.5;
+
+/// Why the staged display-frame fast path declined a capture request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SkipReason {
+    OffSpace,
+    NonNormalLayer,
+    OffScreen,
+    Transparent,
+    NotContainedInDisplay,
+    NotMainDisplay,
+    HasParent,
+    OpenSavePanel,
+    Occluded(OcclusionReason),
+    InvalidFrame,
+    ScaleMismatch,
+    Stale,
+    TimedOut,
+    WorkerStalled,
+    WorkerFailed,
+}
+
+/// What prevented proving the target window visually unoccluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OcclusionReason {
+    /// Another visible window at `layer >= 0` intersected the target bounds.
+    Window { layer: i32 },
+    /// Target extended outside the main display's visible frame while the Dock's
+    /// full-display backing window was on screen (so the Dock bar may overlap it).
+    DockStrip,
+    /// The Dock's full-display backing window was on screen and the main
+    /// display's visible frame could not be read to prove clearance.
+    DockVisibleFrameUnavailable,
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OffSpace => f.write_str("off_space"),
+            Self::NonNormalLayer => f.write_str("non_normal_layer"),
+            Self::OffScreen => f.write_str("off_screen"),
+            Self::Transparent => f.write_str("transparent"),
+            Self::NotContainedInDisplay => f.write_str("not_contained_in_display"),
+            Self::NotMainDisplay => f.write_str("not_main_display"),
+            Self::HasParent => f.write_str("has_parent"),
+            Self::OpenSavePanel => f.write_str("open_save_panel"),
+            Self::Occluded(OcclusionReason::Window { layer }) => {
+                write!(f, "occluded: layer {layer}")
+            }
+            Self::Occluded(OcclusionReason::DockStrip) => f.write_str("occluded: dock"),
+            Self::Occluded(OcclusionReason::DockVisibleFrameUnavailable) => {
+                f.write_str("occluded: dock_visible_frame_unavailable")
+            }
+            Self::InvalidFrame => f.write_str("invalid_frame"),
+            Self::ScaleMismatch => f.write_str("scale_mismatch"),
+            Self::Stale => f.write_str("stale"),
+            Self::TimedOut => f.write_str("timed_out"),
+            Self::WorkerStalled => f.write_str("worker_stalled"),
+            Self::WorkerFailed => f.write_str("worker_failed"),
+        }
+    }
+}
+
+/// Build the diagnostic [`ShotAttempt`] recorded when [`try_crop_window`]
+/// declines a staged display frame.
+pub(super) fn skip_attempt(reason: SkipReason, ms: u64) -> ShotAttempt {
+    let outcome = match reason {
+        SkipReason::TimedOut => AttemptOutcome::SkippedBudget,
+        SkipReason::WorkerStalled => AttemptOutcome::Stalled,
+        SkipReason::WorkerFailed => AttemptOutcome::Error,
+        _ => AttemptOutcome::Skipped,
+    };
+    ShotAttempt {
+        backend: BACKEND_NAME,
+        ms,
+        outcome,
+        retake: false,
+        detail: Some(reason.to_string()),
+    }
+}
+
+fn check_deadline(now: Instant, deadline: Instant) -> Result<(), SkipReason> {
+    if now >= deadline {
+        Err(SkipReason::TimedOut)
+    } else {
+        Ok(())
+    }
+}
+
+fn shared_display_gate() -> &'static Arc<SingleFlight> {
+    static GATE: LazyLock<Arc<SingleFlight>> =
+        LazyLock::new(|| Arc::new(SingleFlight::new(Duration::ZERO)));
+    &GATE
+}
+
+/// Run `work` on a single-flight worker thread bounded by `deadline`.
+///
+/// The underlying window-list, display, parent, and panel lookups run inline
+/// on their single-flight leader when no matching flight is active, so running
+/// `try_crop_window` behind `gate` guarantees a stalled WindowServer leader
+/// cannot block the caller past `deadline` and caps stranded workers to one at
+/// a time.
+fn run_bounded_crop<T, F>(
+    gate: &Arc<SingleFlight>,
+    deadline: Instant,
+    work: F,
+) -> Result<T, SkipReason>
+where
+    T: Send + 'static,
+    F: FnOnce(&AtomicBool) -> Result<T, SkipReason> + Send + 'static,
+{
+    if Instant::now() >= deadline {
+        return Err(SkipReason::TimedOut);
+    }
+    match gate.run_next("cua-shared-display", deadline, move |gave_up| {
+        if gave_up.load(Ordering::Acquire) {
+            return Err(SkipReason::TimedOut);
+        }
+        objc2::rc::autoreleasepool(|_| work(&gave_up))
+    }) {
+        Ok(result) => result,
+        Err(Unanswered::Refused(Turned::Busy {
+            stalled: Some(_), ..
+        })) => Err(SkipReason::WorkerStalled),
+        Err(Unanswered::TimedOut | Unanswered::Refused(_)) => Err(SkipReason::TimedOut),
+        Err(Unanswered::NotStarted(_) | Unanswered::Lost) => Err(SkipReason::WorkerFailed),
+    }
+}
+
+/// Validate `deadline` and candidate eligibility before forwarding the full
+/// remaining capture `deadline` onto the bounded single-flight crop worker.
+fn run_try_crop_window<T, F>(
+    gate: &Arc<SingleFlight>,
+    seen: &WindowDescription,
+    off_space: bool,
+    deadline: Instant,
+    run: F,
+) -> Result<T, SkipReason>
+where
+    T: Send + 'static,
+    F: FnOnce(WindowDescription, Instant, &AtomicBool) -> Result<T, SkipReason> + Send + 'static,
+{
+    check_deadline(Instant::now(), deadline)?;
+    check_crop_candidate(seen, off_space)?;
+    let seen = seen.clone();
+    run_bounded_crop(gate, deadline, move |gave_up| run(seen, deadline, gave_up))
+}
+
+/// Attempt to satisfy a window capture by cropping `seen` out of a verified
+/// pre-captured main-display PNG at `path` under `root`, bounded by the full
+/// remaining capture `deadline`.
+///
+/// Returns `Err(SkipReason)` whenever the deadline expires, a prior worker is
+/// stalled, the window is not strictly eligible, or the file cannot be
+/// verified, so callers record the skip and fall back to native capture only
+/// on non-timeout skips.
+pub(super) fn try_crop_window(
+    seen: &WindowDescription,
+    off_space: bool,
+    root: &Path,
+    path: &Path,
+    deadline: Instant,
+) -> Result<(RawCapture, WindowDescription), SkipReason> {
+    let root = root.to_path_buf();
+    let path = path.to_path_buf();
+    run_try_crop_window(
+        shared_display_gate(),
+        seen,
+        off_space,
+        deadline,
+        move |seen, deadline, gave_up| {
+            let effective_now = || {
+                if gave_up.load(Ordering::Acquire) {
+                    deadline
+                } else {
+                    Instant::now()
+                }
+            };
+            try_crop_window_with(
+                &seen,
+                off_space,
+                deadline,
+                effective_now,
+                |d| displays::active_within(Some(d)),
+                |window, d| parent::query_window_parent_cached_within(window, Some(d)),
+                is_open_save_panel,
+                |d| on_screen_descriptions_shared_within(Some(d)),
+                check_unoccluded,
+                || read_verified_png(&root, &path, REQUIRED_OWNER_UID),
+                confirm_window_unchanged_within,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_crop_window_with<FDisplays, FParent, FPanel, FOnScreen, FCheck, FRead, FConfirm>(
+    seen: &WindowDescription,
+    off_space: bool,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    active_displays: FDisplays,
+    window_parent: FParent,
+    is_panel: FPanel,
+    on_screen: FOnScreen,
+    check_occlusion: FCheck,
+    read_png: FRead,
+    confirm_window: FConfirm,
+) -> Result<(RawCapture, WindowDescription), SkipReason>
+where
+    FDisplays: FnOnce(Instant) -> Bounded<Vec<displays::Display>>,
+    FParent: FnOnce(&WindowDescription, Instant) -> Bounded<Option<Option<u32>>>,
+    FPanel: FnOnce(&WindowDescription) -> bool,
+    FOnScreen: FnOnce(Instant) -> Bounded<Arc<[WindowDescription]>>,
+    FCheck: FnOnce(
+        &WindowDescription,
+        &WindowBounds,
+        &[WindowDescription],
+        Instant,
+    ) -> Result<(), SkipReason>,
+    FRead: FnOnce() -> Option<Vec<u8>>,
+    FConfirm: FnOnce(&WindowDescription, Instant) -> Bounded<Option<WindowDescription>>,
+{
+    check_deadline(now(), deadline)?;
+    check_crop_candidate(seen, off_space)?;
+    let Bounded::Ready(displays) = active_displays(deadline) else {
+        return Err(SkipReason::TimedOut);
+    };
+    let (display, local) =
+        displays::holding(seen, &displays).ok_or(SkipReason::NotContainedInDisplay)?;
+    if !display.main {
+        return Err(SkipReason::NotMainDisplay);
+    }
+    check_deadline(now(), deadline)?;
+    let Bounded::Ready(parent_id) = window_parent(seen, deadline) else {
+        return Err(SkipReason::TimedOut);
+    };
+    if parent_id != Some(None) {
+        return Err(SkipReason::HasParent);
+    }
+    check_deadline(now(), deadline)?;
+    if is_panel(seen) {
+        return Err(SkipReason::OpenSavePanel);
+    }
+    check_deadline(now(), deadline)?;
+    let Bounded::Ready(front_to_back) = on_screen(deadline) else {
+        return Err(SkipReason::TimedOut);
+    };
+    check_deadline(now(), deadline)?;
+    if !front_to_back
+        .iter()
+        .find(|w| w.window_id == seen.window_id)
+        .is_some_and(|w| sck::same(seen, w))
+    {
+        return Err(SkipReason::Stale);
+    }
+    check_occlusion(seen, &display.frame, &front_to_back, deadline)?;
+    check_deadline(now(), deadline)?;
+    let png = read_png().ok_or(SkipReason::InvalidFrame)?;
+    check_deadline(now(), deadline)?;
+    let raw = crop_window_from_png(&png, &display.frame, display.scale, &local)?;
+    check_deadline(now(), deadline)?;
+    let Bounded::Ready(current) = confirm_window(seen, deadline) else {
+        return Err(SkipReason::TimedOut);
+    };
+    let current = verify_unchanged(seen, current)?;
+    Ok((raw, current))
+}
+
+fn confirm_window_unchanged_within(
+    seen: &WindowDescription,
+    deadline: Instant,
+) -> Bounded<Option<WindowDescription>> {
+    super::describe_window_bounded(seen.window_id, deadline)
+}
+
+fn check_crop_candidate(seen: &WindowDescription, off_space: bool) -> Result<(), SkipReason> {
+    if off_space {
+        Err(SkipReason::OffSpace)
+    } else if seen.layer != 0 {
+        Err(SkipReason::NonNormalLayer)
+    } else if !seen.is_on_screen {
+        Err(SkipReason::OffScreen)
+    } else if !seen.alpha.is_finite() || seen.alpha <= 0.0 {
+        Err(SkipReason::Transparent)
+    } else {
+        Ok(())
+    }
+}
+
+fn verify_unchanged(
+    seen: &WindowDescription,
+    now: Option<WindowDescription>,
+) -> Result<WindowDescription, SkipReason> {
+    match now {
+        Some(now) if sck::same(seen, &now) => Ok(now),
+        _ => Err(SkipReason::Stale),
+    }
+}
+
+fn rect_edges(rect: &WindowBounds) -> Option<[f64; 4]> {
+    let edges = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
+    let [left, top, right, bottom] = edges;
+    (edges.iter().all(|v| v.is_finite()) && left < right && top < bottom).then_some(edges)
+}
+
+fn rects_intersect(a: &WindowBounds, b: &WindowBounds) -> bool {
+    let (Some(a), Some(b)) = (rect_edges(a), rect_edges(b)) else {
+        return false;
+    };
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+fn rect_contains(outer: &WindowBounds, inner: &WindowBounds) -> bool {
+    let (Some(o), Some(i)) = (rect_edges(outer), rect_edges(inner)) else {
+        return false;
+    };
+    i[0] >= o[0] && i[1] >= o[1] && i[2] <= o[2] && i[3] <= o[3]
+}
+
+fn rects_match(a: &WindowBounds, b: &WindowBounds) -> bool {
+    rect_edges(a).is_some()
+        && rect_edges(b).is_some()
+        && (a.x - b.x).abs() <= FRAME_MATCH_EPSILON
+        && (a.y - b.y).abs() <= FRAME_MATCH_EPSILON
+        && (a.width - b.width).abs() <= FRAME_MATCH_EPSILON
+        && (a.height - b.height).abs() <= FRAME_MATCH_EPSILON
+}
+
+/// True when `window` matches macOS's single full-display `Dock` backing window
+/// at `kCGDockWindowLevel` (layer 20). macOS paints the Dock bar itself inside
+/// this transparent full-display surface and exposes no separate window for the
+/// bar, so callers must also confirm the PID matches [`DOCK_EXECUTABLE_PATH`]
+/// and `target` remains wholly inside the display's usable `visibleFrame`.
+fn is_dock_backing_window(window: &WindowDescription, display_frame: &WindowBounds) -> bool {
+    window.layer == DOCK_WINDOW_LAYER
+        && window.app_name == DOCK_WINDOW_NAME
+        && window.title == DOCK_WINDOW_NAME
+        && rects_match(&window.bounds, display_frame)
+}
+
+fn is_dock_executable_path(path: &str) -> bool {
+    path == DOCK_EXECUTABLE_PATH
+}
+
+fn is_dock_process(pid: i32) -> bool {
+    pid > 0
+        && executable_for_pid(pid)
+            .as_deref()
+            .is_some_and(is_dock_executable_path)
+}
+
+/// True when `window` matches the owner, layer, shape, and containment of a
+/// macOS window-sharing indicator pill attached inside `target`. Callers must
+/// still confirm `target` is its parent window and that WindowServer pairs it
+/// with AppKit's theme-widget service before skipping it.
+fn is_sharing_indicator_candidate(window: &WindowDescription, target: &WindowDescription) -> bool {
+    window.pid == target.pid
+        && window.layer == 0
+        && is_description_indicator_shaped(window)
+        && rect_contains(&target.bounds, &window.bounds)
+}
+
+/// Convert the primary `NSScreen`'s AppKit `visibleFrame` (bottom-left origin,
+/// y up) into CoreGraphics top-left coordinates when `screen.frame` matches
+/// `display_frame`.
+fn visible_frame_in_cg_coords(
+    screen: Screen,
+    display_frame: &WindowBounds,
+) -> Option<WindowBounds> {
+    let frame = WindowBounds {
+        x: screen.frame.x,
+        y: screen.frame.y,
+        width: screen.frame.width,
+        height: screen.frame.height,
+    };
+    if !rects_match(&frame, display_frame) {
+        return None;
+    }
+    let visible = WindowBounds {
+        x: display_frame.x + (screen.visible.x - screen.frame.x),
+        y: display_frame.y
+            + (screen.frame.height - (screen.visible.y - screen.frame.y) - screen.visible.height),
+        width: screen.visible.width,
+        height: screen.visible.height,
+    };
+    rect_contains(display_frame, &visible).then_some(visible)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CachedVisibleFrame {
+    fetched_at: Instant,
+    screen: Screen,
+    dock_pid: Option<i32>,
+    observer_backed: bool,
+}
+
+struct VisibleFrameCache {
+    /// Incremented on every invalidation so a concurrent fetch that started
+    /// before a display, screen-parameter, Space, workspace, or lock change
+    /// cannot write a stale snapshot back.
+    generation: u64,
+    entry: Option<CachedVisibleFrame>,
+}
+
+impl VisibleFrameCache {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            entry: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entry = None;
+    }
+
+    fn store_if_current(&mut self, expected_generation: u64, entry: CachedVisibleFrame) {
+        if self.generation != expected_generation {
+            return;
+        }
+        if self
+            .entry
+            .is_some_and(|existing| existing.fetched_at > entry.fetched_at)
+        {
+            return;
+        }
+        self.entry = Some(entry);
+    }
+
+    fn is_fresh(&self, currently_observer_backed: bool, now: Instant) -> bool {
+        let Some(entry) = self.entry else {
+            return false;
+        };
+        let Some(age) = now.checked_duration_since(entry.fetched_at) else {
+            return false;
+        };
+        age < visible_frame_entry_ttl(currently_observer_backed, entry.observer_backed)
+            && (!currently_observer_backed || entry.observer_backed)
+    }
+
+    fn lookup_mut(
+        &mut self,
+        display_frame: &WindowBounds,
+        dock_pid: Option<i32>,
+        currently_observer_backed: bool,
+        now: Instant,
+    ) -> Option<WindowBounds> {
+        let mut entry = self.entry?;
+        if entry.dock_pid.zip(dock_pid).is_some_and(|(a, b)| a != b) {
+            self.invalidate();
+            return None;
+        }
+        let Some(age) = now.checked_duration_since(entry.fetched_at) else {
+            self.invalidate();
+            return None;
+        };
+        if age >= visible_frame_entry_ttl(currently_observer_backed, entry.observer_backed) {
+            return None;
+        }
+        let Some(visible) = visible_frame_in_cg_coords(entry.screen, display_frame) else {
+            self.invalidate();
+            return None;
+        };
+        if entry.dock_pid.is_none() && dock_pid.is_some() {
+            entry.dock_pid = dock_pid;
+            self.entry = Some(entry);
+        }
+        Some(visible)
+    }
+}
+
+fn visible_frame_cache() -> &'static Mutex<VisibleFrameCache> {
+    static CACHE: Mutex<VisibleFrameCache> = Mutex::new(VisibleFrameCache::new());
+    &CACHE
+}
+
+fn lock_visible_frame_cache(cache: &Mutex<VisibleFrameCache>) -> MutexGuard<'_, VisibleFrameCache> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+type VisibleFrameFlights = KeyedSingleFlight<(), (u64, Option<i32>), Option<Screen>>;
+
+fn visible_frame_flights() -> &'static VisibleFrameFlights {
+    static FLIGHTS: OnceLock<VisibleFrameFlights> = OnceLock::new();
+    FLIGHTS.get_or_init(KeyedSingleFlight::new)
+}
+
+fn visible_frame_is_observer_backed(
+    observers_registered: bool,
+    appkit_event_loop_running: bool,
+) -> bool {
+    observers_registered && appkit_event_loop_running
+}
+
+fn visible_frame_entry_ttl(
+    currently_observer_backed: bool,
+    entry_observer_backed: bool,
+) -> Duration {
+    if currently_observer_backed && entry_observer_backed {
+        jittered_observer_ttl(VISIBLE_FRAME_CACHE_OBSERVER_TTL)
+    } else {
+        VISIBLE_FRAME_CACHE_TTL
+    }
+}
+
+/// Drop the cached primary-display `visibleFrame` snapshot and advance its
+/// generation.
+///
+/// Safe to invoke from CoreGraphics's display-reconfiguration callback and
+/// notification queues: acquires only a leaf mutex and makes no system calls.
+pub(crate) fn invalidate_visible_frame_cache() {
+    lock_visible_frame_cache(visible_frame_cache()).invalidate();
+}
+
+fn register_screen_parameters_observer() {
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        use objc2_foundation::{NSNotification, NSNotificationCenter, NSString};
+        use std::ptr::NonNull;
+
+        // SAFETY: `NSNotificationCenter` is a Foundation class and safe to
+        // register from any thread without initializing `NSApp`. Passing
+        // `queue: None` runs `invalidate_visible_frame_cache` synchronously on
+        // the posting thread (it acquires only a leaf mutex and makes no system
+        // calls), eliminating the async queue stale-hit window.
+        let center = unsafe { NSNotificationCenter::defaultCenter() };
+        let name = NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
+        let block = block2::RcBlock::new(|_note: NonNull<NSNotification>| {
+            invalidate_visible_frame_cache();
+        });
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(&name), None, None, &block)
+        };
+        std::mem::forget(token);
+        invalidate_visible_frame_cache();
+    });
+}
+
+fn ensure_visible_frame_observers() -> bool {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.load(Ordering::Acquire) {
+        return true;
+    }
+    let display_ok = crate::os::screen::watch_displays();
+    let workspace_ok = crate::apps::ensure_frontmost_pid_observer();
+    let space_ok = crate::input::skylight::ensure_active_space_observer();
+    let lock_ok = crate::session::install_screen_lock_observer();
+    if !(display_ok && workspace_ok && space_ok && lock_ok) {
+        return false;
+    }
+    register_screen_parameters_observer();
+    INSTALLED.store(true, Ordering::Release);
+    true
+}
+
+fn read_primary_screen_inline() -> Option<Screen> {
+    objc2::rc::autoreleasepool(|_| {
+        crate::permissions::settings_window::screens()
+            .into_iter()
+            .next()
+    })
+}
+
+/// Queue a non-blocking read of the primary `NSScreen` onto thread 0 so the
+/// first staged display-frame crop hits a warm `visibleFrame` cache without
+/// risking tripping `STALLED_IN_FLIGHT`.
+///
+/// Precondition when called off OS thread 0: the process's main thread must
+/// actively drain (or be about to drain) `_dispatch_main_q` (e.g. via AppKit
+/// `[NSApp run]` or [`crate::run_main_runloop`]). Otherwise the closure queued
+/// via `dispatch_main_uncancellable` stays parked on `_dispatch_main_q` until
+/// exit and never warms the cache.
+pub(super) fn prewarm_visible_frame() {
+    if !crate::session::has_graphic_access() {
+        return;
+    }
+    let warm = || {
+        let observers_ok = ensure_visible_frame_observers();
+        let observer_backed = visible_frame_is_observer_backed(
+            observers_ok,
+            crate::ax::main_thread::appkit_event_loop_running(),
+        );
+        let cache = visible_frame_cache();
+        let (generation, started_at) = {
+            let guard = lock_visible_frame_cache(cache);
+            let now = Instant::now();
+            if guard.is_fresh(observer_backed, now) {
+                return;
+            }
+            (guard.generation, now)
+        };
+        if let Some(screen) = read_primary_screen_inline() {
+            lock_visible_frame_cache(cache).store_if_current(
+                generation,
+                CachedVisibleFrame {
+                    fetched_at: started_at,
+                    screen,
+                    dock_pid: None,
+                    observer_backed,
+                },
+            );
+        }
+    };
+    if objc2_foundation::MainThreadMarker::new().is_some() {
+        warm();
+    } else {
+        crate::ax::main_thread::dispatch_main_uncancellable(warm);
+    }
+}
+
+fn fetch_visible_frame_on_main(
+    display_frame: WindowBounds,
+    dock_pid: Option<i32>,
+    observer_backed: bool,
+    generation: u64,
+    started_at: Instant,
+    deadline: Instant,
+) -> Option<Screen> {
+    let read = move || {
+        let screen = read_primary_screen_inline()?;
+        // Populate the cache directly on thread 0 (guarded by generation and
+        // frame match) so a read that finishes shortly after the caller gave up
+        // still warms the next capture instead of paying another cold hop.
+        if visible_frame_in_cg_coords(screen, &display_frame).is_some() {
+            lock_visible_frame_cache(visible_frame_cache()).store_if_current(
+                generation,
+                CachedVisibleFrame {
+                    fetched_at: started_at,
+                    screen,
+                    dock_pid,
+                    observer_backed,
+                },
+            );
+        }
+        Some(screen)
+    };
+    if objc2_foundation::MainThreadMarker::new().is_some() {
+        return read();
+    }
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    let wait = remaining.min(VISIBLE_FRAME_MAX_WAIT);
+    if wait.is_zero() {
+        return None;
+    }
+    crate::ax::main_thread::run_on_main_queue(
+        wait,
+        crate::ax::main_thread::main_queue_pumped(),
+        read,
+    )
+    .ok()
+    .flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visible_frame_with_flight<N, G, F>(
+    cache: &Mutex<VisibleFrameCache>,
+    flights: &VisibleFrameFlights,
+    display_frame: &WindowBounds,
+    dock_pid: Option<i32>,
+    observer_backed: bool,
+    deadline: Instant,
+    now: N,
+    has_graphic_access: G,
+    fetch: F,
+) -> Bounded<Option<WindowBounds>>
+where
+    N: Fn() -> Instant,
+    G: FnOnce() -> bool,
+    F: FnOnce(u64, Instant, Instant) -> Option<Screen>,
+{
+    if Instant::now() >= deadline {
+        return Bounded::TimedOut;
+    }
+    let hit = {
+        let mut guard = lock_visible_frame_cache(cache);
+        guard.lookup_mut(display_frame, dock_pid, observer_backed, now())
+    };
+    if let Some(visible) = hit {
+        return Bounded::Ready(Some(visible));
+    }
+    if !has_graphic_access() {
+        return Bounded::Ready(None);
+    }
+    let result = flights.run_until(
+        (),
+        Some(deadline),
+        || (lock_visible_frame_cache(cache).generation, dock_pid),
+        move || {
+            let (generation, started_at) = {
+                let mut guard = lock_visible_frame_cache(cache);
+                let current = now();
+                if guard
+                    .lookup_mut(display_frame, dock_pid, observer_backed, current)
+                    .is_some()
+                {
+                    return guard.entry.map(|entry| entry.screen);
+                }
+                (guard.generation, current)
+            };
+            let screen = fetch(generation, started_at, deadline)?;
+            if visible_frame_in_cg_coords(screen, display_frame).is_some() {
+                lock_visible_frame_cache(cache).store_if_current(
+                    generation,
+                    CachedVisibleFrame {
+                        fetched_at: started_at,
+                        screen,
+                        dock_pid,
+                        observer_backed,
+                    },
+                );
+            }
+            Some(screen)
+        },
+    );
+    match result {
+        Bounded::Ready(Some(screen)) => {
+            Bounded::Ready(visible_frame_in_cg_coords(screen, display_frame))
+        }
+        Bounded::Ready(None) if Instant::now() >= deadline => Bounded::TimedOut,
+        Bounded::Ready(None) => Bounded::Ready(None),
+        Bounded::TimedOut => Bounded::TimedOut,
+    }
+}
+
+fn main_display_visible_frame_within(
+    display_frame: &WindowBounds,
+    dock_pid: Option<i32>,
+    deadline: Instant,
+) -> Bounded<Option<WindowBounds>> {
+    if Instant::now() >= deadline {
+        return Bounded::TimedOut;
+    }
+    let observers_ok = ensure_visible_frame_observers();
+    let observer_backed = visible_frame_is_observer_backed(
+        observers_ok,
+        crate::ax::main_thread::appkit_event_loop_running(),
+    );
+    let expected_frame = display_frame.clone();
+    visible_frame_with_flight(
+        visible_frame_cache(),
+        visible_frame_flights(),
+        display_frame,
+        dock_pid,
+        observer_backed,
+        deadline,
+        Instant::now,
+        crate::session::has_graphic_access,
+        move |generation, started_at, d| {
+            fetch_visible_frame_on_main(
+                expected_frame,
+                dock_pid,
+                observer_backed,
+                generation,
+                started_at,
+                d,
+            )
+        },
+    )
+}
+
+/// `Ok(())` when `target` appears on screen in `front_to_back` with matching
+/// owner PID and no visible, non-desktop-layer window in front of it may
+/// visually overlap its bounds.
+///
+/// Unlike click-routing hit-tests in `windows::covering`, visual occlusion must
+/// keep failing closed on click-through overlays (such as translucent dimmers).
+/// The only exceptions are:
+/// - macOS's verified full-display `Dock` backing window, when `target` sits
+///   wholly inside the display's `visibleFrame`; and
+/// - a confirmed macOS window-sharing indicator (`window_sharing_indicator`)
+///   pill owned by `target.pid` at layer 0, wholly contained in `target.bounds`,
+///   and attached as a direct child of `target.window_id`.
+fn check_unoccluded(
+    target: &WindowDescription,
+    display_frame: &WindowBounds,
+    front_to_back: &[WindowDescription],
+    deadline: Instant,
+) -> Result<(), SkipReason> {
+    check_unoccluded_bounded(
+        target,
+        display_frame,
+        front_to_back,
+        is_dock_process,
+        |dock_pid| main_display_visible_frame_within(display_frame, Some(dock_pid), deadline),
+        |window| parent::query_window_parent_cached_within(window, Some(deadline)),
+        window_sharing_indicator_ids_in,
+        || {
+            if Instant::now() >= deadline {
+                Bounded::TimedOut
+            } else {
+                Bounded::Ready(window_sharing_indicator_ids())
+            }
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_unoccluded_bounded(
+    target: &WindowDescription,
+    display_frame: &WindowBounds,
+    front_to_back: &[WindowDescription],
+    mut is_dock_pid: impl FnMut(i32) -> bool,
+    mut visible_frame: impl FnMut(i32) -> Bounded<Option<WindowBounds>>,
+    mut window_parent: impl FnMut(&WindowDescription) -> Bounded<Option<Option<u32>>>,
+    mut indicators_in: impl FnMut(&[WindowDescription]) -> HashSet<u32>,
+    mut all_indicators: impl FnMut() -> Bounded<HashSet<u32>>,
+) -> Result<(), SkipReason> {
+    // Pass 1 (pure in-memory, zero syscalls/IPCs): reject immediately on a
+    // missing/stale target or any intersecting visible window that cannot
+    // qualify as a Dock backing window or same-PID sharing-indicator pill.
+    // Because the Dock backing window sits at layer 20 ahead of layer-0 app
+    // windows in `front_to_back`, deferring it here avoids `proc_pidpath` and
+    // AppKit `visibleFrame` waits whenever a normal layer-0 window already
+    // occludes `target`.
+    let mut target_present = false;
+    let mut deferred = Vec::new();
+    for window in front_to_back {
+        if window.window_id == target.window_id {
+            if window.pid == target.pid && window.is_on_screen {
+                target_present = true;
+                break;
+            }
+            return Err(SkipReason::Stale);
+        }
+        if !is_visible_window(window)
+            || window.layer < 0
+            || !rects_intersect(&window.bounds, &target.bounds)
+        {
+            continue;
+        }
+        if is_dock_backing_window(window, display_frame)
+            || is_sharing_indicator_candidate(window, target)
+        {
+            deferred.push(window);
+            continue;
+        }
+        return Err(SkipReason::Occluded(OcclusionReason::Window {
+            layer: window.layer,
+        }));
+    }
+    if !target_present {
+        return Err(SkipReason::Stale);
+    }
+
+    // Pass 2: verify every deferred candidate in original front-to-back order.
+    let mut cached_visible: Option<Option<WindowBounds>> = None;
+    let mut cached_indicators_in: Option<HashSet<u32>> = None;
+    let mut cached_all_indicators: Option<HashSet<u32>> = None;
+    for window in deferred {
+        if is_dock_backing_window(window, display_frame) && is_dock_pid(window.pid) {
+            let usable = match cached_visible.as_ref() {
+                Some(usable) => usable,
+                None => match visible_frame(window.pid) {
+                    Bounded::Ready(usable) => cached_visible.insert(usable),
+                    Bounded::TimedOut => return Err(SkipReason::TimedOut),
+                },
+            };
+            match usable.as_ref() {
+                Some(usable) if rect_contains(usable, &target.bounds) => continue,
+                Some(_) => return Err(SkipReason::Occluded(OcclusionReason::DockStrip)),
+                None => {
+                    return Err(SkipReason::Occluded(
+                        OcclusionReason::DockVisibleFrameUnavailable,
+                    ));
+                }
+            }
+        }
+        if is_sharing_indicator_candidate(window, target) {
+            let Bounded::Ready(parent_id) = window_parent(window) else {
+                return Err(SkipReason::TimedOut);
+            };
+            if parent_id == Some(Some(target.window_id)) {
+                // Check the already-read on-screen list first; only fall back to
+                // the full window list when still unconfirmed, because AppKit's
+                // theme-widget service window can be reported off screen.
+                let in_list =
+                    cached_indicators_in.get_or_insert_with(|| indicators_in(front_to_back));
+                let confirmed = if in_list.contains(&window.window_id) {
+                    true
+                } else {
+                    let all = match cached_all_indicators.as_ref() {
+                        Some(all) => all,
+                        None => match all_indicators() {
+                            Bounded::Ready(all) => cached_all_indicators.insert(all),
+                            Bounded::TimedOut => return Err(SkipReason::TimedOut),
+                        },
+                    };
+                    all.contains(&window.window_id)
+                };
+                if confirmed {
+                    continue;
+                }
+            }
+        }
+        return Err(SkipReason::Occluded(OcclusionReason::Window {
+            layer: window.layer,
+        }));
+    }
+    Ok(())
+}
+
+/// Open and read `path` strictly below `root` without following any symlink at
+/// any component beneath `root`. Requires at least one intermediate directory
+/// and verifies every traversed subdirectory plus the final regular file are
+/// owned by `required_owner` and not writable by group or other.
+fn read_verified_png(root: &Path, path: &Path, required_owner: u32) -> Option<Vec<u8>> {
+    if !root.is_absolute() || !path.is_absolute() {
+        return None;
+    }
+    let rel = path.strip_prefix(root).ok()?;
+    let mut components = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(segment) if !segment.is_empty() => {
+                let cstr = CString::new(segment.as_bytes()).ok()?;
+                components.push(cstr);
+            }
+            _ => return None,
+        }
+    }
+    // Require at least one subdirectory under `root` so the caller-managed
+    // directory itself is checked for `required_owner` and non-writable mode.
+    if components.len() < 2 {
+        return None;
+    }
+
+    let root_cstr = CString::new(root.as_os_str().as_bytes()).ok()?;
+    let root_fd = unsafe {
+        libc::open(
+            root_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return None;
+    }
+    let mut dir = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    let (dirs, file) = components.split_at(components.len() - 1);
+    for segment in dirs {
+        let next_fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                segment.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            return None;
+        }
+        let next = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        let st = fstat_fd(next.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || st.st_uid != required_owner
+            || (st.st_mode & 0o022) != 0
+        {
+            return None;
+        }
+        dir = next;
+    }
+
+    let file_fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            file[0].as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if file_fd < 0 {
+        return None;
+    }
+    let file_handle = unsafe { OwnedFd::from_raw_fd(file_fd) };
+    let st = fstat_fd(file_handle.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_nlink != 1
+        || st.st_uid != required_owner
+        || (st.st_mode & 0o022) != 0
+        || st.st_size <= 0
+    {
+        return None;
+    }
+    let size = usize::try_from(st.st_size).ok()?;
+    if size > MAX_DISPLAY_FRAME_BYTES {
+        return None;
+    }
+
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(file_handle.as_raw_fd(), &mut fs) } != 0
+        || (fs.f_flags & (libc::MNT_LOCAL as u32)) == 0
+    {
+        return None;
+    }
+
+    let mut bytes = vec![0u8; size];
+    let mut read_so_far = 0usize;
+    while read_so_far < size {
+        let n = unsafe {
+            libc::read(
+                file_handle.as_raw_fd(),
+                bytes.as_mut_ptr().add(read_so_far).cast::<libc::c_void>(),
+                size - read_so_far,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::EINTR) {
+                continue;
+            }
+            return None;
+        }
+        if n == 0 {
+            return None;
+        }
+        read_so_far += n as usize;
+    }
+    Some(bytes)
+}
+
+fn fstat_fd(fd: libc::c_int) -> Option<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0 {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+fn crop_window_from_png(
+    png_bytes: &[u8],
+    display_frame: &WindowBounds,
+    display_scale: Option<f64>,
+    local: &WindowBounds,
+) -> Result<RawCapture, SkipReason> {
+    let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
+        .map_err(|_| SkipReason::InvalidFrame)?
+        .to_rgba8();
+    let (img_w, img_h) = decoded.dimensions();
+    let scale = backing_scale((display_frame.width, display_frame.height), (img_w, img_h))
+        .map_err(|_| SkipReason::ScaleMismatch)?;
+    if let Some(expected) = display_scale {
+        if !expected.is_finite() || (scale - expected).abs() > 0.01 {
+            return Err(SkipReason::ScaleMismatch);
+        }
+    }
+    let px = round_u32(local.x * scale).ok_or(SkipReason::InvalidFrame)?;
+    let py = round_u32(local.y * scale).ok_or(SkipReason::InvalidFrame)?;
+    let pw = round_u32(local.width * scale).ok_or(SkipReason::InvalidFrame)?;
+    let ph = round_u32(local.height * scale).ok_or(SkipReason::InvalidFrame)?;
+    if pw == 0 || ph == 0 {
+        return Err(SkipReason::InvalidFrame);
+    }
+    if px.checked_add(pw).is_none_or(|end| end > img_w)
+        || py.checked_add(ph).is_none_or(|end| end > img_h)
+    {
+        return Err(SkipReason::InvalidFrame);
+    }
+    backing_scale((local.width, local.height), (pw, ph)).map_err(|_| SkipReason::ScaleMismatch)?;
+
+    let src = decoded.as_raw();
+    let src_stride = usize::try_from(img_w)
+        .ok()
+        .and_then(|w| w.checked_mul(4))
+        .ok_or(SkipReason::InvalidFrame)?;
+    let dst_stride = usize::try_from(pw)
+        .ok()
+        .and_then(|w| w.checked_mul(4))
+        .ok_or(SkipReason::InvalidFrame)?;
+    let x_off = usize::try_from(px)
+        .ok()
+        .and_then(|x| x.checked_mul(4))
+        .ok_or(SkipReason::InvalidFrame)?;
+    let ph_usize = usize::try_from(ph).map_err(|_| SkipReason::InvalidFrame)?;
+    let py_usize = usize::try_from(py).map_err(|_| SkipReason::InvalidFrame)?;
+    let total = dst_stride
+        .checked_mul(ph_usize)
+        .ok_or(SkipReason::InvalidFrame)?;
+    let mut rgba = Vec::with_capacity(total);
+    for row in 0..ph_usize {
+        let start = py_usize
+            .checked_add(row)
+            .and_then(|y| y.checked_mul(src_stride))
+            .and_then(|y| y.checked_add(x_off))
+            .ok_or(SkipReason::InvalidFrame)?;
+        let end = start
+            .checked_add(dst_stride)
+            .ok_or(SkipReason::InvalidFrame)?;
+        rgba.extend_from_slice(src.get(start..end).ok_or(SkipReason::InvalidFrame)?);
+    }
+    Ok(RawCapture {
+        image: CapturedImage::Rgba(RgbaFrame {
+            width: pw,
+            height: ph,
+            rgba,
+        }),
+        native: (pw, ph),
+    })
+}
+
+fn round_u32(value: f64) -> Option<u32> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let rounded = value.round();
+    if rounded > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(rounded as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgba};
+    use std::io::Cursor;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_unoccluded_with(
+        target: &WindowDescription,
+        display_frame: &WindowBounds,
+        front_to_back: &[WindowDescription],
+        is_dock_pid: impl FnMut(i32) -> bool,
+        mut visible_frame: impl FnMut() -> Option<WindowBounds>,
+        mut window_parent: impl FnMut(u32) -> Option<Option<u32>>,
+        indicators_in: impl FnMut(&[WindowDescription]) -> HashSet<u32>,
+        mut all_indicators: impl FnMut() -> HashSet<u32>,
+    ) -> Result<(), SkipReason> {
+        check_unoccluded_bounded(
+            target,
+            display_frame,
+            front_to_back,
+            is_dock_pid,
+            |_| Bounded::Ready(visible_frame()),
+            |window| Bounded::Ready(window_parent(window.window_id)),
+            indicators_in,
+            || Bounded::Ready(all_indicators()),
+        )
+    }
+
+    fn win(
+        id: u32,
+        pid: i32,
+        (x, y, width, height): (f64, f64, f64, f64),
+        layer: i32,
+        on_screen: bool,
+        alpha: f64,
+    ) -> WindowDescription {
+        WindowDescription {
+            window_id: id,
+            pid,
+            app_name: format!("App{id}"),
+            title: format!("Win{id}"),
+            bounds: WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            },
+            layer,
+            is_on_screen: on_screen,
+            alpha,
+        }
+    }
+
+    fn encode_rgba_png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        let img = ImageBuffer::from_fn(width, height, |x, y| Rgba(pixel(x, y)));
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .expect("encode test PNG");
+        out
+    }
+
+    fn bounds(x: f64, y: f64, width: f64, height: f64) -> WindowBounds {
+        WindowBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn named_win(
+        id: u32,
+        pid: i32,
+        app_name: &str,
+        title: &str,
+        rect: (f64, f64, f64, f64),
+        layer: i32,
+    ) -> WindowDescription {
+        WindowDescription {
+            app_name: app_name.to_owned(),
+            title: title.to_owned(),
+            ..win(id, pid, rect, layer, true, 1.0)
+        }
+    }
+
+    #[test]
+    fn crop_candidate_rejects_non_positive_and_nan_alpha() {
+        let visible = win(1, 100, (0.0, 0.0, 200.0, 150.0), 0, true, 1.0);
+        assert_eq!(check_crop_candidate(&visible, false), Ok(()));
+        assert_eq!(
+            check_crop_candidate(&visible, true),
+            Err(SkipReason::OffSpace)
+        );
+        let floating = WindowDescription {
+            layer: 3,
+            ..visible.clone()
+        };
+        assert_eq!(
+            check_crop_candidate(&floating, false),
+            Err(SkipReason::NonNormalLayer)
+        );
+        let off_screen = WindowDescription {
+            is_on_screen: false,
+            ..visible
+        };
+        assert_eq!(
+            check_crop_candidate(&off_screen, false),
+            Err(SkipReason::OffScreen)
+        );
+        for alpha in [0.0, -0.0, -0.5, f64::NAN] {
+            let candidate = win(1, 100, (0.0, 0.0, 200.0, 150.0), 0, true, alpha);
+            assert_eq!(
+                check_crop_candidate(&candidate, false),
+                Err(SkipReason::Transparent),
+                "alpha={alpha:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn occlusion_check_allows_fullscreen_dock_backing_within_visible_frame_only() {
+        const DOCK_PID: i32 = 501;
+        let display = bounds(0.0, 0.0, 1600.0, 1200.0);
+        let usable = bounds(0.0, 30.0, 1600.0, 1080.0); // bottom y = 1110
+        let dock = named_win(
+            7,
+            DOCK_PID,
+            "Dock",
+            "Dock",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+        let target = win(10, 100, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        let check =
+            |target: &WindowDescription, list: &[WindowDescription], vf: Option<WindowBounds>| {
+                check_unoccluded_with(
+                    target,
+                    &display,
+                    list,
+                    |pid| pid == DOCK_PID,
+                    || vf.clone(),
+                    |_| panic!("window_parent must not be read without an indicator candidate"),
+                    |_| panic!("indicators_in must not be read without an indicator candidate"),
+                    || panic!("all_indicators must not be read without an indicator candidate"),
+                )
+            };
+
+        // Full-screen Dock backing window does not occlude a window inside visibleFrame.
+        assert_eq!(
+            check(
+                &target,
+                &[dock.clone(), target.clone()],
+                Some(usable.clone())
+            ),
+            Ok(())
+        );
+        // Exact visibleFrame fit (maximized window) is also unoccluded.
+        let maximized = win(10, 100, (0.0, 30.0, 1600.0, 1080.0), 0, true, 1.0);
+        assert_eq!(
+            check(
+                &maximized,
+                &[dock.clone(), maximized.clone()],
+                Some(usable.clone())
+            ),
+            Ok(())
+        );
+
+        // Extending into the Dock's occupied strip (bottom, left, or right) fails closed.
+        let over_bottom = win(10, 100, (400.0, 500.0, 800.0, 680.0), 0, true, 1.0);
+        assert_eq!(
+            check(
+                &over_bottom,
+                &[dock.clone(), over_bottom.clone()],
+                Some(usable.clone())
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::DockStrip))
+        );
+        let over_left = win(10, 100, (20.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        assert_eq!(
+            check(
+                &over_left,
+                &[dock.clone(), over_left.clone()],
+                Some(bounds(80.0, 30.0, 1520.0, 1170.0))
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::DockStrip))
+        );
+        let over_right = win(10, 100, (1200.0, 100.0, 350.0, 300.0), 0, true, 1.0);
+        assert_eq!(
+            check(
+                &over_right,
+                &[dock.clone(), over_right.clone()],
+                Some(bounds(0.0, 30.0, 1520.0, 1170.0))
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::DockStrip))
+        );
+
+        // Unavailable visibleFrame fails closed when the Dock backing window is present.
+        assert_eq!(
+            check(&target, &[dock.clone(), target.clone()], None),
+            Err(SkipReason::Occluded(
+                OcclusionReason::DockVisibleFrameUnavailable
+            ))
+        );
+
+        // Spoofed owner PID, different title, smaller Dock surface, or wrong layer fail closed.
+        let spoofed = named_win(
+            8,
+            999,
+            "Dock",
+            "Dock",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+        let mission_control = named_win(
+            9,
+            DOCK_PID,
+            "Dock",
+            "Mission Control",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+        let partial_dock = named_win(
+            11,
+            DOCK_PID,
+            "Dock",
+            "Dock",
+            (50.0, 50.0, 500.0, 400.0),
+            DOCK_WINDOW_LAYER,
+        );
+        let wrong_layer = named_win(12, DOCK_PID, "Dock", "Dock", (0.0, 0.0, 1600.0, 1200.0), 21);
+        for (other, expected_layer) in [
+            (spoofed, 20),
+            (mission_control, 20),
+            (partial_dock, 20),
+            (wrong_layer, 21),
+        ] {
+            let mut vf_calls = 0usize;
+            let res = check_unoccluded_with(
+                &target,
+                &display,
+                &[other, target.clone()],
+                |pid| pid == DOCK_PID,
+                || {
+                    vf_calls += 1;
+                    Some(usable.clone())
+                },
+                |_| panic!("window_parent must not be read without an indicator candidate"),
+                |_| panic!("indicators_in must not be read without an indicator candidate"),
+                || panic!("all_indicators must not be read without an indicator candidate"),
+            );
+            assert_eq!(
+                res,
+                Err(SkipReason::Occluded(OcclusionReason::Window {
+                    layer: expected_layer
+                }))
+            );
+            assert_eq!(
+                vf_calls, 0,
+                "visibleFrame must not be read for non-Dock match"
+            );
+        }
+    }
+
+    #[test]
+    fn occlusion_check_fails_closed_on_missing_or_covered_window() {
+        let display = bounds(0.0, 0.0, 1600.0, 1200.0);
+        let target = win(10, 100, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        let menubar = named_win(
+            1,
+            20,
+            "Window Server",
+            "Menubar",
+            (0.0, 0.0, 1600.0, 25.0),
+            24,
+        );
+        let hidden_overlay = win(2, 30, (100.0, 100.0, 400.0, 300.0), 0, true, 0.0);
+        let wallpaper = win(3, 20, (0.0, 0.0, 1600.0, 1200.0), -20, true, 1.0);
+        let off_screen = win(4, 30, (100.0, 100.0, 400.0, 300.0), 0, false, 1.0);
+        let non_overlapping = named_win(
+            5,
+            40,
+            "Calculator",
+            "Calculator",
+            (600.0, 100.0, 200.0, 200.0),
+            0,
+        );
+        let overlapping_app = named_win(
+            6,
+            40,
+            "Calculator",
+            "Calculator",
+            (450.0, 350.0, 200.0, 200.0),
+            0,
+        );
+        let behind = win(7, 50, (120.0, 120.0, 200.0, 200.0), 0, true, 1.0);
+        let check = |list: &[WindowDescription]| {
+            check_unoccluded_with(
+                &target,
+                &display,
+                list,
+                |_| false,
+                || panic!("visibleFrame must not be read without a Dock backing window"),
+                |_| panic!("window_parent must not be read without an indicator candidate"),
+                |_| panic!("indicators_in must not be read without an indicator candidate"),
+                || panic!("all_indicators must not be read without an indicator candidate"),
+            )
+        };
+
+        assert_eq!(
+            check(&[
+                menubar.clone(),
+                hidden_overlay,
+                wallpaper,
+                off_screen,
+                non_overlapping,
+                target.clone(),
+                behind,
+            ]),
+            Ok(())
+        );
+        assert_eq!(
+            check(&[menubar.clone(), overlapping_app, target.clone()]),
+            Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+        );
+        for layer in [3, 8, 24, 101] {
+            let floating = named_win(8, 60, "Panel", "", (150.0, 150.0, 100.0, 100.0), layer);
+            assert_eq!(
+                check(&[floating, target.clone()]),
+                Err(SkipReason::Occluded(OcclusionReason::Window { layer }))
+            );
+        }
+        assert_eq!(check(&[]), Err(SkipReason::Stale));
+        let wrong_pid = win(10, 999, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        assert_eq!(check(&[wrong_pid]), Err(SkipReason::Stale));
+    }
+
+    #[test]
+    fn occlusion_check_skips_confirmed_sharing_indicator_child_pills_only() {
+        const APP_PID: i32 = 100;
+        const DOCK_PID: i32 = 501;
+        let display = bounds(0.0, 0.0, 1600.0, 1200.0);
+        let usable = bounds(0.0, 30.0, 1600.0, 1080.0);
+        let target = win(10, APP_PID, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        let pill = named_win(
+            11,
+            APP_PID,
+            "App10",
+            "Window",
+            (116.0, 116.0, 66.0, 20.0),
+            0,
+        );
+        let edge_pill = named_win(
+            12,
+            APP_PID,
+            "App10",
+            "Window",
+            (100.0, 100.0, 66.0, 20.0),
+            0,
+        );
+        let dock = named_win(
+            7,
+            DOCK_PID,
+            "Dock",
+            "Dock",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+
+        // Confirmed directly from the on-screen list: skips the pill without reading all windows.
+        let mut parent_calls = 0usize;
+        let mut in_list_calls = 0usize;
+        let mut all_calls = 0usize;
+        assert_eq!(
+            check_unoccluded_with(
+                &target,
+                &display,
+                &[pill.clone(), target.clone()],
+                |_| false,
+                || panic!("visibleFrame must not be read without a Dock backing window"),
+                |id| {
+                    assert_eq!(id, 11);
+                    parent_calls += 1;
+                    Some(Some(10))
+                },
+                |list| {
+                    assert_eq!(list.len(), 2);
+                    in_list_calls += 1;
+                    HashSet::from([11])
+                },
+                || {
+                    all_calls += 1;
+                    HashSet::new()
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((parent_calls, in_list_calls, all_calls), (1, 1, 0));
+
+        // Confirmed via the lazy full-list fallback (off-screen theme-widget service window),
+        // cached across multiple confirmed pills and combined with the Dock backing window.
+        let mut parent_calls = 0usize;
+        let mut in_list_calls = 0usize;
+        let mut all_calls = 0usize;
+        assert_eq!(
+            check_unoccluded_with(
+                &target,
+                &display,
+                &[dock, pill.clone(), edge_pill, target.clone()],
+                |pid| pid == DOCK_PID,
+                || Some(usable.clone()),
+                |_| {
+                    parent_calls += 1;
+                    Some(Some(10))
+                },
+                |_| {
+                    in_list_calls += 1;
+                    HashSet::new()
+                },
+                || {
+                    all_calls += 1;
+                    HashSet::from([11, 12])
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((parent_calls, in_list_calls, all_calls), (2, 1, 1));
+
+        // A real occluder behind a confirmed pill still fails closed.
+        let occluder = named_win(13, 200, "Other", "Other", (200.0, 200.0, 120.0, 120.0), 0);
+        assert_eq!(
+            check_unoccluded_with(
+                &target,
+                &display,
+                &[pill.clone(), occluder, target.clone()],
+                |_| false,
+                || panic!("visibleFrame must not be read"),
+                |_| Some(Some(10)),
+                |_| HashSet::from([11]),
+                || panic!("all_indicators must not be read after in-list confirmation"),
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+        );
+
+        // Skipping a confirmed pill when target itself is absent still returns Stale.
+        assert_eq!(
+            check_unoccluded_with(
+                &target,
+                &display,
+                &[pill],
+                |_| false,
+                || panic!("visibleFrame must not be read"),
+                |_| Some(Some(10)),
+                |_| HashSet::from([11]),
+                || panic!("all_indicators must not be read after in-list confirmation"),
+            ),
+            Err(SkipReason::Stale)
+        );
+    }
+
+    #[test]
+    fn occlusion_check_fails_closed_for_unconfirmed_or_non_matching_same_pid_children() {
+        const APP_PID: i32 = 100;
+        let display = bounds(0.0, 0.0, 1600.0, 1200.0);
+        let target = win(10, APP_PID, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        let pill = named_win(
+            11,
+            APP_PID,
+            "App10",
+            "Window",
+            (116.0, 116.0, 66.0, 20.0),
+            0,
+        );
+
+        // Indicator-shaped same-PID child that is NOT confirmed as a sharing indicator
+        // (for example, a small inline rename field or popover) must fail closed.
+        for returned_ids in [HashSet::new(), HashSet::from([999])] {
+            let mut in_list_calls = 0usize;
+            let mut all_calls = 0usize;
+            assert_eq!(
+                check_unoccluded_with(
+                    &target,
+                    &display,
+                    &[pill.clone(), target.clone()],
+                    |_| false,
+                    || panic!("visibleFrame must not be read"),
+                    |_| Some(Some(10)),
+                    |_| {
+                        in_list_calls += 1;
+                        returned_ids.clone()
+                    },
+                    || {
+                        all_calls += 1;
+                        returned_ids.clone()
+                    },
+                ),
+                Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+            );
+            assert_eq!((in_list_calls, all_calls), (1, 1));
+        }
+
+        // Non-indicator-shaped same-PID layer-0 children (popover, dropdown, inline rename,
+        // or too-small surface), wrong PID, wrong layer, and pills extending outside target
+        // all fail closed without querying parent or indicator lists.
+        let rejected_before_parent = [
+            (
+                "too wide",
+                win(20, APP_PID, (120.0, 120.0, 220.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "too tall",
+                win(21, APP_PID, (120.0, 120.0, 120.0, 80.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "too narrow",
+                win(22, APP_PID, (120.0, 120.0, 24.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "too short",
+                win(23, APP_PID, (120.0, 120.0, 66.0, 10.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "other pid",
+                win(24, APP_PID + 1, (116.0, 116.0, 66.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "non-zero layer",
+                win(25, APP_PID, (116.0, 116.0, 66.0, 20.0), 3, true, 1.0),
+                3,
+            ),
+            (
+                "extends left",
+                win(26, APP_PID, (90.0, 116.0, 66.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "extends top",
+                win(27, APP_PID, (116.0, 95.0, 66.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "extends right",
+                win(28, APP_PID, (450.0, 116.0, 66.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "extends bottom",
+                win(29, APP_PID, (116.0, 390.0, 66.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+        ];
+        for (label, candidate, expected_layer) in rejected_before_parent {
+            let mut parent_calls = 0usize;
+            let mut in_list_calls = 0usize;
+            let mut all_calls = 0usize;
+            let id = candidate.window_id;
+            assert_eq!(
+                check_unoccluded_with(
+                    &target,
+                    &display,
+                    &[candidate, target.clone()],
+                    |_| false,
+                    || panic!("visibleFrame must not be read ({label})"),
+                    |_| {
+                        parent_calls += 1;
+                        Some(Some(10))
+                    },
+                    |_| {
+                        in_list_calls += 1;
+                        HashSet::from([id])
+                    },
+                    || {
+                        all_calls += 1;
+                        HashSet::from([id])
+                    },
+                ),
+                Err(SkipReason::Occluded(OcclusionReason::Window {
+                    layer: expected_layer
+                })),
+                "{label}"
+            );
+            assert_eq!(
+                (parent_calls, in_list_calls, all_calls),
+                (0, 0, 0),
+                "{label}: must not probe parent or indicators"
+            );
+        }
+
+        // Indicator-shaped window whose parent is not `target` (unavailable, unparented,
+        // or attached to a sibling window) must fail closed without lazy indicator lookups.
+        for parent in [None, Some(None), Some(Some(99))] {
+            let mut parent_calls = 0usize;
+            let mut in_list_calls = 0usize;
+            let mut all_calls = 0usize;
+            assert_eq!(
+                check_unoccluded_with(
+                    &target,
+                    &display,
+                    &[pill.clone(), target.clone()],
+                    |_| false,
+                    || panic!("visibleFrame must not be read"),
+                    |_| {
+                        parent_calls += 1;
+                        parent
+                    },
+                    |_| {
+                        in_list_calls += 1;
+                        HashSet::from([11])
+                    },
+                    || {
+                        all_calls += 1;
+                        HashSet::from([11])
+                    },
+                ),
+                Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 })),
+                "parent={parent:?}"
+            );
+            assert_eq!(
+                (parent_calls, in_list_calls, all_calls),
+                (1, 0, 0),
+                "parent={parent:?}: must not look up sharing indicators"
+            );
+        }
+
+        // A real occluder in front of a pill fails closed before inspecting the pill.
+        let front_occluder = win(30, 200, (200.0, 200.0, 100.0, 100.0), 0, true, 1.0);
+        assert_eq!(
+            check_unoccluded_with(
+                &target,
+                &display,
+                &[front_occluder, pill, target.clone()],
+                |_| false,
+                || panic!("visibleFrame must not be read"),
+                |_| panic!("window_parent must not be read after an earlier occluder"),
+                |_| panic!("indicators_in must not be read after an earlier occluder"),
+                || panic!("all_indicators must not be read after an earlier occluder"),
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+        );
+    }
+
+    #[test]
+    fn visible_frame_converts_appkit_to_cg_and_rejects_mismatched_frames() {
+        use crate::permissions::dock::Rect;
+        let display = bounds(0.0, 0.0, 1920.0, 1080.0);
+        let bottom_dock = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, 89.0, 1920.0, 961.0),
+        };
+        assert_eq!(
+            visible_frame_in_cg_coords(bottom_dock, &display),
+            Some(bounds(0.0, 30.0, 1920.0, 961.0))
+        );
+        let left_dock = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(70.0, 0.0, 1850.0, 1055.0),
+        };
+        assert_eq!(
+            visible_frame_in_cg_coords(left_dock, &display),
+            Some(bounds(70.0, 25.0, 1850.0, 1055.0))
+        );
+        let wrong_size = Screen {
+            frame: Rect::new(0.0, 0.0, 1440.0, 900.0),
+            visible: Rect::new(0.0, 70.0, 1440.0, 805.0),
+        };
+        assert_eq!(visible_frame_in_cg_coords(wrong_size, &display), None);
+        let overflowing = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, -10.0, 1920.0, 1090.0),
+        };
+        assert_eq!(visible_frame_in_cg_coords(overflowing, &display), None);
+    }
+
+    #[test]
+    fn verify_unchanged_and_skip_attempt_report_clear_reasons() {
+        let seen = win(10, 100, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        assert_eq!(
+            verify_unchanged(&seen, Some(seen.clone())),
+            Ok(seen.clone())
+        );
+        assert_eq!(verify_unchanged(&seen, None), Err(SkipReason::Stale));
+        let moved = win(10, 100, (120.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        assert_eq!(verify_unchanged(&seen, Some(moved)), Err(SkipReason::Stale));
+
+        let declined = try_crop_window(
+            &seen,
+            true,
+            Path::new("/var/tmp/sockdir"),
+            Path::new("/var/tmp/sockdir/stage/frame.png"),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .err()
+        .expect("off-space candidate must be skipped");
+        assert_eq!(declined, SkipReason::OffSpace);
+
+        let expired = try_crop_window(
+            &seen,
+            false,
+            Path::new("/var/tmp/sockdir"),
+            Path::new("/var/tmp/sockdir/stage/frame.png"),
+            Instant::now() - Duration::from_millis(1),
+        )
+        .err()
+        .expect("expired deadline must short-circuit");
+        assert_eq!(expired, SkipReason::TimedOut);
+
+        for (reason, expected, expected_outcome) in [
+            (
+                SkipReason::Occluded(OcclusionReason::Window { layer: 0 }),
+                "occluded: layer 0",
+                AttemptOutcome::Skipped,
+            ),
+            (
+                SkipReason::Occluded(OcclusionReason::DockStrip),
+                "occluded: dock",
+                AttemptOutcome::Skipped,
+            ),
+            (
+                SkipReason::Occluded(OcclusionReason::DockVisibleFrameUnavailable),
+                "occluded: dock_visible_frame_unavailable",
+                AttemptOutcome::Skipped,
+            ),
+            (
+                SkipReason::InvalidFrame,
+                "invalid_frame",
+                AttemptOutcome::Skipped,
+            ),
+            (
+                SkipReason::ScaleMismatch,
+                "scale_mismatch",
+                AttemptOutcome::Skipped,
+            ),
+            (SkipReason::Stale, "stale", AttemptOutcome::Skipped),
+            (declined, "off_space", AttemptOutcome::Skipped),
+            (expired, "timed_out", AttemptOutcome::SkippedBudget),
+        ] {
+            let attempt = skip_attempt(reason, 2);
+            assert_eq!(attempt.backend, "shared_display");
+            assert_eq!(attempt.ms, 2);
+            assert_eq!(attempt.outcome, expected_outcome);
+            assert!(!attempt.retake);
+            assert_eq!(attempt.detail.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn crop_window_from_png_handles_1x_2x_and_rejects_mismatches() {
+        let png_1x = encode_rgba_png(100, 80, |x, y| [x as u8, y as u8, 42, 255]);
+        let display = WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 80.0,
+        };
+        let local = WindowBounds {
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 25.0,
+        };
+        let cropped = crop_window_from_png(&png_1x, &display, Some(1.0), &local).unwrap();
+        assert_eq!(cropped.native, (30, 25));
+        let CapturedImage::Rgba(frame) = cropped.image else {
+            panic!("expected RGBA frame");
+        };
+        assert_eq!((frame.width, frame.height), (30, 25));
+        assert_eq!(&frame.rgba[0..4], &[10, 20, 42, 255]);
+        let last = ((24 * 30) + 29) * 4;
+        assert_eq!(&frame.rgba[last..last + 4], &[39, 44, 42, 255]);
+
+        let png_2x = encode_rgba_png(200, 160, |x, y| [x as u8, y as u8, 99, 255]);
+        let cropped_2x = crop_window_from_png(&png_2x, &display, Some(2.0), &local).unwrap();
+        assert_eq!(cropped_2x.native, (60, 50));
+        let CapturedImage::Rgba(frame_2x) = cropped_2x.image else {
+            panic!("expected RGBA frame");
+        };
+        assert_eq!(&frame_2x.rgba[0..4], &[20, 40, 99, 255]);
+
+        assert_eq!(
+            crop_window_from_png(&png_1x, &display, Some(2.0), &local).err(),
+            Some(SkipReason::ScaleMismatch)
+        );
+        let oob = WindowBounds {
+            x: 80.0,
+            y: 0.0,
+            width: 30.0,
+            height: 20.0,
+        };
+        assert_eq!(
+            crop_window_from_png(&png_1x, &display, Some(1.0), &oob).err(),
+            Some(SkipReason::InvalidFrame)
+        );
+        assert_eq!(
+            crop_window_from_png(b"not a png", &display, Some(1.0), &local).err(),
+            Some(SkipReason::InvalidFrame)
+        );
+        let wrong_display = WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 120.0,
+            height: 80.0,
+        };
+        assert_eq!(
+            crop_window_from_png(&png_1x, &wrong_display, Some(1.0), &local).err(),
+            Some(SkipReason::ScaleMismatch)
+        );
+    }
+
+    #[test]
+    fn read_verified_png_enforces_containment_ownership_mode_and_no_symlinks() {
+        let uid = unsafe { libc::geteuid() };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sockdir");
+        let sub = root.join("stage").join("c1");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::set_permissions(root.join("stage"), std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        let good = sub.join("frame.png");
+        let payload = b"\x89PNG\r\n\x1a\npayload";
+        std::fs::write(&good, payload).unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        assert_eq!(
+            read_verified_png(&root, &good, uid).as_deref(),
+            Some(payload.as_slice())
+        );
+        assert!(read_verified_png(&root, &good, uid.wrapping_add(1)).is_none());
+
+        // Direct child of root (depth < 2) is rejected.
+        let shallow = root.join("frame.png");
+        std::fs::write(&shallow, payload).unwrap();
+        std::fs::set_permissions(&shallow, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_verified_png(&root, &shallow, uid).is_none());
+
+        // Traversal and outside paths are rejected.
+        assert!(
+            read_verified_png(&root, &sub.join("..").join("c1").join("frame.png"), uid).is_none()
+        );
+        assert!(read_verified_png(&root, &tmp.path().join("frame.png"), uid).is_none());
+
+        // Symlink file and symlink directory are rejected.
+        let file_link = sub.join("link.png");
+        symlink(&good, &file_link).unwrap();
+        assert!(read_verified_png(&root, &file_link, uid).is_none());
+        let dir_link = root.join("linkstage");
+        symlink(root.join("stage"), &dir_link).unwrap();
+        assert!(read_verified_png(&root, &dir_link.join("c1").join("frame.png"), uid).is_none());
+
+        // Hardlink (nlink > 1) is rejected.
+        let hard = sub.join("hard.png");
+        std::fs::hard_link(&good, &hard).unwrap();
+        assert!(read_verified_png(&root, &good, uid).is_none());
+        std::fs::remove_file(&hard).unwrap();
+
+        // Empty file is rejected.
+        let empty = sub.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_verified_png(&root, &empty, uid).is_none());
+
+        // Group-writable file and group-writable directory are rejected.
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(read_verified_png(&root, &good, uid).is_none());
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(read_verified_png(&root, &good, uid).is_none());
+    }
+
+    #[test]
+    fn dock_executable_path_matches_exact_system_binary_only() {
+        assert!(is_dock_executable_path(
+            "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"
+        ));
+        for rejected in [
+            "",
+            "Dock",
+            "/Applications/Dock.app/Contents/MacOS/Dock",
+            "/System/Library/CoreServices/Dock.app",
+            "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock/",
+            "/System/Library/CoreServices/Dock.app/Contents/MacOS/DockHelper",
+            "/System/Library/CoreServices/dock.app/Contents/MacOS/Dock",
+            "/tmp/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+            "System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+        ] {
+            assert!(!is_dock_executable_path(rejected), "{rejected}");
+        }
+        assert!(!is_dock_process(0));
+        assert!(!is_dock_process(-1));
+    }
+
+    #[test]
+    fn visible_frame_cache_hits_expires_prevents_promotion_and_fences_invalidation() {
+        use crate::permissions::dock::Rect;
+        use std::cell::Cell;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+
+        assert!(!visible_frame_is_observer_backed(false, false));
+        assert!(!visible_frame_is_observer_backed(true, false));
+        assert!(!visible_frame_is_observer_backed(false, true));
+        assert!(visible_frame_is_observer_backed(true, true));
+
+        let fallback_ttl = VISIBLE_FRAME_CACHE_TTL;
+        let observer_ttl = visible_frame_entry_ttl(true, true);
+        assert_eq!(visible_frame_entry_ttl(false, false), fallback_ttl);
+        assert_eq!(visible_frame_entry_ttl(true, false), fallback_ttl);
+        assert_eq!(visible_frame_entry_ttl(false, true), fallback_ttl);
+        assert!(
+            observer_ttl >= Duration::from_secs(255) && observer_ttl <= Duration::from_secs(345)
+        );
+
+        let display = bounds(0.0, 0.0, 1920.0, 1080.0);
+        let screen_a = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, 80.0, 1920.0, 970.0),
+        };
+        let expected_a = bounds(0.0, 30.0, 1920.0, 970.0);
+        let screen_b = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, 60.0, 1920.0, 990.0),
+        };
+        let expected_b = bounds(0.0, 30.0, 1920.0, 990.0);
+        let wrong_screen = Screen {
+            frame: Rect::new(0.0, 0.0, 1440.0, 900.0),
+            visible: Rect::new(0.0, 70.0, 1440.0, 805.0),
+        };
+
+        let cache = Mutex::new(VisibleFrameCache::new());
+        let flights = VisibleFrameFlights::new();
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let future = || Instant::now() + Duration::from_secs(60);
+
+        // Expired deadline returns TimedOut without probing graphic access or fetching.
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                true,
+                Instant::now() - Duration::from_millis(1),
+                || clock.get(),
+                || panic!("expired caller must not check graphic access"),
+                |_, _, _| panic!("expired caller must not fetch"),
+            ),
+            Bounded::TimedOut
+        );
+
+        // No graphic access returns Ready(None) without fetching.
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                true,
+                future(),
+                || clock.get(),
+                || false,
+                |_, _, _| panic!("must not fetch without graphic access"),
+            ),
+            Bounded::Ready(None)
+        );
+
+        // Failed fetch (`None`) and mismatched screen frame are not cached.
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                true,
+                future(),
+                || clock.get(),
+                || true,
+                |_, _, _| None,
+            ),
+            Bounded::Ready(None)
+        );
+        assert!(lock_visible_frame_cache(&cache).entry.is_none());
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                true,
+                future(),
+                || clock.get(),
+                || true,
+                |_, _, _| Some(wrong_screen),
+            ),
+            Bounded::Ready(None)
+        );
+        assert!(lock_visible_frame_cache(&cache).entry.is_none());
+
+        // Fetch returning `None` after the deadline expired classifies as TimedOut.
+        let short_deadline = Instant::now() + Duration::from_millis(10);
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                true,
+                short_deadline,
+                || clock.get(),
+                || true,
+                |_, _, _| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    None
+                },
+            ),
+            Bounded::TimedOut
+        );
+
+        // Slow fetch stamps pre-fetch `started_at` and an unobserved entry is NOT promoted
+        // to the 300 s observer-backed TTL when observers later become ready.
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                None,
+                false,
+                future(),
+                || clock.get(),
+                || true,
+                |_, _, _| {
+                    clock.set(t0 + Duration::from_secs(2));
+                    Some(screen_a)
+                },
+            ),
+            Bounded::Ready(Some(expected_a.clone()))
+        );
+        assert_eq!(
+            lock_visible_frame_cache(&cache).entry.map(|e| e.fetched_at),
+            Some(t0)
+        );
+        // Prewarmed entry (`dock_pid: None`) serves a concrete `dock_pid` with zero fetch.
+        clock.set(t0 + fallback_ttl - Duration::from_millis(1));
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                true,
+                future(),
+                || clock.get(),
+                || panic!("warm hit must skip graphic access"),
+                |_, _, _| panic!("warm hit must not fetch"),
+            ),
+            Bounded::Ready(Some(expected_a.clone()))
+        );
+        // At `t0 + fallback_ttl`, the unobserved entry expires even with `observer_backed = true`.
+        clock.set(t0 + fallback_ttl);
+        let t1 = clock.get();
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                true,
+                future(),
+                || clock.get(),
+                || true,
+                |_, _, _| Some(screen_b),
+            ),
+            Bounded::Ready(Some(expected_b.clone()))
+        );
+
+        // Observer-backed entry stays warm past the 5 s fallback TTL.
+        clock.set(t1 + Duration::from_secs(120));
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                true,
+                future(),
+                || clock.get(),
+                || panic!("warm hit must skip graphic access"),
+                |_, _, _| panic!("observer-backed entry must remain warm"),
+            ),
+            Bounded::Ready(Some(expected_b.clone()))
+        );
+
+        // Different `dock_pid` (e.g. Dock restart) invalidates immediately and re-fetches.
+        let mut fetches = 0usize;
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(501),
+                true,
+                future(),
+                || clock.get(),
+                || true,
+                |_, _, _| {
+                    fetches += 1;
+                    Some(screen_a)
+                },
+            ),
+            Bounded::Ready(Some(expected_a.clone()))
+        );
+        assert_eq!(fetches, 1);
+
+        // Clock regression (`now < fetched_at`) invalidates and re-fetches.
+        clock.set(t1);
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(501),
+                true,
+                future(),
+                || clock.get(),
+                || true,
+                |_, _, _| Some(screen_b),
+            ),
+            Bounded::Ready(Some(expected_b.clone()))
+        );
+
+        // Mismatched display frame invalidates the cache (advancing generation)
+        // and fetches a fresh matching frame.
+        let gen_before_mismatch = lock_visible_frame_cache(&cache).generation;
+        let display_small = bounds(0.0, 0.0, 1440.0, 900.0);
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display_small,
+                Some(501),
+                true,
+                future(),
+                || clock.get(),
+                || true,
+                |generation, _, _| {
+                    assert_eq!(generation, gen_before_mismatch.wrapping_add(1));
+                    Some(wrong_screen)
+                },
+            ),
+            Bounded::Ready(Some(bounds(0.0, 25.0, 1440.0, 805.0)))
+        );
+
+        // Concurrent invalidation during an in-flight fetch blocks stale writeback.
+        let shared = Arc::new(Mutex::new(VisibleFrameCache::new()));
+        let shared_flights = Arc::new(VisibleFrameFlights::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let s_bg = Arc::clone(&shared);
+        let f_bg = Arc::clone(&shared_flights);
+        let c_bg = Arc::clone(&calls);
+        let d_bg = display.clone();
+        let handle = std::thread::spawn(move || {
+            visible_frame_with_flight(
+                &s_bg,
+                &f_bg,
+                &d_bg,
+                Some(500),
+                true,
+                Instant::now() + Duration::from_secs(5),
+                move || t0,
+                || true,
+                move |_, _, _| {
+                    c_bg.fetch_add(1, Ordering::SeqCst);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Some(screen_a)
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        lock_visible_frame_cache(&shared).invalidate();
+        release_tx.send(()).unwrap();
+        assert_eq!(handle.join().unwrap(), Bounded::Ready(Some(expected_a)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(lock_visible_frame_cache(&shared).entry.is_none());
+    }
+
+    #[test]
+    fn visible_frame_single_flight_coalesces_and_times_out_followers() {
+        use crate::permissions::dock::Rect;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+
+        let display = bounds(0.0, 0.0, 1920.0, 1080.0);
+        let screen = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, 80.0, 1920.0, 970.0),
+        };
+        let expected = bounds(0.0, 30.0, 1920.0, 970.0);
+        let cache = Arc::new(Mutex::new(VisibleFrameCache::new()));
+        let flights = Arc::new(VisibleFrameFlights::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let c1 = Arc::clone(&cache);
+        let f1 = Arc::clone(&flights);
+        let n1 = Arc::clone(&calls);
+        let d1 = display.clone();
+        let leader = std::thread::spawn(move || {
+            visible_frame_with_flight(
+                &c1,
+                &f1,
+                &d1,
+                Some(500),
+                true,
+                Instant::now() + Duration::from_secs(5),
+                Instant::now,
+                || true,
+                move |_, _, _| {
+                    n1.fetch_add(1, Ordering::SeqCst);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Some(screen)
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let c2 = Arc::clone(&cache);
+        let f2 = Arc::clone(&flights);
+        let d2 = display.clone();
+        let follower = std::thread::spawn(move || {
+            visible_frame_with_flight(
+                &c2,
+                &f2,
+                &d2,
+                Some(500),
+                true,
+                Instant::now() + Duration::from_secs(5),
+                Instant::now,
+                || true,
+                |_, _, _| panic!("coalesced follower must not invoke fetch"),
+            )
+        });
+
+        let timed_out = visible_frame_with_flight(
+            &cache,
+            &flights,
+            &display,
+            Some(500),
+            true,
+            Instant::now() + Duration::from_millis(20),
+            Instant::now,
+            || true,
+            |_, _, _| panic!("timed-out follower must not invoke fetch"),
+        );
+        assert_eq!(timed_out, Bounded::TimedOut);
+
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            leader.join().unwrap(),
+            Bounded::Ready(Some(expected.clone()))
+        );
+        assert_eq!(follower.join().unwrap(), Bounded::Ready(Some(expected)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn visible_frame_global_cache_invalidates_on_display_workspace_space_and_lock_events() {
+        use crate::permissions::dock::Rect;
+
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sample = CachedVisibleFrame {
+            fetched_at: Instant::now(),
+            screen: Screen {
+                frame: Rect::new(0.0, 0.0, 1600.0, 1200.0),
+                visible: Rect::new(0.0, 80.0, 1600.0, 1090.0),
+            },
+            dock_pid: Some(500),
+            observer_backed: true,
+        };
+        let seed = || {
+            let mut guard = lock_visible_frame_cache(visible_frame_cache());
+            guard.entry = Some(sample);
+            guard.generation
+        };
+        let assert_cleared = |label: &str, gen_before: u64| {
+            let guard = lock_visible_frame_cache(visible_frame_cache());
+            assert!(
+                guard.entry.is_none(),
+                "{label} must clear visibleFrame cache"
+            );
+            assert!(
+                guard.generation.wrapping_sub(gen_before) >= 1,
+                "{label} must advance visibleFrame cache generation"
+            );
+        };
+
+        let g = seed();
+        crate::os::screen::report_display_change_for_test();
+        assert_cleared("displays_changed", g);
+
+        for note in [
+            "NSWorkspaceDidHideApplicationNotification",
+            "NSWorkspaceDidTerminateApplicationNotification",
+            "NSWorkspaceSessionDidBecomeActiveNotification",
+            "NSWorkspaceSessionDidResignActiveNotification",
+        ] {
+            let g = seed();
+            crate::apps::handle_workspace_invalidation_notification(note);
+            assert_cleared(note, g);
+        }
+
+        let g = seed();
+        crate::input::skylight::invalidate_space_cache();
+        assert_cleared("invalidate_space_cache", g);
+
+        let g = seed();
+        crate::session::handle_screen_lock_invalidation();
+        assert_cleared("handle_screen_lock_invalidation", g);
+
+        // `NSApplicationDidChangeScreenParametersNotification` is registered
+        // with `queue: None` and invalidates synchronously on the posting thread.
+        register_screen_parameters_observer();
+        let g = seed();
+        let center = unsafe { objc2_foundation::NSNotificationCenter::defaultCenter() };
+        let name = objc2_foundation::NSString::from_str(
+            "NSApplicationDidChangeScreenParametersNotification",
+        );
+        unsafe { center.postNotificationName_object(&name, None) };
+        assert_cleared("NSApplicationDidChangeScreenParametersNotification", g);
+    }
+
+    #[test]
+    fn visible_frame_single_flight_converts_per_caller_and_invalidates_on_frame_mismatch() {
+        use crate::permissions::dock::Rect;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+
+        let display_a = bounds(0.0, 0.0, 1920.0, 1080.0);
+        let screen_a = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, 80.0, 1920.0, 970.0),
+        };
+        let expected_a = bounds(0.0, 30.0, 1920.0, 970.0);
+
+        let display_b = bounds(0.0, 0.0, 1440.0, 900.0);
+        let screen_b = Screen {
+            frame: Rect::new(0.0, 0.0, 1440.0, 900.0),
+            visible: Rect::new(0.0, 70.0, 1440.0, 805.0),
+        };
+        let expected_b = bounds(0.0, 25.0, 1440.0, 805.0);
+
+        // Case 1: leader has `display_a`, follower has `display_b`, fetch returns `screen_a`.
+        // Each caller converts against its own `display_frame` after coalescing.
+        let cache = Arc::new(Mutex::new(VisibleFrameCache::new()));
+        let flights = Arc::new(VisibleFrameFlights::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let (c1, f1, n1, d1) = (
+            Arc::clone(&cache),
+            Arc::clone(&flights),
+            Arc::clone(&calls),
+            display_a.clone(),
+        );
+        let leader = std::thread::spawn(move || {
+            visible_frame_with_flight(
+                &c1,
+                &f1,
+                &d1,
+                Some(500),
+                true,
+                Instant::now() + Duration::from_secs(5),
+                Instant::now,
+                || true,
+                move |_, _, _| {
+                    n1.fetch_add(1, Ordering::SeqCst);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Some(screen_a)
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (c2, f2, d2) = (Arc::clone(&cache), Arc::clone(&flights), display_b.clone());
+        let follower = std::thread::spawn(move || {
+            visible_frame_with_flight(
+                &c2,
+                &f2,
+                &d2,
+                Some(500),
+                true,
+                Instant::now() + Duration::from_secs(5),
+                Instant::now,
+                || true,
+                |_, _, _| panic!("coalesced follower with different frame must not fetch"),
+            )
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while flights.flight_holders(&()) < 4 {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+        assert_eq!(leader.join().unwrap(), Bounded::Ready(Some(expected_a)));
+        assert_eq!(follower.join().unwrap(), Bounded::Ready(None));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // `lookup_mut` with a mismatched `display_frame` clears the entry and bumps generation.
+        {
+            let mut guard = lock_visible_frame_cache(&cache);
+            let gen_before = guard.generation;
+            assert!(guard.entry.is_some());
+            assert_eq!(
+                guard.lookup_mut(&display_b, Some(500), true, Instant::now()),
+                None
+            );
+            assert!(guard.entry.is_none());
+            assert_eq!(guard.generation, gen_before.wrapping_add(1));
+        }
+
+        // Case 2: leader has stale `display_a`, follower has `display_b`, fetch returns `screen_b`.
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let (entered_tx2, entered_rx2) = mpsc::channel();
+        let (release_tx2, release_rx2) = mpsc::channel();
+        let (c1, f1, n1, d1) = (
+            Arc::clone(&cache),
+            Arc::clone(&flights),
+            Arc::clone(&calls2),
+            display_a,
+        );
+        let leader2 = std::thread::spawn(move || {
+            visible_frame_with_flight(
+                &c1,
+                &f1,
+                &d1,
+                Some(500),
+                true,
+                Instant::now() + Duration::from_secs(5),
+                Instant::now,
+                || true,
+                move |_, _, _| {
+                    n1.fetch_add(1, Ordering::SeqCst);
+                    entered_tx2.send(()).unwrap();
+                    release_rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Some(screen_b)
+                },
+            )
+        });
+        entered_rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (c2, f2, d2) = (Arc::clone(&cache), Arc::clone(&flights), display_b);
+        let follower2 = std::thread::spawn(move || {
+            visible_frame_with_flight(
+                &c2,
+                &f2,
+                &d2,
+                Some(500),
+                true,
+                Instant::now() + Duration::from_secs(5),
+                Instant::now,
+                || true,
+                |_, _, _| panic!("coalesced follower must not fetch"),
+            )
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while flights.flight_holders(&()) < 4 {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::yield_now();
+        }
+        release_tx2.send(()).unwrap();
+        assert_eq!(leader2.join().unwrap(), Bounded::Ready(None));
+        assert_eq!(follower2.join().unwrap(), Bounded::Ready(Some(expected_b)));
+        assert_eq!(calls2.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn visible_frame_bare_runloop_stays_on_fallback_ttl_even_with_nsapp() {
+        use crate::ax::main_thread::appkit_event_loop_running_for;
+        use crate::permissions::dock::Rect;
+        use std::cell::Cell;
+
+        // Simulate `cua-driver serve --no-overlay` after a modal permissions
+        // panel initialized a driver-owned `NSApp`: one active `CFRunLoopRun`
+        // loop, zero active `[NSApp run]` loops, `NSApp` non-nil, unstalled.
+        let bare_runloop_observer_backed = visible_frame_is_observer_backed(
+            true,
+            appkit_event_loop_running_for(true, 1, 0, true, 0),
+        );
+        assert!(!bare_runloop_observer_backed);
+        assert_eq!(
+            visible_frame_entry_ttl(bare_runloop_observer_backed, bare_runloop_observer_backed),
+            VISIBLE_FRAME_CACHE_TTL
+        );
+
+        // Contrast with an active driver-owned `[NSApp run]` and host-owned `NSApp`.
+        let appkit_observer_backed = visible_frame_is_observer_backed(
+            true,
+            appkit_event_loop_running_for(true, 1, 1, true, 0),
+        );
+        let host_observer_backed = visible_frame_is_observer_backed(
+            true,
+            appkit_event_loop_running_for(false, 0, 0, true, 0),
+        );
+        assert!(appkit_observer_backed);
+        assert!(host_observer_backed);
+        assert!(
+            visible_frame_entry_ttl(appkit_observer_backed, appkit_observer_backed)
+                >= Duration::from_secs(255)
+        );
+        assert!(
+            visible_frame_entry_ttl(host_observer_backed, host_observer_backed)
+                >= Duration::from_secs(255)
+        );
+
+        let display = bounds(0.0, 0.0, 1920.0, 1080.0);
+        let screen = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, 80.0, 1920.0, 970.0),
+        };
+        let expected = bounds(0.0, 30.0, 1920.0, 970.0);
+        let cache = Mutex::new(VisibleFrameCache::new());
+        let flights = VisibleFrameFlights::new();
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let future = || Instant::now() + Duration::from_secs(60);
+
+        let mut fetches = 0usize;
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                bare_runloop_observer_backed,
+                future(),
+                || clock.get(),
+                || true,
+                |_, _, _| {
+                    fetches += 1;
+                    Some(screen)
+                },
+            ),
+            Bounded::Ready(Some(expected.clone()))
+        );
+        assert_eq!(fetches, 1);
+
+        // Still warm just before 5 s fallback TTL.
+        clock.set(t0 + VISIBLE_FRAME_CACHE_TTL - Duration::from_millis(1));
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                bare_runloop_observer_backed,
+                future(),
+                || clock.get(),
+                || panic!("must hit within 5 s fallback TTL"),
+                |_, _, _| panic!("must not fetch within 5 s fallback TTL"),
+            ),
+            Bounded::Ready(Some(expected.clone()))
+        );
+
+        // Expires at 5 s fallback TTL (never granted 300 s observer-backed TTL).
+        clock.set(t0 + VISIBLE_FRAME_CACHE_TTL);
+        assert_eq!(
+            visible_frame_with_flight(
+                &cache,
+                &flights,
+                &display,
+                Some(500),
+                bare_runloop_observer_backed,
+                future(),
+                || clock.get(),
+                || true,
+                |_, _, _| {
+                    fetches += 1;
+                    Some(screen)
+                },
+            ),
+            Bounded::Ready(Some(expected))
+        );
+        assert_eq!(fetches, 2);
+    }
+
+    #[test]
+    fn visible_frame_prewarmed_entry_binds_dock_pid_on_first_hit() {
+        use crate::permissions::dock::Rect;
+
+        let display = bounds(0.0, 0.0, 1920.0, 1080.0);
+        let screen_a = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, 80.0, 1920.0, 970.0),
+        };
+        let expected_a = bounds(0.0, 30.0, 1920.0, 970.0);
+        let screen_b = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, 60.0, 1920.0, 990.0),
+        };
+        let expected_b = bounds(0.0, 30.0, 1920.0, 990.0);
+        let t0 = Instant::now();
+
+        let mut cache = VisibleFrameCache::new();
+        cache.store_if_current(
+            0,
+            CachedVisibleFrame {
+                fetched_at: t0,
+                screen: screen_a,
+                dock_pid: None,
+                observer_backed: true,
+            },
+        );
+        // Lookup with `None` leaves `dock_pid` unbound.
+        assert_eq!(
+            cache.lookup_mut(&display, None, true, t0),
+            Some(expected_a.clone())
+        );
+        assert_eq!(cache.entry.unwrap().dock_pid, None);
+
+        // First concrete `dock_pid` hit stamps the stored entry.
+        assert_eq!(
+            cache.lookup_mut(&display, Some(500), true, t0 + Duration::from_secs(1)),
+            Some(expected_a.clone())
+        );
+        assert_eq!(cache.entry.unwrap().dock_pid, Some(500));
+
+        // Same `dock_pid` continues to hit.
+        assert_eq!(
+            cache.lookup_mut(&display, Some(500), true, t0 + Duration::from_secs(2)),
+            Some(expected_a)
+        );
+
+        // Dock restart (new PID) immediately invalidates and triggers a fresh fetch.
+        let gen_before = cache.generation;
+        let shared = Mutex::new(cache);
+        let flights = VisibleFrameFlights::new();
+        let mut fetches = 0usize;
+        assert_eq!(
+            visible_frame_with_flight(
+                &shared,
+                &flights,
+                &display,
+                Some(501),
+                true,
+                Instant::now() + Duration::from_secs(60),
+                || t0 + Duration::from_secs(3),
+                || true,
+                |generation, _, _| {
+                    assert_eq!(generation, gen_before.wrapping_add(1));
+                    fetches += 1;
+                    Some(screen_b)
+                },
+            ),
+            Bounded::Ready(Some(expected_b))
+        );
+        assert_eq!(fetches, 1);
+        assert_eq!(
+            lock_visible_frame_cache(&shared).entry.unwrap().dock_pid,
+            Some(501)
+        );
+
+        // Expired prewarmed entry does not bind `dock_pid`.
+        let mut expired_cache = VisibleFrameCache::new();
+        expired_cache.store_if_current(
+            0,
+            CachedVisibleFrame {
+                fetched_at: t0,
+                screen: screen_a,
+                dock_pid: None,
+                observer_backed: false,
+            },
+        );
+        assert_eq!(
+            expired_cache.lookup_mut(&display, Some(600), true, t0 + VISIBLE_FRAME_CACHE_TTL),
+            None
+        );
+        assert_eq!(expired_cache.entry.unwrap().dock_pid, None);
+    }
+
+    #[test]
+    fn try_crop_window_honors_deadline_at_entry_and_each_stage() {
+        use std::cell::Cell;
+
+        let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let main_display = displays::Display {
+            id: 1,
+            main: true,
+            frame: bounds(0.0, 0.0, 100.0, 80.0),
+            scale: Some(1.0),
+            mirrored: false,
+        };
+        let png = encode_rgba_png(100, 80, |_, _| [1, 2, 3, 255]);
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(1);
+
+        // Expire at entry: zero lookups invoked.
+        assert_eq!(
+            try_crop_window_with(
+                &target,
+                false,
+                deadline,
+                || deadline,
+                |_| panic!("must not query displays after deadline"),
+                |_, _| panic!("must not query parent after deadline"),
+                |_| panic!("must not check open/save panel after deadline"),
+                |_| panic!("must not query on-screen windows after deadline"),
+                |_, _, _, _| panic!("must not check occlusion after deadline"),
+                || panic!("must not read PNG after deadline"),
+                |_, _| panic!("must not confirm window after deadline"),
+            )
+            .err(),
+            Some(SkipReason::TimedOut)
+        );
+
+        // Expire immediately after each stage and confirm later stages do not run.
+        for expire_stage in 1..=6u8 {
+            let clock = Cell::new(t0);
+            let res = try_crop_window_with(
+                &target,
+                false,
+                deadline,
+                || clock.get(),
+                |_| {
+                    if expire_stage == 1 {
+                        clock.set(deadline);
+                    }
+                    Bounded::Ready(vec![main_display.clone()])
+                },
+                |_, _| {
+                    assert!(expire_stage > 1, "parent called after displays expiry");
+                    if expire_stage == 2 {
+                        clock.set(deadline);
+                    }
+                    Bounded::Ready(Some(None))
+                },
+                |_| {
+                    assert!(expire_stage > 2, "panel called after parent expiry");
+                    if expire_stage == 3 {
+                        clock.set(deadline);
+                    }
+                    false
+                },
+                |_| {
+                    assert!(expire_stage > 3, "on_screen called after panel expiry");
+                    if expire_stage == 4 {
+                        clock.set(deadline);
+                    }
+                    Bounded::Ready(Arc::from([target.clone()]))
+                },
+                |_, _, _, _| {
+                    assert!(expire_stage > 4, "occlusion called after on_screen expiry");
+                    if expire_stage == 5 {
+                        clock.set(deadline);
+                    }
+                    Ok(())
+                },
+                || {
+                    assert!(expire_stage > 5, "read_png called after occlusion expiry");
+                    clock.set(deadline);
+                    Some(png.clone())
+                },
+                |_, _| panic!("confirm_window called after read_png expiry"),
+            );
+            assert_eq!(
+                res.err(),
+                Some(SkipReason::TimedOut),
+                "stage {expire_stage}"
+            );
+        }
+
+        // Bounded::TimedOut from check_unoccluded_bounded helpers maps to SkipReason::TimedOut.
+        let display = bounds(0.0, 0.0, 1600.0, 1200.0);
+        let big_target = win(10, 100, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        let dock = named_win(
+            7,
+            501,
+            "Dock",
+            "Dock",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+        assert_eq!(
+            check_unoccluded_bounded(
+                &big_target,
+                &display,
+                &[dock, big_target.clone()],
+                |pid| pid == 501,
+                |_| Bounded::TimedOut,
+                |_| panic!("parent must not be read"),
+                |_| panic!("indicators must not be read"),
+                || panic!("all_indicators must not be read"),
+            ),
+            Err(SkipReason::TimedOut)
+        );
+        let pill = named_win(11, 100, "App10", "Window", (116.0, 116.0, 66.0, 20.0), 0);
+        assert_eq!(
+            check_unoccluded_bounded(
+                &big_target,
+                &display,
+                &[pill.clone(), big_target.clone()],
+                |_| false,
+                |_| panic!("visibleFrame must not be read"),
+                |_| Bounded::TimedOut,
+                |_| panic!("indicators must not be read"),
+                || panic!("all_indicators must not be read"),
+            ),
+            Err(SkipReason::TimedOut)
+        );
+        assert_eq!(
+            check_unoccluded_bounded(
+                &big_target,
+                &display,
+                &[pill, big_target.clone()],
+                |_| false,
+                |_| panic!("visibleFrame must not be read"),
+                |_| Bounded::Ready(Some(Some(10))),
+                |_| HashSet::new(),
+                || Bounded::TimedOut,
+            ),
+            Err(SkipReason::TimedOut)
+        );
+    }
+
+    #[test]
+    fn try_crop_window_reuses_cached_parent_rejects_stale_before_occlusion_and_confirms_live() {
+        let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let moved = win(10, 100, (15.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let resized = win(10, 100, (10.0, 20.0, 35.0, 25.0), 0, true, 1.0);
+        let null_win = win(0, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let main_display = displays::Display {
+            id: 1,
+            main: true,
+            frame: bounds(0.0, 0.0, 100.0, 80.0),
+            scale: Some(1.0),
+            mirrored: false,
+        };
+        let png = encode_rgba_png(100, 80, |_, _| [10, 20, 30, 255]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Live post-crop confirmation via `WINDOW_DESCRIBE` returns `Ready(None)`
+        // for null window IDs and `TimedOut` for already-expired deadlines.
+        assert_eq!(
+            confirm_window_unchanged_within(&null_win, deadline),
+            Bounded::Ready(None)
+        );
+        assert_eq!(
+            confirm_window_unchanged_within(&target, Instant::now() - Duration::from_millis(1)),
+            Bounded::TimedOut
+        );
+
+        // Cached parent lookup runs once across repeated crops, while live
+        // on-screen scan and live post-crop confirmation run on every crop.
+        let mut parent_cache: Option<Option<Option<u32>>> = None;
+        let mut underlying_parent_ipcs = 0usize;
+        let mut on_screen_calls = 0usize;
+        let mut confirm_calls = 0usize;
+        for _ in 0..2 {
+            let mut per_call_parent_checks = 0usize;
+            let (raw, confirmed) = try_crop_window_with(
+                &target,
+                false,
+                deadline,
+                Instant::now,
+                |_| Bounded::Ready(vec![main_display.clone()]),
+                |_, _| {
+                    per_call_parent_checks += 1;
+                    let value = *parent_cache.get_or_insert_with(|| {
+                        underlying_parent_ipcs += 1;
+                        Some(None)
+                    });
+                    Bounded::Ready(value)
+                },
+                |_| false,
+                |_| {
+                    on_screen_calls += 1;
+                    Bounded::Ready(Arc::from([target.clone()]))
+                },
+                |_, _, _, _| Ok(()),
+                || Some(png.clone()),
+                |w, _| {
+                    assert_eq!(w.window_id, target.window_id);
+                    confirm_calls += 1;
+                    Bounded::Ready(Some(target.clone()))
+                },
+            )
+            .expect("crop succeeds");
+            assert_eq!(per_call_parent_checks, 1);
+            assert_eq!(raw.native, (30, 25));
+            assert_eq!(confirmed, target);
+        }
+        assert_eq!(underlying_parent_ipcs, 1);
+        assert_eq!(on_screen_calls, 2);
+        assert_eq!(confirm_calls, 2);
+
+        // Stale bounds or missing window in `front_to_back` short-circuit with `Stale`
+        // before running `check_occlusion` (avoiding `visibleFrame`/parent IPCs) or reading PNG.
+        let stale_lists: [Arc<[WindowDescription]>; 2] =
+            [Arc::from([moved.clone()]), Arc::from([])];
+        for stale_list in stale_lists {
+            assert_eq!(
+                try_crop_window_with(
+                    &target,
+                    false,
+                    deadline,
+                    Instant::now,
+                    |_| Bounded::Ready(vec![main_display.clone()]),
+                    |_, _| Bounded::Ready(Some(None)),
+                    |_| false,
+                    |_| Bounded::Ready(stale_list),
+                    |_, _, _, _| {
+                        panic!(
+                            "must not check occlusion when on-screen description already drifted"
+                        )
+                    },
+                    || panic!("must not read PNG when on-screen description already drifted"),
+                    |_, _| panic!("must not confirm after pre-occlusion stale rejection"),
+                )
+                .err(),
+                Some(SkipReason::Stale)
+            );
+        }
+
+        // Move, resize, close, and timeout detected during live post-crop confirmation fail closed.
+        for (confirmed, expected) in [
+            (Bounded::Ready(Some(moved)), SkipReason::Stale),
+            (Bounded::Ready(Some(resized)), SkipReason::Stale),
+            (Bounded::Ready(None), SkipReason::Stale),
+            (Bounded::TimedOut, SkipReason::TimedOut),
+        ] {
+            assert_eq!(
+                try_crop_window_with(
+                    &target,
+                    false,
+                    deadline,
+                    Instant::now,
+                    |_| Bounded::Ready(vec![main_display.clone()]),
+                    |_, _| Bounded::Ready(Some(None)),
+                    |_| false,
+                    |_| Bounded::Ready(Arc::from([target.clone()])),
+                    |_, _, _, _| Ok(()),
+                    || Some(png.clone()),
+                    |_, _| confirmed,
+                )
+                .err(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn try_crop_window_receives_full_remaining_deadline_without_sub_budget_cap() {
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let main_display = displays::Display {
+            id: 1,
+            main: true,
+            frame: bounds(0.0, 0.0, 100.0, 80.0),
+            scale: Some(1.0),
+            mirrored: false,
+        };
+        let png = encode_rgba_png(100, 80, |_, _| [10, 20, 30, 255]);
+
+        // Expired deadline and ineligible candidates fail before spawning work.
+        let now = Instant::now();
+        assert_eq!(
+            run_try_crop_window::<u32, _>(
+                &gate,
+                &target,
+                false,
+                now - Duration::from_millis(10),
+                |_, _, _| panic!("expired deadline must not invoke worker"),
+            )
+            .err(),
+            Some(SkipReason::TimedOut)
+        );
+        assert_eq!(
+            run_try_crop_window::<u32, _>(&gate, &target, false, now, |_, _, _| {
+                panic!("zero remaining deadline must not invoke worker");
+            })
+            .err(),
+            Some(SkipReason::TimedOut)
+        );
+        assert_eq!(
+            run_try_crop_window::<u32, _>(
+                &gate,
+                &target,
+                true,
+                now + Duration::from_secs(5),
+                |_, _, _| panic!("off-space candidate must not invoke worker"),
+            )
+            .err(),
+            Some(SkipReason::OffSpace)
+        );
+
+        // Full remaining deadline is forwarded verbatim to the worker and every
+        // crop stage (never halved or capped at 2.5 s).
+        for secs in [2, 5, 10, 30] {
+            let t0 = Instant::now();
+            let expected = t0 + Duration::from_secs(secs);
+            let observed = run_try_crop_window(&gate, &target, false, expected, |_, d, _| Ok(d))
+                .expect("worker runs");
+            assert_eq!(observed, expected, "deadline truncated for {secs} s budget");
+        }
+
+        // A 5 s capture whose simulated clock reaches 4.4 s still completes
+        // cleanly and forwards the exact 5 s deadline to every stage.
+        let t0 = Instant::now();
+        let five_s = t0 + Duration::from_secs(5);
+        let stage_deadlines = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&stage_deadlines);
+        let display_for_worker = main_display.clone();
+        let png_for_worker = png.clone();
+        let (_, confirmed) =
+            run_try_crop_window(&gate, &target, false, five_s, move |seen, deadline, _| {
+                let clock = std::cell::Cell::new(t0 + Duration::from_millis(3_500));
+                try_crop_window_with(
+                    &seen,
+                    false,
+                    deadline,
+                    || clock.get(),
+                    |d| {
+                        recorded.lock().unwrap().push(d);
+                        Bounded::Ready(vec![display_for_worker.clone()])
+                    },
+                    |_, d| {
+                        recorded.lock().unwrap().push(d);
+                        Bounded::Ready(Some(None))
+                    },
+                    |_| false,
+                    |d| {
+                        recorded.lock().unwrap().push(d);
+                        clock.set(t0 + Duration::from_millis(4_400));
+                        Bounded::Ready(Arc::from([seen.clone()]))
+                    },
+                    |_, _, _, d| {
+                        recorded.lock().unwrap().push(d);
+                        Ok(())
+                    },
+                    || Some(png_for_worker.clone()),
+                    |_, d| {
+                        recorded.lock().unwrap().push(d);
+                        Bounded::Ready(Some(seen.clone()))
+                    },
+                )
+            })
+            .expect("crop finishing at 4.4 s within 5 s deadline must succeed");
+        assert_eq!(confirmed, target);
+        assert_eq!(*stage_deadlines.lock().unwrap(), vec![five_s; 5]);
+        assert_eq!(VISIBLE_FRAME_MAX_WAIT, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn run_bounded_crop_cuts_off_stalled_leader_and_recovers_once_released() {
+        use std::sync::mpsc;
+
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+
+        // Already-expired deadline returns TimedOut without spawning work.
+        assert_eq!(
+            run_bounded_crop::<u32, _>(&gate, Instant::now() - Duration::from_millis(1), |_| {
+                panic!("expired deadline must not invoke work");
+            })
+            .err(),
+            Some(SkipReason::TimedOut)
+        );
+
+        // Stalled leader returns TimedOut at deadline and sets `gave_up`.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let saw_gave_up = Arc::new(AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_gave_up);
+        let started = Instant::now();
+        let first = run_bounded_crop(&gate, started + Duration::from_millis(25), move |gave_up| {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            saw_flag.store(gave_up.load(Ordering::Acquire), Ordering::Release);
+            Ok::<u32, SkipReason>(1)
+        });
+        assert_eq!(first, Err(SkipReason::TimedOut));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stalled leader must not hold caller past deadline"
+        );
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // A concurrent caller arriving while the first worker is stalled gets
+        // WorkerStalled immediately instead of burning its own deadline.
+        let second_started = Instant::now();
+        let second =
+            run_bounded_crop::<u32, _>(&gate, second_started + Duration::from_secs(5), |_| {
+                panic!("stalled gate must not start a second worker");
+            });
+        assert_eq!(second, Err(SkipReason::WorkerStalled));
+        assert!(second_started.elapsed() < Duration::from_secs(1));
+
+        // Releasing the stalled worker sets `gave_up` and reopens the gate.
+        release_tx.send(()).unwrap();
+        let wait_end = Instant::now() + Duration::from_secs(2);
+        while gate.is_in_flight() && Instant::now() < wait_end {
+            std::thread::yield_now();
+        }
+        assert!(!gate.is_in_flight());
+        assert!(saw_gave_up.load(Ordering::Acquire));
+
+        let third = run_bounded_crop(&gate, Instant::now() + Duration::from_secs(2), |_| {
+            Ok::<u32, SkipReason>(42)
+        });
+        assert_eq!(third, Ok(42));
+
+        // Panicking worker maps to WorkerFailed and reopens the gate.
+        let panicked =
+            run_bounded_crop::<u32, _>(&gate, Instant::now() + Duration::from_secs(2), |_| {
+                panic!("simulated worker panic");
+            });
+        assert_eq!(panicked, Err(SkipReason::WorkerFailed));
+        assert!(!gate.is_in_flight());
+    }
+
+    #[test]
+    fn occlusion_check_defers_dock_and_indicator_lookups_past_definitive_occluders() {
+        const DOCK_PID: i32 = 501;
+        let display = bounds(0.0, 0.0, 1600.0, 1200.0);
+        let dock = named_win(
+            7,
+            DOCK_PID,
+            "Dock",
+            "Dock",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+        let target = win(10, 100, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        let pill = named_win(11, 100, "App10", "Window", (116.0, 116.0, 66.0, 20.0), 0);
+        let occluder = named_win(
+            12,
+            200,
+            "System Settings",
+            "General",
+            (150.0, 150.0, 300.0, 200.0),
+            0,
+        );
+
+        // Layer-20 Dock and same-PID indicator pill sit ahead of a layer-0
+        // cross-PID occluder; Pass 1 must fail closed immediately without
+        // invoking `is_dock_pid`, `visible_frame`, `window_parent`, or indicators.
+        assert_eq!(
+            check_unoccluded_bounded(
+                &target,
+                &display,
+                &[dock.clone(), pill.clone(), occluder, target.clone()],
+                |_| panic!("is_dock_pid must not run when a definitive occluder exists"),
+                |_| panic!("visible_frame must not run when a definitive occluder exists"),
+                |_| panic!("window_parent must not run when a definitive occluder exists"),
+                |_| panic!("indicators_in must not run when a definitive occluder exists"),
+                || panic!("all_indicators must not run when a definitive occluder exists"),
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+        );
+
+        // Missing or wrong-PID target behind Dock / indicator fails as Stale
+        // without running deferred probes.
+        let wrong_pid = win(10, 999, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        for list in [
+            vec![dock.clone(), pill.clone()],
+            vec![dock.clone(), pill.clone(), wrong_pid],
+        ] {
+            assert_eq!(
+                check_unoccluded_bounded(
+                    &target,
+                    &display,
+                    &list,
+                    |_| panic!("is_dock_pid must not run when target is missing or stale"),
+                    |_| panic!("visible_frame must not run when target is missing or stale"),
+                    |_| panic!("window_parent must not run when target is missing or stale"),
+                    |_| panic!("indicators_in must not run when target is missing or stale"),
+                    || panic!("all_indicators must not run when target is missing or stale"),
+                ),
+                Err(SkipReason::Stale)
+            );
+        }
+
+        // Without a definitive occluder, a spoofed Dock backing window still
+        // runs `is_dock_pid` and fails closed at layer 20 without reading
+        // `visible_frame` or `window_parent`.
+        let spoofed_dock = named_win(
+            13,
+            999,
+            "Dock",
+            "Dock",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+        assert_eq!(
+            check_unoccluded_bounded(
+                &target,
+                &display,
+                &[spoofed_dock, pill, target.clone()],
+                |pid| pid == DOCK_PID,
+                |_| panic!("visible_frame must not run for spoofed Dock PID"),
+                |_| panic!("window_parent must not run after spoofed Dock fails"),
+                |_| panic!("indicators_in must not run after spoofed Dock fails"),
+                || panic!("all_indicators must not run after spoofed Dock fails"),
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::Window {
+                layer: DOCK_WINDOW_LAYER
+            }))
+        );
+    }
+}

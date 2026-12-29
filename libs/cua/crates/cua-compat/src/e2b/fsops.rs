@@ -152,6 +152,16 @@ pub struct Fs<'a> {
 
 const FIND_FORMAT: &str = "%y\\t%s\\t%m\\t%u\\t%g\\t%T@\\t%l\\t%p\\0";
 
+/// `Fs::rename` of `$1` to `$2` for user `$3`. A path renamed to itself is
+/// left alone, as `rename(2)` does; `mv` refuses it.
+const RENAME_SCRIPT: &str = "src=\"$1\"; dst=\"$2\"; \
+     [ -e \"$src\" ] || [ -L \"$src\" ] || exit 44; \
+     if [ -d \"$dst\" ] && [ ! -L \"$dst\" ]; then exit 17; fi; \
+     if [ \"$(dirname -- \"$src\")\" -ef \"$(dirname -- \"$dst\")\" ] && [ \"$(basename -- \"$src\")\" = \"$(basename -- \"$dst\")\" ]; then exit 0; fi; \
+     d=$(dirname -- \"$dst\"); top=\"\"; q=\"$d\"; while [ ! -e \"$q\" ]; do top=\"$q\"; q=$(dirname -- \"$q\"); done; \
+     mkdir -p -- \"$d\" || exit 1; [ -z \"$top\" ] || [ \"$3\" = root ] || chown -R -- \"$3\": \"$top\"; \
+     mv -f -T -- \"$src\" \"$dst\"";
+
 /// A failed script: `None` when the guest cannot run it (use the native
 /// calls), else the error to answer with.
 type Fail = Option<RpcError>;
@@ -372,18 +382,7 @@ impl Fs<'_> {
     /// `Move`: rename as root, making the destination's parents (for
     /// `user`); a directory in the way is an error, a file is replaced.
     pub async fn rename(&self, src: &str, dst: &str, user: &str) -> Result<Ent, RpcError> {
-        let out = match self
-            .root(
-                "src=\"$1\"; dst=\"$2\"; \
-                 [ -e \"$src\" ] || [ -L \"$src\" ] || exit 44; \
-                 if [ -d \"$dst\" ] && [ ! -L \"$dst\" ]; then exit 17; fi; \
-                 d=$(dirname \"$dst\"); top=\"\"; q=\"$d\"; while [ ! -e \"$q\" ]; do top=\"$q\"; q=$(dirname \"$q\"); done; \
-                 mkdir -p -- \"$d\" || exit 1; [ -z \"$top\" ] || [ \"$3\" = root ] || chown -R \"$3\": \"$top\"; \
-                 mv -f -T -- \"$src\" \"$dst\"",
-                &[src, dst, user],
-            )
-            .await
-        {
+        let out = match self.root(RENAME_SCRIPT, &[src, dst, user]).await {
             Ok(o) => o,
             Err(Some(e)) => return Err(e),
             Err(None) => return native::rename(self.c, self.driver, src, dst, user).await,
@@ -719,6 +718,40 @@ mod tests {
         assert_eq!(e.mtime_ns, 123_450_000);
         assert_eq!(e.name(), "link");
         assert_eq!(e.raw_target, "f.txt");
+    }
+
+    /// The guards run before `mv`, so any `sh` can check them.
+    #[cfg(unix)]
+    #[test]
+    fn renaming_a_path_to_itself_keeps_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/a"), "kept").unwrap();
+        std::os::unix::fs::symlink("d", dir.join("link")).unwrap();
+        let rename = |src: &str, dst: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", RENAME_SCRIPT, "sh"])
+                .args([dir.join(src), dir.join(dst), "root".into()])
+                .status()
+                .unwrap()
+                .code()
+        };
+        assert_eq!(rename("d/a", "d/a"), Some(0));
+        assert_eq!(rename("d/a", "link/a"), Some(0));
+        assert_eq!(rename("d/a", "d"), Some(17));
+        assert_eq!(rename("missing", "d/a"), Some(44));
+        assert_eq!(std::fs::read_to_string(dir.join("d/a")).unwrap(), "kept");
+        // A leading dash is part of a name, not an option.
+        std::fs::create_dir(dir.join("-d")).unwrap();
+        std::fs::write(dir.join("-d/-a"), "dash").unwrap();
+        let out = std::process::Command::new("sh")
+            .current_dir(dir)
+            .args(["-c", RENAME_SCRIPT, "sh", "-d/-a", "-d/-a", "root"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
     }
 
     #[test]

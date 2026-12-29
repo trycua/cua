@@ -530,7 +530,7 @@ fn foreground_action_refused_while_independent_virtual_pointer_holds_primary_gra
     );
     assert_eq!(result.structured()["code"], "foreground_unavailable");
     assert_eq!(result.structured()["reason"], "primary_target_busy");
-    assert_eq!(result.structured()["detail"], "foreground_physical_buttons");
+    assert!(result.text().contains("foreground_physical_buttons"));
     assert!(result.structured().get("delivery").is_none());
     assert_eq!(active_address(), foreground.address);
     std::thread::sleep(Duration::from_millis(300));

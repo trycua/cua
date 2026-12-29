@@ -31,10 +31,7 @@
 //! A text entry between the point and the item keeps the pixel click: the
 //! click there places the caret.
 
-use core_foundation::base::{CFRelease, CFTypeRef};
-
-use super::bindings::{copy_action_names, copy_element_attr, copy_string_attr, AXUIElementRef};
-use super::snapshot::RetainedElement;
+use super::bindings::{ancestry, copy_action_names, copy_string_attr, AXUIElementRef, Ax};
 
 /// The deepest path read from the hit element up to its web area.
 const MAX_DEPTH: usize = 40;
@@ -52,7 +49,7 @@ pub(crate) struct PathNode {
 /// element first.
 pub(crate) struct WebPath {
     nodes: Vec<PathNode>,
-    elements: Vec<RetainedElement>,
+    elements: Vec<Ax>,
 }
 
 impl WebPath {
@@ -68,31 +65,27 @@ impl WebPath {
             nodes: Vec::new(),
             elements: Vec::new(),
         };
-        let mut current = RetainedElement::retain(element as usize);
-        loop {
-            let ptr = current.as_ptr() as AXUIElementRef;
-            let role = copy_string_attr(ptr, "AXRole").unwrap_or_default();
+        for current in ancestry(element, MAX_DEPTH + 1) {
+            let role = copy_string_attr(*current, "AXRole").unwrap_or_default();
             if role == "AXWebArea" {
                 return Some(path);
             }
             if role == "AXWindow" || path.nodes.len() >= MAX_DEPTH {
-                return None;
+                break;
             }
             path.nodes.push(PathNode {
-                subrole: copy_string_attr(ptr, "AXSubrole"),
-                presses: copy_action_names(ptr).iter().any(|a| a == "AXPress"),
+                subrole: copy_string_attr(*current, "AXSubrole"),
+                presses: copy_action_names(*current).iter().any(|a| a == "AXPress"),
                 role,
             });
-            let parent = copy_element_attr(ptr, "AXParent")?;
             path.elements.push(current);
-            current = RetainedElement::retain(parent as usize);
-            CFRelease(parent as CFTypeRef);
         }
+        None
     }
 
     /// The element of the popup item to press instead of the pixel click,
     /// with its role.
-    pub(crate) fn popup_item(&self) -> Option<(&RetainedElement, &str)> {
+    pub(crate) fn popup_item(&self) -> Option<(&Ax, &str)> {
         let index = popup_item_index(&self.nodes)?;
         Some((&self.elements[index], self.nodes[index].role.as_str()))
     }

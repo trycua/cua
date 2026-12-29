@@ -362,6 +362,22 @@ def parameter_count(model: nn.Module) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _pool_npu_grid(grid: torch.Tensor, size: int) -> torch.Tensor:
+    """Adaptive average pooling on square vision grids, including overlapping bins."""
+    batch, channels, n, _ = grid.shape
+    x = grid.float()
+    if n % size == 0:
+        block = n // size
+        return x.reshape(batch, channels, size, block, size, block).mean((3, 5)).to(grid.dtype)
+
+    # SigLIP's 14 -> 8 bins start at floor(i*n/size) and end at
+    # ceil((i+1)*n/size). A single fixed-stride pool cannot express these.
+    bins = [(i * n // size, ((i + 1) * n + size - 1) // size) for i in range(size)]
+    cols = torch.stack([x[..., lo:hi].mean(-1) for lo, hi in bins], dim=-1)
+    rows = torch.stack([cols[..., lo:hi, :].mean(-2) for lo, hi in bins], dim=-2)
+    return rows.to(grid.dtype)
+
+
 class SmolVlmVisionBackbone:
     """Frozen SmolVLM-256M-Instruct vision tower (a SigLIP-style
     Idefics3VisionTransformer, ~86.4M parameters). Only used to produce
@@ -379,7 +395,7 @@ class SmolVlmVisionBackbone:
 
         resolved = select_device(device)
         self.device = resolved
-        self.dtype = dtype if self.device.type == "cuda" else torch.float32
+        self.dtype = dtype if self.device.type in ("cuda", "npu") else torch.float32
         processor = AutoProcessor.from_pretrained(self.MODEL_NAME)
         self.image_processor = processor.image_processor
         self.patch_size = 16
@@ -427,7 +443,12 @@ class SmolVlmVisionBackbone:
         grid = features.reshape(b, self.RAW_GRID, self.RAW_GRID, self.FEATURE_DIM).permute(
             0, 3, 1, 2
         )
-        pooled = torch.nn.functional.adaptive_avg_pool2d(grid, (self.POOLED_GRID, self.POOLED_GRID))
+        if grid.device.type == "npu":
+            pooled = _pool_npu_grid(grid, self.POOLED_GRID)
+        else:
+            pooled = torch.nn.functional.adaptive_avg_pool2d(
+                grid, (self.POOLED_GRID, self.POOLED_GRID)
+            )
         return pooled.permute(0, 2, 3, 1).reshape(
             b, self.POOLED_GRID * self.POOLED_GRID, self.FEATURE_DIM
         )
@@ -451,7 +472,7 @@ class SiglipVisionBackbone:
 
         resolved = select_device(device)
         self.device = resolved
-        self.dtype = dtype if self.device.type == "cuda" else torch.float32
+        self.dtype = dtype if self.device.type in ("cuda", "npu") else torch.float32
         self.image_processor = AutoImageProcessor.from_pretrained(self.MODEL_NAME)
         self.vision_model = (
             SiglipVisionModel.from_pretrained(self.MODEL_NAME, dtype=self.dtype)
@@ -485,7 +506,12 @@ class SiglipVisionBackbone:
         grid = features.reshape(b, self.RAW_GRID, self.RAW_GRID, self.FEATURE_DIM).permute(
             0, 3, 1, 2
         )
-        pooled = torch.nn.functional.adaptive_avg_pool2d(grid, (self.POOLED_GRID, self.POOLED_GRID))
+        if grid.device.type == "npu":
+            pooled = _pool_npu_grid(grid, self.POOLED_GRID)
+        else:
+            pooled = torch.nn.functional.adaptive_avg_pool2d(
+                grid, (self.POOLED_GRID, self.POOLED_GRID)
+            )
         return pooled.permute(0, 2, 3, 1).reshape(
             b, self.POOLED_GRID * self.POOLED_GRID, self.FEATURE_DIM
         )

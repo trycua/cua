@@ -15,6 +15,7 @@
 
 use std::path::Path;
 
+use crate::disk_image::{AdmittedDisk, DiskFormat};
 use crate::types::Arch;
 
 /// How much of the disk is scanned: the libs/images layout puts the ESP at
@@ -54,17 +55,14 @@ pub fn from_dir(path: &Path) -> Option<Arch> {
 }
 
 /// The first `limit` bytes of the disk's guest-visible contents: raw files
-/// directly, qcow2 (magic `QFI\xfb`) through `qemu-img dd`.
+/// directly, qcow2 through `qemu-img dd`. `None` for a disk that is not
+/// admitted (the start that asked refuses it, with why).
 fn read_head(path: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut magic = [0u8; 4];
-    if file.read_exact(&mut magic).is_err() {
-        return None;
-    }
-    if magic != *b"QFI\xfb" {
+    let disk = AdmittedDisk::admit(path).ok()?;
+    if disk.format() == DiskFormat::Raw {
         let mut head = Vec::new();
-        std::fs::File::open(path)
+        std::fs::File::open(disk.path())
             .ok()?
             .take(limit)
             .read_to_end(&mut head)
@@ -78,7 +76,7 @@ fn read_head(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let status = std::process::Command::new(qemu_img)
         .args(["dd", "-f", "qcow2", "-O", "raw", "bs=1M"])
         .arg(format!("count={mib}"))
-        .arg(format!("if={}", path.display()))
+        .arg(format!("if={}", disk.path().display()))
         .arg(format!("of={}", out.display()))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

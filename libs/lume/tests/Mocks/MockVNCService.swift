@@ -37,8 +37,17 @@ final class MockVNCService: VNCService {
         return nil
     }
 
-    func start(port: Int, password: String? = nil, virtualMachine: VZVirtualMachine?) async throws {
+    private(set) var requestedListen: VNCListen?
+    /// How long the server takes to listen (a real one is polled for its port).
+    var startDelayNanos: UInt64 = 0
+
+    func start(
+        port: Int, password: String? = nil, listen: VNCListen = .loopback,
+        virtualMachine: VZVirtualMachine?
+    ) async throws {
+        requestedListen = listen
         startCallCount += 1
+        if startDelayNanos > 0 { try? await Task.sleep(nanoseconds: startDelayNanos) }
         isRunning = true
         url = "vnc://localhost:\(port)"
         _attachedVM = virtualMachine

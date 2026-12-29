@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,9 +27,6 @@ pub const DEFAULT_MAX_VCPUS: u32 = 16;
 pub const DEFAULT_MAX_MEMORY_MB: u64 = 32 * 1024;
 /// What its children may cost per hour in linked clouds.
 pub const DEFAULT_USD_PER_HOUR: f64 = 2.0;
-/// A reservation not settled in this long is dropped (a create that
-/// crashed).
-pub const RESERVATION_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// The owner's limits for one tree (unset: the default).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -108,9 +104,11 @@ pub struct Usage {
 
 impl Usage {
     fn plus(mut self, a: &Ask) -> Self {
-        self.spaces += 1;
-        self.vcpus += a.vcpus;
-        self.memory_mb += a.memory_mb;
+        // What a child asks for is its own word: a sum that wrapped would
+        // read as room left.
+        self.spaces = self.spaces.saturating_add(1);
+        self.vcpus = self.vcpus.saturating_add(a.vcpus);
+        self.memory_mb = self.memory_mb.saturating_add(a.memory_mb);
         self.usd_per_hour += a.usd_per_hour;
         self
     }
@@ -175,7 +173,6 @@ struct Reservation {
     id: u64,
     root: String,
     ask: Ask,
-    at: Instant,
 }
 
 /// What one child was made with, for its tree's use and spend.
@@ -209,9 +206,21 @@ pub struct Ledger {
     budgets: Mutex<BTreeMap<String, Budget>>,
     reservations: Mutex<(u64, Vec<Reservation>)>,
     costs: Mutex<Costs>,
+    /// Why a stored file could not be read. It is never written over, and no
+    /// child that costs money is made while the owner's limits are unknown.
+    unread: Option<String>,
 }
 
-/// A reservation; [`Ledger::settle`] or [`Ledger::release`] it.
+/// The JSON at `path`; the default when there is no file.
+fn read_or_default<T: serde::de::DeserializeOwned + Default>(path: &Path) -> std::io::Result<T> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(std::io::Error::from),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// A reservation; [`Ledger::release`] it.
 #[derive(Debug)]
 #[must_use]
 pub struct Ticket(u64);
@@ -220,26 +229,36 @@ impl Ledger {
     /// Opens `<home>/spawn/budgets.json`.
     pub fn open(home: &Path) -> Self {
         let path = home.join("spawn").join("budgets.json");
-        let budgets = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let costs = std::fs::read(path.with_file_name("costs.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let costs_path = path.with_file_name("costs.json");
+        let budgets = read_or_default(&path);
+        let costs = read_or_default(&costs_path);
+        let why = |p: &Path, e: &std::io::Error| format!("{}: {e}", p.display());
+        let unread = match (&budgets, &costs) {
+            (Err(e), _) => Some(why(&path, e)),
+            (_, Err(e)) => Some(why(&costs_path, e)),
+            _ => None,
+        };
+        if let Some(why) = &unread {
+            tracing::error!(%why, "could not read the trees' budgets; children that cost money are refused");
+        }
         Self {
             path,
-            budgets: Mutex::new(budgets),
+            budgets: Mutex::new(budgets.unwrap_or_default()),
             reservations: Mutex::new((1, Vec::new())),
-            costs: Mutex::new(costs),
+            costs: Mutex::new(costs.unwrap_or_default()),
+            unread,
         }
     }
 
     fn save_costs(&self, costs: &Costs) {
+        if self.unread.is_some() {
+            return;
+        }
         let p = self.path.with_file_name("costs.json");
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+        if let Some(d) = p.parent()
+            && super::ensure_spawn_dir(d).is_err()
+        {
+            return;
         }
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, serde_json::to_vec_pretty(costs).unwrap_or_default()).is_ok() {
@@ -311,7 +330,13 @@ impl Ledger {
 
     /// Sets the budget of `root`'s tree (`Budget::default()` removes it).
     pub fn set_budget(&self, root: &str, budget: Budget) -> std::io::Result<()> {
-        let mut all = self.budgets.lock().unwrap();
+        if let Some(why) = &self.unread {
+            return Err(std::io::Error::other(format!(
+                "repair or remove the unreadable file and restart Cua first: {why}"
+            )));
+        }
+        let mut stored = self.budgets.lock().unwrap();
+        let mut all = stored.clone();
         if budget == Budget::default() {
             all.remove(root);
         } else {
@@ -321,14 +346,16 @@ impl Ledger {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&*all).unwrap_or_default())?;
-        std::fs::rename(&tmp, &self.path)
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&all)?)?;
+        std::fs::rename(&tmp, &self.path)?;
+        // In force only once it is kept.
+        *stored = all;
+        Ok(())
     }
 
     /// What creates in flight hold in `root`'s tree.
     pub fn reserved(&self, root: &str) -> Usage {
-        let mut r = self.reservations.lock().unwrap();
-        r.1.retain(|x| x.at.elapsed() < RESERVATION_TTL);
+        let r = self.reservations.lock().unwrap();
         r.1.iter()
             .filter(|x| x.root == root)
             .fold(Usage::default(), |u, x| u.plus(&x.ask))
@@ -336,20 +363,30 @@ impl Ledger {
 
     /// Reserves `ask` in `root`'s tree when it fits what is `used` (the
     /// live children) plus what is reserved, all under one lock so two
-    /// creates cannot both take the last room.
+    /// creates cannot both take the last room. `used` is looked up under
+    /// that lock: a create that ends meanwhile is in one of the two.
     pub fn reserve(
         &self,
         root: &str,
         limits: &Limits,
-        used: &Usage,
+        used: impl FnOnce() -> Usage,
         ask: Ask,
     ) -> Result<Ticket, Refusal> {
+        if ask.usd_per_hour > 0.0
+            && let Some(why) = &self.unread
+        {
+            tracing::warn!(%why, "refused a child that costs money");
+            return Err(Refusal(
+                "the owner's budgets could not be read on this computer, so no child that costs \
+                 money is made; ask the owner to repair them"
+                    .into(),
+            ));
+        }
         let mut r = self.reservations.lock().unwrap();
-        r.1.retain(|x| x.at.elapsed() < RESERVATION_TTL);
         let held =
             r.1.iter()
                 .filter(|x| x.root == root)
-                .fold(*used, |u, x| u.plus(&x.ask));
+                .fold(used(), |u, x| u.plus(&x.ask));
         fits(limits, &held, &ask)?;
         let id = r.0;
         r.0 += 1;
@@ -357,7 +394,6 @@ impl Ledger {
             id,
             root: root.to_owned(),
             ask,
-            at: Instant::now(),
         });
         Ok(Ticket(id))
     }
@@ -420,6 +456,65 @@ mod tests {
     }
 
     #[test]
+    fn an_absurd_ask_is_refused_not_wrapped() {
+        let l = Budget::default().effective();
+        let used = Usage {
+            spaces: 1,
+            vcpus: 1,
+            memory_mb: 1,
+            ..Default::default()
+        };
+        assert!(fits(&l, &used, &ask(u32::MAX, 1, 0.0)).is_err());
+        assert!(fits(&l, &used, &ask(1, u64::MAX, 0.0)).is_err());
+        // Nor does what is reserved wrap back to nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path());
+        let open = Limits {
+            max_vcpus: u32::MAX,
+            max_memory_mb: u64::MAX,
+            ..l
+        };
+        for _ in 0..2 {
+            let _kept = ledger
+                .reserve("r", &open, Usage::default, ask(u32::MAX, u64::MAX, 0.0))
+                .unwrap();
+        }
+        let r = ledger.reserved("r");
+        assert_eq!((r.vcpus, r.memory_mb), (u32::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn unreadable_budgets_are_kept_and_refuse_what_costs_money() {
+        for file in ["budgets.json", "costs.json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("spawn").join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"{\"r\": {\"usd_total\": 1").unwrap();
+            let l = Ledger::open(dir.path());
+            let limits = l.budget("r").effective();
+            assert!(
+                l.reserve("r", &limits, Usage::default, ask(1, 1, 0.5))
+                    .is_err()
+            );
+            assert!(
+                l.reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
+                    .is_ok()
+            );
+            let b = Budget {
+                max_vcpus: Some(9),
+                ..Default::default()
+            };
+            assert!(l.set_budget("r", b).is_err());
+            l.record("r", "c", &ask(1, 1, 0.0), 1);
+            assert_eq!(
+                std::fs::read(&p).unwrap(),
+                b"{\"r\": {\"usd_total\": 1",
+                "{file} is not written over"
+            );
+        }
+    }
+
+    #[test]
     fn dollars_per_hour_and_total() {
         let l = Budget {
             usd_per_hour: Some(1.0),
@@ -466,8 +561,7 @@ mod tests {
             .map(|_| {
                 let (ledger, granted) = (ledger.clone(), granted.clone());
                 std::thread::spawn(move || {
-                    if let Ok(t) = ledger.reserve("r", &limits, &Usage::default(), ask(1, 512, 0.0))
-                    {
+                    if let Ok(t) = ledger.reserve("r", &limits, Usage::default, ask(1, 512, 0.0)) {
                         granted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         // The reservation stays: the test counts what was granted.
                         let _ticket = t;
@@ -483,7 +577,7 @@ mod tests {
         // Another tree has its own room.
         assert!(
             ledger
-                .reserve("other", &limits, &Usage::default(), ask(1, 1, 0.0))
+                .reserve("other", &limits, Usage::default, ask(1, 1, 0.0))
                 .is_ok()
         );
     }
@@ -498,16 +592,16 @@ mod tests {
         }
         .effective();
         let t = ledger
-            .reserve("r", &limits, &Usage::default(), ask(1, 1, 0.0))
+            .reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
             .unwrap();
         assert!(
             ledger
-                .reserve("r", &limits, &Usage::default(), ask(1, 1, 0.0))
+                .reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
                 .is_err()
         );
         ledger.release(t);
         let t = ledger
-            .reserve("r", &limits, &Usage::default(), ask(1, 1, 0.0))
+            .reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
             .unwrap();
         ledger.release(t);
         let b = Budget {
@@ -539,5 +633,18 @@ mod tests {
         let back = Ledger::open(dir.path());
         assert!((back.spend("r", 1000 + 7200).1 - 2.0).abs() < 1e-9);
         assert_eq!(back.cost("c1").unwrap().vcpus, 2);
+    }
+
+    #[test]
+    fn close_gone_does_not_recreate_a_deleted_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        let home = env.join("home").join("spaces");
+        std::fs::create_dir_all(&home).unwrap();
+        let l = Ledger::open(&home);
+        l.record("r", "c1", &ask(1, 512, 0.25), 100);
+        std::fs::remove_dir_all(&env).unwrap();
+        l.close_gone(&std::collections::BTreeSet::new(), 200);
+        assert!(!env.exists());
     }
 }

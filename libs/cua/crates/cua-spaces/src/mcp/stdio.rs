@@ -10,7 +10,9 @@
 use super::{McpServer, codes, error};
 use serde_json::Value;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 
 /// Longest accepted message line (16 MiB).
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -47,12 +49,7 @@ where
         if line.len() > MAX_LINE_BYTES && !line.ends_with(b"\n") {
             let _ = tx
                 .send(error(Value::Null, codes::INVALID_REQUEST, "message too large").to_string());
-            // Discard the rest of the oversized line, boundedly.
-            let mut sink = Vec::new();
-            let _ = (&mut reader)
-                .take(MAX_LINE_BYTES as u64)
-                .read_until(b'\n', &mut sink)
-                .await;
+            discard_line(&mut reader).await?;
             continue;
         }
         let text = String::from_utf8_lossy(&line);
@@ -83,7 +80,49 @@ where
     Ok(())
 }
 
+/// Drops input up to and including the next newline (or EOF), holding none
+/// of it: however long an oversized line is, its tail is never read as a
+/// message of its own.
+async fn discard_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<()> {
+    loop {
+        let buf = reader.fill_buf().await?;
+        let (used, ended) = match buf.iter().position(|b| *b == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (buf.len(), buf.is_empty()),
+        };
+        reader.consume(used);
+        if ended {
+            return Ok(());
+        }
+    }
+}
+
 /// Serves on the process's stdin/stdout. Diagnostics must go to stderr.
 pub async fn serve_process_stdio(server: McpServer) -> std::io::Result<()> {
     serve(server, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// However long the line, its tail is part of it: a request hidden in
+    /// there is data, not a message.
+    #[tokio::test]
+    async fn the_tail_of_an_oversized_line_is_never_a_message() {
+        let home = tempfile::tempdir().unwrap();
+        let server = McpServer::new(crate::Spaces::builder().home(home.path()).build());
+        let mut input = vec![b'x'; 2 * MAX_LINE_BYTES + 1];
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}\n");
+        let (output, mut answers) = tokio::io::duplex(64 * 1024);
+        serve(server, &input[..], output).await.unwrap();
+        let mut text = String::new();
+        answers.read_to_string(&mut text).await.unwrap();
+        let ids: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone())
+            .collect();
+        assert_eq!(ids, [Value::Null, 8.into()], "{text}");
+    }
 }

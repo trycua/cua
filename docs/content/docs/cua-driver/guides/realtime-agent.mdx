@@ -59,10 +59,9 @@ and send its compact text alongside the audio in the first model request.
 Discovery took about 16 ms in the same setup and saved a model round-trip.
 The model can see which window is in front and check
 [`browser.cdp`](/cua-driver/guides/browsers#use-the-default-mcp-browser).
-Use `browser` for `attached` or `available` windows. The browser may still
-ask for user consent. For `grant_required` or `unavailable`, use `computer`.
-For `endpoint_required`, use `browser` only if remote debugging is already
-enabled in that app.
+Use `browser` for `attached` or `endpoint_required` windows. It says so when
+remote debugging is off, which only the user can change. For `grant_required`
+or `unavailable`, use `computer`.
 
 ### Prefer the browser tool for web pages
 

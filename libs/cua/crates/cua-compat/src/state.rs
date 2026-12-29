@@ -5,7 +5,7 @@
 
 use crate::backend::{Backend, Identity, Liveness};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -93,7 +93,7 @@ impl std::fmt::Debug for Record {
             .field("template_id", &self.template_id)
             .field("alias", &self.alias)
             .field("metadata", &self.metadata)
-            .field("env_vars", &self.env_vars)
+            .field("env_vars", &self.env_vars.keys())
             .field("access_token", &"<redacted>")
             .field(
                 "traffic_token",
@@ -111,7 +111,8 @@ impl std::fmt::Debug for Record {
             .field("memory_mb", &self.memory_mb)
             .field("disk_mb", &self.disk_mb)
             .field("held_checkpoint", &self.held_checkpoint)
-            .field("extra", &self.extra)
+            // Provider state, credentials among it: the names only.
+            .field("extra", &self.extra.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -121,12 +122,34 @@ fn yes() -> bool {
 }
 
 impl Record {
+    /// The end its policy sets (a pause, or the delete after one); a paused
+    /// sandbox that is only resumed by hand has none.
+    pub fn soft_end(&self) -> Option<u64> {
+        (!self.paused || self.on_timeout == OnTimeout::Kill)
+            .then_some(self.end_at_ms)
+            .flatten()
+    }
+
     pub fn identity(&self) -> Identity {
         Identity {
             daemon: self.identity_daemon.clone(),
             token: self.identity_token.clone(),
         }
     }
+}
+
+/// The longest lifetime a deadline is computed for: a client's number beyond
+/// it (u64::MAX milliseconds, say) must not wrap into the past.
+const MAX_LIFETIME_MS: u64 = 100 * 365 * 24 * 3600 * 1000;
+
+/// The deadline `ms` from now (at most 100 years away).
+pub fn deadline_in(ms: u64) -> u64 {
+    now_ms().saturating_add(ms.min(MAX_LIFETIME_MS))
+}
+
+/// The [`std::time::Instant`] `d` from now (at most 100 years away).
+pub fn instant_in(d: Duration) -> std::time::Instant {
+    std::time::Instant::now() + d.min(Duration::from_millis(MAX_LIFETIME_MS))
 }
 
 pub fn now_ms() -> u64 {
@@ -149,6 +172,9 @@ struct Persisted {
     /// sandboxes made from them boot from the disk state.
     #[serde(default)]
     fs_only: std::collections::BTreeSet<String>,
+    /// The API key id that made each snapshot (only that key sees it).
+    #[serde(default)]
+    snapshot_owners: BTreeMap<String, String>,
 }
 
 /// All records of one provider, persisted to `path` (0600).
@@ -157,6 +183,9 @@ pub struct Store {
     inner: Mutex<(HashMap<String, Record>, BTreeMap<String, u32>)>,
     unnamed: Mutex<std::collections::BTreeSet<String>>,
     fs_only: Mutex<std::collections::BTreeSet<String>>,
+    snapshot_owners: Mutex<BTreeMap<String, String>>,
+    /// Spaces in use that have no record: the ones snapshots are built in.
+    held_spaces: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Woken when a deadline changes: the reaper's (one waiter; a second
     /// waiter on the same `Notify` would steal its wake-up, so each
     /// consumer has its own).
@@ -165,6 +194,30 @@ pub struct Store {
     pub synced: Notify,
     /// Woken when the state changed and should be written.
     dirty: Arc<Notify>,
+    /// Held from reading the state to having written it, so an older state
+    /// is never written over a newer one.
+    saving: Arc<Mutex<()>>,
+}
+
+/// What [`Store::claim_snapshot`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// The name was free.
+    New,
+    /// The key already had it.
+    Held,
+}
+
+/// A claim on a Space without a record ([`Store::hold_space`]).
+pub struct HeldSpace {
+    held: Arc<std::sync::Mutex<HashSet<String>>>,
+    name: String,
+}
+
+impl Drop for HeldSpace {
+    fn drop(&mut self) {
+        self.held.lock().expect("held spaces").remove(&self.name);
+    }
 }
 
 /// How long the writer waits to coalesce a burst of changes into one write.
@@ -174,11 +227,7 @@ impl Store {
     /// Loads `path` (missing: empty). `None`: in memory only (tests).
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Arc<Store>> {
         let persisted: Persisted = match &path {
-            Some(p) => match std::fs::read(p) {
-                Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Persisted::default(),
-                Err(e) => return Err(e),
-            },
+            Some(p) => crate::tls::read_json(p)?,
             None => Persisted::default(),
         };
         let map = persisted
@@ -191,9 +240,12 @@ impl Store {
             inner: Mutex::new((map, persisted.held)),
             unnamed: Mutex::new(persisted.unnamed),
             fs_only: Mutex::new(persisted.fs_only),
+            snapshot_owners: Mutex::new(persisted.snapshot_owners),
+            held_spaces: Arc::default(),
             changed: Notify::new(),
             synced: Notify::new(),
             dirty: Arc::new(Notify::new()),
+            saving: Arc::default(),
         });
         // Writes are coalesced off the request path: with hundreds of
         // sandboxes a full rewrite per update would serialise everything.
@@ -221,12 +273,14 @@ impl Store {
     /// paths and tests that reopen the file).
     pub async fn flush(&self) {
         let Some(p) = self.path.clone() else { return };
+        let saving = self.saving.clone().lock_owned().await;
         let (mut records, held) = {
             let g = self.inner.lock().await;
             (g.0.values().cloned().collect::<Vec<Record>>(), g.1.clone())
         };
         let unnamed = self.unnamed.lock().await.clone();
         let fs_only = self.fs_only.lock().await.clone();
+        let snapshot_owners = self.snapshot_owners.lock().await.clone();
         records.sort_by(|a, b| a.id.cmp(&b.id));
         let written = tokio::task::spawn_blocking(move || {
             let body = serde_json::to_vec_pretty(&Persisted {
@@ -234,19 +288,45 @@ impl Store {
                 held,
                 unnamed,
                 fs_only,
+                snapshot_owners,
             })
             .expect("state");
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            crate::tls::write_file(&p, &body, 0o600).map(|()| p)
+            let written = crate::tls::write_file(&p, &body, 0o600);
+            // Released by the write, not by a caller that stopped waiting.
+            drop(saving);
+            written
         })
         .await;
         match written {
-            Ok(Ok(_)) => {}
+            Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!("compat: saving the state: {e}"),
             Err(e) => tracing::warn!("compat: saving the state: {e}"),
         }
+    }
+
+    /// Claims the Space `name`, which gets no record, until the result is
+    /// dropped: the sweeper would take a build that runs for long for a
+    /// Space nobody owns.
+    pub fn hold_space(&self, name: &str) -> HeldSpace {
+        self.held_spaces
+            .lock()
+            .expect("held spaces")
+            .insert(name.to_string());
+        HeldSpace {
+            held: self.held_spaces.clone(),
+            name: name.to_string(),
+        }
+    }
+
+    /// The Cua names of every Space in use: the records' and the held ones.
+    pub async fn claimed_spaces(&self) -> HashSet<String> {
+        let mut names = self.held_spaces.lock().expect("held spaces").clone();
+        let g = self.inner.lock().await;
+        names.extend(g.0.values().map(|r| r.cua_name.clone()));
+        names
     }
 
     pub async fn insert(&self, r: Record) {
@@ -265,9 +345,30 @@ impl Store {
         self.inner.lock().await.0.get(id).cloned()
     }
 
+    /// Finds the earliest record (by `started_at_ms`, then `id`) matching
+    /// `pred`, without cloning or sorting non-matching records.
+    pub async fn find(&self, pred: impl Fn(&Record) -> bool) -> Option<Record> {
+        self.inner
+            .lock()
+            .await
+            .0
+            .values()
+            .filter(|r| pred(r))
+            .min_by(|a, b| {
+                a.started_at_ms
+                    .cmp(&b.started_at_ms)
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+            .cloned()
+    }
+
     pub async fn all(&self) -> Vec<Record> {
         let mut v: Vec<Record> = self.inner.lock().await.0.values().cloned().collect();
-        v.sort_by_key(|r| (r.started_at_ms, r.id.clone()));
+        v.sort_by(|a, b| {
+            a.started_at_ms
+                .cmp(&b.started_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         v
     }
 
@@ -322,7 +423,35 @@ impl Store {
         self.unnamed.lock().await.contains(id)
     }
 
+    /// Takes the snapshot name `id` for the API key `key_id`; `None` when it
+    /// is another key's.
+    pub async fn claim_snapshot(&self, id: &str, key_id: &str) -> Option<Claim> {
+        let mut owners = self.snapshot_owners.lock().await;
+        match owners.get(id) {
+            Some(o) if o == key_id => Some(Claim::Held),
+            Some(_) => None,
+            None => {
+                owners.insert(id.to_string(), key_id.to_string());
+                drop(owners);
+                self.save();
+                Some(Claim::New)
+            }
+        }
+    }
+
+    /// Whether the API key `key_id` may see and use the checkpoint `id`: not
+    /// when another key made it. One no gateway key made (with `cua`, or by
+    /// an earlier version) is everybody's.
+    pub async fn may_use_snapshot(&self, id: &str, key_id: &str) -> bool {
+        self.snapshot_owners
+            .lock()
+            .await
+            .get(id)
+            .is_none_or(|o| o == key_id)
+    }
+
     pub async fn forget_snapshot(&self, id: &str) {
+        self.snapshot_owners.lock().await.remove(id);
         self.unnamed.lock().await.remove(id);
         self.fs_only.lock().await.remove(id);
         self.save();
@@ -346,10 +475,7 @@ impl Store {
             .values()
             .filter(|r| !skip.contains(&r.id))
             .flat_map(|r| {
-                let soft = (!r.paused || r.on_timeout == OnTimeout::Kill)
-                    .then_some(r.end_at_ms)
-                    .flatten();
-                [soft, r.hard_end_at_ms]
+                [r.soft_end(), r.hard_end_at_ms]
                     .into_iter()
                     .flatten()
                     .map(|t| (t, r.id.clone()))
@@ -390,11 +516,15 @@ pub async fn reaper(store: Arc<Store>, backend: Arc<dyn Backend>) {
     }
 }
 
-/// Ends one sandbox now, as its lifetime policy says.
+/// Ends one sandbox whose lifetime ran out, as its policy says. A lifetime
+/// extended since the caller looked leaves it alone.
 pub async fn expire(store: &Store, backend: &dyn Backend, id: &str) {
     let Some(r) = store.get(id).await else { return };
     if r.hard_end_at_ms.is_some_and(|t| t <= now_ms()) {
         kill(store, backend, id).await;
+        return;
+    }
+    if r.soft_end().is_none_or(|t| t > now_ms()) {
         return;
     }
     if r.paused {
@@ -420,7 +550,7 @@ pub async fn expire(store: &Store, backend: &dyn Backend, id: &str) {
                         }
                         match r.delete_after_pause_ms {
                             Some(d) => {
-                                r.end_at_ms = Some(now_ms() + d);
+                                r.end_at_ms = Some(deadline_in(d));
                                 r.on_timeout = OnTimeout::Kill;
                             }
                             None => r.end_at_ms = None,
@@ -579,6 +709,57 @@ mod tests {
             "the reaper missed the new deadline"
         );
         assert!(store.get("far").await.is_some());
+    }
+
+    /// The reaper picks a sandbox, and its client extends it before the
+    /// reaper's task runs.
+    #[tokio::test]
+    async fn a_lifetime_extended_just_in_time_is_kept() {
+        let backend = MockBackend::new();
+        made(&backend, "a").await;
+        let store = Store::open(None).unwrap();
+        store.insert(rec("a", "a", Some(now_ms() + 60_000))).await;
+        expire(&store, &backend, "a").await;
+        assert!(store.get("a").await.is_some());
+        assert_eq!(backend.names().await, ["a"]);
+    }
+
+    #[test]
+    fn huge_lifetimes_do_not_wrap() {
+        for ms in [0, 1000, u64::MAX / 2, u64::MAX] {
+            let at = deadline_in(ms);
+            assert!(at >= now_ms().saturating_sub(1000), "{ms}: {at}");
+        }
+        assert!(instant_in(Duration::MAX) > std::time::Instant::now());
+    }
+
+    #[tokio::test]
+    async fn a_held_space_is_claimed_until_it_is_let_go() {
+        let store = Store::open(None).unwrap();
+        store.insert(rec("x", "cx", None)).await;
+        let held = store.hold_space("build");
+        assert_eq!(store.claimed_spaces().await.len(), 2);
+        drop(held);
+        assert_eq!(store.claimed_spaces().await, ["cx".to_string()].into());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_state_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("state.json");
+        std::fs::write(&p, b"{\"records\": [{\"id\": \"x\"").unwrap();
+        assert!(Store::open(Some(p.clone())).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"{\"records\": [{\"id\": \"x\"");
+    }
+
+    #[test]
+    fn debug_shows_no_secret_values() {
+        let mut r = rec("x", "cx", None);
+        r.env_vars.insert("TOKEN".into(), "hunter2".into());
+        r.extra.insert("ssh".into(), "hunter3".into());
+        let shown = format!("{r:?}");
+        assert!(shown.contains("TOKEN"));
+        assert!(!shown.contains("hunter"), "{shown}");
     }
 
     #[tokio::test]

@@ -229,6 +229,16 @@ export const registrySecret = {
     new RegistrySecret.AwsEcr(region ? { region } : {}),
 }
 
+// What a log line, `console.log` or `JSON.stringify` shows of a `Basic` secret,
+// on its own or inside sandbox options. The password still reaches the SDK
+// core, which reads `inner`.
+const redactedBasic = function (this: InstanceType<typeof RegistrySecret.Basic>) {
+  return { tag: this.tag, inner: { ...this.inner, password: "***" } }
+}
+for (const hook of ["toJSON", Symbol.for("nodejs.util.inspect.custom")]) {
+  Object.defineProperty(RegistrySecret.Basic.prototype, hook, { value: redactedBasic })
+}
+
 type StringMap = Record<string, string> | Map<string, string>
 type PortMap = Record<string, number> | Map<string, number>
 

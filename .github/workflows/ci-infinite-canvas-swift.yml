@@ -10,8 +10,8 @@ name: "CI: infinite-canvas (Swift)"
 #
 # The macOS build is 28 to 33 minutes, so PRs and pushes to main run it only when
 # something it compiles or reads changes: the sample, the Swift packages, the
-# SDK crate the binding is generated from, the composite actions it runs and
-# the cursor theme (the map and the reasons are in
+# SDK crate the binding is generated from and the composite actions it runs
+# (the map and the reasons are in
 # .github/scripts/ci_swift_samples_scope.py). There is no event-level `paths:`
 # filter: the cheap ubuntu `scope` job always runs and decides, so the `ci:full`
 # label, every push to main and the nightly schedule reach it. The nightly full
@@ -108,7 +108,9 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
@@ -121,8 +123,6 @@ jobs:
         run: |
           (cd libs/cua && cargo build --locked --release -p cua-sdk-native)
           node libs/cua/scripts/stage-uniffi-library.mjs --only=swift
-      - name: Cursor theme is the driver's
-        run: examples/infinite-canvas-swift/scripts/sync-cursor-assets.sh --check
       - name: Test the sample
         timeout-minutes: 20
         run: examples/infinite-canvas-swift/scripts/test.sh
@@ -142,7 +142,9 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua

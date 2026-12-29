@@ -12,7 +12,7 @@ mkdir -m 700 "$work/runtime" "$work/home"
 env -i HOME="$work/home" USER="$(id -un)" PATH=/usr/bin:/bin LANG=C.UTF-8 XDG_RUNTIME_DIR="$work/runtime" \
   XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma- LIBGL_ALWAYS_SOFTWARE=1 \
   QT_PLUGIN_PATH="$work/plugins" CUA_DRIVER_RS_ENABLE_WAYLAND=1 CUA_DRIVER_RS_TELEMETRY_ENABLED=0 \
-  CUA_DRIVER_RS_UPDATE_CHECK=0 timeout -k 5s 45s dbus-run-session -- bash -s -- "$driver" <<'SESSION'
+  timeout -k 5s 45s dbus-run-session -- bash -s -- "$driver" <<'SESSION'
 set -euo pipefail
 cd "$HOME"
 mkdir -p .config .local/share/applications

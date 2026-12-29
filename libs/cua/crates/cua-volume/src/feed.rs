@@ -53,6 +53,8 @@ pub const RETAIN: Duration = Duration::from_secs(24 * 3600);
 pub const HEARTBEAT: Duration = Duration::from_secs(30);
 /// Failed polls in a row before the feed reports `offline`.
 pub const OFFLINE_AFTER: u32 = 3;
+/// Entries asked for at once.
+const PAGE: usize = 1000;
 /// Events kept for [`Feed::events`].
 const MAX_EVENTS: usize = 2000;
 /// Conflicts kept.
@@ -219,9 +221,9 @@ impl DeviceId {
             id: new_id()[..12].to_string(),
             name: name.unwrap_or_else(host_name),
         };
-        std::fs::create_dir_all(state)?;
         cua_home::guard_write(&p)?;
-        std::fs::write(&p, serde_json::to_vec_pretty(&d)?)?;
+        crate::create_private_dir(state)?;
+        cua_home::write_private(&p, &serde_json::to_vec_pretty(&d)?)?;
         Ok(d)
     }
 }
@@ -735,14 +737,41 @@ impl Feed {
     async fn compact(&self) {
         let cutoff = now_ms().saturating_sub(RETAIN.as_millis() as u64);
         let b = self.drive.backend();
-        let Ok(old) = b.list_after(FEED_PREFIX, "", 1000).await else {
-            return;
-        };
-        for m in old {
-            if ts_of(&m.key).is_some_and(|t| t < cutoff) {
-                let _ = b.delete(&m.key, Condition::None).await;
-            } else {
-                break;
+        let mut after = String::new();
+        loop {
+            let Ok(old) = b.list_after(FEED_PREFIX, &after, PAGE).await else {
+                return;
+            };
+            let more = old.len() >= PAGE;
+            for m in old {
+                match ts_of(&m.key) {
+                    Some(t) if t >= cutoff => return,
+                    Some(_) => {
+                        let _ = b.delete(&m.key, Condition::None).await;
+                    }
+                    // Not an entry.
+                    None => {}
+                }
+                after = m.key;
+            }
+            if !more {
+                return;
+            }
+        }
+    }
+
+    /// Every entry after `start_after`: however many there are, the newest
+    /// are among them.
+    async fn entries_after(&self, mut start_after: String) -> Result<Vec<String>> {
+        let b = self.drive.backend();
+        let mut keys = vec![];
+        loop {
+            let page = b.list_after(FEED_PREFIX, &start_after, PAGE).await?;
+            let more = page.len() >= PAGE;
+            keys.extend(page.into_iter().map(|m| m.key));
+            match keys.last() {
+                Some(last) if more => start_after = last.clone(),
+                _ => return Ok(keys),
             }
         }
     }
@@ -754,8 +783,7 @@ impl Feed {
             let st = self.state.lock().unwrap();
             format!("{FEED_PREFIX}{:013}", st.cursor_ms)
         };
-        let b = self.drive.backend();
-        let listed = match b.list_after(FEED_PREFIX, &start_after, 1000).await {
+        let listed = match self.entries_after(start_after).await {
             Ok(l) => l,
             Err(e) => {
                 let mut st = self.state.lock().unwrap();
@@ -768,10 +796,10 @@ impl Feed {
             let st = self.state.lock().unwrap();
             listed
                 .into_iter()
-                .map(|m| m.key)
                 .filter(|k| !st.seen.contains(k))
                 .collect()
         };
+        let b = self.drive.backend();
         let mut remote = vec![];
         for key in &fresh {
             let mine = device_of(key) == Some(self.device.id.as_str());
@@ -800,7 +828,9 @@ impl Feed {
             for k in &fresh {
                 st.seen.insert(k.clone());
             }
-            if let Some(t) = newest {
+            // The entry of a clock that runs ahead does not take the cursor
+            // past what everyone else has still to say.
+            if let Some(t) = newest.map(|t| t.min(now)) {
                 st.cursor_ms = st.cursor_ms.max(t.saturating_sub(SKEW.as_millis() as u64));
             }
             // Forget seen keys that fell behind the cursor.
@@ -856,12 +886,19 @@ pub fn conflict_path(key: &str, device_name: &str, ts_ms: u64) -> String {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    let device: String = device_name
+    let device: String = device_name.chars().take(40).collect();
+    // The copy is a new name, so it has to be a portable one.
+    let name: String = format!("{stem} (conflict from {device} {}){ext}", stamp(ts_ms))
         .chars()
-        .map(|c| if c == '/' { '-' } else { c })
-        .take(40)
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect();
-    format!("{dir}{stem} (conflict from {device} {}){ext}", stamp(ts_ms))
+    format!("{dir}{name}")
 }
 
 /// `yyyy-mm-dd hh.mm.ss` (UTC) for a unix ms time.
@@ -886,6 +923,78 @@ mod tests {
     use super::*;
     use crate::fs::FsBackend;
     use crate::{Context, Drive};
+
+    fn device(id: &str) -> DeviceId {
+        DeviceId {
+            id: id.into(),
+            name: id.into(),
+        }
+    }
+
+    /// Without a disk under it: these tests make many entries.
+    fn shelf(dir: &Path) -> (Drive, Arc<Feed>) {
+        let d = Drive::new(Arc::new(crate::shelf::Shelf::default()), dir);
+        let f = Feed::new(&d, device("here"));
+        (d, f)
+    }
+
+    async fn announce(d: &Drive, by: &str, ts_ms: u64, key: &str) {
+        let e = FeedEntry {
+            ts_ms,
+            device: by.into(),
+            op: "put".into(),
+            key: key.into(),
+            version: String::new(),
+            etag: String::new(),
+            size: 0,
+        };
+        let body = serde_json::to_vec(&e).unwrap();
+        let b = d.backend();
+        b.put(&entry_key(&e), body, Condition::None).await.unwrap();
+    }
+
+    /// More changes at once than one listing returns: all of them arrive.
+    #[tokio::test]
+    async fn a_burst_of_changes_arrives_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, f) = shelf(dir.path());
+        let now = now_ms();
+        for i in 0..1005 {
+            announce(&d, "other", now + i as u64 / 100, &format!("public/{i}")).await;
+        }
+        let mut found = f.poll_once().await;
+        found += f.poll_once().await;
+        assert_eq!(found, 1005);
+    }
+
+    /// One machine's clock is an hour ahead: what the others change after it
+    /// still arrives.
+    #[tokio::test]
+    async fn a_clock_that_runs_ahead_hides_nobody_elses_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, f) = shelf(dir.path());
+        announce(&d, "ahead", now_ms() + 3_600_000, "public/a").await;
+        assert_eq!(f.poll_once().await, 1);
+        announce(&d, "right", now_ms(), "public/b").await;
+        assert_eq!(f.poll_once().await, 1);
+        assert_eq!(f.last_writer("public/b").as_deref(), Some("right"));
+        assert_eq!(f.poll_once().await, 0);
+    }
+
+    #[tokio::test]
+    async fn old_entries_all_go_whatever_else_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, f) = shelf(dir.path());
+        let b = d.backend();
+        let odd = format!("{FEED_PREFIX}!notes");
+        b.put(&odd, vec![], Condition::None).await.unwrap();
+        for i in 0..1005 {
+            announce(&d, "other", 1_000 + i as u64, "public/old").await;
+        }
+        announce(&d, "other", now_ms(), "public/new").await;
+        f.compact().await;
+        assert_eq!(b.list(FEED_PREFIX).await.unwrap().len(), 2);
+    }
 
     struct Seen(Mutex<Vec<FeedEntry>>);
     impl RemoteListener for Seen {

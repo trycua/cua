@@ -12,9 +12,10 @@ pub struct Identity {
     pub uid: u32,
     /// Primary group id.
     pub gid: u32,
-    /// The login name, when `/etc/passwd` has one (its supplementary groups
-    /// come from `initgroups`).
-    pub name: Option<String>,
+    /// The login name whose supplementary groups the process gets (from
+    /// `initgroups`): the `/etc/passwd` user, unless the spec names a group.
+    /// An explicit group is then the only one, as in container engines.
+    pub groups_of: Option<String>,
     /// Home directory from `/etc/passwd`, when it has the user.
     pub home: Option<String>,
 }
@@ -59,7 +60,7 @@ pub fn resolve(spec: &str, passwd: &str, group: &str) -> Result<Identity, String
         return Err(format!("empty user in {spec:?}"));
     }
     let entry = passwd_entry(passwd, user);
-    let (uid, mut gid, name, home) = match (&entry, user.parse::<u32>()) {
+    let (uid, mut gid, mut groups_of, home) = match (&entry, user.parse::<u32>()) {
         (Some(f), _) => {
             let uid: u32 = f[2]
                 .parse()
@@ -80,11 +81,12 @@ pub fn resolve(spec: &str, passwd: &str, group: &str) -> Result<Identity, String
     if let Some(g) = grp {
         gid = group_id(group, g)
             .ok_or_else(|| format!("no group {g:?} in the image's /etc/group"))?;
+        groups_of = None;
     }
     Ok(Identity {
         uid,
         gid,
-        name,
+        groups_of,
         home,
     })
 }
@@ -106,7 +108,7 @@ mod tests {
             Identity {
                 uid: 1000,
                 gid: 1000,
-                name: Some("node".into()),
+                groups_of: Some("node".into()),
                 home: Some("/home/node".into())
             }
         );
@@ -117,11 +119,11 @@ mod tests {
     #[test]
     fn a_uid_takes_its_passwd_entry_or_stands_alone() {
         let i = resolve("1000", PASSWD, GROUP).unwrap();
-        assert_eq!(i.name.as_deref(), Some("node"));
+        assert_eq!(i.groups_of.as_deref(), Some("node"));
         assert_eq!(i.gid, 1000);
         let lone = resolve("4242", PASSWD, GROUP).unwrap();
         assert_eq!(
-            (lone.uid, lone.gid, lone.name, lone.home),
+            (lone.uid, lone.gid, lone.groups_of, lone.home),
             (4242, 4242, None, None)
         );
     }
@@ -131,6 +133,17 @@ mod tests {
         assert_eq!(resolve("node:staff", PASSWD, GROUP).unwrap().gid, 50);
         assert_eq!(resolve("node:7", PASSWD, GROUP).unwrap().gid, 7);
         assert_eq!(resolve("4242:staff", PASSWD, GROUP).unwrap().gid, 50);
+    }
+
+    /// `node` is also in `staff`: a spec that names a group must not add it.
+    #[test]
+    fn an_explicit_group_is_the_only_group() {
+        for spec in ["node:7", "node:node", "1000:7"] {
+            let identity = resolve(spec, PASSWD, GROUP).unwrap();
+            assert_eq!(identity.groups_of, None, "{spec}");
+        }
+        let identity = resolve("node", PASSWD, GROUP).unwrap();
+        assert_eq!(identity.groups_of.as_deref(), Some("node"));
     }
 
     #[test]

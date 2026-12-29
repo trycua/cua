@@ -400,7 +400,7 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
   run_test protected-permission-prompt-socket "${test_runner[@]}" test -p cua-driver \
     --test permission_prompt_authorization_test -- --test-threads=1
   run_test protected-host-self-launch "${test_runner[@]}" test -p platform-macos \
-    --lib launch_app::tests -- --test-threads=1
+    --lib os::launch::tests -- --test-threads=1
   run_test sdk-runtime-contract "${test_runner[@]}" test -p cua-driver-sdk --lib -- --test-threads=1
   run_test sdk-runtime-configuration "${test_runner[@]}" test -p cua-driver-sdk \
     --test runtime_configuration -- --test-threads=1
@@ -421,6 +421,9 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
     --nocapture --test-threads=1
   run_test webkit-background-paste "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
     --ignored --exact webkit_background_paste_runs_the_edit_menu_item \
+    --nocapture --test-threads=1
+  run_test web-set-value-numeric-text "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
+    --ignored --exact web_set_value_keeps_numeric_text_exact \
     --nocapture --test-threads=1
 fi
 if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
@@ -447,7 +450,6 @@ macos-swiftui-menu-open-ax-background|harness_swiftui_menu_button_background
 macos-swiftui-menu-open-after-user-input-ax-background|harness_swiftui_menu_button_waits_for_the_user_to_go_idle
 macos-swiftui-menu-open-while-typing-ax-background|harness_swiftui_menu_button_never_rises_while_the_user_types
 macos-swiftui-form-toggle-label-ax-not-applicable|harness_swiftui_form_toggle_label
-macos-swiftui-verify-state-ax-not-applicable|harness_swiftui_verify_state
 EOF
 
   if native_retry_filter_active; then

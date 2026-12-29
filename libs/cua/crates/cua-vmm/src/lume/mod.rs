@@ -192,10 +192,6 @@ fn macos_mount_shares(mounts: &[crate::Mount]) -> Result<Vec<SharedDir>> {
     Ok(out)
 }
 
-/// Official installer (same one the docs and the Python SDK point to).
-pub const INSTALL_URL: &str =
-    "https://raw.githubusercontent.com/trycua/cua/main/libs/lume/scripts/install.sh";
-
 /// Configuration for [`LumeRuntime`].
 #[derive(Clone, Debug)]
 pub struct LumeConfig {
@@ -210,8 +206,6 @@ pub struct LumeConfig {
     pub url: String,
     /// Start `lume serve` when the API is unreachable.
     pub spawn_serve: bool,
-    /// Run the official installer when the `lume` binary is missing.
-    pub allow_install: bool,
     /// State for Linux disk conversions and seeds (default `~/.cua/vmm/lume`).
     pub root: PathBuf,
     /// How long to wait for a booted VM to report an IP.
@@ -232,7 +226,6 @@ impl Default for LumeConfig {
                 std::env::var("LUME_API").ok().as_deref(),
             )),
             spawn_serve: true,
-            allow_install: false,
             root: default_root(),
             ip_timeout: Duration::from_secs(300),
             pull_timeout: Duration::from_secs(3600),
@@ -284,14 +277,11 @@ fn read_gateway(dir: &std::path::Path) -> Option<LumeGateway> {
         .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
-/// Writes [`GATEWAY_FILE`] into `dir` atomically via a temporary file and
-/// rename (matching [`crate::netgw::write_rules_named`]) so concurrent readers
+/// Writes [`GATEWAY_FILE`] into `dir` atomically (matching [`crate::netgw::write_rules_named`]) so concurrent readers
 /// never see a half-written record.
 fn write_gateway(dir: &std::path::Path, gw: &LumeGateway) -> Result<()> {
     let path = dir.join(GATEWAY_FILE);
-    let tmp = dir.join(format!("{GATEWAY_FILE}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(gw)?)?;
-    std::fs::rename(&tmp, &path)
+    host::write_atomic(&path, &serde_json::to_vec_pretty(gw)?)
         .map_err(|e| VmmError::other(format!("write the gateway record {}: {e}", path.display())))
 }
 
@@ -364,6 +354,99 @@ struct MacosCommandExec {
 fn protected(settings: &crate::network::NetworkSettings) -> bool {
     crate::network::Mode::from_env() == crate::network::Mode::Secure
         && settings.preset != crate::network::NetworkPreset::Unprotected
+}
+
+/// The network a VM boots with, as its [`NETWORK_FILE`] says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KeptNetwork {
+    /// Behind its own gateway, which enforces these settings.
+    Protected(Box<crate::network::NetworkSettings>),
+    /// On Apple's NAT with no gateway: chosen, and recorded as the
+    /// `unprotected` preset.
+    Unprotected,
+}
+
+const NETWORK_FILE: &str = "network.json";
+const PORTS_FILE: &str = "ports.json";
+
+/// [`crate::network::NetworkSettings`] read strictly: a field this build does
+/// not know, or a missing `preset` or `custom_base` (every record has both),
+/// is an error. A default in their place could be more open than what the
+/// user chose.
+#[derive(serde::Deserialize)]
+#[serde(remote = "crate::network::NetworkSettings", deny_unknown_fields)]
+struct StrictSettings {
+    preset: crate::network::NetworkPreset,
+    #[serde(default)]
+    localhost_ports: Vec<u16>,
+    #[serde(default)]
+    all_localhost_ports: bool,
+    #[serde(default, with = "StrictLists")]
+    custom: crate::egress::EgressPolicy,
+    custom_base: crate::network::NetworkPreset,
+    #[serde(default)]
+    widened_by: Option<String>,
+    #[serde(default)]
+    via: Option<crate::network::EgressVia>,
+}
+
+/// The lists of [`StrictSettings`].
+#[derive(serde::Deserialize)]
+#[serde(remote = "crate::egress::EgressPolicy", deny_unknown_fields)]
+struct StrictLists {
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    deny: Vec<String>,
+}
+
+/// Whether a VM can be given `settings`: they are valid, and `unprotected`
+/// carries no rules and no exit. Nothing enforces those without a gateway, so
+/// they would be dropped without a word.
+fn check_settings(
+    settings: &crate::network::NetworkSettings,
+) -> std::result::Result<(), crate::egress::PolicyError> {
+    settings.validate()?;
+    if settings.preset == crate::network::NetworkPreset::Unprotected
+        && (!settings.custom.is_empty() || settings.via.is_some())
+    {
+        return Err(crate::egress::PolicyError(
+            "no protection takes no allow or deny list and no exit: nothing would enforce them; \
+             pick another preset"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads a [`NETWORK_FILE`]'s contents ([`StrictSettings`]), which must also
+/// make sense ([`check_settings`]). The error says why not.
+fn parse_network(data: &[u8]) -> std::result::Result<KeptNetwork, String> {
+    let mut de = serde_json::Deserializer::from_slice(data);
+    let settings = StrictSettings::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    check_settings(&settings).map_err(|e| e.0)?;
+    Ok(match settings.preset {
+        crate::network::NetworkPreset::Unprotected => KeptNetwork::Unprotected,
+        _ => KeptNetwork::Protected(Box::new(settings)),
+    })
+}
+
+/// Whether nothing is at `path`. One that cannot be looked at may be there.
+fn absent(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Why VM `name` does not start: its network record at `path` cannot be
+/// trusted (`why`), and how to give it one again.
+fn network_refused(name: &str, path: &std::path::Path, why: &str) -> VmmError {
+    VmmError::other(format!(
+        "the network settings of VM {name} ({}) {why}, so Cua will not start it: it could run \
+         without the network protection it was given. Its disk is untouched. While it is stopped, \
+         set its network again with `cua network set {name} --network internet` (or the network \
+         it should have), then start it",
+        path.display()
+    ))
 }
 
 /// What a macOS VM's gateway knows: the guest's resolver is the gateway
@@ -639,6 +722,45 @@ pub fn lume_bin_for(channel: CuaChannel) -> Option<PathBuf> {
     builtin::resolve_for(channel, builtin::LumeSource::current())
 }
 
+/// Deletes VM `name`, which this cua home made, and forgets its record only
+/// once Lume no longer has the VM: one that outlives its record could never
+/// be deleted again.
+async fn delete_and_forget(client: &LumeClient, name: &str) -> Result<()> {
+    if let Err(e) = client.delete(name).await
+        // The answer may be lost after the VM went.
+        && !matches!(client.get(name).await, Ok(None))
+    {
+        return Err(e);
+    }
+    OwnedVms::default().forget(name);
+    Ok(())
+}
+
+/// Removes the clone `name` that Lume finished after its start was cancelled.
+/// It is recorded first, so a delete that fails leaves a VM Cua can delete.
+async fn undo_clone(
+    client: LumeClient,
+    name: String,
+    root: PathBuf,
+    base: String,
+    create_id: Option<String>,
+) {
+    OwnedVms::default().mark_with_create(
+        &name,
+        OwnedKind::Instance,
+        Some(&base),
+        create_id.as_deref(),
+    );
+    match delete_and_forget(&client, &name).await {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(root.join(&name));
+        }
+        Err(e) => {
+            tracing::warn!(vm = %name, error = %e, "could not delete a cancelled clone; it stays recorded")
+        }
+    }
+}
+
 /// Deletes a clone whose create was cut off (dropped) before its first
 /// boot was requested: Lume finishes a clone whose request was dropped, so
 /// the delete waits (bounded) for the VM to appear.
@@ -677,7 +799,9 @@ impl Drop for CloneGuard {
             return;
         }
         let still_owned = |name: &str, create_id: Option<&str>| {
-            create_id.is_none_or(|cid| OwnedVms::default().create_id(name).as_deref() == Some(cid))
+            let owned = OwnedVms::default();
+            owned.owns(name)
+                && create_id.is_none_or(|cid| owned.create_id(name).as_deref() == Some(cid))
         };
         if !still_owned(&self.name, self.create_id.as_deref()) {
             return;
@@ -690,10 +814,12 @@ impl Drop for CloneGuard {
         );
         crate::cleanup::spawn(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-            loop {
+            // Whether Lume no longer has the VM.
+            let gone = loop {
                 if !still_owned(&name, create_id.as_deref()) {
                     return;
                 }
+                let late = tokio::time::Instant::now() >= deadline;
                 match client.get(&name).await {
                     Ok(Some(vm)) if vm.status != "provisioning" => {
                         if !still_owned(&name, create_id.as_deref()) {
@@ -706,23 +832,30 @@ impl Drop for CloneGuard {
                             return;
                         }
                         match client.delete(&name).await {
-                            Ok(()) => tracing::info!(vm = %name, "deleted a cancelled clone"),
+                            Ok(()) => {
+                                tracing::info!(vm = %name, "deleted a cancelled clone");
+                                break true;
+                            }
                             Err(e) => {
-                                tracing::warn!(vm = %name, error = %e, "could not delete a cancelled clone")
+                                tracing::warn!(vm = %name, error = %e, "could not delete a cancelled clone");
+                                // The answer may be lost after the VM went.
+                                break matches!(client.get(&name).await, Ok(None));
                             }
                         }
-                        break;
                     }
-                    _ if tokio::time::Instant::now() >= deadline => break,
+                    Ok(None) if late => break true,
+                    _ if late => break false,
                     _ => tokio::time::sleep(Duration::from_millis(250)).await,
                 }
-            }
+            };
             if !still_owned(&name, create_id.as_deref()) {
                 return;
             }
             crate::netgw::stop(&dir).await;
             let _ = std::fs::remove_dir_all(gateway_run_dir(&dir));
-            if !still_owned(&name, create_id.as_deref()) {
+            // A VM Lume may still have keeps its record and its files, so it
+            // can be deleted later.
+            if !gone || !still_owned(&name, create_id.as_deref()) {
                 return;
             }
             OwnedVms::default().forget(&name);
@@ -731,9 +864,44 @@ impl Drop for CloneGuard {
     }
 }
 
+fn is_reserved_root_entry(name: &str) -> bool {
+    ["owned", "xdg", "tmp", "derive"]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// Removes `dir` only when it is a real directory (not a symlink or file).
+fn remove_dir_if_dir(dir: &std::path::Path) {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Tracks a newly created per-instance directory owned by a `start_vm` attempt
+/// (`Some(dir)`), or `None` when the directory already existed.
+///
+/// Dropping this value is intentionally a no-op (fail-closed): `start_vm`
+/// crosses `.await` points (`managed_ssh`, `prepare_linux`, `client.create`,
+/// and the post-failure `client.get` lookup), and synchronously deleting `dir`
+/// in `Drop` on future cancellation could wipe a directory owned by a
+/// concurrent create or an in-flight `client.create`. Callers explicitly take
+/// the path and call `LumeRuntime::remove_new_dir_if_absent` on failure; a
+/// cancelled attempt leaves at most an orphan directory for `cleanup_orphan`.
+struct NewDirGuard(Option<PathBuf>);
+
+impl NewDirGuard {
+    fn is_armed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
 impl LumeRuntime {
     pub fn new(cfg: LumeConfig) -> Self {
-        let client = LumeClient::new(serving_url(&cfg.url));
+        let client = LumeClient::for_channel(serving_url(&cfg.url), cfg.channel);
         Self {
             cfg,
             client,
@@ -769,6 +937,68 @@ impl LumeRuntime {
         }
     }
 
+    /// Returns `self.cfg.root.join(name)` when `name` is a valid single-segment
+    /// instance name that does not collide with an internal directory under
+    /// `self.cfg.root`.
+    fn instance_dir(&self, name: &str) -> Option<PathBuf> {
+        if validate_name(name).is_err() || is_reserved_root_entry(name) {
+            return None;
+        }
+        Some(self.cfg.root.join(name))
+    }
+
+    /// Atomically creates `self.cfg.root.join(name)` if it does not already
+    /// exist, returning an armed guard only when this call created it.
+    fn create_new_instance_dir(&self, name: &str) -> Result<NewDirGuard> {
+        let Some(dir) = self.instance_dir(name) else {
+            return Err(VmmError::invalid(format!(
+                "reserved or invalid Lume instance name '{name}'"
+            )));
+        };
+        std::fs::create_dir_all(&self.cfg.root)?;
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Ok(NewDirGuard(Some(dir))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(NewDirGuard(None)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Removes a newly created per-instance directory only when Lume positively
+    /// confirms `name` does not exist and `dir` is still a real directory.
+    /// Existing VMs (`Ok(Some(_))`) and lookup errors (`Err(_)`) fail closed so
+    /// a live or concurrent VM's state is never removed.
+    async fn remove_new_dir_if_absent(&self, name: &str, dir: Option<PathBuf>) {
+        if let Some(dir) = dir
+            && matches!(self.client.get(name).await, Ok(None))
+        {
+            remove_dir_if_dir(&dir);
+        }
+    }
+
+    /// Removes orphaned per-instance host state under `self.cfg.root.join(name)`
+    /// (gateway, state directory, and GPU preference) without contacting or
+    /// starting `lume serve`. Returns `Ok(true)` when a directory was removed.
+    async fn remove_orphan_dir(&self, name: &str) -> Result<bool> {
+        let Some(dir) = self.instance_dir(name) else {
+            return Ok(false);
+        };
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        self.stop_gateway(name).await;
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                self.forget_gpu(name);
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Before a macOS VM boots: GPU acceleration's host preference, when
     /// the VM has it.
     async fn before_macos_boot(&self, name: &str) -> Result<()> {
@@ -782,12 +1012,20 @@ impl LumeRuntime {
     /// that has ended: a protected macOS VM, running, whose gateway process
     /// is gone. Its network cable is cut for good (a gateway cannot be
     /// attached to a VM that already runs), so nothing reaches its agent.
-    fn gateway_lost(&self, name: &str, vm: &VmDetails) -> bool {
-        vm.os.eq_ignore_ascii_case("macos")
+    /// An error when its network record is damaged: it could not start
+    /// again, so it is not stopped to be mended.
+    fn gateway_lost(&self, name: &str, vm: &VmDetails) -> Result<bool> {
+        Ok(vm.os.eq_ignore_ascii_case("macos")
             && map_status(&vm.status) == Status::Running
-            && self.kept_network(name).is_some()
-            && self.load_gateway(name).is_some()
+            && self.gateway_ended(name)?)
+    }
+
+    /// The part of [`Self::gateway_lost`] this Mac's files tell: `name` has a
+    /// gateway record, no such gateway runs, and its network is protected.
+    fn gateway_ended(&self, name: &str) -> Result<bool> {
+        Ok(self.load_gateway(name).is_some()
             && !crate::netgw::gateway_running(&self.cfg.root.join(name))
+            && self.boot_network(name)? != KeptNetwork::Unprotected)
     }
 
     /// Makes a running protected macOS VM whose gateway ended reachable
@@ -797,7 +1035,7 @@ impl LumeRuntime {
     /// in the guest is lost, as in any restart; left as it is the VM would
     /// run without a network and without its agent.
     async fn mend_gateway(&self, name: &str, vm: VmDetails) -> Result<VmDetails> {
-        if !self.gateway_lost(name, &vm) {
+        if !self.gateway_lost(name, &vm)? {
             return Ok(vm);
         }
         let _one_at_a_time = self.mending.lock().await;
@@ -807,7 +1045,7 @@ impl LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
-        if !self.gateway_lost(name, &vm) {
+        if !self.gateway_lost(name, &vm)? {
             return Ok(vm);
         }
         tracing::warn!(
@@ -850,6 +1088,66 @@ impl LumeRuntime {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The one check in front of everything that changes a VM by name: Lume
+    /// also holds VMs the user made, and only those this cua home recorded
+    /// ([`OwnedVms`]) are its to boot, stop or delete. Any other is
+    /// [`VmmError::NotFound`], as no Space of this home; one cua keeps state
+    /// for without a record is refused in words instead, so nothing takes
+    /// that state for an orphan's.
+    fn verify_owned_vm(&self, name: &str) -> Result<()> {
+        if OwnedVms::default().owns(name) {
+            return Ok(());
+        }
+        if self
+            .instance_dir(name)
+            .is_some_and(|d| std::fs::symlink_metadata(d).is_ok())
+        {
+            return Err(VmmError::Refused(format!(
+                "Lume has a VM named '{name}', but this Cua home has no record of creating it, \
+                 so Cua leaves it alone; manage it with `lume` directly"
+            )));
+        }
+        tracing::debug!(
+            vm = name,
+            "not a VM this cua home created; leaving it alone"
+        );
+        Err(VmmError::NotFound(name.into()))
+    }
+
+    /// Clones `source` (with its saved state when `with_state`) to `new_name`
+    /// and records the clone as `kind`, made from `made_from`, also when the
+    /// caller stops waiting for it: a VM without a record could never be
+    /// deleted again.
+    async fn clone_recorded(
+        &self,
+        source: &str,
+        new_name: &str,
+        with_state: bool,
+        kind: OwnedKind,
+        made_from: &str,
+    ) -> Result<()> {
+        let client = self.client.clone();
+        let (from, to) = (source.to_string(), new_name.to_string());
+        let record = {
+            let (made_from, to) = (made_from.to_string(), to.clone());
+            move || OwnedVms::default().mark(&to, kind, Some(&made_from))
+        };
+        let late = record.clone();
+        crate::cleanup::complete_or_undo(
+            async move {
+                if with_state {
+                    client.clone_vm_with_state(&from, &to).await
+                } else {
+                    client.clone_vm(&from, &to).await
+                }
+            },
+            move |()| async move { late() },
+        )
+        .await?;
+        record();
+        Ok(())
     }
 
     pub fn with_defaults() -> Self {
@@ -959,7 +1257,7 @@ impl LumeRuntime {
         let ports: Vec<u16> = builtin::fallback_ports_for(self.cfg.channel, port).collect();
         for &p in &ports {
             let url = builtin::with_port(old_url, p);
-            let candidate = LumeClient::new(url.clone());
+            let candidate = LumeClient::for_channel(url.clone(), self.cfg.channel);
             if candidate.reachable().await {
                 // Only a Lume known to be current (cua's own from an earlier
                 // run); anything else on the port is left alone.
@@ -1018,45 +1316,12 @@ impl LumeRuntime {
             Some(b) => b,
             // Nothing to ask: the pinned, signed Lume, into cua's own dir.
             None if source.allows_builtin() => builtin::ensure().await?,
-            None if source == builtin::LumeSource::System && !self.cfg.allow_install => {
+            // `runtime.lume = system` downloads nothing.
+            None => {
                 return Err(VmmError::missing(
                     "Lume",
                     "macOS Spaces are set to use this Mac's own Lume, and it is not installed. \
                      Choose Built-in for macOS VMs in Settings (or `cua config set runtime.lume builtin`)",
-                ));
-            }
-            // The official installer is Stable's (`lume`, its LaunchAgent and
-            // port): Local never runs it over a Stable install.
-            None if self.cfg.allow_install && !self.cfg.channel.is_local() => {
-                install_lume().await?;
-                if self.client.reachable().await {
-                    return Ok(()); // installer's LaunchAgent started it
-                }
-                self.bin().ok_or_else(|| {
-                    VmmError::missing(
-                        self.cfg.channel.lume_bin_name(),
-                        format!(
-                            "installer finished but `{}` is not on PATH",
-                            self.cfg.channel.lume_bin_name()
-                        ),
-                    )
-                })?
-            }
-            None if self.cfg.channel.is_local() => {
-                return Err(VmmError::missing(
-                    self.cfg.channel.lume_bin_name(),
-                    format!(
-                        "install it with Lume's install-local.sh, or let cua use its built-in Lume (`cua config set runtime.lume builtin`); `{}` is not on PATH",
-                        self.cfg.channel.lume_bin_name()
-                    ),
-                ));
-            }
-            None => {
-                return Err(VmmError::missing(
-                    "lume",
-                    format!(
-                        "install it with `/bin/bash -c \"$(curl -fsSL {INSTALL_URL})\"` or enable allow_install to let cua do it"
-                    ),
                 ));
             }
         };
@@ -1311,7 +1576,7 @@ impl LumeRuntime {
 
     /// `<root>/<name>/ports.json`: the guest ports `start` published.
     fn ports_file(&self, name: &str) -> PathBuf {
-        self.cfg.root.join(name).join("ports.json")
+        self.cfg.root.join(name).join(PORTS_FILE)
     }
 
     fn save_ports(&self, name: &str, ports: &[u16]) {
@@ -1333,6 +1598,56 @@ impl LumeRuntime {
             .unwrap_or_default()
     }
 
+    /// Persist only after the VM exists and its create ownership is checked,
+    /// but before boot: the gateway reads these settings on its first start.
+    /// `settings` is `None` for a VM on Apple's NAT, which is recorded too. The
+    /// network comes first, so a recorded start always has a network record.
+    fn save_start_metadata(
+        &self,
+        spec: &StartSpec,
+        settings: Option<&crate::network::NetworkSettings>,
+    ) -> Result<()> {
+        match settings {
+            Some(settings) => self.keep_network(&spec.name, settings)?,
+            None => self.keep_unprotected(&spec.name)?,
+        }
+        self.save_ports(&spec.name, &spec.ports);
+        Ok(())
+    }
+
+    /// Before a stopped VM that Lume already has boots for `spec`: the
+    /// network recorded for it stays (what [`Runtime::set_network`] set wins
+    /// over a later spec), and a record that is damaged or was lost refuses
+    /// the start. Only a VM never started before (a fresh fork) takes the
+    /// spec's `settings` (`network`: see [`Self::save_start_metadata`]).
+    fn prepare_existing(
+        &self,
+        spec: &StartSpec,
+        settings: &crate::network::NetworkSettings,
+        network: Option<&crate::network::NetworkSettings>,
+    ) -> Result<()> {
+        let name = &spec.name;
+        match self.kept_network(name)? {
+            Some(kept) => {
+                if kept == KeptNetwork::Unprotected && network.is_some() {
+                    tracing::warn!(
+                        name,
+                        "the VM keeps its recorded network (no protection), not the one this \
+                         start asks for; `cua network set` changes it"
+                    );
+                }
+                self.save_ports(name, &spec.ports);
+                Ok(())
+            }
+            None if self.never_started(name) => {
+                check_settings(settings)?;
+                self.save_start_metadata(spec, network)
+            }
+            // Refused, or recorded as unprotected by its boot.
+            None => self.boot_network(name).map(|_| ()),
+        }
+    }
+
     /// [`Self::instance`], reached through the VM's network gateway when it
     /// has one.
     fn instance_gw(&self, vm: &VmDetails, ssh: Option<&SshAccess>, ports: &[u16]) -> Instance {
@@ -1341,10 +1656,10 @@ impl LumeRuntime {
         i
     }
 
-    /// `<root>/<name>/network.json`: the settings a protected VM's gateway
-    /// enforces (written at start, read at every later run).
+    /// `<root>/<name>/network.json`: the network the VM boots with, written
+    /// at start and read at every later run ([`KeptNetwork`]).
     fn network_file(&self, name: &str) -> PathBuf {
-        self.cfg.root.join(name).join("network.json")
+        self.cfg.root.join(name).join(NETWORK_FILE)
     }
 
     /// `<root>/<name>/gateway.json`: the current run's gateway.
@@ -1352,24 +1667,104 @@ impl LumeRuntime {
         self.cfg.root.join(name).join(GATEWAY_FILE)
     }
 
+    /// Records `settings` as the network of `name`, durably: on an error the
+    /// earlier record is still whole.
     fn keep_network(&self, name: &str, settings: &crate::network::NetworkSettings) -> Result<()> {
         let path = self.network_file(name);
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        std::fs::write(&path, serde_json::to_vec_pretty(settings)?)?;
+        host::write_durable(&path, &serde_json::to_vec_pretty(settings)?).map_err(|e| {
+            VmmError::other(format!(
+                "write the network settings {}: {e}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Records that `name` runs on Apple's NAT by choice, and drops the
+    /// record of a gateway it had before.
+    fn keep_unprotected(&self, name: &str) -> Result<()> {
+        self.keep_network(
+            name,
+            &crate::network::NetworkSettings::preset(crate::network::NetworkPreset::Unprotected),
+        )?;
+        let _ = std::fs::remove_file(self.gateway_file(name));
         Ok(())
     }
 
-    fn forget_network(&self, name: &str) {
-        let _ = std::fs::remove_file(self.network_file(name));
-        let _ = std::fs::remove_file(self.gateway_file(name));
+    /// The network recorded for `name`; `None` when there is no record, an
+    /// error when there is one that cannot be read or understood.
+    fn kept_network(&self, name: &str) -> Result<Option<KeptNetwork>> {
+        let path = self.network_file(name);
+        let data = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(network_refused(
+                    name,
+                    &path,
+                    &format!("cannot be read ({e})"),
+                ));
+            }
+        };
+        parse_network(&data).map(Some).map_err(|e| {
+            network_refused(
+                name,
+                &path,
+                &format!("are damaged or from a newer Cua ({e})"),
+            )
+        })
     }
 
-    fn kept_network(&self, name: &str) -> Option<crate::network::NetworkSettings> {
-        std::fs::read(self.network_file(name))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+    /// The network `name` must boot with. A missing record is an error,
+    /// except for a VM an earlier Cua left on Apple's NAT
+    /// ([`Self::unprotected_before_records`]).
+    fn boot_network(&self, name: &str) -> Result<KeptNetwork> {
+        match self.kept_network(name)? {
+            Some(kept) => Ok(kept),
+            None if self.unprotected_before_records(name) => Ok(KeptNetwork::Unprotected),
+            None => Err(network_refused(
+                name,
+                &self.network_file(name),
+                "are missing",
+            )),
+        }
+    }
+
+    /// Whether `name` was started unprotected by a Cua that recorded only
+    /// protected networks. Such a start wrote `ports.json` and nothing of a
+    /// gateway; a protected one also left its gateway's files, which stay
+    /// when the gateway stops. Any trace of a gateway means no.
+    fn unprotected_before_records(&self, name: &str) -> bool {
+        std::fs::read(self.ports_file(name))
+            .is_ok_and(|b| serde_json::from_slice::<Vec<u16>>(&b).is_ok())
+            && self.no_gateway_trace(name)
+    }
+
+    /// Whether no start of `name` ever got as far as recording anything:
+    /// no network, no ports and no trace of a gateway.
+    fn never_started(&self, name: &str) -> bool {
+        absent(&self.network_file(name))
+            && absent(&self.ports_file(name))
+            && self.no_gateway_trace(name)
+    }
+
+    /// Whether nothing a gateway of `name` leaves behind is there.
+    fn no_gateway_trace(&self, name: &str) -> bool {
+        let dir = self.cfg.root.join(name);
+        absent(&gateway_run_dir(&dir))
+            && [
+                GATEWAY_FILE,
+                crate::netgw::CONFIG_FILE,
+                crate::netgw::RULES_FILE,
+                crate::netgw::EVENTS_FILE,
+                crate::netgw::PID_FILE,
+                crate::netgw::LOG_FILE,
+                crate::tree::PEERS_FILE,
+            ]
+            .iter()
+            .all(|f| absent(&dir.join(f)))
     }
 
     fn load_gateway(&self, name: &str) -> Option<LumeGateway> {
@@ -1383,15 +1778,20 @@ impl LumeRuntime {
     /// gateway hands out its own), and the guest's address is not
     /// reachable from the host anyway. `None` for a VM on Apple's NAT,
     /// which keeps using `lume ssh`. Whenever the VM has kept protected
-    /// network settings or a `gateway.json` record (even if `gateway.json` is
-    /// transiently absent or omits port 22), this returns `Some` so commands
-    /// fail closed rather than falling back to `lume ssh`. Each command checks
+    /// network settings, ones that cannot be read, or a `gateway.json` record
+    /// (even if `gateway.json` is transiently absent or omits port 22), this
+    /// returns `Some` so commands fail closed rather than falling back to
+    /// `lume ssh`. Each command checks
     /// that the gateway still runs and reads its port then
     /// ([`GatewaySshExec`]): one that has ended fails the command rather than
     /// falling back to `lume ssh` or dialling its old port, which may since be
     /// another VM's.
     fn gateway_ssh(&self, name: &str) -> Option<GatewaySshExec> {
-        if self.kept_network(name).is_none() && self.load_gateway(name).is_none() {
+        let on_nat = matches!(
+            self.kept_network(name),
+            Ok(None | Some(KeptNetwork::Unprotected))
+        );
+        if on_nat && self.load_gateway(name).is_none() {
             return None;
         }
         Some(GatewaySshExec {
@@ -1438,10 +1838,12 @@ impl LumeRuntime {
     }
 
     /// [`Self::macos_run`], behind the VM's gateway when its network is
-    /// protected ([`Self::gateway_network`]).
+    /// protected ([`Self::gateway_network`]); an error when its network is
+    /// not known ([`Self::boot_network`]).
     async fn protected_run(&self, name: &str, spec: Option<&StartSpec>) -> Result<RunVm> {
+        let kept = self.boot_network(name)?;
         let mut run = self.macos_run(name, spec)?;
-        run.network = self.gateway_network(name).await?;
+        run.network = self.gateway_network(name, &kept).await?;
         Ok(run)
     }
 
@@ -1466,17 +1868,31 @@ impl LumeRuntime {
     }
 
     /// Starts the gateway of VM `name` for one run and returns its
-    /// `gateway:<socket>` network, when the VM's network is protected
-    /// ([`Self::keep_network`]); `None` for a VM on Apple's NAT. The gateway
-    /// enforces the VM's compiled settings, hands the guest a fixed address
+    /// `gateway:<socket>` network, when `kept` ([`Self::boot_network`]) is
+    /// protected; `None` for a VM on Apple's NAT, which is recorded as such
+    /// if an earlier Cua did not. The gateway enforces the VM's compiled settings, hands the guest a fixed address
     /// by DHCP, and forwards the VM's published ports (and SSH) from the
     /// host's loopback. Because `vfkit` uses a connectionless `unixgram`
     /// socket, any previous gateway for `name` is stopped before starting a
     /// new one so a duplicate process cannot remain behind.
-    async fn gateway_network(&self, name: &str) -> Result<Option<String>> {
-        let Some(settings) = self.kept_network(name) else {
-            self.stop_gateway(name).await;
-            return Ok(None);
+    async fn gateway_network(&self, name: &str, kept: &KeptNetwork) -> Result<Option<String>> {
+        let settings = match kept {
+            KeptNetwork::Protected(settings) => settings.as_ref(),
+            KeptNetwork::Unprotected => {
+                // Read again: another process may have recorded one since.
+                match self.kept_network(name)? {
+                    None => self.keep_unprotected(name)?,
+                    Some(KeptNetwork::Unprotected) => {}
+                    Some(KeptNetwork::Protected(_)) => {
+                        return Err(VmmError::other(format!(
+                            "the network settings of VM {name} changed while it was starting; \
+                             start it again"
+                        )));
+                    }
+                }
+                self.stop_gateway(name).await;
+                return Ok(None);
+            }
         };
         let vm = self
             .client
@@ -1501,7 +1917,7 @@ impl LumeRuntime {
         // before replacing its socket directory, config, and pid file.
         self.stop_gateway(name).await;
         let (rules, domains) = crate::network::compile_named(
-            &settings,
+            settings,
             &gateway_context(),
             crate::network::Mode::from_env(),
         )
@@ -1546,7 +1962,7 @@ impl LumeRuntime {
             &tree_key(name),
             None,
             &dir,
-            crate::tree::ingress_for(Some(&settings), false),
+            crate::tree::ingress_for(Some(settings), false),
         )?;
         let mut config = crate::netgw::config(&net);
         config["tree"] = crate::tree::GatewayTree {
@@ -1611,8 +2027,14 @@ impl LumeRuntime {
                     "needed to convert Linux disks for Lume (`brew install qemu`)",
                 )
             })?;
-            let (s, d) = (src.display().to_string(), raw.display().to_string());
-            host::run(&qemu_img, &["convert", "-q", "-O", "raw", &s, &d]).await?;
+            let src = crate::disk_image::AdmittedDisk::admit(src)?;
+            let (s, d) = (src.path().display().to_string(), raw.display().to_string());
+            let fmt = src.format().as_str();
+            host::run(
+                &qemu_img,
+                &["convert", "-q", "-f", fmt, "-O", "raw", &s, &d],
+            )
+            .await?;
             if let Some(gb) = spec.disk_size_gb {
                 host::run(
                     &qemu_img,
@@ -1640,6 +2062,7 @@ impl LumeRuntime {
         disk: &std::path::Path,
         seed: Option<&std::path::Path>,
     ) -> Result<()> {
+        let kept = self.boot_network(name)?;
         let lume = self
             .lume()?
             .ok_or_else(|| VmmError::missing("lume", "binary needed for Linux disk VMs"))?;
@@ -1659,7 +2082,7 @@ impl LumeRuntime {
             args.push("--mount".into());
             args.push(s.display().to_string());
         }
-        if let Some(network) = self.gateway_network(name).await? {
+        if let Some(network) = self.gateway_network(name, &kept).await? {
             args.push("--network".into());
             args.push(network);
         }
@@ -1796,6 +2219,11 @@ impl LumeRuntime {
                 )));
             }
             if vm.status != "pulling" {
+                // Also for a base from before: one that failed this check
+                // and could not be removed must not pass on the next try.
+                if let Some((_, want)) = lume_tag_and_digest(pinned) {
+                    self.check_pulled_digest(reference, want, base_name).await?;
+                }
                 OwnedVms::default().touch(base_name);
                 return Ok(CheckpointInfo::now(
                     base_name,
@@ -1804,6 +2232,7 @@ impl LumeRuntime {
                 ));
             }
         }
+        let effective_registry = client::pull_registry(reference)?;
         crate::disk::ensure_space(
             &self.vm_dir(),
             lume_pull_need(pull_bytes),
@@ -1821,7 +2250,10 @@ impl LumeRuntime {
         // background after a cancelled create is still the SDK's base (the
         // cache GC can remove it); a cancelled pull's record goes with it.
         OwnedVms::default().mark(base_name, OwnedKind::Base, Some(pinned));
-        let pulled = match creds.filter(|c| c.applies_to(crate::registry_of(reference))) {
+        let creds = creds
+            .map(|c| c.bound_to(reference))
+            .filter(|c| c.applies_to(&effective_registry));
+        let pulled = match &creds {
             // `lume serve`'s pull API takes no credentials: the `lume pull`
             // CLI reads them from its environment (never argv).
             Some(c) => match self.lume()? {
@@ -1990,19 +2422,12 @@ impl LumeRuntime {
     /// Lume pulled `tag` into `base_name`, which is named for digest `want`.
     /// When the tag has moved since (or the reference pinned an older
     /// digest), the pull fetched another image: the base is removed rather
-    /// than kept under `want`'s name for every later clone to inherit. A
-    /// Lume that recorded no digest cannot be checked.
+    /// than kept under `want`'s name for every later clone to inherit. So is
+    /// a base Lume recorded no digest for: nothing shows it is `want`.
     async fn check_pulled_digest(&self, tag: &str, want: &str, base_name: &str) -> Result<()> {
-        let Some(got) = lease::pulled_digest(&host::home_dir(), base_name) else {
-            tracing::warn!(
-                base_name,
-                want,
-                "Lume recorded no manifest digest for the pulled base; it is not checked"
-            );
-            return Ok(());
-        };
+        let got = lease::pulled_digest(&host::home_dir(), base_name);
         // Registries may spell a digest's hex in upper case.
-        if got.eq_ignore_ascii_case(want) {
+        if got.as_ref().is_some_and(|g| g.eq_ignore_ascii_case(want)) {
             return Ok(());
         }
         let note = match self.client.delete(base_name).await {
@@ -2014,11 +2439,17 @@ impl LumeRuntime {
                 " (the pulled base {base_name} could not be removed: {e}; `lume delete {base_name}`)"
             ),
         };
-        Err(VmmError::DigestMoved {
-            tag: tag.into(),
-            want: want.into(),
-            got,
-            note,
+        Err(match got {
+            Some(got) => VmmError::DigestMoved {
+                tag: tag.into(),
+                want: want.into(),
+                got,
+                note,
+            },
+            None => VmmError::Other(format!(
+                "Lume recorded no manifest digest for {tag}, so the image cannot be verified as \
+                 {want}; update Lume and try again{note}"
+            )),
         })
     }
 
@@ -2123,10 +2554,16 @@ pub fn clone_resources(vm: &VmDetails, spec: &StartSpec) -> client::SetVm {
     set
 }
 
-/// `lume pull` arguments for `reference` into VM `name` (same split as
-/// [`client::pull_body`]).
-pub fn cli_pull_args(reference: &str, name: &str) -> Vec<String> {
-    let b = client::pull_body(reference, name);
+/// Ambient environment variables `lume` reads as registry credentials.
+const LUME_AUTH_ENV_VARS: &[&str] = &[
+    "GITHUB_USERNAME",
+    "GITHUB_TOKEN",
+    "GHCR_USERNAME",
+    "GHCR_TOKEN",
+];
+
+fn pull_args_and_registry(reference: &str, name: &str) -> Result<(Vec<String>, String)> {
+    let b = client::pull_body(reference, name)?;
     let mut args = vec![
         "pull".to_string(),
         b["image"].as_str().unwrap_or(reference).to_string(),
@@ -2138,11 +2575,57 @@ pub fn cli_pull_args(reference: &str, name: &str) -> Vec<String> {
             args.push(v.to_string());
         }
     }
-    args
+    let effective_registry = b["registry"]
+        .as_str()
+        .unwrap_or(client::DEFAULT_PULL_REGISTRY)
+        .to_string();
+    Ok((args, effective_registry))
+}
+
+/// `lume pull` arguments for `reference` into VM `name` (same split as
+/// [`client::pull_body`]).
+pub fn cli_pull_args(reference: &str, name: &str) -> Result<Vec<String>> {
+    Ok(pull_args_and_registry(reference, name)?.0)
+}
+
+fn cli_pull_command(
+    lume: &LumeCmd,
+    reference: &str,
+    name: &str,
+    creds: &RegistryCredentials,
+) -> Result<(tokio::process::Command, String, bool)> {
+    let (args, effective_registry) = pull_args_and_registry(reference, name)?;
+    let bound = creds.bound_to(reference);
+    let anonymous = bound.is_anonymous();
+    let inject_creds = !anonymous && bound.applies_to(&effective_registry);
+    let mut cmd = lume.tokio_command();
+    cmd.args(&args);
+    // Lume falls back to what its environment carries.
+    if inject_creds
+        || anonymous
+        || crate::normalize_registry(&effective_registry) != client::DEFAULT_PULL_REGISTRY
+    {
+        for var in LUME_AUTH_ENV_VARS {
+            cmd.env_remove(var);
+        }
+    }
+    if inject_creds {
+        cmd.env("GITHUB_USERNAME", &bound.username)
+            .env("GITHUB_TOKEN", &bound.password);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    Ok((cmd, effective_registry, inject_creds))
 }
 
 /// Pulls a private image with the `lume` CLI, which reads registry
 /// credentials from `GITHUB_USERNAME` / `GITHUB_TOKEN` in its environment.
+/// Credentials are injected only when they apply to the effective `--registry`
+/// value passed to `lume pull` (or `ghcr.io` when omitted), and ambient GitHub
+/// registry credentials are scrubbed for any non-`ghcr.io` registry and for
+/// [`RegistryCredentials::anonymous`].
 /// The credentials never go on argv or into a log line or error.
 pub async fn cli_pull(
     lume: &LumeCmd,
@@ -2151,20 +2634,22 @@ pub async fn cli_pull(
     creds: &RegistryCredentials,
     timeout: Duration,
 ) -> Result<()> {
-    let args = cli_pull_args(reference, name);
-    let mut cmd = lume.tokio_command();
-    cmd.args(&args)
-        .env("GITHUB_USERNAME", &creds.username)
-        .env("GITHUB_TOKEN", &creds.password)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    tracing::info!(
-        reference,
-        name,
-        "pulling private lume image with credentials"
-    );
+    let (mut cmd, effective_registry, inject_creds) =
+        cli_pull_command(lume, reference, name, creds)?;
+    if inject_creds {
+        tracing::info!(
+            reference,
+            name,
+            "pulling private lume image with credentials"
+        );
+    } else {
+        tracing::info!(
+            reference,
+            name,
+            effective_registry,
+            "pulling lume image without explicit credentials"
+        );
+    }
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| VmmError::Timeout {
@@ -2180,7 +2665,11 @@ pub async fn cli_pull(
         stderr = String::from_utf8_lossy(&out.stdout).into_owned();
     }
     // Belt and braces: never echo the secret back.
-    let stderr = stderr.replace(&creds.password, "***");
+    let stderr = if inject_creds && !creds.password.is_empty() {
+        stderr.replace(&creds.password, "***")
+    } else {
+        stderr
+    };
     Err(VmmError::Command {
         cmd: format!("lume pull {reference}"),
         code: out.status.code(),
@@ -2466,41 +2955,14 @@ fn map_status(s: &str) -> Status {
     }
 }
 
-/// Run the official Lume installer (explicit opt-in only).
-pub async fn install_lume() -> Result<()> {
-    let curl = host::which("curl")
-        .ok_or_else(|| VmmError::missing("curl", "needed to download the Lume installer"))?;
-    let script = host::run(curl, &["-fsSL", INSTALL_URL]).await?;
-    tracing::info!("running the Lume installer");
-    let out = crate::exec::run_with_stdin(
-        "/bin/bash",
-        &["-s".into()],
-        Some(script.as_bytes()),
-        Some(Duration::from_secs(600)),
-    )
-    .await?;
-    out.check("lume installer")?;
-    // The installer's LaunchAgent logs to /tmp; record that cua installed
-    // it, so `cua cache prune` caps those logs (a user's own install is
-    // left alone).
-    let marker = lume_installed_marker();
-    if let Some(d) = marker.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let _ = std::fs::write(&marker, host::now_secs().to_string());
-    Ok(())
-}
-
-/// Marker file: this cua home installed Lume ([`install_lume`]).
-pub fn lume_installed_marker() -> PathBuf {
-    host::cua_home()
-        .join("vmm")
-        .join("lume")
-        .join("installed-by-cua")
-}
-
 /// Logs the Lume installer's LaunchAgent writes (`lume serve` as a daemon).
-pub const LUME_DAEMON_LOGS: [&str; 2] = ["/tmp/lume_daemon.log", "/tmp/lume_daemon.error.log"];
+pub fn lume_daemon_logs() -> [PathBuf; 2] {
+    let dir = host::home_dir().join("Library/Logs/lume");
+    [
+        dir.join("lume_daemon.log"),
+        dir.join("lume_daemon.error.log"),
+    ]
+}
 
 /// The GPU options Lume offers `spec`: GPU acceleration for a macOS guest.
 /// An OCI image is one (Lume pulls and clones macOS bases; a Linux guest
@@ -2548,21 +3010,16 @@ impl LumeRuntime {
         // through the gateway's forwards). No protection runs it on Apple's
         // NAT as before.
         let settings = crate::network::spec_settings(spec);
-        match crate::network::gate(BackendKind::Lume, &spec.name, &settings)? {
-            Some(crate::network::NetworkPlan::Open { .. }) => self.forget_network(&spec.name),
+        let network = match crate::network::gate(BackendKind::Lume, &spec.name, &settings)? {
+            Some(crate::network::NetworkPlan::Open { .. }) => None,
             Some(_) => return Err(VmmError::Other(crate::network::WHY_LUME.into())),
-            None if protected(&settings) => self.keep_network(&spec.name, &settings)?,
+            None if protected(&settings) => Some(&settings),
             None => {
-                self.forget_network(&spec.name);
                 crate::types::reject_restricted_network(BackendKind::Lume, spec)?;
                 crate::egress::check(BackendKind::Lume, &spec.egress)?;
+                None
             }
-        }
-        // Record the published guest ports before anything starts: the VM's
-        // gateway forwards exactly the ports recorded here, so recording
-        // them only after boot (`finish_start`) left a first start's
-        // gateway with SSH alone and the host with no route to cua-spacesd.
-        self.save_ports(&spec.name, &spec.ports);
+        };
         crate::types::reject_injection(BackendKind::Lume, spec)?;
         if macos_guest(spec) {
             macos_mount_shares(&spec.mounts)?;
@@ -2571,24 +3028,6 @@ impl LumeRuntime {
             crate::types::reject_mounts(BackendKind::Lume, spec)?;
         }
         self.ensure_serving().await?;
-        // Linux disk VMs always get SSH access: the caller's or a managed
-        // per-instance key (seeded through cloud-init).
-        let owned;
-        let spec = if spec.os == GuestOs::Linux
-            && spec.ssh.is_none()
-            && spec.cloud_init_user_data.is_none()
-            && (matches!(spec.image, ImageSource::Disk { .. })
-                || self.linux_state(&spec.name).is_some())
-        {
-            let dir = self.cfg.root.join(&spec.name);
-            std::fs::create_dir_all(&dir)?;
-            let mut s = spec.clone();
-            s.ssh = crate::cloudinit::managed_ssh(&dir).await;
-            owned = s;
-            &owned
-        } else {
-            spec
-        };
         let existing = self.client.get(&spec.name).await?;
         let create_id = spec
             .labels
@@ -2601,6 +3040,49 @@ impl LumeRuntime {
         {
             return Err(VmmError::AlreadyExists(spec.name.clone()));
         }
+        // The user's own VM is never booted as if it were a Space.
+        if existing.is_some()
+            && let Err(e) = self.verify_owned_vm(&spec.name)
+        {
+            return Err(match (&spec.image, e) {
+                (ImageSource::Existing, e) | (_, e @ VmmError::Refused(_)) => e,
+                _ => VmmError::AlreadyExists(spec.name.clone()),
+            });
+        }
+        match &existing {
+            // Recorded once Lume has the VM; checked before one is made.
+            None => check_settings(&settings)?,
+            // Its network was attached at boot: the records say which.
+            Some(vm) if vm.status == "running" => {}
+            Some(_) => self.prepare_existing(spec, &settings, network)?,
+        }
+        // Linux disk VMs always get SSH access: the caller's or a managed
+        // per-instance key (seeded through cloud-init). Run only after the
+        // create-ownership check so a conflicting create never touches an
+        // existing VM's directory, and track a newly created directory with
+        // atomic `create_dir` so failed pre-creates remove it only once Lume
+        // confirms the VM does not exist (while cancellation fails closed).
+        let mut new_dir = NewDirGuard(None);
+        let owned;
+        let spec = if spec.os == GuestOs::Linux
+            && spec.ssh.is_none()
+            && spec.cloud_init_user_data.is_none()
+            && (matches!(spec.image, ImageSource::Disk { .. })
+                || (existing.is_some() && self.linux_state(&spec.name).is_some()))
+        {
+            let dir = self.cfg.root.join(&spec.name);
+            if existing.is_none() {
+                new_dir = self.create_new_instance_dir(&spec.name)?;
+            } else {
+                std::fs::create_dir_all(&dir)?;
+            }
+            let mut s = spec.clone();
+            s.ssh = crate::cloudinit::managed_ssh(&dir).await;
+            owned = s;
+            &owned
+        } else {
+            spec
+        };
         // A stopped VM with a saved state (a fork of a checkpoint, a
         // suspended Space) resumes with the host name it was saved with.
         let resumes_state = existing
@@ -2638,13 +3120,9 @@ impl LumeRuntime {
             (None, ImageSource::Existing) => return Err(VmmError::NotFound(spec.name.clone())),
             (None, ImageSource::Oci { reference }) => {
                 let base = base_vm_name(reference);
-                self.ensure_base_sized(
-                    &spec.image,
-                    &base,
-                    spec.registry_auth.as_ref(),
-                    spec.pull_bytes,
-                )
-                .await?;
+                let creds = spec.bound_registry_auth();
+                self.ensure_base_sized(&spec.image, &base, creds.as_ref(), spec.pull_bytes)
+                    .await?;
                 crate::disk::ensure_space(
                     &self.vm_dir(),
                     crate::disk::VM_CREATE_ESTIMATE,
@@ -2658,17 +3136,18 @@ impl LumeRuntime {
                         crate::progress::Phase::Creating,
                     ));
                     let client = self.client.clone();
-                    let undo_client = self.client.clone();
                     let warm_name = warm.clone();
                     let vm_name = spec.name.clone();
-                    let undo_name = spec.name.clone();
-                    let undo_root = self.cfg.root.clone();
+                    let undo = undo_clone(
+                        self.client.clone(),
+                        spec.name.clone(),
+                        self.cfg.root.clone(),
+                        base.clone(),
+                        create_id.clone(),
+                    );
                     crate::cleanup::complete_or_undo(
                         async move { client.clone_vm_with_state(&warm_name, &vm_name).await },
-                        move |()| async move {
-                            let _ = undo_client.delete(&undo_name).await;
-                            let _ = std::fs::remove_dir_all(undo_root.join(&undo_name));
-                        },
+                        move |()| undo,
                     )
                     .await?;
                     *created = true;
@@ -2684,6 +3163,8 @@ impl LumeRuntime {
                         &self.cfg.root,
                         create_id.clone(),
                     );
+                    self.save_start_metadata(spec, network)
+                        .inspect_err(|_| made.done())?;
                     OwnedVms::default().touch(&base);
                     crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())
                         .inspect_err(|_| made.done())?;
@@ -2719,17 +3200,18 @@ impl LumeRuntime {
                 // VM only if `lume serve` actually created it (never an
                 // existing VM when the clone fails due to a name conflict).
                 let client = self.client.clone();
-                let undo_client = self.client.clone();
                 let base_name = base.clone();
                 let vm_name = spec.name.clone();
-                let undo_name = spec.name.clone();
-                let undo_root = self.cfg.root.clone();
+                let undo = undo_clone(
+                    self.client.clone(),
+                    spec.name.clone(),
+                    self.cfg.root.clone(),
+                    base.clone(),
+                    create_id.clone(),
+                );
                 crate::cleanup::complete_or_undo(
                     async move { client.clone_vm(&base_name, &vm_name).await },
-                    move |()| async move {
-                        let _ = undo_client.delete(&undo_name).await;
-                        let _ = std::fs::remove_dir_all(undo_root.join(&undo_name));
-                    },
+                    move |()| undo,
                 )
                 .await?;
                 *created = true;
@@ -2745,12 +3227,14 @@ impl LumeRuntime {
                     &self.cfg.root,
                     create_id.clone(),
                 );
+                self.save_start_metadata(spec, network)
+                    .inspect_err(|_| made.done())?;
                 OwnedVms::default().touch(&base);
                 // A clone inherits the base's CPU, memory and disk: apply the
                 // requested ones before the first boot.
                 if let Err(e) = self.apply_clone_resources(spec).await {
-                    let _ = self.client.delete(&spec.name).await;
-                    OwnedVms::default().forget(&spec.name);
+                    // One that stays keeps its record: `start` deletes it.
+                    let _ = delete_and_forget(&self.client, &spec.name).await;
                     made.done();
                     return Err(e);
                 }
@@ -2783,20 +3267,59 @@ impl LumeRuntime {
                         "lume boots disk images for Linux guests only",
                     ));
                 }
-                let (disk, seed) = self.prepare_linux(spec, path).await?;
-                let size_gb = std::fs::metadata(&disk)?.len().div_ceil(1 << 30).max(1);
-                self.client
-                    .create(&CreateVm {
-                        name: spec.name.clone(),
-                        os: "linux".into(),
-                        cpu: spec.cpus,
-                        memory: format!("{}MB", spec.memory_mb),
-                        disk_size: format!("{size_gb}GB"),
-                        display: "1024x768".into(),
-                        ipsw: None,
-                        storage: None,
-                    })
-                    .await?;
+                if !new_dir.is_armed() {
+                    new_dir = self.create_new_instance_dir(&spec.name)?;
+                }
+                let (disk, seed) = match self.prepare_linux(spec, path).await {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        self.remove_new_dir_if_absent(&spec.name, new_dir.take())
+                            .await;
+                        return Err(e);
+                    }
+                };
+                let size_gb = match std::fs::metadata(&disk) {
+                    Ok(meta) => meta.len().div_ceil(1 << 30).max(1),
+                    Err(e) => {
+                        self.remove_new_dir_if_absent(&spec.name, new_dir.take())
+                            .await;
+                        return Err(e.into());
+                    }
+                };
+                // Take ownership before awaiting `client.create` so future
+                // cancellation fails closed instead of removing a directory
+                // that Lume may now own.
+                let owned_dir = new_dir.take();
+                let request = CreateVm {
+                    name: spec.name.clone(),
+                    os: "linux".into(),
+                    cpu: spec.cpus,
+                    memory: format!("{}MB", spec.memory_mb),
+                    disk_size: format!("{size_gb}GB"),
+                    display: "1024x768".into(),
+                    ipsw: None,
+                    storage: None,
+                };
+                // Recorded also when this start is cancelled while Lume makes
+                // the VM: without a record it could never be deleted.
+                let client = self.client.clone();
+                let (made_name, made_id) = (spec.name.clone(), create_id.clone());
+                if let Err(e) = crate::cleanup::complete_or_undo(
+                    async move { client.create(&request).await },
+                    move |_| async move {
+                        OwnedVms::default().mark_with_create(
+                            &made_name,
+                            OwnedKind::Instance,
+                            None,
+                            made_id.as_deref(),
+                        );
+                    },
+                )
+                .await
+                {
+                    self.remove_new_dir_if_absent(&spec.name, owned_dir).await;
+                    return Err(e);
+                }
                 *created = true;
                 OwnedVms::default().mark_with_create(
                     &spec.name,
@@ -2804,6 +3327,7 @@ impl LumeRuntime {
                     None,
                     create_id.as_deref(),
                 );
+                self.save_start_metadata(spec, network)?;
                 crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
                 // Creation is asynchronous; wait until the VM shell exists.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -2855,8 +3379,20 @@ impl LumeRuntime {
                 .await?;
         }
         // Remember the published guest ports: a later process reattaching
-        // by name (`endpoints`) must still see e.g. cua-spacesd's 3211.
-        self.save_ports(&spec.name, &spec.ports);
+        // by name (`endpoints`) must still see e.g. cua-spacesd's 3211. Not
+        // for a running VM whose network is unknown: ports without a network
+        // record would make it look like one an earlier Cua left unprotected
+        // ([`Self::unprotected_before_records`]).
+        if self.kept_network(&spec.name).is_ok_and(|k| k.is_none())
+            && !self.unprotected_before_records(&spec.name)
+        {
+            tracing::warn!(
+                name = %spec.name,
+                "the running VM has no network record, so its ports are not recorded either"
+            );
+        } else {
+            self.save_ports(&spec.name, &spec.ports);
+        }
         let inst = self.instance_gw(&vm, spec.ssh.as_ref(), &spec.ports);
         if !spec.probes.is_empty() {
             crate::progress::report(crate::progress::Progress::phase(
@@ -2975,8 +3511,14 @@ impl LumeRuntime {
         self.ensure_serving().await?;
         let res = match self.client.get(name).await? {
             None => return Err(VmmError::NotFound(name.into())),
-            Some(vm) if vm.status == "stopped" => Ok(()),
-            Some(_) => self.client.stop(name).await,
+            Some(vm) => {
+                self.verify_owned_vm(name)?;
+                if vm.status == "stopped" {
+                    Ok(())
+                } else {
+                    self.client.stop(name).await
+                }
+            }
         };
         if res.is_ok() {
             self.stop_gateway(name).await;
@@ -3074,13 +3616,9 @@ impl LumeRuntime {
         }
         self.ensure_serving().await?;
         let base = base_vm_name(reference);
-        self.ensure_base_sized(
-            &spec.image,
-            &base,
-            spec.registry_auth.as_ref(),
-            spec.pull_bytes,
-        )
-        .await?;
+        let creds = spec.bound_registry_auth();
+        self.ensure_base_sized(&spec.image, &base, creds.as_ref(), spec.pull_bytes)
+            .await?;
         let mut made = Vec::new();
         for warm in warm_vm_names(&base) {
             self.prepare_one_warm(spec, reference, &base, &warm, settle)
@@ -3104,14 +3642,17 @@ impl LumeRuntime {
         let building = format!("{warm}-new");
         for stale in [building.as_str(), warm] {
             if self.client.get(stale).await?.is_some() {
+                self.verify_owned_vm(stale).map_err(|e| match e {
+                    VmmError::NotFound(name) => VmmError::AlreadyExists(name),
+                    e => e,
+                })?;
                 let _ = self.client.stop_for_delete(stale).await;
-                self.client.delete(stale).await?;
-                OwnedVms::default().forget(stale);
+                delete_and_forget(&self.client, stale).await?;
             }
         }
         let started = std::time::Instant::now();
-        self.client.clone_vm(base, &building).await?;
-        OwnedVms::default().mark(&building, OwnedKind::Base, Some(reference));
+        self.clone_recorded(base, &building, false, OwnedKind::Base, reference)
+            .await?;
         let made = async {
             let mut boot = spec.clone();
             boot.name = building.clone();
@@ -3142,16 +3683,21 @@ impl LumeRuntime {
                 total_ms = started.elapsed().as_millis() as u64,
                 "saved a warm state"
             );
-            self.client.clone_vm_with_state(&building, warm).await
+            self.clone_recorded(&building, warm, true, OwnedKind::Base, reference)
+                .await
         }
         .await;
         let _ = self.client.stop_for_delete(&building).await;
-        let _ = self.client.delete(&building).await;
-        OwnedVms::default().forget(&building);
-        let _ = std::fs::remove_dir_all(self.cfg.root.join(&building));
-        made?;
-        OwnedVms::default().mark(warm, OwnedKind::Base, Some(reference));
-        Ok(())
+        match delete_and_forget(&self.client, &building).await {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(self.cfg.root.join(&building));
+            }
+            // Still recorded: the next preparation deletes it.
+            Err(e) => {
+                tracing::warn!(vm = %building, error = %e, "could not delete a half-made warm VM")
+            }
+        }
+        made
     }
 
     /// Checks boot preconditions (when `check_boot`), starts the VM's network
@@ -3337,10 +3883,9 @@ impl LumeRuntime {
         self.wait_stopped(name, self.cfg.ip_timeout.min(Duration::from_secs(15)))
             .await;
         let saved = started.elapsed();
-        let cloned = self.client.clone_vm_with_state(name, checkpoint).await;
-        if cloned.is_ok() {
-            OwnedVms::default().mark(checkpoint, OwnedKind::Checkpoint, Some(name));
-        }
+        let cloned = self
+            .clone_recorded(name, checkpoint, true, OwnedKind::Checkpoint, name)
+            .await;
         let resumed = self.restart_macos_after_checkpoint(name, true).await;
         if let Err(ref e) = resumed {
             if cloned.is_ok() {
@@ -3427,7 +3972,9 @@ impl Runtime for LumeRuntime {
     async fn stop(&self, name: &str) -> Result<()> {
         let stopped = self.stop_vm(name).await;
         // Its tree stops sending it connections.
-        let _ = crate::tree::leave(&tree_key(name));
+        if stopped.is_ok() {
+            let _ = crate::tree::leave(&tree_key(name));
+        }
         stopped
     }
 
@@ -3445,6 +3992,7 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        self.verify_owned_vm(name)?;
         if vm.status == "running" && self.linux_state(name).is_none() {
             match self.client.suspend(name).await {
                 Err(VmmError::Unsupported { .. }) => {}
@@ -3470,6 +4018,7 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        self.verify_owned_vm(name)?;
         if map_status(&vm.status) == Status::Stopped {
             match self.linux_state(name) {
                 Some((disk, seed)) => {
@@ -3510,6 +4059,7 @@ impl Runtime for LumeRuntime {
             .get(member)
             .await?
             .ok_or_else(|| VmmError::NotFound(member.into()))?;
+        self.verify_owned_vm(member)?;
         if vm.status != "running" {
             return Err(VmmError::invalid(format!(
                 "pool member '{member}' is not running ({})",
@@ -3519,20 +4069,42 @@ impl Runtime for LumeRuntime {
         if self.client.get(new_name).await?.is_some() {
             return Err(VmmError::AlreadyExists(new_name.into()));
         }
-        self.client.rename(member, new_name).await?;
-        let (from, to) = (self.cfg.root.join(member), self.cfg.root.join(new_name));
-        if from.exists() {
-            std::fs::rename(&from, &to)?;
-        }
-        let owned = OwnedVms::default();
-        let source = owned.get(member).and_then(|r| r.source);
-        owned.forget(member);
-        owned.mark_with_create(
-            new_name,
-            OwnedKind::Instance,
-            source.as_deref(),
-            identity.create_id.as_deref(),
-        );
+        // Moves what cua keeps for the VM to its new name, also when the
+        // caller stops waiting for the rename. The record first: a VM without
+        // one could not be deleted.
+        let hand_over = {
+            let (from, to) = (member.to_string(), new_name.to_string());
+            let (root, create_id) = (self.cfg.root.clone(), identity.create_id.clone());
+            move || -> std::io::Result<()> {
+                let owned = OwnedVms::default();
+                let source = owned.get(&from).and_then(|r| r.source);
+                owned.forget(&from);
+                owned.mark_with_create(
+                    &to,
+                    OwnedKind::Instance,
+                    source.as_deref(),
+                    create_id.as_deref(),
+                );
+                let dir = root.join(&from);
+                if dir.exists() {
+                    std::fs::rename(dir, root.join(&to))?;
+                }
+                Ok(())
+            }
+        };
+        let late = hand_over.clone();
+        let client = self.client.clone();
+        let (from, to) = (member.to_string(), new_name.to_string());
+        crate::cleanup::complete_or_undo(
+            async move { client.rename(&from, &to).await },
+            move |()| async move {
+                if let Err(e) = late() {
+                    tracing::warn!(error = %e, "could not move the state of a VM whose claim was cancelled");
+                }
+            },
+        )
+        .await?;
+        hand_over()?;
         let vm = self
             .client
             .get(new_name)
@@ -3558,6 +4130,7 @@ impl Runtime for LumeRuntime {
             .get(source)
             .await?
             .ok_or_else(|| VmmError::NotFound(source.into()))?;
+        self.verify_owned_vm(source)?;
         if vm.status == "running" {
             return Err(VmmError::invalid(format!(
                 "'{source}' is running; stop it before cloning"
@@ -3568,12 +4141,14 @@ impl Runtime for LumeRuntime {
         }
         // A source with a saved machine state (a checkpoint of a running
         // VM) forks with it: the fork's first run resumes the saved guest.
-        if vm.saved_state {
-            self.client.clone_vm_with_state(source, new_name).await?;
-        } else {
-            self.client.clone_vm(source, new_name).await?;
-        }
-        OwnedVms::default().mark(new_name, OwnedKind::Checkpoint, Some(source));
+        self.clone_recorded(
+            source,
+            new_name,
+            vm.saved_state,
+            OwnedKind::Checkpoint,
+            source,
+        )
+        .await?;
         // Linux disk VMs keep their disk outside lume: copy it (APFS clonefile
         // via `cp -c` keeps this instant and copy-on-write).
         if let Some((disk, seed)) = self.linux_state(source) {
@@ -3607,7 +4182,13 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        // It stops and boots the VM.
+        self.verify_owned_vm(name)?;
         let was_running = vm.status == "running";
+        if was_running {
+            // It is stopped to be copied: not when it could not start again.
+            self.boot_network(name)?;
+        }
         if was_running && self.linux_state(name).is_none() {
             validate_name(checkpoint)?;
             match self.checkpoint_running(name, checkpoint).await {
@@ -3675,8 +4256,10 @@ impl Runtime for LumeRuntime {
             .collect())
     }
 
+    /// Only this home's VMs: callers ask every backend for a name's status
+    /// to find the one to act on.
     async fn status(&self, name: &str) -> Result<Status> {
-        match self.client.get(name).await {
+        let status = match self.client.get(name).await {
             Ok(Some(vm)) => Ok(map_status(&vm.status)),
             Ok(None) => Err(VmmError::NotFound(name.into())),
             // No `lume serve` answers (after a reboot it is not running until
@@ -3690,7 +4273,9 @@ impl Runtime for LumeRuntime {
                 None => Err(VmmError::NotFound(name.into())),
             },
             Err(e) => Err(e),
-        }
+        }?;
+        self.verify_owned_vm(name)?;
+        Ok(status)
     }
 
     async fn delete(&self, name: &str) -> Result<()> {
@@ -3698,28 +4283,30 @@ impl Runtime for LumeRuntime {
         // its login item): start it rather than leave a Space that cannot
         // be deleted.
         self.ensure_serving().await?;
-        let dir = self.cfg.root.join(name);
         let Some(vm) = self.client.get(name).await? else {
             // A create cut off before Lume had the VM may have left cua's
             // own state for it.
-            self.stop_gateway(name).await;
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir)?;
-                self.forget_gpu(name);
-            }
+            self.remove_orphan_dir(name).await?;
             return Err(VmmError::NotFound(name.into()));
         };
+        self.verify_owned_vm(name)?;
         if vm.status == "running" {
             let _ = self.client.stop_for_delete(name).await;
         }
         self.stop_gateway(name).await;
         self.client.delete(name).await?;
         OwnedVms::default().forget(name);
-        if dir.exists() {
+        if let Some(dir) = self.instance_dir(name)
+            && std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir())
+        {
             std::fs::remove_dir_all(dir)?;
         }
         self.forget_gpu(name);
         Ok(())
+    }
+
+    async fn cleanup_orphan(&self, name: &str) -> Result<bool> {
+        self.remove_orphan_dir(name).await
     }
 
     async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
@@ -3730,7 +4317,7 @@ impl Runtime for LumeRuntime {
             // Check status without starting `lume serve`.
             return match self.status(name).await {
                 Err(VmmError::NotFound(_)) => Ok(DeleteOwned::NotFound),
-                Ok(_) => Ok(DeleteOwned::NotOwned),
+                Ok(_) | Err(VmmError::Refused(_)) => Ok(DeleteOwned::NotOwned),
                 Err(e) => Err(e),
             };
         }
@@ -3748,6 +4335,50 @@ impl Runtime for LumeRuntime {
         Ok(crate::netgw::read_events(&self.cfg.root.join(name)))
     }
 
+    /// Records the network a stopped VM starts with next: also the way to
+    /// repair a VM refused for a damaged record ([`Self::boot_network`]). A
+    /// running VM is refused: its network is attached at boot, and its record
+    /// says how it is reached now.
+    async fn set_network(
+        &self,
+        name: &str,
+        settings: &crate::network::NetworkSettings,
+    ) -> Result<crate::network::Applied> {
+        validate_name(name)?;
+        if self.instance_dir(name).is_none() {
+            return Err(VmmError::invalid(format!(
+                "reserved Lume instance name '{name}'"
+            )));
+        }
+        check_settings(settings)?;
+        if crate::network::Mode::from_env() == crate::network::Mode::Legacy {
+            return Err(VmmError::invalid(
+                crate::network::secure_default_off_message(),
+            ));
+        }
+        self.ensure_serving().await?;
+        let vm = self
+            .client
+            .get(name)
+            .await?
+            .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        self.verify_owned_vm(name)?;
+        if map_status(&vm.status) != Status::Stopped {
+            return Err(VmmError::invalid(format!(
+                "VM {name} takes new network settings only while it is stopped; stop it, set \
+                 them, then start it"
+            )));
+        }
+        if protected(settings) {
+            self.keep_network(name, settings)?;
+        } else {
+            self.keep_unprotected(name)?;
+            // None should be left on a stopped VM; one that is ends here.
+            self.stop_gateway(name).await;
+        }
+        Ok(crate::network::Applied::NextStart)
+    }
+
     async fn mend(&self, name: &str) -> Result<Option<Instance>> {
         // Restarted by whoever noticed first (an endpoints read): tell the
         // daemon once, so it drops what it holds for the old run.
@@ -3761,16 +4392,13 @@ impl Runtime for LumeRuntime {
         }
         // Cheap first: only a protected VM whose gateway process is gone
         // (files on this Mac) is worth asking Lume about.
-        if self.kept_network(name).is_none()
-            || self.load_gateway(name).is_none()
-            || crate::netgw::gateway_running(&self.cfg.root.join(name))
-        {
+        if !self.gateway_ended(name)? {
             return Ok(None);
         }
         let Some(vm) = self.client.get(name).await.ok().flatten() else {
             return Ok(None);
         };
-        if !self.gateway_lost(name, &vm) {
+        if !self.gateway_lost(name, &vm)? {
             return Ok(None);
         }
         let vm = self.mend_gateway(name, vm).await?;
@@ -3787,6 +4415,7 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        self.verify_owned_vm(name)?;
         let vm = self.mend_gateway(name, vm).await?;
         Ok(self.with_gateway(
             name,
@@ -3806,6 +4435,7 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        self.verify_owned_vm(name)?;
         if vm.os.eq_ignore_ascii_case("macos") {
             // As in `endpoints`: a gateway that ended is restarted first, so
             // its forward is the VM's own.
@@ -3839,6 +4469,29 @@ mod tests {
     }
 
     use super::*;
+
+    /// The built-in Lume ([`builtin::ensure`]: pinned, checksum and signer
+    /// checked) is the only Lume cua installs: nothing here fetches a script
+    /// or feeds one to a shell.
+    #[test]
+    fn no_lume_install_runs_a_downloaded_script() {
+        for (name, src) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("builtin.rs", include_str!("builtin.rs")),
+        ] {
+            let code = src.split("\nmod tests {").next().unwrap();
+            for bad in [
+                "install.sh",
+                "raw.githubusercontent.com",
+                "\"/bin/bash\"",
+                "which(\"curl\")",
+            ] {
+                assert!(!code.contains(bad), "{name} has {bad}");
+            }
+        }
+        assert!(builtin::URL.contains(&format!("/lume-v{}/", builtin::VERSION)));
+        assert_eq!(builtin::SHA256.len(), 64);
+    }
 
     fn runtime_for(channel: CuaChannel, url: &str) -> LumeRuntime {
         LumeRuntime::new(LumeConfig {
@@ -4522,6 +5175,19 @@ mod tests {
         })
     }
 
+    /// Records `name` as a VM this (temp) cua home created.
+    fn own(name: &str) {
+        crate::host::temp_home();
+        OwnedVms::default().mark(name, OwnedKind::Instance, None);
+    }
+
+    /// The record a start leaves for a VM on Apple's NAT.
+    fn started_unprotected(rt: &LumeRuntime, name: &str) {
+        rt.keep_unprotected(name).unwrap();
+        rt.save_ports(name, &[3211]);
+        own(name);
+    }
+
     fn posts(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
         seen.lock()
             .unwrap()
@@ -4536,6 +5202,7 @@ mod tests {
     /// a stopped VM nothing.
     #[tokio::test]
     async fn suspend_saves_a_running_vm_and_falls_back_to_a_stop() {
+        own("m");
         let dir = tempfile::tempdir().unwrap();
         let (url, seen) = fake_lume_vms(
             vec![mac_vm("m", "running", false, "aa:00:00:00:00:01")],
@@ -4560,6 +5227,48 @@ mod tests {
         );
     }
 
+    /// A base pinned to a digest that Lume recorded no digest for is removed
+    /// and refused, both right after its pull and when it is there already.
+    #[tokio::test]
+    async fn a_pinned_base_without_a_recorded_digest_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let tag = "registry.example/test/macos:unrecorded";
+        let want = format!("sha256:{}", "c".repeat(64));
+        let pinned = format!("{tag}@{want}");
+        let base = base_vm_name(&pinned);
+        let (url, seen) = fake_lume_vms(
+            vec![mac_vm(&base, "stopped", false, "aa:00:00:00:00:01")],
+            &[],
+        )
+        .await;
+        let rt = rt_at(url, dir.path());
+        let deleted = [format!("DELETE /lume/vms/{base}")];
+
+        OwnedVms::default().mark(&base, OwnedKind::Base, Some(&pinned));
+        let err = rt.check_pulled_digest(tag, &want, &base).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, VmmError::Other(_)), "{err:?}");
+        assert!(
+            msg.contains("no manifest digest") && msg.contains(&want),
+            "{msg}"
+        );
+        assert_eq!(posts(&seen), deleted);
+        assert!(!OwnedVms::default().list().iter().any(|r| r.name == base));
+
+        seen.lock().unwrap().clear();
+        let err = rt
+            .pull_base(&ImageSource::oci(&pinned), &base, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VmmError::Other(_)), "{err:?}");
+        assert_eq!(posts(&seen), deleted, "removed, and not pulled or used");
+
+        // A reference that pins no digest has nothing to check.
+        rt.pull_base(&ImageSource::oci(tag), &base, None, None)
+            .await
+            .unwrap();
+    }
+
     /// A checkpoint of a running macOS VM keeps its memory: save, clone
     /// with the state, resume the source from its own state. A fork of a
     /// checkpoint with a state carries the state.
@@ -4575,6 +5284,8 @@ mod tests {
         )
         .await;
         let rt = rt_at(url, dir.path());
+        started_unprotected(&rt, "m");
+        own("ck");
         // "ck" exists in the fake, so checkpoint into a fresh name.
         Runtime::checkpoint(&rt, "m", "ck2").await.unwrap();
         let p = posts(&seen);
@@ -4601,9 +5312,9 @@ mod tests {
             &["/suspend"],
         )
         .await;
-        Runtime::checkpoint(&rt_at(url, dir.path()), "m", "ck2")
-            .await
-            .unwrap();
+        let rt = rt_at(url, dir.path());
+        started_unprotected(&rt, "m");
+        Runtime::checkpoint(&rt, "m", "ck2").await.unwrap();
         let p = posts(&seen);
         assert_eq!(p[0], "POST /lume/vms/m/suspend {}");
         assert_eq!(p[1], "POST /lume/vms/m/stop {}");
@@ -4677,6 +5388,7 @@ mod tests {
     /// moves cua's own state for it; a Lume without renames says so.
     #[tokio::test]
     async fn claim_renames_the_running_member_and_moves_its_state() {
+        own("pool-1");
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("pool-1")).unwrap();
         std::fs::write(dir.path().join("pool-1").join("ports.json"), b"[3211]").unwrap();
@@ -4707,7 +5419,10 @@ mod tests {
         assert_eq!(p, [r#"POST /lume/vms/pool-1/rename {"newName":"space-2"}"#]);
         assert!(dir.path().join("space-2").join("ports.json").exists());
         assert!(!dir.path().join("pool-1").exists());
+        assert!(OwnedVms::default().owns("space-2"));
+        assert!(!OwnedVms::default().owns("pool-1"));
         drop(seen);
+        own("pool-1");
         let (url, _) = fake_lume_vms(
             vec![mac_vm("pool-1", "running", false, "aa:00:00:00:00:01")],
             &["/rename"],
@@ -4735,6 +5450,7 @@ mod tests {
     /// serve` answers (it would start it).
     #[tokio::test]
     async fn suspend_is_a_no_op_when_stopped() {
+        own("m");
         let dir = tempfile::tempdir().unwrap();
         let (url, seen) = fake_lume("stopped").await;
         Runtime::suspend(&rt_at(url, dir.path()), "m")
@@ -4753,6 +5469,7 @@ mod tests {
     /// connection error and leaving the Space behind.
     #[tokio::test]
     async fn delete_makes_sure_lume_serve_answers_first() {
+        own("m-del");
         let dir = tempfile::tempdir().unwrap();
         let (url, seen) = fake_lume("stopped").await;
         let rt = LumeRuntime::new(LumeConfig {
@@ -4761,14 +5478,16 @@ mod tests {
             root: dir.path().to_path_buf(),
             ..LumeConfig::default()
         });
-        Runtime::delete(&rt, "m").await.unwrap();
+        Runtime::delete(&rt, "m-del").await.unwrap();
         let lines = seen.lock().unwrap().clone();
         assert_eq!(
             lines.first().map(String::as_str),
             Some("GET /lume/host/status HTTP/1.1")
         );
         assert!(
-            lines.iter().any(|l| l.starts_with("DELETE /lume/vms/m")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("DELETE /lume/vms/m-del")),
             "{lines:?}"
         );
 
@@ -4826,6 +5545,198 @@ mod tests {
         assert_eq!(LumeRuntime::new(cfg()).load_ports("m"), vec![3211, 8080]);
     }
 
+    /// Every way a record can be unusable is an error that names the file and
+    /// the way out, never "unprotected".
+    #[test]
+    fn an_unusable_network_record_is_never_read_as_unprotected() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt_at("http://127.0.0.1:9".into(), dir.path());
+        rt.save_ports("m", &[3211]);
+        let whole = serde_json::to_vec_pretty(&crate::network::NetworkSettings::none()).unwrap();
+        // Cut at every length, as an interrupted write in place left it.
+        for cut in 0..whole.len() {
+            std::fs::write(rt.network_file("m"), &whole[..cut]).unwrap();
+            assert!(rt.boot_network("m").is_err(), "cut at {cut}");
+        }
+        for (what, data) in [
+            ("malformed", "{preset: internet}"),
+            ("no preset", "{}"),
+            ("no preset", r#"{"custom_base":"internet"}"#),
+            ("no base", r#"{"preset":"custom"}"#),
+            ("not an object", "null"),
+            (
+                "an unknown preset",
+                r#"{"preset":"office","custom_base":"internet"}"#,
+            ),
+            (
+                "an unknown field",
+                r#"{"preset":"internet","custom_base":"internet","tls_only":true}"#,
+            ),
+            (
+                "an unknown list",
+                r#"{"preset":"custom","custom_base":"none","custom":{"allow":[],"deny":[],"ask":["a"]}}"#,
+            ),
+            (
+                "two records",
+                r#"{"preset":"none","custom_base":"internet"}{"preset":"unprotected","custom_base":"internet"}"#,
+            ),
+            (
+                "localhost without ports",
+                r#"{"preset":"localhost","custom_base":"internet"}"#,
+            ),
+            (
+                "a bad CIDR",
+                r#"{"preset":"custom","custom_base":"internet","custom":{"deny":["10.0.0.0/99"]}}"#,
+            ),
+            (
+                "a bad base",
+                r#"{"preset":"custom","custom_base":"unprotected"}"#,
+            ),
+            (
+                "unprotected with a deny list",
+                r#"{"preset":"unprotected","custom_base":"internet","custom":{"deny":["10.0.0.0/8"]}}"#,
+            ),
+            (
+                "unprotected with an allow list",
+                r#"{"preset":"unprotected","custom_base":"internet","custom":{"allow":["1.1.1.1"]}}"#,
+            ),
+            (
+                "unprotected with localhost ports",
+                r#"{"preset":"unprotected","custom_base":"internet","localhost_ports":[5432]}"#,
+            ),
+            (
+                "unprotected with a bad base",
+                r#"{"preset":"unprotected","custom_base":"lan"}"#,
+            ),
+        ] {
+            std::fs::write(rt.network_file("m"), data).unwrap();
+            let e = rt.boot_network("m").unwrap_err().to_string();
+            assert!(e.contains("network.json"), "{what}: {e}");
+            assert!(e.contains("will not start it"), "{what}: {e}");
+            assert!(e.contains("cua network set m"), "{what}: {e}");
+            // Guest commands do not fall back to the open network either.
+            assert!(rt.gateway_ssh("m").is_some(), "{what}");
+        }
+        // Unprotected with an exit.
+        let exit = crate::network::NetworkSettings {
+            via: Some(crate::network::EgressVia::ThisMachine),
+            ..crate::network::NetworkSettings::preset(crate::network::NetworkPreset::Unprotected)
+        };
+        rt.keep_network("m", &exit).unwrap();
+        assert!(rt.boot_network("m").is_err());
+        // Not readable at all (a directory in its place).
+        std::fs::remove_file(rt.network_file("m")).unwrap();
+        std::fs::create_dir(rt.network_file("m")).unwrap();
+        let e = rt.boot_network("m").unwrap_err().to_string();
+        assert!(e.contains("cannot be read"), "{e}");
+    }
+
+    #[test]
+    fn a_network_record_keeps_its_exact_rules() {
+        use crate::network::{NetworkPreset, NetworkSettings};
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt_at("http://127.0.0.1:9".into(), dir.path());
+        let full = NetworkSettings {
+            preset: NetworkPreset::Localhost,
+            localhost_ports: vec![5432, 3000],
+            all_localhost_ports: true,
+            custom: crate::egress::EgressPolicy {
+                allow: vec!["140.82.112.0/20".into(), "*.example.com".into()],
+                deny: vec!["all".into()],
+            },
+            custom_base: NetworkPreset::None,
+            widened_by: Some("user@2026-10-26T12:00:00Z".into()),
+            via: Some(crate::network::EgressVia::Space("gateway".into())),
+        };
+        let presets = NetworkPreset::ALL
+            .into_iter()
+            .filter(|p| *p != NetworkPreset::Unprotected)
+            .map(|p| NetworkSettings {
+                all_localhost_ports: p.opens_localhost(),
+                ..NetworkSettings::preset(p)
+            });
+        for settings in presets.chain([full]) {
+            rt.keep_network("m", &settings).unwrap();
+            assert_eq!(
+                rt.boot_network("m").unwrap(),
+                KeptNetwork::Protected(Box::new(settings))
+            );
+        }
+        // Chosen: recorded, and read back as such.
+        write_gateway(&dir.path().join("m"), &LumeGateway::default()).unwrap();
+        rt.keep_unprotected("m").unwrap();
+        assert_eq!(rt.boot_network("m").unwrap(), KeptNetwork::Unprotected);
+        assert!(!rt.gateway_file("m").exists());
+        assert!(rt.gateway_ssh("m").is_none());
+    }
+
+    /// A write cut off before its rename leaves only a stray temporary file.
+    #[test]
+    fn an_interrupted_network_write_leaves_the_earlier_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt_at("http://127.0.0.1:9".into(), dir.path());
+        let none = crate::network::NetworkSettings::none();
+        rt.keep_network("m", &none).unwrap();
+        std::fs::write(dir.path().join("m/.network.json.tmp.1.0.0"), b"{\"pre").unwrap();
+        assert_eq!(
+            rt.boot_network("m").unwrap(),
+            KeptNetwork::Protected(Box::new(none))
+        );
+    }
+
+    /// No record: only a VM an earlier Cua started unprotected (its ports
+    /// recorded, no trace of a gateway) still boots.
+    #[test]
+    fn a_missing_network_record_is_refused_unless_an_earlier_start_was_unprotected() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt_at("http://127.0.0.1:9".into(), dir.path());
+        // Nothing known about the VM.
+        let e = rt.boot_network("m").unwrap_err().to_string();
+        assert!(e.contains("are missing"), "{e}");
+        rt.save_ports("m", &[]);
+        assert_eq!(rt.boot_network("m").unwrap(), KeptNetwork::Unprotected);
+        for trace in [
+            GATEWAY_FILE,
+            crate::netgw::CONFIG_FILE,
+            crate::netgw::RULES_FILE,
+            crate::netgw::EVENTS_FILE,
+            crate::netgw::PID_FILE,
+            crate::netgw::LOG_FILE,
+            crate::tree::PEERS_FILE,
+        ] {
+            let trace = dir.path().join("m").join(trace);
+            std::fs::write(&trace, "").unwrap();
+            assert!(rt.boot_network("m").is_err(), "{}", trace.display());
+            std::fs::remove_file(&trace).unwrap();
+        }
+        let run = gateway_run_dir(&dir.path().join("m"));
+        std::fs::create_dir(&run).unwrap();
+        assert!(rt.boot_network("m").is_err(), "{}", run.display());
+        std::fs::remove_dir(&run).unwrap();
+        assert_eq!(rt.boot_network("m").unwrap(), KeptNetwork::Unprotected);
+        std::fs::write(rt.ports_file("m"), "[32").unwrap();
+        assert!(rt.boot_network("m").is_err());
+    }
+
+    /// A protected network recorded after the boot decided on Apple's NAT
+    /// stops the boot, and stays.
+    #[tokio::test]
+    async fn a_network_protected_while_the_vm_starts_is_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt_at("http://127.0.0.1:9".into(), dir.path());
+        rt.save_ports("m", &[]);
+        let kept = rt.boot_network("m").unwrap();
+        assert_eq!(kept, KeptNetwork::Unprotected);
+        let none = crate::network::NetworkSettings::none();
+        rt.keep_network("m", &none).unwrap();
+        let e = rt.gateway_network("m", &kept).await.unwrap_err();
+        assert!(e.to_string().contains("changed while"), "{e}");
+        assert_eq!(
+            rt.boot_network("m").unwrap(),
+            KeptNetwork::Protected(Box::new(none))
+        );
+    }
+
     #[test]
     fn a_running_protected_vm_without_its_gateway_is_lost() {
         let dir = tempfile::tempdir().unwrap();
@@ -4843,11 +5754,11 @@ mod tests {
         };
         let mac = vm("macOS", "running");
         // No network settings kept: not behind a gateway at all.
-        assert!(!rt.gateway_lost("m", &mac));
+        assert!(!rt.gateway_lost("m", &mac).unwrap());
         rt.keep_network("m", &crate::network::NetworkSettings::internet())
             .unwrap();
         // Settings but no gateway ever started: nothing to mend.
-        assert!(!rt.gateway_lost("m", &mac));
+        assert!(!rt.gateway_lost("m", &mac).unwrap());
         let gw = LumeGateway {
             network: "gateway:/x".into(),
             ports: [(22, 1), (3211, 2)].into(),
@@ -4855,10 +5766,16 @@ mod tests {
         std::fs::write(rt.gateway_file("m"), serde_json::to_vec(&gw).unwrap()).unwrap();
         // A gateway that ran, whose process is gone (no pid file): lost.
         #[cfg(unix)]
-        assert!(rt.gateway_lost("m", &mac));
+        assert!(rt.gateway_lost("m", &mac).unwrap());
+        // A damaged record: said so, rather than stopped to be mended.
+        #[cfg(unix)]
+        {
+            std::fs::write(rt.network_file("m"), "").unwrap();
+            assert!(rt.gateway_lost("m", &mac).is_err());
+        }
         // Only a running macOS VM is concerned.
-        assert!(!rt.gateway_lost("m", &vm("macOS", "stopped")));
-        assert!(!rt.gateway_lost("m", &vm("linux", "running")));
+        assert!(!rt.gateway_lost("m", &vm("macOS", "stopped")).unwrap());
+        assert!(!rt.gateway_lost("m", &vm("linux", "running")).unwrap());
     }
 
     #[test]
@@ -5008,17 +5925,29 @@ mod tests {
         assert!(inline.stdin.is_none());
     }
 
-    /// A live process named `cua-netgw` (a symlink to `sleep`, since a copied
-    /// `/bin/sleep` is killed on Apple Silicon macOS for its SSV `arm64e`
-    /// signature), recorded as the gateway of the VM in `dir`:
-    /// [`crate::netgw::gateway_running`]. Ended when dropped, so a failed
-    /// assertion leaves no process behind.
+    /// A live `cua-netgw` script started with `-config <dir>/netgw.json`
+    /// (matching [`crate::netgw::start`] without copying `/bin/sleep`, which
+    /// Apple Silicon macOS kills for its SSV `arm64e` signature), recorded as
+    /// the gateway of the VM in `dir` for [`crate::netgw::gateway_running`].
+    /// Ended when dropped, so a failed assertion leaves no process behind.
     #[cfg(unix)]
     fn fake_running_gateway(dir: &std::path::Path) -> FakeGateway {
-        let bin = dir.join("cua-netgw");
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = dir.join(crate::netgw::BIN);
+        let config = dir.join(crate::netgw::CONFIG_FILE);
         let _ = std::fs::remove_file(&bin);
-        std::os::unix::fs::symlink("/bin/sleep", &bin).unwrap();
-        let child = std::process::Command::new(&bin).arg("60").spawn().unwrap();
+        std::fs::write(&bin, "#!/bin/sh\nwhile IFS= read -r _; do :; done\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let child = std::process::Command::new(&bin)
+            .arg("-config")
+            .arg(&config)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         std::fs::write(dir.join(crate::netgw::PID_FILE), child.id().to_string()).unwrap();
         FakeGateway(child)
     }
@@ -5043,6 +5972,25 @@ mod tests {
             let err = exec.login().unwrap_err();
             assert!(err.to_string().contains("forwards no SSH port"), "{err}");
         }
+    }
+
+    #[test]
+    fn gateway_records_written_at_once_do_not_break_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = LumeGateway {
+            network: "gateway:/a".into(),
+            ports: [(22, 50022)].into(),
+        };
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        write_gateway(dir.path(), &gw).unwrap();
+                        assert!(read_gateway(dir.path()).is_some());
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -5158,6 +6106,17 @@ mod tests {
         // Ended again: its port is never dialled, the old one neither.
         drop(gateway);
         assert!(not_running(&exec.login().unwrap_err()));
+        // A live gateway started for another VM's config must not satisfy this VM.
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let other_gateway = fake_running_gateway(&other_dir);
+        std::fs::write(
+            vm_dir.join(crate::netgw::PID_FILE),
+            std::fs::read_to_string(other_dir.join(crate::netgw::PID_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(not_running(&exec.login().unwrap_err()));
+        drop(other_gateway);
         // No SSH forward any more: a clear error too.
         let _gateway = fake_running_gateway(&vm_dir);
         let only_spacesd = LumeGateway {
@@ -5287,7 +6246,7 @@ mod tests {
     #[test]
     fn cli_pull_args_split_like_the_api() {
         assert_eq!(
-            cli_pull_args("ghcr.io/me/macos-private:26", "cua-base-x"),
+            cli_pull_args("ghcr.io/me/macos-private:26", "cua-base-x").unwrap(),
             vec![
                 "pull",
                 "macos-private:26",
@@ -5299,9 +6258,100 @@ mod tests {
             ]
         );
         assert_eq!(
-            cli_pull_args("me/img:1", "b"),
+            cli_pull_args("localhost:5000/org/img:1", "b").unwrap(),
+            vec![
+                "pull",
+                "img:1",
+                "b",
+                "--registry",
+                "localhost:5000",
+                "--organization",
+                "org"
+            ]
+        );
+        assert_eq!(
+            cli_pull_args("localhost/org/img:1", "b").unwrap(),
+            vec![
+                "pull",
+                "img:1",
+                "b",
+                "--registry",
+                "localhost",
+                "--organization",
+                "org"
+            ]
+        );
+        assert_eq!(
+            cli_pull_args("me/img:1", "b").unwrap(),
             vec!["pull", "img:1", "b", "--organization", "me"]
         );
+        assert!(cli_pull_args("evil.example/img:1", "b").is_err());
+        assert!(cli_pull_args("localhost:5000/img:1", "b").is_err());
+        assert!(cli_pull_args("ghcr.io@evil.example/org/img:1", "b").is_err());
+    }
+
+    #[test]
+    fn cli_pull_command_binds_credentials_and_scrubs_non_ghcr_env() {
+        use std::collections::HashMap;
+        use std::ffi::OsStr;
+
+        let lume = LumeCmd::plain("lume");
+        let env_map = |cmd: &tokio::process::Command| -> HashMap<String, Option<String>> {
+            cmd.as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val: &OsStr| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        // ghcr.io creds must not be injected for localhost:5000, and all
+        // ambient GitHub/GHCR auth variables must be explicitly removed.
+        let ghcr_creds = RegistryCredentials::new("gh-user", "gh-tok").for_registry("ghcr.io");
+        let (cmd, registry, injected) =
+            cli_pull_command(&lume, "localhost:5000/org/img:1", "base", &ghcr_creds).unwrap();
+        assert_eq!(registry, "localhost:5000");
+        assert!(!injected);
+        let envs = env_map(&cmd);
+        for var in LUME_AUTH_ENV_VARS {
+            assert_eq!(envs.get(*var), Some(&None), "{var} should be scrubbed");
+        }
+
+        // Matching credentials for localhost:5000 are injected while GHCR_* stay scrubbed.
+        let local_creds =
+            RegistryCredentials::new("local-user", "local-tok").for_registry("localhost:5000");
+        let (cmd, registry, injected) =
+            cli_pull_command(&lume, "localhost:5000/org/img:1", "base", &local_creds).unwrap();
+        assert_eq!(registry, "localhost:5000");
+        assert!(injected);
+        let envs = env_map(&cmd);
+        assert_eq!(
+            envs.get("GITHUB_USERNAME"),
+            Some(&Some("local-user".to_string()))
+        );
+        assert_eq!(
+            envs.get("GITHUB_TOKEN"),
+            Some(&Some("local-tok".to_string()))
+        );
+        assert_eq!(envs.get("GHCR_USERNAME"), Some(&None));
+        assert_eq!(envs.get("GHCR_TOKEN"), Some(&None));
+
+        // Unbound credentials for a 2-segment ref bind to docker.io and must
+        // not be sent when lume omits --registry and defaults to ghcr.io.
+        let unbound = RegistryCredentials::new("hub-user", "hub-tok");
+        let (cmd, registry, injected) =
+            cli_pull_command(&lume, "me/img:1", "base", &unbound).unwrap();
+        assert_eq!(registry, "ghcr.io");
+        assert!(!injected);
+        let envs = env_map(&cmd);
+        assert_eq!(envs.get("GITHUB_USERNAME"), None);
+        assert_eq!(envs.get("GITHUB_TOKEN"), None);
+
+        // Two-segment host ref is rejected before spawning.
+        assert!(cli_pull_command(&lume, "evil.example/img:1", "base", &unbound).is_err());
     }
 
     #[cfg(unix)]
@@ -5353,6 +6403,80 @@ mod tests {
         .to_string();
         assert!(err.contains("denied for ***"), "{err}");
         assert!(!err.contains("s3cret"));
+
+        // An anonymous pull carries no login, and its error stays readable.
+        let err = cli_pull(
+            &LumeCmd::plain(&bin),
+            "ghcr.io/me/fail:1",
+            "base",
+            &RegistryCredentials::anonymous(),
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("denied for") && !err.contains("***"), "{err}");
+        let seen = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(seen.lines().skip(1).collect::<Vec<_>>(), vec!["", ""]);
+
+        // `localhost:5000` emits `--registry` and receives only matching creds.
+        std::fs::remove_file(&out).unwrap();
+        let local_creds = RegistryCredentials::new("local", "tok").for_registry("localhost:5000");
+        cli_pull(
+            &LumeCmd::plain(&bin),
+            "localhost:5000/org/img:1",
+            "base",
+            &local_creds,
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        let seen = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            seen.lines().collect::<Vec<_>>(),
+            vec![
+                "pull img:1 base --registry localhost:5000 --organization org",
+                "local",
+                "tok",
+            ]
+        );
+
+        // Two-segment host ref is rejected without invoking the lume binary.
+        std::fs::remove_file(&out).unwrap();
+        let evil_creds = RegistryCredentials::new("u", "p").for_registry("evil.example");
+        assert!(
+            cli_pull(
+                &LumeCmd::plain(&bin),
+                "evil.example/img:1",
+                "base",
+                &evil_creds,
+                Duration::from_secs(20),
+            )
+            .await
+            .is_err()
+        );
+        assert!(!out.exists());
+
+        // Mismatched ghcr.io creds are not injected when pulling localhost:5000.
+        let ghcr_creds = RegistryCredentials::new("gh", "gh-secret").for_registry("ghcr.io");
+        cli_pull(
+            &LumeCmd::plain(&bin),
+            "localhost:5000/org/img:1",
+            "base",
+            &ghcr_creds,
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        let seen = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            seen.lines().collect::<Vec<_>>(),
+            vec![
+                "pull img:1 base --registry localhost:5000 --organization org",
+                "",
+                "",
+            ]
+        );
     }
 
     #[test]
@@ -5598,5 +6722,230 @@ mod tests {
                 .get("forwards")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphan_removes_metadata_gateway_and_gpu_without_starting_serve() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphan = dir.path().join("orphan-vm");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("network.json"), b"{}").unwrap();
+        std::fs::write(orphan.join("ports.json"), b"[3211]").unwrap();
+        std::fs::write(orphan.join(GATEWAY_FILE), b"{}").unwrap();
+        let gw_run = gateway_run_dir(&orphan);
+        std::fs::create_dir_all(&gw_run).unwrap();
+
+        let pref = Arc::new(gpu::tests::FakePref::default());
+        let gpu = gpu::Gpu::new(dir.path(), pref.as_ref());
+        gpu.enable("orphan-vm").unwrap();
+        gpu.before_start("orphan-vm").unwrap();
+        assert_eq!(*pref.0.lock().unwrap(), (true, 1));
+
+        let (url, seen) = fake_lume_vms(vec![], &[]).await;
+        let rt = rt_at(url, dir.path()).with_gpu_preference(pref.clone());
+        assert!(Runtime::cleanup_orphan(&rt, "orphan-vm").await.unwrap());
+        assert!(!orphan.exists());
+        assert!(!gw_run.exists());
+        assert_eq!(*pref.0.lock().unwrap(), (false, 2));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "cleanup_orphan must not contact lume serve: {:?}",
+            seen.lock().unwrap()
+        );
+
+        // Removing again when nothing remains reports false, and works with a dead endpoint.
+        let dead = rt_at("http://127.0.0.1:9".into(), dir.path());
+        assert!(!Runtime::cleanup_orphan(&dead, "orphan-vm").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphan_rejects_invalid_reserved_files_and_symlinks() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("lume-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = parent.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        for reserved in ["owned", "xdg", "tmp", "derive"] {
+            let p = root.join(reserved);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("keep"), b"ok").unwrap();
+        }
+        std::fs::write(root.join("serve.log"), b"log").unwrap();
+        std::fs::write(root.join("gpu-preference.json"), b"{}").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_target = parent.path().join("target");
+            std::fs::create_dir_all(&link_target).unwrap();
+            std::fs::write(link_target.join("keep"), b"ok").unwrap();
+            std::os::unix::fs::symlink(&link_target, root.join("sym-vm")).unwrap();
+        }
+
+        let rt = rt_at("http://127.0.0.1:9".into(), &root);
+        for name in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "a/b",
+            r"a\b",
+            "/tmp/x",
+            "-bad",
+            ".hidden",
+            "owned",
+            "Owned",
+            "xdg",
+            "tmp",
+            "derive",
+            "serve.log",
+            "gpu-preference.json",
+        ] {
+            assert!(
+                !Runtime::cleanup_orphan(&rt, name).await.unwrap(),
+                "expected no cleanup for {name:?}"
+            );
+        }
+        assert!(outside.exists());
+        for reserved in ["owned", "xdg", "tmp", "derive"] {
+            assert!(root.join(reserved).join("keep").exists(), "{reserved}");
+        }
+        assert!(root.join("serve.log").exists());
+        assert!(root.join("gpu-preference.json").exists());
+
+        #[cfg(unix)]
+        {
+            assert!(!Runtime::cleanup_orphan(&rt, "sym-vm").await.unwrap());
+            assert!(std::fs::symlink_metadata(root.join("sym-vm")).is_ok());
+            assert!(parent.path().join("target").join("keep").exists());
+        }
+    }
+
+    #[test]
+    fn new_dir_guard_tracks_only_created_dirs_and_fails_closed_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let rt = rt_at("http://127.0.0.1:9".into(), root.path());
+
+        let fresh = root.path().join("fresh-vm");
+        {
+            let guard = rt.create_new_instance_dir("fresh-vm").unwrap();
+            assert!(guard.is_armed());
+            std::fs::write(fresh.join("id_ed25519"), b"key").unwrap();
+        }
+        assert!(
+            fresh.join("id_ed25519").exists(),
+            "dropping guard without explicit cleanup must fail closed"
+        );
+
+        let taken = root.path().join("taken-vm");
+        {
+            let mut guard = rt.create_new_instance_dir("taken-vm").unwrap();
+            assert!(guard.is_armed());
+            assert_eq!(guard.take(), Some(taken.clone()));
+            assert!(!guard.is_armed());
+            assert_eq!(guard.take(), None);
+        }
+        assert!(taken.exists());
+
+        let existing = root.path().join("existing-vm");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("ports.json"), b"[8080]").unwrap();
+        {
+            let mut guard = rt.create_new_instance_dir("existing-vm").unwrap();
+            assert!(!guard.is_armed());
+            assert_eq!(guard.take(), None);
+        }
+        assert!(
+            existing.join("ports.json").exists(),
+            "pre-existing dir must never be deleted"
+        );
+
+        assert!(rt.create_new_instance_dir("owned").is_err());
+        assert!(rt.create_new_instance_dir("../escape").is_err());
+
+        // `remove_dir_if_dir` removes real directories and skips files and symlinks.
+        remove_dir_if_dir(&taken);
+        assert!(!taken.exists());
+        let plain_file = root.path().join("plain-file");
+        std::fs::write(&plain_file, b"ok").unwrap();
+        remove_dir_if_dir(&plain_file);
+        assert!(plain_file.exists());
+        #[cfg(unix)]
+        {
+            let target = root.path().join("sym-target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("keep"), b"ok").unwrap();
+            let link = root.path().join("sym-link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            remove_dir_if_dir(&link);
+            assert!(std::fs::symlink_metadata(&link).is_ok());
+            assert!(target.join("keep").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn new_dir_guard_remove_if_absent_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Unreachable endpoint -> Err -> preserved.
+        let dead = rt_at("http://127.0.0.1:9".into(), root.path());
+        let mut guard = dead.create_new_instance_dir("vm-dead").unwrap();
+        dead.remove_new_dir_if_absent("vm-dead", guard.take()).await;
+        assert!(root.path().join("vm-dead").exists());
+
+        // HTTP 500 -> Err -> preserved.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"message":"internal error"}"#;
+                let resp = format!(
+                    "HTTP/1.1 500 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let err_rt = rt_at(err_url, root.path());
+        let mut guard = err_rt.create_new_instance_dir("vm-500").unwrap();
+        err_rt
+            .remove_new_dir_if_absent("vm-500", guard.take())
+            .await;
+        assert!(root.path().join("vm-500").exists());
+
+        // Present VM -> Ok(Some(_)) -> preserved; absent VM -> Ok(None) -> removed;
+        // None dir -> no lookup and nothing removed.
+        let (url, seen) = fake_lume_vms(
+            vec![serde_json::json!({
+                "name": "vm-present", "os": "linux", "cpuCount": 2,
+                "memorySize": 2u64 << 30,
+                "diskSize": { "allocated": 1u64 << 30, "total": 20u64 << 30 },
+                "display": "1024x768", "status": "stopped"
+            })],
+            &[],
+        )
+        .await;
+        let rt = rt_at(url, root.path());
+
+        let mut guard = rt.create_new_instance_dir("vm-present").unwrap();
+        rt.remove_new_dir_if_absent("vm-present", guard.take())
+            .await;
+        assert!(root.path().join("vm-present").exists());
+
+        let mut guard = rt.create_new_instance_dir("vm-absent").unwrap();
+        rt.remove_new_dir_if_absent("vm-absent", guard.take()).await;
+        assert!(!root.path().join("vm-absent").exists());
+
+        seen.lock().unwrap().clear();
+        let unowned = root.path().join("vm-unowned");
+        std::fs::create_dir_all(&unowned).unwrap();
+        let mut guard = rt.create_new_instance_dir("vm-unowned").unwrap();
+        rt.remove_new_dir_if_absent("vm-unowned", guard.take())
+            .await;
+        assert!(unowned.exists());
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

@@ -24,7 +24,7 @@ wrapper with extra steps.
 
 ### How the contract is enforced per call: the `delivery_mode` field
 
-Every Windows input tool (`click`,
+Every Windows input tool (`click`, `hover`,
 `drag`, `scroll`, `press_key`, `type_text`) accepts an
 optional `delivery_mode` field: this mirrors the macOS `delivery_mode`
 surface (same name, same two values). The default is `"background"`:
@@ -32,8 +32,8 @@ strict no-foreground:
 
 | `delivery_mode`          | Behavior on Windows                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target: macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. It returns a structured `background_unavailable` error (rather than raising or fronting) when the target is **occluded** at the point, or the event kind is known-dropped (Chromium DOM mouse + key-combos, GTK buttons, VCL/LibreOffice accelerators, terminal / WPF text with no `element_token`). **No foreground swap and no z-order raise, ever.** |
-| `"foreground"`           | SendInput with brief `SetForegroundWindow(target)` → restore. The explicit, agent-chosen rung where fronting IS allowed: required to reach occluded targets, Chromium DOM content, GTK buttons, VCL accelerators, WPF drag, terminals, and canvas / custom-drawn surfaces with no UIA peer. Implemented for **every** input tool: `type_text` (SendInput Unicode via `send_text_synthesized`) and `scroll` (SendInput wheel via `send_wheel_synthesized`) included. The activation and restoration are scoped to that action.                                                                                                                                                                                                                       |
+| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target: macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. It returns a structured error (rather than raising or fronting): `target_occluded` when another window covers the point, `background_unavailable` when the event kind is known-dropped (Chromium DOM mouse + key-combos, GTK buttons, VCL/LibreOffice accelerators, terminal / WPF text with no `element_token`). **No foreground swap and no z-order raise, ever.** |
+| `"foreground"`           | SendInput with brief `SetForegroundWindow(target)` → restore. The explicit, agent-chosen rung where fronting IS allowed: required to reach occluded targets, Chromium DOM content, GTK buttons, VCL accelerators, WPF drag, terminals, and canvas / custom-drawn surfaces with no UIA peer. Implemented for **every** input tool, `type_text` (SendInput Unicode) and `scroll` (SendInput wheel) included. The activation and restoration are scoped to that action.                                                                                                                                                                                                                       |
 
 > **macOS is the source of truth: `background` never alters the screen.**
 > Earlier Windows builds "cheated" in background with three tricks that this
@@ -42,7 +42,8 @@ strict no-foreground:
 > (3) a _cloaked_ (hidden) focus-grab for keystrokes/text the target would
 > otherwise drop. macOS does none of these (pure CGEvent-to-pid + focus
 > suppression), so Windows now does none either: when strict no-front /
-> no-raise delivery can't land, the tool returns `background_unavailable` and
+> no-raise delivery can't land, the tool returns `background_unavailable` or
+> `target_occluded`, and
 > **the agent (not the driver) decides** whether to escalate to
 > `delivery_mode:"foreground"` (the rung where fronting is explicitly opted
 > into). A `background` call will never raise, restack, flash, or steal focus.
@@ -61,26 +62,31 @@ the input, and restores the previous foreground.
 
 Empirical: pixel-clicks via `delivery_mode:"background"` against the UWP
 Calculator on Win11 (Number-pad buttons + operators) consistently
-resolve through `try_invoke_in_window_at_point` and produce
-`"✅ Performed UIA Invoke at (sx,sy) for pid X."` with zero visible
-flash. `delivery_mode:"foreground"` on the same coords also works but
+resolve through the UIA Invoke at the point (`route:"accessibility"`) with zero
+visible flash. `delivery_mode:"foreground"` on the same coords also works but
 flashes the Calculator window foreground for ~40 ms: it's the
 costlier path; only use it for surfaces with no UIA peer.
 
-`background_unavailable` error shape:
+The error shape, the same for every code:
 
 ```json
 {
   "isError": true,
   "structuredContent": {
     "code": "background_unavailable",
-    "target_class": "Chrome_WidgetWin_1",
-    "event_kind": "mouse_click",
-    "escalation": { "recommended": "foreground", "reason": "occluded / known-dropped event kind" },
-    "suggestion": "Retry this action with delivery_mode:\"foreground\"."
+    "status": "refused",
+    "effect": "refused",
+    "pid": 6004,
+    "window_id": 459672,
+    "escalation": { "recommended": "foreground", "reason": "<what drops the input>" },
+    "hint": "Retry with delivery_mode:\"foreground\" if ..."
   }
 }
 ```
+
+`effect` says what the call left behind: `refused` sent nothing, `none` was tried
+and failed, and `unknown` may have taken effect, so read the target again before
+you repeat it. Where one code has several causes, `reason` tells them apart.
 
 Errors retain their diagnostic `escalation.recommended` hint. Successful
 action results use the narrower `escalation.target` contract instead (see
@@ -105,11 +111,12 @@ the remote surface from accepting input.
 
 The `bring_to_front` tool uses an `AttachThreadInput` trick to _attempt_
 the foreground swap even when the daemon isn't at UIAccess integrity (the
-same trick that powers `send_key_synthesized`). Returns
-`{previous_fg_hwnd, now_fg_hwnd, landed_on_target}`: **check
-`landed_on_target`**. Without UIAccess, Windows' foreground-lock can still
-reject the swap (and a subsequent `delivery_mode:"foreground"` call will
-bail with the "Foreground swap … was rejected by Windows" diagnostic
+same one that a foreground action uses). Returns
+`{activated, previous_window_id, front_window_id}`, and is an error with the
+code `foreground_unavailable` when the window did not come to the front.
+Without UIAccess, Windows' foreground-lock can still
+reject the swap (and a subsequent `delivery_mode:"foreground"` call then
+refuses with `foreground_unavailable`, naming the window in front,
 rather than landing input on the wrong window). When that happens the
 target genuinely cannot be driven by SendInput/keystrokes in this session:
 use an interactively launched High-IL daemon. The reserved `cua-driver-uia`
@@ -196,7 +203,8 @@ frontmost state:
   there is no UIA-only workaround: page content (HTML, DOM,
   WebView2's accessible tree) populates only for the focused tab;
   inspecting a background tab requires activating it, which is the
-  visible flip.
+  visible flip. To activate one without a shortcut or focus change, `click`
+  its `TabItem` by `element_token`.
 
   **Prefer the windows-over-tabs pattern**: for each URL you need to
   drive backgrounded, use `launch_app({urls: [url]})`. Chromium-
@@ -264,7 +272,7 @@ the menu. Verify the effect from fresh state before retrying.
 Posting modifier keys leaves `GetKeyState` unchanged, so a chord can land
 as a bare key (Ctrl+Z typing `z` into classic Notepad). When no background
 route is available, `press_key` calls with modifiers return
-`background_unavailable` (`event_kind:"key_combo"`). Retry with
+`background_unavailable`. Retry with
 `delivery_mode:"foreground"` only if the user allows the window to come
 forward. XAML/UWP `press_key` targets keep their UIA accelerator route, and a
 WPF window that already holds foreground keeps the posted route.
@@ -272,13 +280,23 @@ WPF window that already holds foreground keeps the posted route.
 **`modifier` on a _background_ click is a Windows residual.** A
 backgrounded click delivers through UIA `Invoke` or `PostMessage`, and
 neither carries live keyboard state, so a `modifier` (Ctrl/Shift/etc.)
-passed alongside a `delivery_mode:"background"` click **is not honored**
-on Windows. The `modifier` parameter is part of the shared schema and is
+passed alongside a `delivery_mode:"background"` click is refused with
+`background_unavailable` on Windows. The `modifier` parameter is part of the shared schema and is
 accepted everywhere; it only takes effect on the SendInput rung, i.e. a
 `delivery_mode:"foreground"` click, where SendInput sets real modifier state.
 If you need a modifier-click on Windows, escalate that one action to
 `foreground`. Reserve `bring_to_front` for the persistent focus-proxy exception
 described above.
+
+**`set_value` types where nothing else writes.** It writes native edit fields
+and combo boxes by their own messages, and any other control through UIA
+`ValuePattern` or `RangeValuePattern`, then reads the value back. A field with
+neither pattern, or whose provider refuses the write, returns
+`set_value_unavailable` in the background. With `delivery_mode:"foreground"`
+the driver focuses such a field, selects its text, types over it and reads it
+back, if the field is enabled, writable and readable. It sends no Enter or Tab,
+so an app that takes a value only when the field loses the focus may not have
+it yet.
 
 ### Cross-platform schema residuals (Windows)
 
@@ -341,6 +359,7 @@ gone wrong: re-read "The no-foreground contract" above.
 | Enumerate an app's windows         | `list_windows({pid})`, or read the `windows` array `launch_app` already returns                | `Get-Process \| Where-Object { $_.MainWindowHandle }`                                |
 | Move or resize one exact window    | `set_window_frame({pid, window_id, x, y, width, height})`                                       | PowerShell Add-Type wrappers, Win+Arrow, or title-bar dragging                       |
 | Click / type / scroll / keys       | `click`, `type_text`, `scroll`, `press_key`                                           | `SendInput`, `cliclick`-style C# add-types, AutoHotkey scripts                       |
+| Hover                              | `hover` with `target`, `x`, `y`; a window target draws only the agent cursor, a desktop target moves the real pointer | `SetCursorPos`, `mouse_event` |
 | Drag / drag-and-drop               | `drag({pid, from_x, from_y, to_x, to_y})`                                                       | `SendInput` with `MOUSEEVENTF_MOVE`, mouse_event                                     |
 | Screenshot                         | `get_window_state` (window) or authorized `get_desktop_state` (desktop)                         | `[System.Windows.Forms.Screen]::CopyFromScreen`, `nircmd savescreenshot`             |
 | Quit an app                        | ask the user first, then `press_key({pid,key:"f4",modifiers:["alt"]})`                                     | `taskkill /F`, `Stop-Process -Force`, `Get-Process \| Stop-Process`                  |
@@ -555,8 +574,8 @@ subcommands:
   registers it (idempotent: replaces existing). `kick` runs it
   immediately without waiting for a fresh logon.
 - **`cua-driver recording start|stop|status`**: see `RECORDING.md`.
-  Windows video uses ffmpeg with `gdigrab`; trajectory evidence continues
-  without video when ffmpeg is unavailable.
+  Windows video needs ffmpeg; trajectory evidence continues without video when
+  ffmpeg is unavailable.
 
 Over SSH, never use bare `cua-driver mcp`: the direct runtime rejects Session 0. Start the daemon in the interactive user session and run `cua-driver mcp
 --socket \\.\pipe\cua-driver` from SSH.
@@ -767,11 +786,8 @@ downloads, file pickers, and authentication windows. Avoid `Ctrl+L`, tab
 switching shortcuts, `Start-Process`, and shell activation paths when the user
 expects background operation.
 
-WebView2 inside a non-browser host is not automatically equivalent to a
-standalone Edge target. Use CDP commands only when
-[browser inspection](BROWSER.md) confirms an exact, writable binding for
-the selected `(pid, window_id)`. Otherwise use the native UIA/PX route or
-accept the structured refusal. Use native tools for Firefox.
+The browser tools do not attach to WebView2 inside another app, or to
+Firefox. Use the native UIA/PX route there.
 
 ## Common failure modes (Windows-specific)
 
@@ -819,7 +835,7 @@ accept the structured refusal. Use native tools for Firefox.
     failure.
     Escalate to `delivery_mode:"foreground"` for both (SendInput Unicode /
     accelerator). **But** foreground needs the swap to actually land: if the
-    daemon lacks UIAccess and `bring_to_front` returns `landed_on_target:false`
+    daemon lacks UIAccess and `bring_to_front` refuses with `foreground_unavailable`
     (or it reverts before the next call), you can't drive it by input at all:
     produce the artifact and `launch_app` it (build the `.xlsx` / `.docx` and
     open it) rather than typing into the GUI.
@@ -872,7 +888,8 @@ registered to auto-start at logon AND whether it's currently running:
 
 ## Recording
 
-Windows recording uses ffmpeg with `gdigrab` and writes the same trajectory
-shape described in `RECORDING.md`. Install ffmpeg on `PATH` for MP4 capture.
+Windows recording encodes the whole virtual desktop, with the pointer, through
+ffmpeg and writes the same trajectory shape described in `RECORDING.md`. Install
+ffmpeg on `PATH` for MP4 capture.
 When it is unavailable, per-turn state and screenshots continue and
 `last_error` reports the missing dependency.

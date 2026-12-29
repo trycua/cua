@@ -55,7 +55,7 @@ def test_the_consumer_takes_the_producers_artifact_and_never_builds():
     macos = BUILD["jobs"]["macos-rust"]
     assert "slice" in macos["needs"]
     steps = macos["steps"]
-    download = next(s for s in steps if s.get("uses") == "actions/download-artifact@v4")
+    download = next(s for s in steps if str(s.get("uses", "")).startswith("actions/download-artifact@"))
     assert download["with"]["name"] == "swiftui-rust-slice-${{ matrix.arch }}"
     use = next(s for s in steps if s.get("uses") == "./.github/actions/spaces-rust-slice")
     assert use["with"]["build"] == "false"  # the cache is only the fallback

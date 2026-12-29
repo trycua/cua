@@ -5,5 +5,8 @@
   "errors.spaces.create_failed": "Não foi possível criar um Space",
   "errors.spaces.refresh_failed": "Não foi possível atualizar os Spaces. As linhas carregadas antes podem estar desatualizadas.",
   "errors.spaces.load_failed": "Não foi possível carregar os Spaces. Tente atualizar de novo.",
-  "errors.settings.sign_in_start_failed": "Não foi possível iniciar o login"
+  "errors.settings.sign_in_start_failed": "Não foi possível iniciar o login",
+  "errors.settings.sign_out_failed": "Não foi possível sair da conta. Tente de novo.",
+  "errors.settings.sign_out_failed_reason": "Não foi possível sair da conta: {reason}",
+  "errors.settings.sign_in_failed_reason": "Não foi possível fazer login: {reason}"
 }

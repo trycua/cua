@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::permissions::answer::DirectCaptureVerification;
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 const SCHEMA_VERSION: u8 = 1;
 const SOURCE: &str = "permissions_grant";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct DirectCaptureVerification {
-    pub source: String,
-    pub verified_at: String,
-    pub bundle_id: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedVerification {

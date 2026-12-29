@@ -187,10 +187,11 @@ $tests = @(
     "standalone_browser_cdp_modal",
     "standalone_browser_existing_profile_standard_refusal",
     "standalone_browser_existing_profile",
-    "standalone_browser_existing_profile_setup",
+    "standalone_browser_remote_debugging_off",
     "standalone_browser_multi_tab",
     "standalone_browser_prepare_isolated",
     "standalone_browser_roundtrip",
+    "standalone_browser_state_snapshot",
     "standalone_browser_same_title_tabs",
     "standalone_browser_window_collision"
 )

@@ -1291,9 +1291,7 @@ impl CloudApi for Hetzner {
                             .to_string(),
                         created: i["created"]
                             .as_str()
-                            .and_then(|t| humantime::parse_rfc3339_weak(&t[..19.min(t.len())]).ok())
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
+                            .and_then(model::parse_time)
                             .unwrap_or(0),
                         expires: if is_server {
                             model::tag_expires(&tags)

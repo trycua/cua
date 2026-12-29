@@ -19,6 +19,7 @@ on:
       - ".github/workflows/ci-cua-sdk.yml"
       - ".github/actions/linux-rust-prep/**"
       - ".github/scripts/ci_reuse_pr_result.py"
+      - ".github/scripts/ci_cua_sdk_push_scope.py"
   merge_group:
   push:
     branches: [main]
@@ -31,6 +32,7 @@ on:
       - ".github/workflows/ci-cua-sdk.yml"
       - ".github/actions/linux-rust-prep/**"
       - ".github/scripts/ci_reuse_pr_result.py"
+      - ".github/scripts/ci_cua_sdk_push_scope.py"
   schedule:
     - cron: "41 18 * * *"
   workflow_dispatch:
@@ -90,6 +92,7 @@ jobs:
     outputs:
       reused: ${{ steps.reuse.outputs.reused }}
       pr_subset: ${{ steps.reuse.outputs.pr_subset }}
+      cua_changed: ${{ steps.cua_scope.outputs.cua_changed || 'true' }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -111,9 +114,20 @@ jobs:
             --stamp-job "reuse PR results" \
             --float node-22 --float uv --float python-standalone \
             --subset "pr_subset=rust (ubuntu-latest)|rust lint (ubuntu-latest)|rust lint (macos-26)|rust lint (windows-latest)|crates.io dry run|spaces e2e (ubuntu-latest)|bindings drift (ubuntu-latest)|kotlin compile|build SDK (linux, release)|build test fixtures (linux)|build cua and cua-spaces CLIs (linux)|python smoke (ubuntu-latest)|node smoke (ubuntu-latest)|browser (wasm32) build + smoke"
+      # On push to main, skip SDK-only jobs when nothing in libs/cua (or its
+      # embedded inputs and workflow/script files) changed since the last
+      # completed push@main run. Fails open to "true" on any error or timeout.
+      - id: cua_scope
+        name: Check whether libs/cua inputs changed
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_cua_sdk_push_scope.py
 
   rust-lint:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: rust lint (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: [quick, reuse]
@@ -135,8 +149,9 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - uses: ./.github/actions/rust-cache
@@ -210,7 +225,7 @@ jobs:
   # macOS and Windows keep their platform linkers; swapping them is not safe
   # without a run on each OS.
   rust-linux-build:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: rust linux build
     runs-on: ubuntu-latest
     needs: [quick, reuse]
@@ -228,8 +243,9 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       # This job saves the family; the shards only restore it.
@@ -258,7 +274,7 @@ jobs:
           cargo test --locked --no-run -p cua-media-codec
       - name: Size of the archive
         run: ls -lh "$RUNNER_TEMP/rust-tests.tar.zst" && df -h / | tail -1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-linux-tests
           path: ${{ runner.temp }}/rust-tests.tar.zst
@@ -268,7 +284,7 @@ jobs:
           retention-days: 1
 
   rust-linux:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: rust linux shard ${{ matrix.shard }}/3
     runs-on: ubuntu-latest
     needs: [quick, reuse, rust-linux-build]
@@ -290,8 +306,9 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - uses: ./.github/actions/rust-cache
@@ -302,13 +319,13 @@ jobs:
           save-if: "false"
       - uses: ./.github/actions/nextest
       - name: Download the test archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: rust-linux-tests
           path: ${{ runner.temp }}
-      - name: Test Spaces discovery and post-create directory failures
+      - name: Test Spaces discovery, post-create directory failures and the presence datagram channel choice
         if: matrix.shard == 1
-        run: cargo test --locked -p cua-spaces --test relay --test cloud_discovery -- --test-threads=4
+        run: cargo test --locked -p cua-spaces --test relay --test cloud_discovery --test presence_datagram_background --test presence_datagram_passthrough -- --test-threads=4
       - name: Test the mesh, and its scale budgets (offline or unresponsive computers never hold up the rest)
         if: matrix.shard == 1
         # The scale scenarios run one at a time: each starts 20 nodes and
@@ -387,7 +404,7 @@ jobs:
   # The check that stood for the whole Linux leg before it was sharded
   # (named in the reuse subset above).
   rust-linux-result:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: rust (ubuntu-latest)
     runs-on: ubuntu-latest
     needs: [quick, reuse, rust-linux]
@@ -426,7 +443,7 @@ jobs:
   # macOS and Windows legs (full runs only). The Linux leg is sharded: see
   # rust-linux and the `rust (ubuntu-latest)` job below.
   rust:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: rust (${{ matrix.os }})
     # The matrix keeps the standard labels (they name the job); the larger
     # runners are mapped here.
@@ -453,8 +470,9 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       # save-always: the save is the last step, with always(), so a failed or timed-out test step keeps
@@ -466,9 +484,9 @@ jobs:
           workspaces: libs/cua
           shared-key: libs-cua-test
           save-always: "true"
-      - name: Test Spaces discovery and post-create directory failures
+      - name: Test Spaces discovery, post-create directory failures and the presence datagram channel choice
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p cua-spaces --test relay --test cloud_discovery -- --test-threads=4
+        run: cargo test --locked --no-fail-fast -p cua-spaces --test relay --test cloud_discovery --test presence_datagram_background --test presence_datagram_passthrough -- --test-threads=4
       - name: Test the mesh, and its scale budgets (offline or unresponsive computers never hold up the rest)
         if: ${{ !cancelled() }}
         # The scale scenarios run one at a time: each starts 20 nodes and
@@ -543,7 +561,7 @@ jobs:
   # (a path dependency without a version, a file embedded from outside the
   # crate, a dependency on an unpublished crate).
   crates-dry-run:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.reuse.outputs.pr_subset != 'true' && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.reuse.outputs.pr_subset != 'true' && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: crates.io dry run
     runs-on: ubuntu-latest
     needs: [quick, reuse]
@@ -552,7 +570,9 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: ./.github/actions/linux-rust-prep
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
@@ -584,8 +604,9 @@ jobs:
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
       - uses: ./.github/actions/rust-cache
         with:
@@ -606,7 +627,7 @@ jobs:
           RUST_MIN_STACK: "8388608"
 
   bindings:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: bindings drift (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: [quick, reuse]
@@ -620,12 +641,14 @@ jobs:
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
           key: cua-sdk-bindings
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -653,7 +676,7 @@ jobs:
         run: libs/cua/scripts/check-cua-spaces-features.sh --locked
 
   kotlin:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.reuse.outputs.pr_subset != 'true' && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.reuse.outputs.pr_subset != 'true' && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     # The generated binding must compile (an exported `close` once clashed
     # with AutoCloseable.close; uniffi.toml renames such methods).
     name: kotlin compile
@@ -685,7 +708,9 @@ jobs:
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
@@ -693,7 +718,7 @@ jobs:
       - name: Build
         run: cargo build --locked --release -p cua-sdk-native
       - run: tar -C target -cf "$RUNNER_TEMP/sdk-linux.tar" release/libcua_sdk.so
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sdk-linux
           path: ${{ runner.temp }}/sdk-linux.tar
@@ -715,7 +740,9 @@ jobs:
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
@@ -723,7 +750,7 @@ jobs:
       - name: Build
         run: scripts/build-test-fixtures.sh
       - run: tar -C target -cf "$RUNNER_TEMP/fixtures-linux.tar" debug/cua-test-fixtures
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fixtures-linux
           path: ${{ runner.temp }}/fixtures-linux.tar
@@ -745,7 +772,9 @@ jobs:
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
@@ -753,7 +782,7 @@ jobs:
       - name: Build
         run: cargo build --locked -p cua-cli -p cua-spaces-cli
       - run: tar -C target -cf "$RUNNER_TEMP/cli-linux.tar" debug/cua debug/cua-spaces-cli
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-linux
           path: ${{ runner.temp }}/cli-linux.tar
@@ -781,7 +810,7 @@ jobs:
       - uses: ./.github/actions/linux-rust-prep
       - name: Fetch the shared Linux builds
         if: runner.os == 'Linux'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: '*-linux'
           path: ${{ runner.temp }}/sdk
@@ -795,7 +824,9 @@ jobs:
       - name: Install protoc
         if: runner.os != 'Linux'
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
         if: runner.os != 'Linux'
       # On macOS the same family as the swift job (the same release cua-sdk
       # and fixtures), saved even when a step fails or times out.
@@ -867,9 +898,14 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: ./.github/actions/linux-rust-prep
+      # Linux unpacks shared builds and still compiles cua_node_runtime.node
+      # (build-node-runtime.mjs), which needs Rust and rust-cache but not protoc.
       - name: Install protoc
+        if: runner.os != 'Linux'
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       # On macOS the same family as the swift job (the same release cua-sdk
       # and fixtures), saved even when a step fails or times out.
       - uses: ./.github/actions/rust-cache
@@ -879,14 +915,14 @@ jobs:
           shared-key: ${{ runner.os == 'macOS' && 'cua-sdk-swift' || '' }}
           size: ${{ runner.os == 'macOS' && '8G' || '4G' }}
           save-always: ${{ runner.os == 'macOS' && 'true' || 'false' }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: libs/cua/typescript/package-lock.json
       - name: Fetch the shared Linux builds
         if: runner.os == 'Linux'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: '*-linux'
           path: ${{ runner.temp }}/sdk
@@ -937,14 +973,15 @@ jobs:
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: wasm32-unknown-unknown
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
           key: cua-sdk-browser
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -955,7 +992,7 @@ jobs:
       - name: Build @trycua/cua/browser
         run: node scripts/build-wasm.mjs
       - name: Fetch the shared fixture server
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fixtures-linux
           path: ${{ runner.temp }}/sdk
@@ -982,7 +1019,9 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       # Share the CI profile with this workflow's macOS Python and Node
       # jobs. The extra capacity holds the XCFramework's --target slice.
       - uses: ./.github/actions/rust-cache

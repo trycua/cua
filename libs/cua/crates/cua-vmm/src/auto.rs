@@ -133,8 +133,6 @@ pub struct MicroVmReport {
     pub init: Option<PathBuf>,
     pub pasta: Option<PathBuf>,
     pub sqfstar: Option<PathBuf>,
-    #[serde(default)]
-    pub debugfs: Option<PathBuf>,
     /// The guest init is statically linked (a dynamic one cannot boot).
     #[serde(default)]
     pub init_static: bool,
@@ -168,7 +166,6 @@ impl MicroVmReport {
         }
         for (what, have) in [
             ("pasta (passt)", &self.pasta),
-            ("debugfs (e2fsprogs)", &self.debugfs),
             ("mkfs.ext4 (e2fsprogs)", &self.mkfs_ext4),
             ("iptables", &self.iptables),
             ("ip (iproute2)", &self.ip),
@@ -1159,6 +1156,19 @@ fn note_kvm_with(
     }
 }
 
+fn system_engine_detail(source: crate::managed::LinuxSource, host_os: HostOs) -> String {
+    let host = match host_os {
+        HostOs::Macos => "this Mac",
+        HostOs::Windows => "this PC",
+        HostOs::Linux => "this machine",
+    };
+    if source == crate::managed::LinuxSource::System {
+        format!("Linux Spaces are set to use {host}'s own container engine")
+    } else {
+        format!("not used: {host}'s own container engine runs Linux Spaces")
+    }
+}
+
 /// The built-in Linux runtime ([`crate::managed`]) for `doctor`: ready
 /// while its VM runs; else used (set up or booted on demand) when the
 /// `runtime.linux` setting picks it here.
@@ -1214,7 +1224,7 @@ fn managed_status(
         detail: if !managed::supported() {
             "the built-in Linux runtime runs on macOS and Windows".into()
         } else if source == LinuxSource::System {
-            "Linux Spaces are set to use this Mac's own container engine".into()
+            system_engine_detail(source, HostOs::current())
         } else if running && cfg!(windows) {
             format!(
                 "built-in Linux runtime running (WSL 2, runc); {}",
@@ -1234,7 +1244,7 @@ fn managed_status(
         } else if picked {
             format!("{}, about {mb} MB", managed::STATUS)
         } else {
-            "not used: this Mac's own container engine runs Linux Spaces".into()
+            system_engine_detail(source, HostOs::current())
         },
         missing: vec![],
         provisioning: if picked && !running && !managed::exists() && cfg!(windows) {
@@ -1296,12 +1306,13 @@ async fn hyperv_status(
     let hv = hyperv::probe().await;
     let pick = match setting {
         Backend::Hyperv => true,
-        _ => {
-            hyperv::provisioned()
-                || (!wsl::provisioned()
-                    && matches!(hv, Probe::Available { .. })
-                    && matches!(wsl::probe(&wsl::WslExe).await, wsl::Probe::Unavailable(_)))
-        }
+        _ => match managed::windows_runtime() {
+            Some(there) => there == Backend::Hyperv,
+            None => {
+                matches!(hv, Probe::Available { .. })
+                    && matches!(wsl::probe(&wsl::WslExe).await, wsl::Probe::Unavailable(_))
+            }
+        },
     };
     let picked = pick
         && (source == managed::LinuxSource::Builtin
@@ -1605,6 +1616,27 @@ mod tests {
             Some(Probe::Unavailable(why.into())),
         );
         assert!(sys.missing.is_empty());
+    }
+
+    #[test]
+    fn system_engine_detail_names_the_host() {
+        use crate::managed::LinuxSource;
+        assert_eq!(
+            system_engine_detail(LinuxSource::System, HostOs::Windows),
+            "Linux Spaces are set to use this PC's own container engine",
+        );
+        assert_eq!(
+            system_engine_detail(LinuxSource::Auto, HostOs::Windows),
+            "not used: this PC's own container engine runs Linux Spaces",
+        );
+        assert_eq!(
+            system_engine_detail(LinuxSource::System, HostOs::Macos),
+            "Linux Spaces are set to use this Mac's own container engine",
+        );
+        assert_eq!(
+            system_engine_detail(LinuxSource::Auto, HostOs::Macos),
+            "not used: this Mac's own container engine runs Linux Spaces",
+        );
     }
 
     fn report(

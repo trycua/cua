@@ -39,6 +39,10 @@ import (
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
 )
 
+// patience bounds the waits of these tests: long, because the race detector
+// on a busy machine slows each packet to a tenth of a second.
+const patience = 30 * time.Second
+
 const (
 	guestIP  = "172.16.0.2"
 	gwIP     = "172.16.0.1"
@@ -106,6 +110,7 @@ func newHarnessWith(t *testing.T, rules string, edit func(*config.Config)) *harn
 		t.Fatal(err)
 	}
 	h.gw = gw
+	t.Cleanup(func() { gw.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -186,7 +191,7 @@ func guestStack(t *testing.T, ctx context.Context, conn net.Conn) *stack.Stack {
 }
 
 func (h *harness) dialTCP(dst string, port uint16) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
 	defer cancel()
 	return gonet.DialContextTCP(ctx, h.guest, tcpip.FullAddress{
 		NIC:  1,
@@ -228,7 +233,7 @@ func echo(t *testing.T, addr string) uint16 {
 
 func roundTrip(t *testing.T, c net.Conn) {
 	t.Helper()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(patience))
 	if _, err := c.Write([]byte("ping\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +255,7 @@ func refused(t *testing.T, err error) {
 
 func (h *harness) waitEvent(kind, reason, dst string) {
 	h.t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(patience)
 	for time.Now().Before(deadline) {
 		for _, line := range strings.Split(h.events.String(), "\n") {
 			var e events.Event
@@ -316,7 +321,7 @@ func TestListedLocalhostPortsReachTheHostLoopback(t *testing.T) {
 	if changed, err := h.store.Reload(); !changed || err != nil {
 		t.Fatalf("reload: %v %v", changed, err)
 	}
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = c.SetReadDeadline(time.Now().Add(patience))
 	if _, err := c.Read(make([]byte, 1)); err == nil {
 		t.Fatal("the connection stayed open")
 	}
@@ -357,7 +362,7 @@ func TestUDPFollowsTheRules(t *testing.T) {
 
 	c := h.dialUDP(hostIP, port)
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(patience))
 	if _, err := c.Write([]byte("hi")); err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +409,7 @@ func TestDNSStripsRebindingAnswers(t *testing.T) {
 		t.Helper()
 		c := h.dialUDP(gwIP, 53)
 		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		_ = c.SetDeadline(time.Now().Add(patience))
 		q := new(dns.Msg)
 		q.SetQuestion(name, qtype)
 		wire, _ := q.Pack()
@@ -456,7 +461,7 @@ func TestHostNameAnswersTheHostAddress(t *testing.T) {
 	}
 	c := h.dialUDP(gwIP, 53)
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(patience))
 	q := new(dns.Msg)
 	q.SetQuestion("host.", dns.TypeA)
 	wire, _ := q.Pack()
@@ -503,7 +508,7 @@ func TestTheGatewayAddressCanStandForTheHost(t *testing.T) {
 	}
 	for _, ip := range []string{gwIP, "172.16.0.3"} {
 		d := h.dialUDP(ip, 53)
-		_ = d.SetDeadline(time.Now().Add(5 * time.Second))
+		_ = d.SetDeadline(time.Now().Add(patience))
 		q := new(dns.Msg)
 		q.SetQuestion("example.com.", dns.TypeA)
 		wire, _ := q.Pack()
@@ -536,7 +541,6 @@ func TestForwardsReachTheGuest(t *testing.T) {
 		c.Forwards = []config.Forward{{Host: "127.0.0.1:" + strconv.Itoa(hostPort), Guest: guestIP + ":8080"}}
 		c.StaticLeases = map[string]string{guestIP: guestMAC}
 	})
-	t.Cleanup(func() { h.gw.Close() })
 	gl, err := gonet.ListenTCP(h.guest, tcpip.FullAddress{NIC: 1, Port: 8080}, ipv4.ProtocolNumber)
 	if err != nil {
 		t.Fatal(err)
@@ -567,7 +571,7 @@ func TestForwardsReachTheGuest(t *testing.T) {
 	if got := h.gw.probe("probe 1.1.1.1:443"); !strings.HasPrefix(got, "no ") {
 		t.Fatalf("probe outside the virtual network: %s", got)
 	}
-	c, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(hostPort), 5*time.Second)
+	c, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(hostPort), patience)
 	if err != nil {
 		t.Fatal(err)
 	}

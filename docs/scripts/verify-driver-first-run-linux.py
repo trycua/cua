@@ -34,6 +34,25 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
+REQUIRED_MCP_TOOLS = frozenset({"launch_app", "get_window_state", "click", "get_desktop_state"})
+
+
+def mcp_command(binary, endpoint):
+    # Starting in 0.87.0 (#10593), `mcp --socket` serves the packed surface
+    # (`apps`, `computer`, `browser`) by default. Pass `--legacy-mcp` because
+    # this smoke test exercises the full individual tool registry.
+    return [str(binary), "mcp", "--legacy-mcp", "--socket", str(endpoint)]
+
+
+def require_mcp_tools(listing):
+    discovered = {tool["name"] for tool in listing["tools"]}
+    missing = sorted(REQUIRED_MCP_TOOLS - discovered)
+    require(
+        not missing,
+        "MCP discovery lacks required tools: "
+        f"missing={', '.join(missing)}; "
+        f"discovered={', '.join(sorted(discovered)) or '(none)'}",
+    )
 
 
 def expected_component_asset_urls(baked):
@@ -88,7 +107,7 @@ class MCP:
         self.lines = queue.Queue()
         self.log = (evidence / "mcp-stderr.log").open("w")
         self.process = subprocess.Popen(
-            [str(binary), "mcp", "--socket", str(endpoint)], cwd=ROOT, env=env,
+            mcp_command(binary, endpoint), cwd=ROOT, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
             text=True, bufsize=1, start_new_session=True)
         threading.Thread(target=self.read_lines, daemon=True).start()
@@ -279,7 +298,7 @@ def main():
             location.mkdir()
             env[name] = str(location)
         env.update(CUA_DRIVER_RS_KEEP_VERSIONS="0", CUA_DRIVER_RS_TELEMETRY_ENABLED="false",
-                   CUA_DRIVER_RS_UPDATE_CHECK="false", CUA_TELEMETRY_ENABLED="false")
+                   CUA_TELEMETRY_ENABLED="false")
         save(evidence, "installer-boundaries.json", {
             "task_directory": str(task), "home_reassigned": False,
             "active_cleanup_targets": [str(task / "staging"), str(task / "package/packages"), str(task / "bin")],
@@ -340,8 +359,7 @@ def main():
         mcp.process.stdin.flush()
         listing = mcp.request("tools/list", {})
         save(evidence, "mcp-tools.json", listing)
-        require({"launch_app", "get_window_state", "click", "get_desktop_state"}.issubset(
-            {tool["name"] for tool in listing["tools"]}), "MCP discovery lacks required tools")
+        require_mcp_tools(listing)
         # The buttons and the display come from structured `elements`. From
         # 0.35 a read returns them only with tree_format "elements"; earlier
         # releases always return them and refuse the unknown argument.

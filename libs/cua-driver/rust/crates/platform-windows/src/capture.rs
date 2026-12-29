@@ -46,14 +46,21 @@
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-    RGBQUAD, SRCCOPY,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC,
+    HGDIOBJ, RGBQUAD, ROP_CODE, SRCCOPY,
 };
 use windows::Win32::Graphics::Gdi::{GetWindowDC, ReleaseDC};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, GetWindowThreadProcessId, CURSORINFO,
+    CURSOR_SHOWING, DI_NORMAL, ICONINFO, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2u32);
 
 mod frame_geometry {
@@ -158,6 +165,7 @@ mod frame_geometry {
 
 use crate::capture_scale::{checked_bgra_byte_len, scale_logical_dims};
 use crate::capture_source::CaptureSource;
+use crate::print_window_hint::{BlackPrintWindows, WindowIdentity};
 use frame_geometry::FrameGeometry;
 
 /// After GetDIBits we have BGRA bytes from PrintWindow. If essentially every
@@ -387,33 +395,8 @@ unsafe fn target_is_obscured(target: HWND) -> bool {
 }
 
 fn monitor_bounds() -> Vec<Bounds> {
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{LPARAM, RECT};
-    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-
-    unsafe extern "system" fn collect(
-        _monitor: HMONITOR,
-        _hdc: HDC,
-        rect: *mut RECT,
-        data: LPARAM,
-    ) -> BOOL {
-        let bounds = &mut *(data.0 as *mut Vec<Bounds>);
-        if let Some(rect) = rect.as_ref() {
-            bounds.push((rect.left, rect.top, rect.right, rect.bottom));
-        }
-        BOOL(1)
-    }
-
-    let mut bounds = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            None,
-            None,
-            Some(collect),
-            LPARAM(&mut bounds as *mut Vec<Bounds> as isize),
-        );
-    }
-    bounds
+    let monitors = crate::dpi::monitors().into_iter();
+    monitors.map(|monitor| monitor.bounds).collect()
 }
 
 /// Whether every pixel of `target` lies on some monitor. The virtual screen's
@@ -481,79 +464,8 @@ unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32,
         );
     }
 
-    let screen_dc = GetDC(Some(HWND(std::ptr::null_mut()))); // NULL HWND → desktop DC
-    if screen_dc.is_invalid() {
-        bail!("screen-region fallback: GetDC(NULL) returned an invalid desktop DC");
-    }
-    let mem_dc = CreateCompatibleDC(Some(screen_dc));
-    if mem_dc.is_invalid() {
-        ReleaseDC(Some(HWND(std::ptr::null_mut())), screen_dc);
-        bail!("screen-region fallback: CreateCompatibleDC returned an invalid memory DC");
-    }
-    let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
-    if bitmap.is_invalid() {
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(Some(HWND(std::ptr::null_mut())), screen_dc);
-        bail!("screen-region fallback: CreateCompatibleBitmap returned an invalid bitmap");
-    }
-    let old_bitmap = SelectObject(mem_dc, bitmap.into());
-    if old_bitmap.is_invalid() {
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(Some(HWND(std::ptr::null_mut())), screen_dc);
-        bail!("screen-region fallback: SelectObject failed to select the capture bitmap");
-    }
-
-    // Copy from physical screen coords into our memory DC at (0, 0).
-    let blt_ok = BitBlt(
-        mem_dc,
-        0,
-        0,
-        w,
-        h,
-        Some(screen_dc),
-        physical_left,
-        physical_top,
-        SRCCOPY,
-    );
-
-    let mut bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            biSizeImage: (w * h * 4) as u32,
-            ..Default::default()
-        },
-        bmiColors: [RGBQUAD::default(); 1],
-    };
-    let pixel_count = (w * h) as usize;
-    let mut pixels = vec![0u8; pixel_count * 4];
-    // GetDIBits requires the bitmap to be deselected from every DC.
-    SelectObject(mem_dc, old_bitmap);
-    let ok = GetDIBits(
-        mem_dc,
-        bitmap,
-        0,
-        h as u32,
-        Some(pixels.as_mut_ptr() as *mut _),
-        &mut bmi,
-        DIB_RGB_COLORS,
-    );
-
-    let _ = DeleteObject(bitmap.into());
-    let _ = DeleteDC(mem_dc);
-    ReleaseDC(Some(HWND(std::ptr::null_mut())), screen_dc);
-
-    if blt_ok.is_err() {
-        bail!("screen-region fallback: BitBlt failed: {:?}", blt_ok);
-    }
-    if ok != h {
-        bail!("screen-region fallback: GetDIBits copied {ok} of {h} scanlines");
-    }
+    let pixels = blit_screen((physical_left, physical_top, w, h), SRCCOPY, false)
+        .map_err(|error| anyhow::anyhow!("screen-region fallback: {error}"))?;
     Ok((pixels, w, h, geometry))
 }
 
@@ -566,16 +478,16 @@ pub fn screenshot_window_bytes(hwnd: u64) -> Result<Vec<u8>> {
     screenshot_window_image_with_source(hwnd).and_then(|(image, ..)| image.into_png())
 }
 
-/// Capture a window by HWND. Returns `(png_bytes, occluded_flag)` — the
+/// Capture a window by HWND. Returns `(image, occluded_flag)` — the
 /// boolean is `true` when the capture had to fall through to the
 /// screen-region BitBlt path AND another window was visibly covering the
 /// target at sample time. In that case the bitmap reflects the COVERING
 /// window's pixels, not the target's. Callers that surface the image to a
 /// user / LLM should attach an explicit warning. See `target_is_obscured`
 /// for the sampling heuristic.
-pub fn screenshot_window_bytes_with_occlusion(hwnd: u64) -> Result<(Vec<u8>, bool)> {
+pub(crate) fn screenshot_window_image_with_occlusion(hwnd: u64) -> Result<(CapturedImage, bool)> {
     let (image, source, _) = screenshot_window_mapped(hwnd)?;
-    Ok((image.into_png()?, source.occluded()))
+    Ok((image, source.occluded()))
 }
 
 /// Capture a window by HWND as raw RGBA pixels so callers with a size cap
@@ -729,12 +641,12 @@ unsafe fn screenshot_via_dxgi_duplication(
         return None;
     }
     let captured = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |overlay| {
-        let overlay = overlay.map(|hwnd| HWND(*hwnd as *mut _));
-        if !duplication_shows_target(hwnd, frame, overlay) {
+        let excluded = overlay.is_some();
+        if !duplication_shows_target(hwnd, frame, excluded) {
             anyhow::bail!("the window is hidden, moved or covered");
         }
         let captured = crate::dxgi_duplication::capture_output_covered_by(window_rect)?;
-        if !duplication_shows_target(hwnd, frame, overlay) {
+        if !duplication_shows_target(hwnd, frame, excluded) {
             anyhow::bail!("the window was hidden, moved or covered during the capture");
         }
         Ok((captured, ResidualCheck::Clean))
@@ -806,12 +718,12 @@ fn crop_bgra(
 /// True when a display image of `frame` shows `target`: the target is an
 /// opaque top-level window that is visible, not minimized or cloaked, still
 /// has `frame` as its DWM frame, and no shown window above it in z-order
-/// overlaps `frame`. Only `overlay`, the
-/// Driver's cursor overlay while it is excluded from capture, is not counted.
+/// overlaps `frame`. The Driver's cursor overlay does not count while it is
+/// `overlay_excluded` from the capture.
 unsafe fn duplication_shows_target(
     target: HWND,
     frame: FrameGeometry,
-    overlay: Option<HWND>,
+    overlay_excluded: bool,
 ) -> bool {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -834,7 +746,8 @@ unsafe fn duplication_shows_target(
     let mut above = GetWindow(root, GW_HWNDPREV).ok();
     while let Some(window) = above.filter(|window| !window.is_invalid()) {
         above = GetWindow(window, GW_HWNDPREV).ok();
-        if Some(window) == overlay || !window_is_shown(window) {
+        let is_overlay = cursor_overlay::OVERLAY.owns_window(window.0 as u64);
+        if (overlay_excluded && is_overlay) || !window_is_shown(window) {
             continue;
         }
         let mut rect = RECT::default();
@@ -881,11 +794,12 @@ unsafe fn window_is_opaque(window: HWND) -> bool {
         && GetWindowRgnBox(window, &mut region) == RGN_ERROR
 }
 
-/// Owns the GDI window DC, compatible memory DC, and selected bitmap for a
-/// single `PrintWindow` / `BitBlt` capture so every early return or error path
+/// Owns the GDI DC of a window, or of the screen for no window, with a
+/// compatible memory DC and selected bitmap for a single `PrintWindow` /
+/// `BitBlt` capture so every early return or error path
 /// deselects and releases handles in reverse acquisition order.
 struct WindowCaptureDc {
-    hwnd: HWND,
+    hwnd: Option<HWND>,
     screen_dc: HDC,
     mem_dc: HDC,
     bitmap: Option<HBITMAP>,
@@ -893,14 +807,17 @@ struct WindowCaptureDc {
 }
 
 impl WindowCaptureDc {
-    unsafe fn new(hwnd: HWND, w: i32, h: i32) -> Result<Self> {
-        let screen_dc = GetWindowDC(Some(hwnd));
+    unsafe fn new(hwnd: Option<HWND>, w: i32, h: i32) -> Result<Self> {
+        let screen_dc = match hwnd {
+            Some(_) => GetWindowDC(hwnd),
+            None => GetDC(None),
+        };
         if screen_dc.is_invalid() {
-            bail!("window capture: GetWindowDC returned an invalid window DC");
+            bail!("window capture: Windows returned an invalid source DC");
         }
         let mem_dc = CreateCompatibleDC(Some(screen_dc));
         if mem_dc.is_invalid() {
-            ReleaseDC(Some(hwnd), screen_dc);
+            ReleaseDC(hwnd, screen_dc);
             bail!("window capture: CreateCompatibleDC returned an invalid memory DC");
         }
         let mut capture = Self {
@@ -971,7 +888,7 @@ impl Drop for WindowCaptureDc {
         unsafe {
             self.release_bitmap();
             let _ = DeleteDC(self.mem_dc);
-            ReleaseDC(Some(self.hwnd), self.screen_dc);
+            ReleaseDC(self.hwnd, self.screen_dc);
         }
     }
 }
@@ -981,14 +898,11 @@ impl Drop for WindowCaptureDc {
 /// `DPI_AWARENESS_SYSTEM_AWARE` with `window_dpi != monitor_dpi`) when called from
 /// a Per-Monitor aware thread.
 unsafe fn print_window_logical_size(hwnd: HWND, w: i32, h: i32) -> Option<(i32, i32)> {
-    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::UI::HiDpi::{
-        GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForWindow,
-        GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
-        DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
-        MDT_EFFECTIVE_DPI,
+        GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetThreadDpiAwarenessContext,
+        GetWindowDpiAwarenessContext, DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE,
+        DPI_AWARENESS_UNAWARE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
 
     if GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())
         != DPI_AWARENESS_PER_MONITOR_AWARE
@@ -1001,17 +915,8 @@ unsafe fn print_window_logical_size(hwnd: HWND, w: i32, h: i32) -> Option<(i32, 
     ) {
         return None;
     }
-    let root = GetAncestor(hwnd, GA_ROOT);
-    let monitor = MonitorFromWindow(
-        if root.is_invalid() { hwnd } else { root },
-        MONITOR_DEFAULTTONEAREST,
-    );
-    if monitor.is_invalid() {
-        return None;
-    }
-    let (mut mon_x, mut mon_y) = (0u32, 0u32);
-    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut mon_x, &mut mon_y).ok()?;
-    scale_logical_dims(w, h, GetDpiForWindow(hwnd), (mon_x, mon_y))
+    let monitor = crate::win32::window_monitor_dpi(hwnd)?;
+    scale_logical_dims(w, h, GetDpiForWindow(hwnd), monitor)
 }
 
 /// Rescale a DPI-virtualized `PrintWindow` BGRA buffer to physical `GetWindowRect`
@@ -1079,6 +984,89 @@ unsafe fn window_is_shown(window: HWND) -> bool {
         )
         .is_ok()
         && cloaked == 0
+}
+
+static BLACK_PRINT_WINDOWS: Mutex<BlackPrintWindows> = Mutex::new(BlackPrintWindows::new());
+
+fn black_print_windows() -> MutexGuard<'static, BlackPrintWindows> {
+    BLACK_PRINT_WINDOWS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn window_identity(hwnd: HWND) -> Option<WindowIdentity> {
+    let mut pid = 0;
+    // SAFETY: `pid` outlives the call, which accepts a stale window handle.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    Some(WindowIdentity {
+        hwnd: hwnd.0 as u64,
+        pid,
+        process_started: crate::win32::apps::process_started(pid)?,
+    })
+}
+
+/// A window's pixels read from the compositor rather than its GDI surface.
+struct CompositedFrame {
+    bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+    source: CaptureSource,
+    geometry: FrameGeometry,
+}
+
+impl CompositedFrame {
+    /// Whether these are the window's own, visible pixels: a black or covered
+    /// frame says nothing about what `PrintWindow` misses.
+    fn shows_target(&self) -> bool {
+        !self.source.occluded() && !is_mostly_black_bgra(&self.bgra)
+    }
+
+    fn into_captured(self) -> Result<(CapturedImage, CaptureSource, Option<FrameGeometry>)> {
+        Ok((
+            bgra_to_captured(self.bgra, self.width, self.height)?,
+            self.source,
+            Some(self.geometry),
+        ))
+    }
+}
+
+/// Read a window that `PrintWindow` renders black, as it does for
+/// DirectComposition-backed surfaces. Recovery order:
+///   1. WGC (occlusion-immune; works for UWP).
+///   2. Screen-region BitBlt (works when target is on-screen and
+///      not covered).
+///
+/// The WGC-first ordering covers backgrounded UWP targets the
+/// screen-region path mishandles (returns covering window's pixels).
+unsafe fn composited_window_frame(hwnd: HWND) -> Result<CompositedFrame> {
+    let hwnd_raw = hwnd.0 as u64;
+    match screenshot_window_via_wgc_checked(hwnd_raw) {
+        Ok((bgra, width, height, geometry)) => {
+            return Ok(CompositedFrame {
+                bgra,
+                width,
+                height,
+                source: CaptureSource::Window,
+                geometry,
+            });
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "cua-driver",
+                "screenshot: PrintWindow returned black AND WGC failed for hwnd 0x{hwnd_raw:x}: {e}; \
+                 trying screen-region BitBlt next."
+            );
+        }
+    }
+    let occluded = target_is_obscured(hwnd);
+    let (bgra, width, height, geometry) = screenshot_via_screen_region(hwnd)?;
+    Ok(CompositedFrame {
+        bgra,
+        width: width as u32,
+        height: height as u32,
+        source: CaptureSource::Screen { occluded },
+        geometry,
+    })
 }
 
 unsafe fn screenshot_window_image_with_occlusion_unsafe(
@@ -1200,6 +1188,14 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
     let geometry =
         FrameGeometry::from_bounds((win_rect.left, win_rect.top, win_rect.right, win_rect.bottom))
             .ok_or_else(|| anyhow::anyhow!("Window has invalid bounds"))?;
+    let window_size = (geometry.width, geometry.height);
+    let window = window_identity(hwnd);
+    if window.is_some_and(|w| black_print_windows().contains(w, window_size, Instant::now())) {
+        match composited_window_frame(hwnd) {
+            Ok(frame) if frame.shows_target() => return frame.into_captured(),
+            _ => black_print_windows().forget(hwnd_raw),
+        }
+    }
     let physical_byte_len =
         checked_bgra_byte_len(geometry.width, geometry.height).ok_or_else(|| {
             anyhow::anyhow!(
@@ -1213,7 +1209,7 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
             .and_then(|(lw, lh)| checked_bgra_byte_len(lw, lh).map(|len| (lw, lh, len)))
             .unwrap_or((geometry.width, geometry.height, physical_byte_len));
 
-    let mut gdi = WindowCaptureDc::new(hwnd, w, h)?;
+    let mut gdi = WindowCaptureDc::new(Some(hwnd), w, h)?;
 
     let pw_ok = PrintWindow(hwnd, gdi.mem_dc, PW_RENDERFULLCONTENT);
     if !pw_ok.as_bool() {
@@ -1289,46 +1285,18 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
         rescale_and_crop_print_window_bgra(pixels, w, h, geometry, cropped_geometry)?;
 
     // CUA-542: detect the all-black bitmap PrintWindow returns for
-    // DirectComposition-backed UWP / WinUI3 surfaces. Recovery order:
-    //   1. WGC (occlusion-immune; works for UWP).
-    //   2. Screen-region BitBlt (works when target is on-screen and
-    //      not covered).
-    // The WGC-first ordering covers backgrounded UWP targets the
-    // screen-region path mishandles (returns covering window's pixels).
-    let mostly_black = is_mostly_black_bgra(&pixels);
-    if mostly_black {
-        match screenshot_window_via_wgc_checked(hwnd_raw) {
-            Ok((alt_pixels, w, h, geometry)) => {
-                return Ok((
-                    bgra_to_captured(alt_pixels, w, h)?,
-                    CaptureSource::Window,
-                    Some(geometry),
-                ));
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "cua-driver",
-                    "screenshot: PrintWindow returned black AND WGC failed for hwnd 0x{hwnd_raw:x}: {e}; \
-                     trying screen-region BitBlt next."
-                );
-            }
+    // DirectComposition-backed UWP / WinUI3 surfaces.
+    if is_mostly_black_bgra(&pixels) {
+        let frame = composited_window_frame(hwnd).map_err(|e| {
+            anyhow::anyhow!(
+                "PrintWindow returned a mostly-black bitmap and no usable \
+                 WGC frame was available; screen-region fallback failed: {e}"
+            )
+        })?;
+        if let Some(window) = window.filter(|_| frame.shows_target()) {
+            black_print_windows().insert(window, window_size, Instant::now());
         }
-        let occluded = target_is_obscured(hwnd);
-        match screenshot_via_screen_region(hwnd) {
-            Ok((alt_pixels, alt_w, alt_h, geometry)) => {
-                return Ok((
-                    bgra_to_captured(alt_pixels, alt_w as u32, alt_h as u32)?,
-                    CaptureSource::Screen { occluded },
-                    Some(geometry),
-                ));
-            }
-            Err(e) => {
-                bail!(
-                    "PrintWindow returned a mostly-black bitmap and no usable \
-                       WGC frame was available; screen-region fallback failed: {e}"
-                );
-            }
-        }
+        return frame.into_captured();
     }
 
     // Swap BGRA → RGBA in place and keep raw pixels so `get_window_state`
@@ -1339,7 +1307,7 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
     Ok((
         bgra_to_captured(pixels, w as u32, h as u32)?,
         CaptureSource::Window,
-        (!mostly_black).then_some(cropped_geometry),
+        Some(cropped_geometry),
     ))
 }
 
@@ -1366,7 +1334,6 @@ pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
 /// with a size cap (such as `get_desktop_state`) can downscale and encode once.
 pub(crate) fn screenshot_display_image() -> Result<CapturedImage> {
     unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
         // Under Per-Monitor V2 DPI awareness, GetSystemMetrics returns
         // PHYSICAL pixels — the same unit BitBlt captures in. Scaling by
         // DPI/96 would allocate an oversized bitmap with black margins
@@ -1402,67 +1369,100 @@ pub(crate) fn screenshot_display_image() -> Result<CapturedImage> {
                 return bgra_to_captured(captured.bgra, captured.width, captured.height);
             }
         }
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            bail!("GetDC(NULL) returned an invalid desktop DC");
-        }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        if mem_dc.is_invalid() {
-            ReleaseDC(None, screen_dc);
-            bail!("CreateCompatibleDC returned an invalid memory DC");
-        }
-        let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
-        if bitmap.is_invalid() {
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(None, screen_dc);
-            bail!("CreateCompatibleBitmap returned an invalid bitmap");
-        }
-        let old_bitmap = SelectObject(mem_dc, bitmap.into());
-        if old_bitmap.is_invalid() {
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(None, screen_dc);
-            bail!("SelectObject failed to select the capture bitmap");
-        }
-        let blt_result = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY);
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                biSizeImage: (w * h * 4) as u32,
-                ..Default::default()
-            },
-            bmiColors: [RGBQUAD::default(); 1],
-        };
-        let mut pixels = vec![0u8; (w * h * 4) as usize];
-        SelectObject(mem_dc, old_bitmap);
-        let ok = GetDIBits(
-            mem_dc,
-            bitmap,
-            0,
-            h as u32,
-            Some(pixels.as_mut_ptr() as *mut _),
-            &mut bmi,
-            DIB_RGB_COLORS,
-        );
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(None, screen_dc);
-        if let Err(error) = blt_result {
-            if let Some(why) = crate::diagnostics::desktop_unavailable() {
-                bail!("{} (BitBlt: {error})", why.message());
-            }
-            bail!("desktop capture: BitBlt failed: {error}");
-        }
-        if ok != h {
-            bail!("desktop capture: GetDIBits copied {ok} of {h} scanlines");
-        }
+        let pixels = blit_screen((0, 0, w, h), SRCCOPY, false)?;
         bgra_to_captured(pixels, w as u32, h as u32)
     }
+}
+
+/// One frame of desktop video: every monitor, with layered windows and the
+/// real pointer. Always GDI: opening a duplication for each frame would not
+/// keep up.
+pub(crate) fn screenshot_virtual_desktop() -> Result<CapturedImage> {
+    // The recorder calls this from a thread of its own.
+    crate::dpi::use_per_monitor_v2_for_current_thread().map_err(anyhow::Error::msg)?;
+    unsafe {
+        let [x, y, w, h] = [
+            SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+            SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN,
+        ]
+        .map(|metric| GetSystemMetrics(metric));
+        if w <= 0 || h <= 0 {
+            bail!("Could not get virtual desktop metrics");
+        }
+        let pixels = blit_screen((x, y, w, h), SRCCOPY | CAPTUREBLT, true)?;
+        bgra_to_captured(pixels, w as u32, h as u32)
+    }
+}
+
+/// Copy a screen rectangle, `(x, y, width, height)` in physical pixels, as
+/// top-down BGRA.
+unsafe fn blit_screen(
+    (x, y, w, h): (i32, i32, i32, i32),
+    operation: ROP_CODE,
+    pointer: bool,
+) -> Result<Vec<u8>> {
+    let mut gdi = WindowCaptureDc::new(None, w, h)?;
+    if let Err(error) = BitBlt(gdi.mem_dc, 0, 0, w, h, Some(gdi.screen_dc), x, y, operation) {
+        if let Some(why) = crate::diagnostics::desktop_unavailable() {
+            bail!("{} (BitBlt: {error})", why.message());
+        }
+        bail!("desktop capture: BitBlt failed: {error}");
+    }
+    if pointer {
+        draw_pointer(gdi.mem_dc, x, y);
+    }
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: (w * h * 4) as u32,
+            ..Default::default()
+        },
+        bmiColors: [RGBQUAD::default(); 1],
+    };
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let copied = gdi.read_dibits(h, &mut pixels, &mut bmi)?;
+    if copied != h {
+        bail!("desktop capture: GetDIBits copied {copied} of {h} scanlines");
+    }
+    Ok(pixels)
+}
+
+/// Draw the pointer, when it is shown, on a copy of the screen whose origin is
+/// `(x, y)`. BitBlt never includes it. A frame without it is still a frame, so
+/// a failure draws nothing.
+unsafe fn draw_pointer(dc: HDC, x: i32, y: i32) {
+    let mut cursor = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetCursorInfo(&mut cursor).is_err() || cursor.flags.0 & CURSOR_SHOWING.0 == 0 {
+        return;
+    }
+    let mut icon = ICONINFO::default();
+    if GetIconInfo(cursor.hCursor.into(), &mut icon).is_err() {
+        return;
+    }
+    let _ = DrawIconEx(
+        dc,
+        cursor.ptScreenPos.x - icon.xHotspot as i32 - x,
+        cursor.ptScreenPos.y - icon.yHotspot as i32 - y,
+        cursor.hCursor.into(),
+        0,
+        0,
+        0,
+        None,
+        DI_NORMAL,
+    );
+    // GetIconInfo hands over copies of both bitmaps.
+    let _ = DeleteObject(icon.hbmMask.into());
+    let _ = DeleteObject(icon.hbmColor.into());
 }
 
 /// Capture the primary display for the agent as raw RGBA pixels, with the
@@ -1475,16 +1475,6 @@ pub(crate) fn screenshot_display_image_excluding_overlay() -> Result<(
     capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
         Ok((screenshot_display_image()?, ResidualCheck::Clean))
     })
-}
-
-/// Capture the primary display for the agent, with the Driver's own cursor
-/// overlay kept out of the pixels, and report how that went.
-pub fn screenshot_display_bytes_excluding_overlay() -> Result<(
-    Vec<u8>,
-    cursor_overlay::capture_exclusion::AgentOverlayCapture,
-)> {
-    let (image, overlay_capture) = screenshot_display_image_excluding_overlay()?;
-    Ok((image.into_png()?, overlay_capture))
 }
 
 /// Capture primary display, returning (base64_png, width, height).
@@ -1517,6 +1507,43 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
 /// the `_pub` export; the public alias is what callers use today.
 pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
     cua_driver_core::image_utils::png_dimensions(data)
+}
+
+#[cfg(test)]
+mod video_frame_tests {
+    use super::*;
+
+    /// BitBlt leaves the pointer out, so a video frame has to add it.
+    #[test]
+    #[ignore = "moves the pointer of an interactive desktop"]
+    fn live_video_frame_spans_every_monitor_and_shows_the_pointer() {
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+
+        let frame = screenshot_virtual_desktop().unwrap().into_rgba().unwrap();
+        unsafe {
+            assert_eq!(
+                (frame.width as i32, frame.height as i32),
+                (
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN)
+                )
+            );
+            SetCursorPos(200, 200).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let mut cursor = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            GetCursorInfo(&mut cursor).unwrap();
+            // A desktop without a mouse hides it.
+            let shown = cursor.flags.0 & CURSOR_SHOWING.0 != 0;
+            eprintln!("pointer shown: {shown}");
+            let around = (136, 136, 128, 128);
+            let without = blit_screen(around, SRCCOPY | CAPTUREBLT, false).unwrap();
+            let with = blit_screen(around, SRCCOPY | CAPTUREBLT, true).unwrap();
+            assert_eq!(with != without, shown);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -370,6 +370,10 @@ impl Journal for MemLog {
         true
     }
 
+    fn term(&self) -> u64 {
+        self.epoch
+    }
+
     async fn append(&self, from: u64, entries: Vec<LogEntry>) -> Result<u64, JournalError> {
         let mut s = self.pool.s.lock().expect("pool");
         if s.drop_requests > 0 {

@@ -14,6 +14,11 @@
 //! [`REFRESH_AFTER`] is replaced in the background, so a CA the user adds
 //! or removes applies within minutes, and a change of `SSL_CERT_FILE` or
 //! `SSL_CERT_DIR` applies to the next call.
+//!
+//! These clients carry credentials (tokens, sign-in grants, the device
+//! session), so none of them follows a redirect: the 3xx is the answer.
+//! Following one would send the request's custom headers, and for a 307 or
+//! 308 its body, to wherever it points.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -69,7 +74,8 @@ fn build(shape: Shape) -> reqwest::Result<reqwest::Client> {
     BUILDS.fetch_add(1, Ordering::Relaxed);
     let mut b = reqwest::Client::builder()
         .connect_timeout(shape.connect_timeout)
-        .timeout(shape.timeout);
+        .timeout(shape.timeout)
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(ua) = shape.user_agent {
         b = b.user_agent(ua);
     }
@@ -152,6 +158,15 @@ pub fn shared(shape: Shape) -> reqwest::Result<reqwest::Client> {
         },
     );
     Ok(client)
+}
+
+/// [`shared`] for async code: a first use reads the roots on a blocking
+/// thread, so it does not hold up a runtime worker.
+pub async fn shared_async(shape: Shape) -> crate::Result<reqwest::Client> {
+    tokio::task::spawn_blocking(move || shared(shape))
+        .await
+        .map_err(crate::http_err)?
+        .map_err(crate::http_err)
 }
 
 #[cfg(test)]

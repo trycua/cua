@@ -12,12 +12,19 @@ import {
   notificationsView,
   reduceAgents,
   reduceDrive,
+  type AccessAuditInput,
   type AgentsAction,
   type AgentsInput,
+  type AgentsRequest,
+  type ComputerGrantInput,
   type DriveAction,
+  type DriveEntryInput,
   type DriveInput,
   type LineView,
   type NotificationInput,
+  type OpenFileInput,
+  type PersistentAgentInput,
+  type RoutineInput,
 } from "../../model/persistent";
 import type { AgentsBridge } from "../../native/persistent";
 import { readSetting, writeSetting } from "../../state/settings";
@@ -90,6 +97,24 @@ function Group({ title, children }: { title?: string; children: React.ReactNode 
   );
 }
 
+/** What the page has read. One agent's home and routines carry whose they are. */
+interface AgentsPageData {
+  agents: PersistentAgentInput[];
+  detail: { agentId: string; home: DriveEntryInput[]; routines: RoutineInput[] } | null;
+  file: OpenFileInput | null;
+  grants: ComputerGrantInput[];
+  audit: AccessAuditInput[];
+}
+
+const NO_DATA: AgentsPageData = { agents: [], detail: null, file: null, grants: [], audit: [] };
+
+/** The core's input: a home and routines only when they are the selected agent's. */
+function agentsInput(data: AgentsPageData, selected: string | null, thisMachine: string | null): AgentsInput {
+  const { detail, ...shared } = data;
+  const own = detail !== null && detail.agentId === selected ? detail : null;
+  return { ...shared, home: own?.home ?? [], routines: own?.routines ?? [], thisMachine };
+}
+
 /**
  * "Agents": persistent agents, one line each, and the selected one's
  * memory, routines and access to this computer. The app core decides every
@@ -105,56 +130,104 @@ export function AgentsPage({
   now?: () => number;
 }) {
   const t = useT("agents");
-  const [input, setInput] = useState<AgentsInput>({ agents: [], thisMachine });
+  const [data, setData] = useState<AgentsPageData>(NO_DATA);
   // Persistent agents adoption: the page was opened.
   useEffect(() => telemetryBridge().recordSignals(featureSignals("agents_page_open")), []);
   const [state, setState] = useState(agentsInitial);
+  // What the next action reads: ahead of the render, so two clicks in one
+  // frame never start two requests.
+  const dataRef = useRef(data);
   const stateRef = useRef(state);
-  stateRef.current = state;
-  const v = agentsView(input, state, now());
+  const v = agentsView(agentsInput(data, state.selected, thisMachine), state, now());
+
+  const patchData = useCallback((patch: Partial<AgentsPageData>) => {
+    dataRef.current = { ...dataRef.current, ...patch };
+    setData(dataRef.current);
+  }, []);
+  const reduce = useCallback(
+    (action: AgentsAction) => {
+      const before = stateRef.current;
+      const input = agentsInput(dataRef.current, before.selected, thisMachine);
+      stateRef.current = reduceAgents(input, before, action);
+      setState(stateRef.current);
+    },
+    [thisMachine],
+  );
 
   const reloadAgents = useCallback(async () => {
-    const agents = await bridge.agents();
-    setInput((i) => ({ ...i, agents }));
-  }, [bridge]);
+    patchData({ agents: await bridge.agents() });
+  }, [bridge, patchData]);
 
   useEffect(() => {
     void reloadAgents().catch(() => {});
   }, [reloadAgents]);
 
   const loadDetail = useCallback(
-    async (name: string) => {
-      const [home, routines, access] = await Promise.all([bridge.home(name), bridge.routines(name), bridge.access()]);
-      setInput((i) => ({ ...i, home, routines, grants: access.grants, audit: access.audit }));
+    async (agentId: string) => {
+      const [home, routines, access] = await Promise.all([
+        bridge.home(agentId),
+        bridge.routines(agentId),
+        bridge.access(),
+      ]);
+      // Another agent was selected meanwhile: this answer is not theirs.
+      if (stateRef.current.selected !== agentId) return;
+      patchData({ detail: { agentId, home, routines }, grants: access.grants, audit: access.audit });
     },
-    [bridge],
+    [bridge, patchData],
+  );
+
+  const perform = useCallback(
+    async (request: AgentsRequest) => {
+      if (request.kind === "load") return loadDetail(request.name);
+      let failure: { error: unknown } | null = null;
+      try {
+        if (request.kind === "read-file") patchData({ file: await bridge.readFile(request.path) });
+        else {
+          await bridge.run(request);
+          if (request.kind === "pause" || request.kind === "resume") await reloadAgents();
+          else if (stateRef.current.selected) await loadDetail(stateRef.current.selected);
+        }
+      } catch (error) {
+        failure = { error };
+      }
+      // An agent selected while this ran could not start its own load.
+      for (
+        let selected = stateRef.current.selected;
+        selected && dataRef.current.detail?.agentId !== selected;
+        selected = stateRef.current.selected
+      ) {
+        try {
+          await loadDetail(selected);
+        } catch (error) {
+          failure ??= { error };
+          if (stateRef.current.selected === selected) break;
+        }
+      }
+      if (failure) throw failure.error;
+    },
+    [bridge, loadDetail, patchData, reloadAgents],
   );
 
   const send = useCallback(
     async (action: AgentsAction) => {
-      const before = stateRef.current;
-      const next = reduceAgents(input, before, action);
-      setState(next);
-      const request = next.request;
-      if (!request || before.busy) return;
-      try {
-        if (request.kind === "load") await loadDetail(request.name);
-        else if (request.kind === "read-file") {
-          const file = await bridge.readFile(request.path);
-          setInput((i) => ({ ...i, file }));
-        } else {
-          await bridge.run(request);
-          if (request.kind === "pause" || request.kind === "resume") await reloadAgents();
-          else if (next.selected) await loadDetail(next.selected);
+      const wasBusy = stateRef.current.busy;
+      reduce(action);
+      if (wasBusy) return;
+      // Ending a request can start the next one (the core's queued load).
+      for (let request = stateRef.current.request; request; request = stateRef.current.request) {
+        try {
+          await perform(request);
+          reduce({ type: "done" });
+        } catch (e) {
+          reduce({ type: "failed", error: message(e) });
         }
-        setState((s) => reduceAgents(input, s, { type: "done" }));
-      } catch (e) {
-        setState((s) => reduceAgents(input, s, { type: "failed", error: message(e) }));
       }
     },
-    [bridge, input, loadDetail, reloadAgents],
+    [perform, reduce],
   );
 
+  // Until the selected agent's own data is here, "nothing saved" is unknown.
+  const loaded = data.detail !== null && data.detail.agentId === state.selected;
   const d = v.detail;
   return (
     <div className="ag-page" aria-busy={v.busy}>
@@ -227,7 +300,7 @@ export function AgentsPage({
                 </Group>
               ) : (
                 <Group>
-                  {d.memory.length === 0 && <p className="st-note">{d.memoryEmpty}</p>}
+                  {loaded && d.memory.length === 0 && <p className="st-note">{d.memoryEmpty}</p>}
                   {d.memory.map((l) => (
                     <Line key={l.id} line={l} onOpen={() => void send({ type: "open-file", path: l.id })} />
                   ))}
@@ -238,7 +311,7 @@ export function AgentsPage({
           {d.tabs.find((t) => t.selected)?.tab === "routines" && (
             <>
               <Group>
-                {d.routines.length === 0 && <p className="st-note">{d.routinesEmpty}</p>}
+                {loaded && d.routines.length === 0 && <p className="st-note">{d.routinesEmpty}</p>}
                 {d.routines.map((l) => (
                   <Line
                     key={l.id}

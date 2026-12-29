@@ -16,7 +16,6 @@ cp -R $M $A
 plutil -replace CFBundleIdentifier -string com.trycua.driver.benchscript $A/Contents/Info.plist
 plutil -replace CFBundleName -string "Cua Driver Bench Script" $A/Contents/Info.plist
 plutil -replace CFBundleDisplayName -string "Cua Driver Bench Script" $A/Contents/Info.plist
-codesign --force --sign - --identifier com.trycua.driver.benchscript --options runtime --entitlements $ENT $A/Contents/MacOS/cua-cursor-theme
 codesign --force --sign - --identifier com.trycua.driver.benchscript --options runtime --entitlements $ENT $A
 codesign --verify --strict $A && echo signed-ok
 shasum -a 256 $A/Contents/MacOS/cua-driver $M/Contents/MacOS/cua-driver

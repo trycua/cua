@@ -171,7 +171,7 @@ fn background_click_delivers_complete_sequence_to_press_recipient_without_focus_
     owner.set_input_focus(InputFocus::PARENT, sentinel, x11rb::CURRENT_TIME)?;
     assert_eq!(owner.get_input_focus()?.reply()?.focus, sentinel);
 
-    send_click(u64::from(target), 30, 30, 1, 1)?;
+    send_click(Default::default(), u64::from(target), 30, 30, 1, 1)?;
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut events = Vec::new();
@@ -215,7 +215,7 @@ fn xtest_key_taps_have_a_delivered_hold_interval() -> Result<()> {
     assert_eq!(conn.get_input_focus()?.reply()?.focus, window);
 
     for modifiers in [vec![], vec!["ctrl"]] {
-        send_key_xtest("up", &modifiers)?;
+        send_key_xtest(Default::default(), "up", &modifiers)?;
         let expected = if modifiers.is_empty() { 2 } else { 4 };
         let events = keyboard_events(&conn, expected)?;
         let press_index = usize::from(!modifiers.is_empty());
@@ -265,9 +265,16 @@ fn background_keys_deliver_complete_sequences_without_changing_focus() -> Result
         for modifiers in [vec![], vec!["ctrl"]] {
             let destination = if coordinate_target { child } else { target };
             if coordinate_target {
-                send_key_at(u64::from(target), 30, 30, "up", &modifiers)?;
+                send_key_at(
+                    Default::default(),
+                    u64::from(target),
+                    30,
+                    30,
+                    "up",
+                    &modifiers,
+                )?;
             } else {
-                send_key(u64::from(target), "up", &modifiers)?;
+                send_key(Default::default(), u64::from(target), "up", &modifiers)?;
             }
             let modified = !modifiers.is_empty();
             let events = keyboard_events(&conn, if modified { 4 } else { 2 })?;
@@ -297,7 +304,7 @@ fn background_keys_deliver_complete_sequences_without_changing_focus() -> Result
         }
     }
 
-    send_type_text(u64::from(target), "az")?;
+    send_type_text(Default::default(), u64::from(target), "az")?;
     let events = keyboard_events(&conn, 4)?;
     for (pair, keysym) in events.chunks_exact(2).zip([u32::from('a'), u32::from('z')]) {
         assert!(pair[0].0 && !pair[1].0);
@@ -327,9 +334,13 @@ fn text_delivers_distinct_unmapped_keysyms_on_both_paths() -> Result<()> {
                 // keymap while the keycode is still borrowed, so it needs the
                 // time between keys that batched delivery no longer takes.
                 if xtest {
-                    send_type_text_xtest_paced("你好", TypePacing { delay_ms: 30 })
+                    send_type_text_xtest_paced(
+                        Default::default(),
+                        "你好",
+                        TypePacing { delay_ms: 30 },
+                    )
                 } else {
-                    send_type_text_with_delay(u64::from(window), "你好", 30)
+                    send_type_text_with_delay(Default::default(), u64::from(window), "你好", 30)
                 }
             });
             let mut keycodes = Vec::new();
@@ -359,7 +370,7 @@ fn text_delivers_distinct_unmapped_keysyms_on_both_paths() -> Result<()> {
 fn xtest_text_holds_each_key_on_a_borrowed_keycode() -> Result<()> {
     let (conn, screen) = connect()?;
     focused_input_window(&conn, screen)?;
-    send_type_text_xtest("a你")?;
+    send_type_text_xtest(Default::default(), "a你")?;
     let events = keyboard_events(&conn, 4)?;
     let held = |pair: &[(bool, KeyPressEvent)]| {
         assert!(pair[0].0 && !pair[1].0);
@@ -384,7 +395,7 @@ fn xtest_text_restores_the_spare_keycodes_it_borrows() -> Result<()> {
     let before = spare_keycodes(&conn)?;
     assert!(!before.is_empty(), "the test display has no spare keycode");
     for text in ["\u{4f60}", "\u{597d}", "\u{4e16}"] {
-        send_type_text_xtest(text)?;
+        send_type_text_xtest(Default::default(), text)?;
         keyboard_events(&conn, 2)?;
         assert_eq!(spare_keycodes(&conn)?, before, "after typing {text}");
     }
@@ -412,8 +423,8 @@ fn xtest_text_fails_when_no_spare_keycode_is_left() -> Result<()> {
     };
     bind(0x7e1)?;
     let results = [
-        send_type_text_xtest("ab\u{4f60}"),
-        send_type_text(u64::from(window), "ab\u{4f60}"),
+        send_type_text_xtest(Default::default(), "ab\u{4f60}"),
+        send_type_text(Default::default(), u64::from(window), "ab\u{4f60}"),
     ];
     bind(0)?;
     for result in results {
@@ -460,8 +471,12 @@ fn text_types_more_distinct_unmapped_characters_than_spare_keycodes() -> Result<
     };
     bind(0x7e1)?;
     let results = [
-        send_type_text_xtest("\u{4f60}\u{597d}\u{4e16}\u{4f60}"),
-        send_type_text(u64::from(window), "\u{4f60}\u{597d}\u{4e16}\u{4f60}"),
+        send_type_text_xtest(Default::default(), "\u{4f60}\u{597d}\u{4e16}\u{4f60}"),
+        send_type_text(
+            Default::default(),
+            u64::from(window),
+            "\u{4f60}\u{597d}\u{4e16}\u{4f60}",
+        ),
     ];
     bind(0)?;
     for result in results {
@@ -486,7 +501,7 @@ fn xtest_text_gives_each_missing_character_its_own_keycode() -> Result<()> {
         spare.len() >= 2,
         "the test display has fewer than 2 spare keycodes"
     );
-    send_type_text_xtest("\u{4f60}\u{597d}\u{4f60}")?;
+    send_type_text_xtest(Default::default(), "\u{4f60}\u{597d}\u{4f60}")?;
     let presses: Vec<u8> = keyboard_events(&conn, 6)?
         .into_iter()
         .filter(|(pressed, _)| *pressed)
@@ -566,7 +581,7 @@ fn type_with_pings(
     mut on_ping: impl FnMut([u32; 5], &[u8]) -> Result<()>,
 ) -> Result<Typed> {
     let start = Instant::now();
-    let typing = std::thread::spawn(move || send_type_text_xtest(text));
+    let typing = std::thread::spawn(move || send_type_text_xtest(Default::default(), text));
     let deadline = start + Duration::from_secs(5);
     let (mut pings, mut presses) = (Vec::new(), Vec::new());
     while !typing.is_finished() && Instant::now() < deadline {
@@ -970,7 +985,7 @@ fn xtest_text_batches_deliver_every_key_in_order() -> Result<()> {
     // More than one batch of 16, with Return and Tab between batches.
     // Lower case only: a capital adds Shift events to the stream.
     let text = "the quick brown fox\njumps over\tthe lazy dog 0123456789";
-    send_type_text_xtest(text)?;
+    send_type_text_xtest(Default::default(), text)?;
     let events = keyboard_events(&conn, text.chars().count() * 2)?;
     assert_typed(&conn, &events, text)
 }
@@ -982,7 +997,7 @@ fn xtest_text_with_a_delay_paces_each_key() -> Result<()> {
     focused_input_window(&conn, screen)?;
     let text = "pace me";
     let started = Instant::now();
-    send_type_text_xtest_paced(text, TypePacing { delay_ms: 25 })?;
+    send_type_text_xtest_paced(Default::default(), text, TypePacing { delay_ms: 25 })?;
     let elapsed = started.elapsed();
     let events = keyboard_events(&conn, text.chars().count() * 2)?;
     assert_typed(&conn, &events, text)?;
@@ -999,7 +1014,7 @@ fn xsendevent_text_batches_deliver_every_key_in_order() -> Result<()> {
     let (conn, screen) = connect()?;
     let window = input_window(&conn, conn.setup().roots[screen].root, 0, 0)?;
     let text = "batched synthetic keys, over sixteen of them";
-    send_type_text(u64::from(window), text)?;
+    send_type_text(Default::default(), u64::from(window), text)?;
     let events = keyboard_events(&conn, text.chars().count() * 2)?;
     assert_typed(&conn, &events, text)
 }
@@ -1022,7 +1037,7 @@ fn xtest_text_remaps_grosse_contiguously_and_paces_before_non_ascii() -> Result<
 
     let (events, bind_notifies, mid_notifies, restore_notifies) =
         std::thread::scope(|scope| -> Result<_> {
-            let sender = scope.spawn(|| send_type_text_xtest("Größe"));
+            let sender = scope.spawn(|| send_type_text_xtest(Default::default(), "Größe"));
             let mut key_events = Vec::new();
             let mut bind = Vec::new();
             let mut mid = Vec::new();

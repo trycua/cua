@@ -242,6 +242,38 @@ async fn mcp_serves_sandbox_computer_and_skills_tools() {
     assert_eq!(denied["error"]["code"], -32601);
     m.close().await;
 
+    // Read-only grants never write to this computer or end a run.
+    let mut m = Mcp::start(
+        &h,
+        &[
+            "--embedded",
+            "mcp",
+            "--permissions",
+            "spaces:readonly,runs:readonly",
+        ],
+    );
+    let tools = m.call("tools/list", json!({})).await["result"]["tools"].to_string();
+    assert!(tools.contains("\"list_spaces\"") && tools.contains("\"space_runs\""));
+    assert!(!tools.contains("\"name\":\"download\""), "{tools}");
+    let dest = tempfile::tempdir().unwrap();
+    let denied = m
+        .call(
+            "tools/call",
+            json!({"name": "download", "arguments":
+                {"space": "dev", "path": "/etc/hosts", "dest": dest.path()}}),
+        )
+        .await;
+    assert_eq!(denied["error"]["code"], -32601, "{denied}");
+    assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+    let denied = m
+        .tool("space_runs", json!({"run": "l-1", "cancel": true}))
+        .await;
+    assert_eq!(
+        denied["structuredContent"]["error"]["kind"], "permission_denied",
+        "{denied}"
+    );
+    m.close().await;
+
     // `cua daemon mcp` serves the same tools.
     let mut m = Mcp::start(&h, &["--embedded", "daemon", "mcp"]);
     let tools = m.call("tools/list", json!({})).await;
@@ -399,6 +431,43 @@ async fn skills_list_read_replay_delete_clean() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skills_record_takes_the_key_from_a_file_or_stdin_never_the_arguments() {
+    use tokio::io::AsyncWriteExt;
+    let mut h = Home::new();
+    // Without ffmpeg a recording stops right after its key was accepted.
+    h.set("PATH", "");
+    let record = ["skills", "record", "--viewer-url", "https://viewer.test/"];
+    let accepted = "ffmpeg is required";
+    for argv in [&["--api-key", "sk-argv"][..], &["-k", "sk-argv"]] {
+        for target in [&record[..], &["skills", "record", "--sandbox", "dev"]] {
+            let o = h.run(&[target, argv].concat()).await;
+            assert_eq!(o.code, 2, "{o:?}");
+            assert!(o.stderr.contains("--api-key-stdin"), "{o:?}");
+            assert!(!format!("{o:?}").contains("sk-argv"), "{o:?}");
+        }
+    }
+    let o = h.run(&record).await;
+    assert!(o.stderr.contains("no ANTHROPIC API key"), "{o:?}");
+
+    let path = h.dir.path().join("key");
+    std::fs::write(&path, "sk-file\n").unwrap();
+    let file = ["--api-key-file", path.to_str().unwrap()];
+    let o = h.run(&[&record[..], &file].concat()).await;
+    assert!(o.stderr.contains(accepted), "{o:?}");
+
+    let mut child = h.spawn(&[&record[..], &["--api-key-stdin"]].concat());
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"sk-stdin\n").await.unwrap();
+    drop(stdin);
+    let o = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains(accepted), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skills_record_receives_captions_and_writes_a_skill() {
     use futures_util::SinkExt;
     let llm = FakeHttp::start(|r| {
@@ -445,7 +514,7 @@ async fn skills_record_receives_captions_and_writes_a_skill() {
     ]);
     let stdout = child.stdout.take().unwrap();
     let mut lines = BufReader::new(stdout).lines();
-    let mut port = None;
+    let mut record_url = None;
     for _ in 0..10 {
         let Ok(Ok(Some(l))) =
             tokio::time::timeout(Duration::from_secs(20), lines.next_line()).await
@@ -454,24 +523,39 @@ async fn skills_record_receives_captions_and_writes_a_skill() {
         };
         if let Some(u) = l.strip_prefix("Viewer: ") {
             let u = url::Url::parse(u).unwrap();
-            let rec = u
-                .query_pairs()
-                .find(|(k, _)| k == "record_url")
-                .unwrap()
-                .1
-                .to_string();
-            assert!(
-                u.query_pairs()
-                    .any(|(k, v)| k == "autorecord" && v == "true")
-            );
-            port = Some(rec.rsplit(':').next().unwrap().to_string());
+            // In the fragment, so the token never reaches the viewer's server.
+            assert_eq!(u.query(), None);
+            let options: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(u.fragment().unwrap().as_bytes())
+                    .into_owned()
+                    .collect();
+            assert_eq!(options["ticket"], "abc");
+            assert_eq!(options["autorecord"], "true");
+            record_url = Some(options["record_url"].clone());
             break;
         }
     }
-    let port = port.expect("viewer URL printed");
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
-        .await
-        .unwrap();
+    let record_url = record_url.expect("viewer URL printed");
+    let connect = |url: &str, origin: &'static str| {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", origin.parse().unwrap());
+        tokio_tungstenite::connect_async(request)
+    };
+    // Another local client or page is refused and does not end the session.
+    let (without_token, _) = record_url.split_once('?').unwrap();
+    for (url, origin, status) in [
+        (without_token, "https://viewer.test", 401),
+        (record_url.as_str(), "https://evil.test", 403),
+    ] {
+        match connect(url, origin).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), status),
+            other => panic!("{origin} was not refused: {other:?}"),
+        }
+    }
+    let (mut ws, _) = connect(&record_url, "https://viewer.test").await.unwrap();
     let rec = json!({"events": [{"type": "click", "timestamp": 300, "data": {"x": 1}}, {"type": "key", "timestamp": 600}], "metadata": {"width": 64, "height": 64, "duration": 1}});
     let js = rec.to_string().into_bytes();
     let mut data = (js.len() as u32).to_be_bytes().to_vec();
@@ -512,7 +596,7 @@ async fn skills_record_receives_captions_and_writes_a_skill() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trajectory_view_serves_the_zip_with_cors_then_stops() {
+async fn trajectory_view_serves_the_zip_to_the_hosted_viewer_then_stops() {
     let h = Home::new();
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let s = h.cua_home().join(format!("trajectories/box/{ts}/turn_001"));
@@ -534,40 +618,76 @@ async fn trajectory_view_serves_the_zip_with_cors_then_stops() {
         .run(&["traj", "view", "box", "--port", &port.to_string()])
         .await;
     o.ok();
+    let viewer = o
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Viewer:  "))
+        .expect("a viewer URL");
+    let viewer = reqwest::Url::parse(viewer).unwrap();
     assert!(
-        o.stdout
-            .contains("https://cua.ai/trajectory-viewer?zip=http%3A%2F%2Flocalhost%3A"),
-        "{o:?}"
+        viewer
+            .as_str()
+            .starts_with("https://cua.ai/trajectory-viewer?")
     );
-    let url = format!("http://127.0.0.1:{port}/{ts}.zip");
-    let mut resp = None;
-    for _ in 0..50 {
-        if let Ok(r) = reqwest::get(&url).await {
-            resp = Some(r);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let r = resp.expect("file server up");
+    let (_, url) = viewer.query_pairs().find(|(k, _)| k == "zip").unwrap();
+    let bare = format!("http://127.0.0.1:{port}/{ts}.zip");
+    assert!(url.starts_with(&format!("{bare}?token=")), "{url}");
+    let http = reqwest::Client::new();
+    let get = |url: &str, origin: &str| http.get(url).header("Origin", origin).send();
+    // `view` returns once the server listens.
+    let r = get(&url, "https://cua.ai").await.unwrap();
     assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()["access-control-allow-origin"], "*");
+    assert_eq!(r.headers()["access-control-allow-origin"], "https://cua.ai");
     assert!(r.bytes().await.unwrap().starts_with(b"PK\x03\x04"));
-    let r = reqwest::get(format!("http://127.0.0.1:{port}/../../etc/passwd"))
+    let r = get(&bare, "https://cua.ai").await.unwrap();
+    assert_eq!(r.status(), 401, "no token");
+    let r = get(&url, "https://evil.example").await.unwrap();
+    assert_eq!(r.status(), 403, "another site");
+    assert!(!r.headers().contains_key("access-control-allow-origin"));
+    // Nothing else in the directory is served, even with the token.
+    let other = url.replace(
+        &format!("{ts}.zip"),
+        &format!("{ts}/turn_001/turn_001_agent_response.json"),
+    );
+    assert_eq!(get(&other, "https://cua.ai").await.unwrap().status(), 404);
+    let state = h.cua_home().join("trajectory_server.pid");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "it holds the token");
+    }
+    // A second `view` replaces the first server, on a free port here.
+    let o = h.run(&["traj", "view", "box", "--port", "0"]).await;
+    o.ok();
+    assert!(reqwest::get(&*url).await.is_err(), "first server stopped");
+    let recorded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    let port = recorded["port"].as_u64().unwrap();
+    assert_ne!(port, 0);
+    // Without the token nobody stops it.
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/api/shutdown"))
+        .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 404);
+    assert_eq!(r.status(), 401);
     let o = h.run(&["trajectory", "stop"]).await;
     o.ok();
     assert!(o.stderr.contains("Stopped file server"), "{o:?}");
-    let mut down = false;
-    for _ in 0..50 {
-        if reqwest::get(&url).await.is_err() {
-            down = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(down, "server stopped");
+    assert!(!state.exists());
+    let gone = reqwest::get(format!("http://127.0.0.1:{port}/")).await;
+    assert!(gone.is_err(), "server stopped");
+    let o = h.run(&["trajectory", "stop"]).await;
+    o.ok();
+    assert!(o.stderr.contains("No file server is running."), "{o:?}");
+    // A port in use is reported, and nothing is recorded.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let o = h.run(&["traj", "view", "box", "--port", &port]).await;
+    assert_ne!(o.code, 0, "{o:?}");
+    assert!(o.stderr.contains("could not listen"), "{o:?}");
+    assert!(!state.exists());
 
     let o = h
         .run(&["trajectory", "clean", "--older-than", "30", "-y"])

@@ -1,13 +1,9 @@
-# Action results and postcondition verification
+# Action results
 
-Cua Driver 0.15 separates two facts that earlier releases mixed together:
+`ActionResult` says what route the driver used and how strongly it can account
+for the action itself. It does not say whether the task's postcondition holds.
 
-- `ActionResult` says what route the driver used and how strongly it can
-  account for the action itself.
-- `VerifyStateOutput` says whether a caller-defined postcondition is
-  `satisfied`, `unsatisfied`, or `unknown`.
-
-The driver reports these facts. The agent harness owns task meaning, visual
+The driver reports these facts. The agent harness owns postconditions, visual
 reading, stop/retry decisions, and movement through the action ladder.
 
 ## MCP action result
@@ -48,14 +44,14 @@ an unconfirmed action.
 | `committed` | optional; `committed`, `not_committed`, `unproven` |
 | `summary` | optional; the result text, verbatim |
 | `error.code` / `error.hint` | only with `effect: refused` |
-| `hint` | optional; one short sentence saying what to do next (see [Recovery hints](#recovery-hints)) |
-| `next_call` | optional; `{tool, arguments}`, a call that is safe to run as is (see [Recovery hints](#recovery-hints)) |
+| `hint` | optional; set by some producers: one short sentence saying what to do next (see [Recovery hints](#recovery-hints)) |
+| `next_call` | optional; set by some producers: `{tool, arguments}`, a call that is safe to run as is (see [Recovery hints](#recovery-hints)) |
 | `escalation.target` | `pixel`, `foreground`, `page`, `session` |
 | `escalation.reason` | `route_unavailable`, `delivery_failed`, `effect_unconfirmed`, `suspected_noop`, `permission_required` |
 
 The action-result tools are:
 
-`click`, `scroll`, `drag`, `parallel_mouse_drag`, `type_text`, `press_key`, `set_value`,
+`click`, `hover`, `scroll`, `drag`, `parallel_mouse_drag`, `type_text`, `press_key`, `set_value`,
 `set_window_frame` and `invoke_menu`.
 
 Application launch, window activation and browser commands have their own
@@ -117,67 +113,58 @@ field nor an edited document proves the file was saved.
 
 ## Recovery hints
 
-A refusal, or an action that ran but was not confirmed, tells the agent what
-to try next. Two optional top-level fields carry it, on every tool and
-platform:
+Every refusal has the same shape on every OS and for every tool:
 
-- `hint`: one short sentence (at most 240 characters) saying what to do next.
-- `next_call`: `{"tool": "...", "arguments": {...}}`, the exact call that moves
-  the task forward. It is always safe to run as is: a read such as
-  `get_window_state`, `list_windows`, `get_browser_state` or
-  `check_permissions`, or a call that keeps the user's window where it is. A
-  foreground retry, or anything that needs the user's consent, is never a
-  `next_call`. The `hint` names it with its condition, for example
-  `delivery_mode:"foreground"` "only if the user allows the window to come
-  forward".
-
-They appear on three kinds of result:
-
-| Result | Where the fields sit |
+| Field | Values |
 | --- | --- |
-| An error result (`isError: true`) with a `code` | next to `code` in `structuredContent` |
-| A browser refusal (`status: "refused"`, `refusal.code`) | next to `refusal` in `structuredContent` |
-| An `ActionResult` with `effect` `unverifiable`, `suspected_noop` or `refused` | `hint` and `next_call` on the `ActionResult` |
+| `code` | what a client can switch on; also at `refusal.code` |
+| `effect` | `refused`: nothing was sent. `none`: it was tried and did not happen. `unknown`: input went out and may have done its work |
+| `status` | `refused`, or `failed` when `effect` is not `refused` |
+| `refusal.message` | the result text: the code, the cause in the words of the OS, and the way on |
+| `reason` | optional: a slug that tells two causes of one code apart |
+| `pid`, `window_id` | optional: what the call was about |
+| `hint` | optional: one sentence saying what to do next |
+| `warning` | optional: something else the caller must know |
+| `escalation` | optional: `{recommended, reason}`; `foreground`, `px`, `page` or `session` |
+| `window_point`, `screen_point` | the pixel a pointer action resolved to |
 
-For example, a background drag whose drag-and-drop session did not end at the drop point returns:
+The codes of native actions are `invalid_arguments`, `window_not_found`,
+`window_pid_mismatch`, `ambiguous_window_target`, `window_minimized`,
+`stale_element_token`, `element_not_visible`, `element_disabled`,
+`target_occluded`, `app_unresponsive`, `background_unavailable`,
+`background_uipi_blocked`, `foreground_unavailable`, `permission_denied`,
+`security_prompt_protected`, `screen_locked`, `display_asleep`, `user_busy`,
+`set_value_unavailable`, `menu_path_unavailable`, `capture_unavailable`,
+`surface_identity_unproven`, `facility_unavailable` and `operation_failed`.
+Branch on the code and on `effect`, never on the text.
+
+Some producers know more than fits in the text and set optional fields:
+
+- `hint` (or `suggestion`): one short sentence saying what to do next.
+- `next_call`: `{"tool": "...", "arguments": {...}}`, a call that moves the task
+  forward and is safe to run as is. A browser refusal carries it as
+  `refusal.detail.next_call`.
+
+For example, a background drag in a covered Chromium window on Windows returns
+(shortened):
 
 ```json
 {
-  "code": "background_unavailable",
-  "reason": "drag_and_drop_session",
-  "hint": "No drop landed: the drag-and-drop session did not end at the drop point. Try a route that is not a drag first (Move button, menu item, shortcut). Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.",
-  "next_call": {"tool": "get_window_state", "arguments": {"pid": 811, "window_id": 659}}
+  "effect": "refused",
+  "code": "target_occluded",
+  "window_id": 197022,
+  "escalation": {"recommended": "foreground", "reason": "..."}
 }
 ```
 
-A refusal also ends its text with a line `Next: <hint>`, so a client that shows
-the agent only the text still delivers it. The first line stays the refusal.
-Every hint names only routes the driver supports in that situation, and says
-why when nothing will work. For example, an Electron window drops background
-scrolling and typing, so those hints point to `get_window_state` plus
-`element_token`, `set_value` or `invoke_menu`, and name foreground delivery only
-with its condition.
+Dispatch does not fill in either field, so an absent `hint` or `next_call` means
+only that the producer had nothing to add to the text. In `run_steps`, a failed step's report carries the producer's `hint` and
+`next_call`. In the typed SDK records, `next_call.arguments` is the same JSON
+object as JSON text.
 
-A producer that already sets `hint` or `next_call` keeps its own value. In
-`run_steps`, a failed step's report carries the same `hint` and `next_call`; in
-`run_script`, the hint is appended to the error message of the failed call.
-In the typed SDK records, `next_call.arguments` is the same JSON object as
-JSON text.
-
-The codes with a hint are listed in the `RULES` table in
-`rust/crates/cua-driver-core/src/recovery_hint.rs`; its tests cover each one.
-
-### Batching suggestion
-
-An agent that acts one call at a time pays a model turn per action. After two
-direct action calls in a row in one session (reads do not count, and a pause of
-over 60 seconds starts the count again), the second result also carries a `hint`
-that suggests chaining the next steps with `run_steps` and `observe:{}` (so no
-separate read follows), with a ready call for the window the action targeted,
-and so does every second one after it. On an `unverifiable` result the suggestion follows the recovery hint
-in the same string. It is advice only: it has no `next_call`, it never rides on
-an error, and it is never sent for a step that already runs inside `run_steps`
-or `run_script`. The logic is in `rust/crates/cua-driver-core/src/batch_nudge.rs`.
+A foreground retry is never a `next_call`. Text that names
+`delivery_mode:"foreground"` is an option for a caller whose user allows the
+window to come forward, not an authorization.
 
 `suspected_noop` is advisory. It means a bounded readable state remained
 unchanged. Verify the expected postcondition before retrying.
@@ -188,12 +175,11 @@ Window-scoped actions accept a PID without `window_id` only when that process
 has exactly one eligible top-level window. The driver promotes that unique
 match to an exact `(pid, window_id)` target before dispatch. If the PID owns
 multiple eligible windows, the action fails before sending input with
-`code: "ambiguous_window_target"`, `effect: "refused"`, and a `candidates`
-array containing each candidate's `window_id`, title, application name when
-available, and on-screen state. Call `list_windows({pid})`, select the intended
-candidate, and retry with its explicit `window_id`.
+`code: "ambiguous_window_target"` and `effect: "refused"`; its message names
+each candidate's `window_id` and title. Call `list_windows({pid})`, select the
+intended candidate, and retry with its explicit `window_id`.
 
-A PID with no eligible windows fails with `code: "window_target_not_found"`.
+A PID with no eligible windows fails with `code: "window_not_found"`.
 Explicit `window_id` targets and `element_token` targets retain their exact
 resolution semantics; the guard does not replace or reinterpret them.
 
@@ -204,13 +190,11 @@ but they do not independently justify `confirmed`.
 
 ## Verification remains separate
 
-After an action, use `verify_state` for a bounded structured postcondition.
-`satisfied` is the only successful terminal status. `unsatisfied` can justify a
-retry or another ladder route. `unknown` means the available observation could
-not prove either answer and must never be promoted to success.
-
-When `include_screenshot` is enabled, the screenshot is uninterpreted evidence.
-A multimodal harness reads it and decides whether to stop, retry, or advance.
+After an action, read the window with `get_window_state` (`query` narrows the
+read, `since` returns only the changes) and compare it with the postcondition.
+A missing row in a truncated or empty tree proves nothing and must never be
+promoted to success. The screenshot is uninterpreted evidence: a multimodal
+harness reads it and decides whether to stop, retry, or advance.
 
 ## SDK access
 
@@ -218,23 +202,22 @@ Rust, Python, and TypeScript keep the transport-neutral `ToolResult` envelope:
 text, images, structured JSON, error state/code, degraded state, and raw JSON.
 The ambiguous `verified` field is removed.
 
-Successful action calls expose the typed value at `result.action`; successful
-`verify_state` calls expose it at `result.verification`. In Rust the equivalent
-borrow accessors are `result.action()` and `result.verification()`.
+Successful action calls expose the typed value at `result.action`. In Rust the
+equivalent borrow accessor is `result.action()`.
 
 ```python
-result = await driver.click(click_input)
+result = await driver.type_text(text_input)
 if result.action.effect is ActionEffect.CONFIRMED:
-    verification = await driver.verify_state(expectation)
-    if verification.verification.status is VerificationStatus.SATISFIED:
+    state = await driver.get_window_state(window_input)
+    if any(element.value == "Ada" for element in state.elements or []):
         return "done"
 ```
 
 ```ts
-const result = await driver.click(input)
+const result = await driver.typeText(input)
 if (result.action?.effect === ActionEffect.Confirmed) {
-  const checked = await driver.verifyState(expectation)
-  if (checked.verification?.status === VerificationStatus.Satisfied) {
+  const state = await driver.getWindowState(windowInput)
+  if (state.elements?.some((element) => element.value === "Ada")) {
     return "done"
   }
 }
@@ -258,12 +241,11 @@ actuator details.
 ## Migration from 0.14
 
 - Replace `result.verified` checks with `result.action.effect` for action facts.
-- Use `result.verification.status` only for `verify_state` postconditions.
 - Replace imports of the removed `ClickOutput`, `DesktopActionOutput`, and
   `MoveCursorOutput` types with `ActionResult`.
 - Do not read coordinates, `scope`, `path`, `transport`, or request targets from
   an action response; retain request context in the caller if it is needed.
-- To hover, use `click` with `button: "none"`. Read the OS pointer position with
+- To hover, use `hover`. Read the OS pointer position with
   `get_desktop_state` and `metadata_only: "pointer"`.
 - Treat `unverifiable` as unknown action effect, not failure and not success.
 - Treat MCP `isError` as transport/tool failure; inspect a successful

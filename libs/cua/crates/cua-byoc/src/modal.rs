@@ -432,14 +432,22 @@ impl ProcessHelper {
             )
         })?;
         let mut stdin = child.stdin.take().expect("piped");
-        stdin.write_all(&body).await?;
-        drop(stdin);
         let mut stdout = child.stdout.take().expect("piped").take(4 << 20);
         let mut stderr = child.stderr.take().expect("piped").take(64 << 10);
+        // Written while its output is read, and inside the budget: a helper
+        // that never reads cannot hold the call. One that exits before it
+        // read everything says why in its answer or on stderr.
+        let feed = async move {
+            let _ = stdin.write_all(&body).await;
+        };
         let run = async {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let (a, b) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+            let ((), a, b) = tokio::join!(
+                feed,
+                stdout.read_to_end(&mut out),
+                stderr.read_to_end(&mut err)
+            );
             a?;
             b?;
             let status = child.wait().await?;
@@ -1018,12 +1026,10 @@ impl CloudApi for ModalApi {
     async fn delete(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
         match self.describe(conn, r).await? {
             None => return Ok(()),
-            Some((state, tags)) => {
-                ours(&tags, owner, "delete", &r.id)?;
-                if state == "terminated" && tags.is_empty() {
-                    return Ok(());
-                }
-            }
+            // Modal shows no tags for a finished sandbox: it already ended for
+            // good, so there is nothing to delete and nothing to refuse.
+            Some((state, tags)) if state == "terminated" && tags.is_empty() => return Ok(()),
+            Some((_, tags)) => ours(&tags, owner, "delete", &r.id)?,
         }
         match self
             .call(
@@ -1130,6 +1136,43 @@ mod tests {
         // 1 core + 4 GiB at sandbox rates.
         let h = usd_per_hour(2, 4096);
         assert!((0.23..0.25).contains(&h), "{h}");
+    }
+
+    #[cfg(unix)]
+    fn helper(dir: &Path, script: &str) -> ProcessHelper {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("helper");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ProcessHelper { helper: Some(path) }
+    }
+
+    /// Larger than a pipe holds, so writing it waits for the helper to read.
+    #[cfg(unix)]
+    fn large() -> serde_json::Value {
+        serde_json::json!({"op": "create", "blob": "x".repeat(1 << 20)})
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_that_never_reads_cannot_hold_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = helper(dir.path(), "exec sleep 30");
+        let call = h.call(large(), false, Duration::from_millis(300));
+        let r = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("within its budget");
+        assert!(matches!(r, Err(Error::Timeout(_))), "{r:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_that_ends_early_still_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = helper(dir.path(), "exec 0<&-; echo 'no such app' >&2; exit 3");
+        let r = h.call(large(), false, Duration::from_secs(20)).await;
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("no such app"), "{e}");
     }
 
     #[test]

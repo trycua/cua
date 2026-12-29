@@ -107,6 +107,8 @@ const LOG_CHUNKS: usize = 100_000;
 struct Inner {
     out: [OutBuf; 2],
     exit: Option<Exit>,
+    /// How far each descriptor was read, for [`Session::push_paced`].
+    seen: [u64; 2],
     generation: u64,
     log: std::collections::VecDeque<LogChunk>,
 }
@@ -195,6 +197,8 @@ struct StdinState {
 pub struct Session {
     inner: Mutex<Inner>,
     tx: watch::Sender<u64>,
+    /// Rung when a reader moved on.
+    read_on: tokio::sync::Notify,
     stdin: tokio::sync::Mutex<(Stdin, StdinState)>,
     ctl: Mutex<Option<ProcCtl>>,
     /// The task reading the process's output; ended when the session is finished.
@@ -220,10 +224,12 @@ impl Session {
             inner: Mutex::new(Inner {
                 out: Default::default(),
                 exit: None,
+                seen: [0; 2],
                 generation: 0,
                 log: Default::default(),
             }),
             tx,
+            read_on: tokio::sync::Notify::new(),
             stdin: tokio::sync::Mutex::new((
                 stdin,
                 StdinState {
@@ -273,6 +279,36 @@ impl Session {
             g.log.pop_front();
         }
         self.bump(&mut g);
+    }
+
+    /// [`Session::push`] for output larger than what is kept: waits for the
+    /// reader rather than drop what it has not read. `false`: the session
+    /// ended, nobody wants the rest.
+    pub async fn push_paced(&self, fd: usize, bytes: &[u8]) -> bool {
+        for piece in bytes.chunks(CHUNK) {
+            let mut ended = self.tx.subscribe();
+            loop {
+                let read_on = self.read_on.notified();
+                tokio::pin!(read_on);
+                read_on.as_mut().enable();
+                {
+                    let g = self.inner.lock().expect("session");
+                    if g.exit.is_some() {
+                        return false;
+                    }
+                    let total = g.out[fd].total() + piece.len() as u64;
+                    if total <= CAP as u64 || total - g.seen[fd] <= CAP as u64 / 2 {
+                        break;
+                    }
+                }
+                tokio::select! {
+                    _ = read_on => {}
+                    r = ended.changed() => if r.is_err() { return false },
+                }
+            }
+            self.push(fd, piece);
+        }
+        true
     }
 
     /// The log chunks in `[since_ns, until_ns)` with their bytes (those no
@@ -335,7 +371,11 @@ impl Session {
         let mut rx = self.tx.subscribe();
         loop {
             {
-                let g = self.inner.lock().expect("session");
+                let mut g = self.inner.lock().expect("session");
+                if offset > g.seen[fd] {
+                    g.seen[fd] = offset.min(g.out[fd].total());
+                    self.read_on.notify_waiters();
+                }
                 let chunk = g.out[fd].slice(offset, CHUNK)?;
                 if !chunk.is_empty() {
                     return Ok(Some(Bytes::copy_from_slice(chunk)));
@@ -514,7 +554,13 @@ fn from_handle(
                     });
                     break;
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    s.finish(Exit {
+                        error: Some("the process's output ended without its exit".into()),
+                        ..Default::default()
+                    });
+                    break;
+                }
                 Err(e) => {
                     // The link to the guest is gone for good.
                     s.finish(Exit {
@@ -585,6 +631,42 @@ mod tests {
         assert_eq!(s.wait().await, Exit::code(3));
         // A late reader still gets everything, from any offset.
         assert_eq!(&s.read(STDOUT, 1).await.unwrap().unwrap()[..], b"bcd");
+    }
+
+    /// Output several times what is kept reaches a reader whole.
+    #[tokio::test]
+    async fn paced_output_waits_for_its_reader() {
+        let cfg = Config {
+            discard_stdout: false,
+            discard_stderr: false,
+            merge_stderr: false,
+        };
+        let s = internal(None, &cfg);
+        let size = 2 * CAP + CAP / 2;
+        let w = {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let ok = s.push_paced(STDOUT, &vec![7u8; size]).await;
+                s.finish(Exit::code(0));
+                ok
+            })
+        };
+        let mut off = 0u64;
+        while let Some(c) = s.read(STDOUT, off).await.expect("nothing was dropped") {
+            off += c.len() as u64;
+        }
+        assert_eq!(off, size as u64);
+        assert!(w.await.unwrap());
+
+        // Nobody reads, and the session ends: the writer does not hang.
+        let s = internal(None, &cfg);
+        let w = {
+            let s = s.clone();
+            tokio::spawn(async move { s.push_paced(STDOUT, &vec![7u8; 2 * CAP]).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        s.finish(Exit::code(1));
+        assert!(!w.await.unwrap());
     }
 
     #[tokio::test]

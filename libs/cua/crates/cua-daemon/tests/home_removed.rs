@@ -44,10 +44,29 @@ async fn a_daemon_whose_home_is_deleted_stops_and_recreates_nothing() {
     tokio::time::timeout(Duration::from_secs(30), h.wait())
         .await
         .expect("the daemon kept running after its home was deleted");
-    assert!(
-        !dir.path().join("env").exists(),
-        "nothing brought the home back"
-    );
+    let env = dir.path().join("env");
+    if env.exists() {
+        let mut leftover = Vec::new();
+        let mut stack = vec![env.clone()];
+        while let Some(p) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&p) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path.clone());
+                    }
+                    leftover.push(
+                        path.strip_prefix(&env)
+                            .unwrap_or(&path)
+                            .display()
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        leftover.sort();
+        panic!("nothing brought the home back (found: {leftover:?})");
+    }
 }
 
 #[tokio::test]

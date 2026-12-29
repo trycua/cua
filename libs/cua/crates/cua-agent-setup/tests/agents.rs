@@ -735,6 +735,199 @@ fn stale_spaces_python_mcp_entries_are_removed_and_others_kept() {
 }
 
 #[test]
+fn an_entry_the_user_put_in_place_of_cuas_is_backed_up_and_restored() {
+    let t = T::new();
+    let s = t.setup();
+    let cursor = ids(&["cursor"]);
+    let file = t.write(".cursor/mcp.json", OTHER_SERVER);
+    let first = one(s.configure_mcp(&cursor, &server()).unwrap())
+        .backup
+        .unwrap();
+
+    let mine =
+        r#"{"mcpServers":{"cua":{"command":"python","args":["my_cua.py"],"env":{"K":"v"}}}}"#;
+    t.write(".cursor/mcp.json", mine);
+    let o = one(s.configure_mcp(&cursor, &server()).unwrap());
+    assert_eq!(o.change, Change::Updated);
+    let second = o.backup.expect("a backup that holds the user's entry");
+    assert_eq!(t.read(&second), mine);
+    assert_eq!(t.read(&first), OTHER_SERVER, "the first backup stays");
+
+    // Applying again does not forget it.
+    s.configure_mcp(&cursor, &McpServer::new("/new/cua"))
+        .unwrap();
+    let o = one(s.remove(&cursor, Parts::ALL).unwrap());
+    assert_eq!(o.detail, "restored the previous entry");
+    let v: Value = serde_json::from_str(&t.read(&file)).unwrap();
+    assert_eq!(
+        v["mcpServers"]["cua"],
+        json!({"command": "python", "args": ["my_cua.py"], "env": {"K": "v"}})
+    );
+}
+
+/// The backup the state file records for `file`.
+fn recorded_backup(t: &T, s: &AgentSetup, file: &Path) -> Option<PathBuf> {
+    let state: Value = serde_json::from_str(&t.read(s.state_path())).unwrap();
+    state["backups"][file.display().to_string()]
+        .as_str()
+        .map(PathBuf::from)
+}
+
+const OTHER_SERVER: &str = r#"{"mcpServers":{"other":{"command":"o"}}}"#;
+
+#[test]
+fn a_deleted_backup_is_taken_again_before_the_next_write() {
+    let t = T::new();
+    let s = t.setup();
+    let file = t.write(".cursor/mcp.json", OTHER_SERVER);
+    let cursor = ids(&["cursor"]);
+    let first = one(s.configure_mcp(&cursor, &server()).unwrap())
+        .backup
+        .unwrap();
+    std::fs::remove_file(&first).unwrap();
+
+    let before = t.read(&file);
+    let o = one(s
+        .configure_mcp(&cursor, &McpServer::new("/new/cua"))
+        .unwrap());
+    assert_eq!(o.change, Change::Updated);
+    let second = o.backup.expect("a new backup");
+    assert_eq!(t.read(&second), before);
+    assert_eq!(recorded_backup(&t, &s, &file), Some(second.clone()));
+
+    // Removing writes the file too.
+    std::fs::remove_file(&second).unwrap();
+    let before = t.read(&file);
+    let o = one(s.remove(&cursor, Parts::ALL).unwrap());
+    assert_eq!(o.change, Change::Removed);
+    assert_eq!(t.read(&o.backup.expect("a new backup")), before);
+}
+
+#[test]
+fn the_original_backup_survives_repeated_applies() {
+    let t = T::new();
+    let s = t.setup();
+    let file = t.write(".cursor/mcp.json", OTHER_SERVER);
+    let cursor = ids(&["cursor"]);
+    let first = one(s.configure_mcp(&cursor, &server()).unwrap())
+        .backup
+        .unwrap();
+    for command in ["/a/cua", "/a/cua", "/b/cua", "/c/cua"] {
+        let o = one(s.configure_mcp(&cursor, &McpServer::new(command)).unwrap());
+        assert!(o.backup.is_none(), "{o:?}");
+    }
+    assert_eq!(t.backups_of(&file), std::slice::from_ref(&first));
+    assert_eq!(t.read(&first), OTHER_SERVER);
+    assert_eq!(recorded_backup(&t, &s, &file), Some(first));
+}
+
+#[test]
+fn removing_the_last_entry_forgets_the_backup_so_later_edits_get_their_own() {
+    let t = T::new();
+    let s = t.setup();
+    let original = r#"{"mcpServers":{"cua":{"command":"mine"}}}"#;
+    let file = t.write(".cursor/mcp.json", original);
+    let cursor = ids(&["cursor"]);
+    let first = one(s.configure_mcp(&cursor, &server()).unwrap())
+        .backup
+        .unwrap();
+    let driver = McpServer {
+        name: "cua-driver".into(),
+        ..server()
+    };
+    s.configure_mcp(&cursor, &driver).unwrap();
+
+    // Cua Driver's entry is still in the file, so the backup is still tracked.
+    s.remove(&cursor, Parts::ALL).unwrap();
+    assert_eq!(recorded_backup(&t, &s, &file), Some(first.clone()));
+    let all = cua_agent_setup::RemoveOptions {
+        include_cua_driver: true,
+        ..Default::default()
+    };
+    s.remove_with(&cursor, Parts::ALL, all).unwrap();
+    let restored: Value = serde_json::from_str(&t.read(&file)).unwrap();
+    assert_eq!(restored["mcpServers"], json!({"cua": {"command": "mine"}}));
+    assert_eq!(recorded_backup(&t, &s, &file), None);
+    assert_eq!(t.read(&first), original, "the user's copy stays on disk");
+
+    t.write(".cursor/mcp.json", OTHER_SERVER);
+    let second = one(s.configure_mcp(&cursor, &server()).unwrap())
+        .backup
+        .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(t.read(&second), OTHER_SERVER);
+}
+
+#[test]
+fn a_backup_an_older_version_left_recorded_after_remove_is_not_reused() {
+    let t = T::new();
+    let s = t.setup();
+    let file = t.write(".cursor/mcp.json", OTHER_SERVER);
+    let cursor = ids(&["cursor"]);
+    let first = one(s.configure_mcp(&cursor, &server()).unwrap())
+        .backup
+        .unwrap();
+    s.remove(&cursor, Parts::ALL).unwrap();
+    let mut state: Value = serde_json::from_str(&t.read(s.state_path())).unwrap();
+    state["backups"][file.display().to_string()] = json!(first);
+    std::fs::write(s.state_path(), state.to_string()).unwrap();
+
+    let edited = r#"{"mcpServers":{"newer":{"command":"n"}}}"#;
+    t.write(".cursor/mcp.json", edited);
+    let o = one(s.configure_mcp(&cursor, &server()).unwrap());
+    assert_eq!(t.read(&o.backup.expect("a new backup")), edited);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_in_place_of_the_backup_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = T::new();
+    let s = t.setup();
+    let file = t.write(".cursor/mcp.json", OTHER_SERVER);
+    let cursor = ids(&["cursor"]);
+    let first = one(s.configure_mcp(&cursor, &server()).unwrap())
+        .backup
+        .unwrap();
+    let victim = t.write("victim", "keep");
+    std::fs::remove_file(&first).unwrap();
+    std::os::unix::fs::symlink(&victim, &first).unwrap();
+
+    let before = t.read(&file);
+    let o = one(s
+        .configure_mcp(&cursor, &McpServer::new("/new/cua"))
+        .unwrap());
+    let second = o.backup.expect("a new backup");
+    assert_ne!(first, second);
+    let meta = std::fs::symlink_metadata(&second).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(t.read(&second), before);
+    assert_eq!(t.read(&victim), "keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_config_pointed_at_another_file_gets_a_backup_of_that_file() {
+    let t = T::new();
+    let s = t.setup();
+    let one_file = t.write("dotfiles/one.json", OTHER_SERVER);
+    let two_file = t.write("dotfiles/two.json", OTHER_SERVER);
+    let link = t.home.join(".cursor/mcp.json");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&one_file, &link).unwrap();
+    let cursor = ids(&["cursor"]);
+    s.configure_mcp(&cursor, &server()).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&two_file, &link).unwrap();
+
+    s.configure_mcp(&cursor, &server()).unwrap();
+    let backups = t.backups_of(&two_file);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(t.read(&backups[0]), OTHER_SERVER);
+}
+
+#[test]
 fn foreign_skill_folders_are_skipped_unless_forced() {
     let t = T::new();
     let mine = t.write(
@@ -1576,4 +1769,62 @@ fn what_cua_writes_does_not_make_an_agent_installed() {
     let t = T::new();
     t.write(".claude.json", "{\"numStartups\": 3}");
     assert!(claude(&t.setup()).installed);
+}
+
+#[test]
+fn runs_at_the_same_time_keep_each_others_records() {
+    let t = T::new();
+    let agents: Vec<&str> = AGENTS
+        .iter()
+        .filter(|a| a.mcp.is_some())
+        .map(|a| a.id)
+        .collect();
+    // Each run is one agent, with a setup of its own as separate processes
+    // have; one more keeps removing and adding a skill.
+    std::thread::scope(|s| {
+        for id in &agents {
+            let setup = t.setup();
+            s.spawn(move || {
+                for command in ["/x/cua", "/y/cua"] {
+                    let out = setup
+                        .configure_mcp(&ids(&[id]), &McpServer::new(command))
+                        .unwrap();
+                    assert!(out.iter().all(|o| !o.failed()), "{out:?}");
+                }
+            });
+        }
+        let setup = t.setup();
+        s.spawn(move || {
+            for _ in 0..3 {
+                let out = setup
+                    .install_skills(&ids(&["claude-code"]), &ids(&["cua-spaces"]), false)
+                    .unwrap();
+                assert_eq!(out[0].change, Change::Created, "{out:?}");
+                let skills = Parts {
+                    skills: true,
+                    mcp: false,
+                };
+                let out = setup.remove(&ids(&["claude-code"]), skills).unwrap();
+                assert_eq!(out[0].change, Change::Removed, "{out:?}");
+            }
+        });
+    });
+    let state: Value =
+        serde_json::from_str(&t.read(t.setup().state_path())).expect("a whole state file");
+    for id in &agents {
+        assert!(
+            state["connections"][id].is_object(),
+            "{id} was lost: {state}"
+        );
+    }
+    let written: Vec<&Value> = state["mcp"].as_object().unwrap().values().collect();
+    let recorded: Vec<&str> = written
+        .iter()
+        .flat_map(|r| r["agents"].as_array().unwrap())
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    for id in &agents {
+        assert!(recorded.contains(id), "{id} was lost: {recorded:?}");
+    }
+    assert!(state["skills"].as_object().unwrap().is_empty());
 }

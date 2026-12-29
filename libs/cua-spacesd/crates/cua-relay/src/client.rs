@@ -414,8 +414,8 @@ pub async fn session(config: &JoinConfig, shutdown: &CancellationToken) -> Sessi
         WsIo::new(socket),
         yamux::Mode::Server,
         inbound_tx,
-        mux::MAX_STREAMS,
-        mux::DEFAULT_WINDOW_BYTES,
+        mux::COMPUTER_MAX_STREAMS,
+        mux::COMPUTER_WINDOW_BYTES,
     );
     let local = config.local;
     let accept = async move {
@@ -586,7 +586,7 @@ pub fn learn_account(link: &AccountLink, headers: &http::HeaderMap) -> Result<()
     Ok(())
 }
 
-async fn splice(stream: yamux::Stream, local: SocketAddr) {
+async fn splice(stream: mux::MuxStream, local: SocketAddr) {
     let mut remote = stream.compat();
     match tokio::net::TcpStream::connect(local).await {
         Ok(mut tcp) => {

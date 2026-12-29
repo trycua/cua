@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A request to draw one Space window on the operator's desktop.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct WindowStreamRequest {
     /// Space id.
     pub space_id: String,
@@ -27,6 +27,20 @@ pub struct WindowStreamRequest {
     pub media_url: String,
     /// Media session id (for `CloseMedia`).
     pub media_session_id: String,
+}
+
+/// Hand-written so that the ticket never reaches a log or an error text.
+impl std::fmt::Debug for WindowStreamRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowStreamRequest")
+            .field("space_id", &self.space_id)
+            .field("window_id", &self.window_id)
+            .field("app_name", &self.app_name)
+            .field("title", &self.title)
+            .field("media_url", &"<redacted>")
+            .field("media_session_id", &self.media_session_id)
+            .finish()
+    }
 }
 
 /// Something that can present Spaces on the operator's desktop.

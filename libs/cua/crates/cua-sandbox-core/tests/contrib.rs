@@ -28,6 +28,8 @@ struct Fake {
     /// `create` makes the sandbox, then never returns (the platform is
     /// still booting it when a create is cancelled).
     hang: std::sync::atomic::AtomicBool,
+    /// Where port 8000 is served, with the provider's access header.
+    app: Mutex<Option<ServiceEndpoint>>,
 }
 
 impl Fake {
@@ -38,6 +40,7 @@ impl Fake {
             created: Mutex::default(),
             live: Mutex::default(),
             hang: Default::default(),
+            app: Mutex::default(),
         })
     }
 }
@@ -107,6 +110,11 @@ impl Provider for Fake {
     }
 
     fn endpoint(&self, _: &ProviderInstance, port: u16) -> Result<ServiceEndpoint> {
+        if port == 8000
+            && let Some(app) = self.app.lock().unwrap().clone()
+        {
+            return Ok(app);
+        }
         Ok(ServiceEndpoint {
             url: if port == 3211 {
                 self.spacesd.clone()
@@ -418,4 +426,67 @@ async fn a_gpu_type_reaches_the_provider() {
         1,
         "refused before a call"
     );
+}
+
+/// A forward to a provider's port adds the account's access token to each
+/// request, so it must not do that for a web page.
+#[tokio::test]
+async fn a_provider_forward_lends_its_token_to_local_programs_only() {
+    use cua_sandbox_core::ForwardVia;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The provider's edge: counts requests and requires the token.
+    let edge = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", edge.local_addr().unwrap());
+    let reached = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = reached.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = edge.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            seen.lock().unwrap().push(head);
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let e = env(false).await;
+    *e.fake.app.lock().unwrap() = Some(ServiceEndpoint {
+        url,
+        headers: vec![("x-access-token".into(), "secret".into())],
+    });
+    let sb = e
+        .sbx
+        .create(opts("ghcr.io/trycua/linux:24.04").name("cua-e2e-contrib-fwd"))
+        .await
+        .unwrap();
+    let fwd = sb.tunnel().forward(8000).await.unwrap();
+    assert_eq!(fwd.via, ForwardVia::GatewayProxy);
+    let addr = fwd.local_addr.unwrap();
+    let status = async |headers: &str| {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET / HTTP/1.1\r\n{headers}connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out.split(' ').nth(1).unwrap().to_string()
+    };
+    let port = addr.port();
+    assert_eq!(
+        status(&format!("host: evil.example:{port}\r\n")).await,
+        "403"
+    );
+    assert_eq!(
+        status(&format!("host: {addr}\r\norigin: https://evil.example\r\n")).await,
+        "403"
+    );
+    assert!(reached.lock().unwrap().is_empty());
+    assert_eq!(status(&format!("host: {addr}\r\n")).await, "200");
+    let reached = reached.lock().unwrap().clone();
+    assert_eq!(reached.len(), 1);
+    assert!(reached[0].contains("x-access-token: secret"), "{reached:?}");
+    fwd.close().await.unwrap();
 }

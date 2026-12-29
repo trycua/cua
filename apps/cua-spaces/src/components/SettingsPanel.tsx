@@ -39,6 +39,22 @@ import { SfIcon } from "./SfIcon";
 /** The clipboard (the webview's). */
 const writeClipboard = (text: string): Promise<void> => navigator.clipboard.writeText(text);
 
+/** Why an account command failed: Tauri rejects with the backend's own string,
+ * not an `Error`. Null when the rejection carries no words. */
+function failureReason(error: unknown): string | null {
+  const text = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return text.trim() || null;
+}
+
+/** What Account says when a sign-out failed. The backend's error already starts
+ * with "could not sign out: "; only what follows is the reason. */
+function signOutFailedText(error: unknown): string {
+  const reason = failureReason(error)?.replace(/^could not sign out:\s*/i, "");
+  return reason
+    ? t("errors:errors.settings.sign_out_failed_reason", { reason })
+    : t("errors:errors.settings.sign_out_failed");
+}
+
 /** Cua's landing page; opened in the user's default browser as a fallback when
  * the native device-flow sign-in is unavailable (browser dev / tests). */
 export const SIGN_IN_URL = "https://www.cua.ai";
@@ -52,6 +68,7 @@ export const SIGN_UP_URL = "https://www.cua.ai/signup";
  */
 export interface AccountAuth {
   beginSignIn: () => Promise<SignInStart>;
+  /** Rejects when the session could not be removed: the user is still signed in. */
   signOut: () => Promise<void> | void;
   onSignedIn: (handler: (identity?: string) => void) => Promise<() => void> | (() => void);
   onSignInFailed: (handler: (reason: string) => void) => Promise<() => void> | (() => void);
@@ -268,34 +285,57 @@ export function SettingsPanel({
   // restored on startup) and then driven by the shell's auth events.
   const [phase, setPhase] = useState<SignInPhase>({ kind: "idle" });
   const [identity, setIdentity] = useState<string | undefined>(signedInIdentity);
-  useEffect(() => {
+  // Follow the prop while rendering, not in an effect: an effect commits one
+  // frame with the old account next to a sidebar that already shows the new.
+  const [seenIdentity, setSeenIdentity] = useState(signedInIdentity);
+  if (seenIdentity !== signedInIdentity) {
+    setSeenIdentity(signedInIdentity);
     setIdentity(signedInIdentity);
-  }, [signedInIdentity]);
+  }
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const signingOutRef = useRef(false);
+  // The sign-in attempt whose answer still counts. An auth event settles it,
+  // and can arrive before `beginSignIn` itself has answered.
+  const signInAttempt = useRef(0);
 
   useEffect(() => {
     if (!auth) return;
     const unsubs: Array<() => void> = [];
+    let cancelled = false;
     const track = (pending: Promise<() => void> | (() => void)) => {
       void Promise.resolve(pending)
         .then((unsub) => {
-          if (unsub) unsubs.push(unsub);
+          if (!unsub) return;
+          if (cancelled) unsub();
+          else unsubs.push(unsub);
         })
         .catch(() => {});
     };
     track(
       auth.onSignedIn((id) => {
-        setIdentity(id ?? "Signed in to Cua");
+        // Also sent after a failed sign-out, so it leaves that error showing.
+        signInAttempt.current += 1;
+        setIdentity((current) => id ?? current ?? "Signed in to Cua");
         setPhase({ kind: "idle" });
       }),
     );
-    track(auth.onSignInFailed((message) => setPhase({ kind: "failed", message })));
+    track(
+      auth.onSignInFailed((message) => {
+        signInAttempt.current += 1;
+        setPhase({ kind: "failed", message });
+      }),
+    );
     track(
       auth.onSignedOut(() => {
+        signInAttempt.current += 1;
         setIdentity(undefined);
         setPhase({ kind: "idle" });
+        setSignOutError(null);
       }),
     );
     return () => {
+      cancelled = true;
       for (const unsub of unsubs) unsub();
     };
   }, [auth]);
@@ -306,23 +346,38 @@ export function SettingsPanel({
       onOpenExternal(SIGN_IN_URL);
       return;
     }
+    const attempt = ++signInAttempt.current;
+    setSignOutError(null);
     setPhase({ kind: "starting" });
     try {
-      const { userCode, verificationUri } = await auth.beginSignIn();
-      void verificationUri;
+      const { userCode } = await auth.beginSignIn();
+      if (attempt !== signInAttempt.current) return;
       setPhase({ kind: "waiting", userCode: userCode ?? null });
     } catch (error) {
+      if (attempt !== signInAttempt.current) return;
       setPhase({
         kind: "failed",
-        message: error instanceof Error ? error.message : t("errors:errors.settings.sign_in_start_failed"),
+        message: failureReason(error) ?? t("errors:errors.settings.sign_in_start_failed"),
       });
     }
   }, [auth, onOpenExternal]);
 
-  const signOut = useCallback(() => {
-    setIdentity(undefined);
-    setPhase({ kind: "idle" });
-    void Promise.resolve(auth?.signOut()).catch(() => {});
+  // The user stays signed in here until the backend says the session is gone.
+  const signOut = useCallback(async () => {
+    if (!auth || signingOutRef.current) return;
+    signingOutRef.current = true;
+    setSigningOut(true);
+    setSignOutError(null);
+    try {
+      await auth.signOut();
+      setIdentity(undefined);
+      setPhase({ kind: "idle" });
+    } catch (error) {
+      setSignOutError(signOutFailedText(error));
+    } finally {
+      signingOutRef.current = false;
+      setSigningOut(false);
+    }
   }, [auth]);
 
   // Move focus into the panel on open so Escape (and the panel's key trapping)
@@ -365,7 +420,7 @@ export function SettingsPanel({
   const press = (row: SettingsRow) => {
     switch (row.id) {
       case "account":
-        signOut();
+        void signOut();
         return;
       case "sign-in-code":
         setPhase({ kind: "idle" });
@@ -401,7 +456,11 @@ export function SettingsPanel({
     ...experimentsPage(experiments).sections,
   ];
 
-  const sectionError = (id: string) => (id === "privacy" ? telemetryError : id === "agents" ? agentsError : null);
+  const sectionErrors: Record<string, string | null> = {
+    account: signOutError,
+    privacy: telemetryError,
+    agents: agentsError,
+  };
 
   return (
     <div
@@ -425,7 +484,7 @@ export function SettingsPanel({
       }}
     >
       {sections.map((section) => {
-        const error = sectionError(section.id);
+        const error = sectionErrors[section.id];
         const isStorage = section.id === "storage";
         return (
           <section className="st-group" aria-label={section.title} key={section.id}>
@@ -448,7 +507,7 @@ export function SettingsPanel({
               {section.rows.map((row) => (
                 <SettingsRowItem
                   key={row.id}
-                  row={row}
+                  row={row.id === "account" && signingOut ? { ...row, enabled: false } : row}
                   onPress={isStorage ? storage.press : press}
                   onChoose={isStorage ? storage.choose : choose}
                   onEdit={storage.edit}

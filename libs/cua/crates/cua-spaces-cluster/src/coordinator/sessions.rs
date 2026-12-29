@@ -150,8 +150,8 @@ const HISTORY_MAX: usize = 50;
 /// The lease on the attached Space.
 const LEASE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// What a session runs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// What a session runs. Its `Debug` has no environment value and no bundle.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionSpec {
     /// The driver command.
@@ -193,11 +193,95 @@ pub struct SessionSpec {
     pub stall_secs: Option<u32>,
 }
 
+impl std::fmt::Debug for SessionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field by name: a new one is decided on here.
+        let Self {
+            argv,
+            env,
+            image,
+            kind,
+            runtime,
+            cpus,
+            memory_mb,
+            timeout_secs,
+            on,
+            os,
+            arch,
+            accelerator,
+            bundle,
+            space,
+            state_dir,
+            label,
+            stall_secs,
+        } = self;
+        f.debug_struct("SessionSpec")
+            .field("argv", argv)
+            .field("env", &cua_cluster::model::EnvNames(env))
+            .field("image", image)
+            .field("kind", kind)
+            .field("runtime", runtime)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("timeout_secs", timeout_secs)
+            .field("on", on)
+            .field("os", os)
+            .field("arch", arch)
+            .field("accelerator", accelerator)
+            .field("bundle", &format_args!("{} bytes (base64)", bundle.len()))
+            .field("space", space)
+            .field("state_dir", state_dir)
+            .field("label", label)
+            .field("stall_secs", stall_secs)
+            .finish()
+    }
+}
+
 /// Seconds without output after which a driver is wedged, by default.
 pub const DEFAULT_STALL_SECS: u32 = 120;
 /// A driver that has written nothing yet (installing, starting) gets at
 /// least this long.
 const STARTUP_GRACE_SECS: u64 = 600;
+
+/// Sessions the re-driver looks at at once.
+const CHECKS_AT_ONCE: usize = 32;
+
+/// What the stall watch knows of a session's running driver.
+pub(crate) struct Watch {
+    job: i64,
+    size: u64,
+    /// When its output last grew, and when it was last looked at.
+    grew_ms: i64,
+    looked_ms: i64,
+    /// How long it was seen silent since.
+    silent_ms: u64,
+}
+
+impl Watch {
+    fn new(job: i64, size: u64, now: i64) -> Self {
+        Self {
+            job,
+            size,
+            grew_ms: now,
+            looked_ms: now,
+            silent_ms: 0,
+        }
+    }
+
+    /// The driver's output is `size` now. Of the time since the last look, at
+    /// most `step` counts as silence: over a longer gap (the host was out of
+    /// reach, a computer slept) nobody saw what the driver did, or it could
+    /// do nothing.
+    fn look(&mut self, job: i64, size: u64, now: i64, step: Duration) {
+        if job != self.job || size > self.size {
+            *self = Self::new(job, size, now);
+            return;
+        }
+        let gap = u64::try_from(now - self.looked_ms).unwrap_or(0);
+        self.silent_ms += gap.min(step.as_millis() as u64);
+        self.looked_ms = now;
+    }
+}
 
 impl SessionSpec {
     /// The stall limit in seconds (0: off).
@@ -558,15 +642,14 @@ impl Coordinator {
             v.waiting = self.queued_waiting(r.driver_job);
         }
         if r.state == sstate::RUNNING
-            && let Some((job, _, at)) = self
+            && let Some(w) = self
                 .session_watch
                 .lock()
                 .expect("session watch")
                 .get(&r.name)
-                .copied()
-            && job == r.driver_job
+            && w.job == r.driver_job
         {
-            v.last_output_age_secs = Some((now_ms() - at).max(0) / 1000);
+            v.last_output_age_secs = Some((now_ms() - w.grew_ms).max(0) / 1000);
         }
         v
     }
@@ -592,6 +675,16 @@ impl Coordinator {
                 "a session needs a driver command".into(),
             ));
         }
+        // One whose driver can never be submitted is refused, not recorded.
+        driver_job(
+            &Row {
+                name: clean.clone(),
+                spec: spec.clone(),
+                ..Default::default()
+            },
+            "",
+            None,
+        )?;
         let _g = self.session_lock(&clean).await;
         if let Some(r) = self.session_load(&clean).await? {
             if r.spec != spec {
@@ -812,27 +905,24 @@ impl Coordinator {
         if stall == 0 || j.state != jstate::RUNNING {
             return Ok(r);
         }
-        let now = now_ms();
         // Only the size is wanted: a read past the end returns it alone.
         let Ok((_, o)) = self.job_output(j.id, u64::MAX).await else {
             return Ok(r);
         };
-        let (changed, size) = {
+        let silent = {
+            let now = now_ms();
             let mut w = self.session_watch.lock().expect("session watch");
-            let e = w
-                .entry(r.name.clone())
-                .or_insert((j.id, o.output_size, now));
-            if e.0 != j.id || o.output_size > e.1 {
-                *e = (j.id, o.output_size, now);
-            }
-            (e.2, e.1)
+            w.entry(r.name.clone())
+                .and_modify(|w| w.look(j.id, o.output_size, now, self.cfg.session_tick * 4))
+                .or_insert_with(|| Watch::new(j.id, o.output_size, now))
+                .silent_ms
         };
-        let limit = if size == 0 {
+        let limit = if o.output_size == 0 {
             stall.max(STARTUP_GRACE_SECS)
         } else {
             stall
         };
-        if now - changed < (limit * 1000) as i64 {
+        if silent < limit * 1000 {
             return Ok(r);
         }
         let rev = r.rev;
@@ -843,7 +933,7 @@ impl Coordinator {
             "drive {} of {}: the driver wrote no output for {} s (limit {limit} s): wedged, cancelled",
             n.attempts,
             n.max_attempts,
-            (now - changed) / 1000
+            silent / 1000
         );
         if let Err(e) = self.cancel_job(j.id).await {
             tracing::warn!(session = %name, job = j.id, "cancelling a wedged driver: {e}");
@@ -1055,7 +1145,12 @@ impl Coordinator {
         n.reason = reason::PERMANENT.into();
         n.error = why.clone();
         n.note("permanent", None, why);
-        Ok(self.session_save(n, rev).await?.unwrap_or(r))
+        let Some(n) = self.session_save(n, rev).await? else {
+            return Ok(r);
+        };
+        // The lease of the drive before, which a crash keeps for the next.
+        self.session_release(&n).await;
+        Ok(n)
     }
 
     async fn session_submit_driver(&self, r: Row) -> Result<Row, CoordError> {
@@ -1126,6 +1221,8 @@ impl Coordinator {
 
     /// The re-driver: every `session_tick`, looks at each live session.
     pub(crate) async fn session_loop(self: Arc<Self>) {
+        let busy = super::Busy::default();
+        let gate = Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE));
         loop {
             tokio::select! {
                 _ = self.stop.cancelled() => return,
@@ -1139,9 +1236,22 @@ impl Coordinator {
                 }
             };
             for row in rows {
-                if let Err(e) = self.session_check(&row.name).await {
-                    tracing::warn!(session = %row.name, "re-driving: {e}");
-                }
+                // One that waits (for its Space, for a host that does not
+                // answer) holds back no other.
+                let Some(busy) = busy.enter(&row.name) else {
+                    continue;
+                };
+                let (me, gate) = (self.clone(), gate.clone());
+                tokio::spawn(async move {
+                    let _busy = busy;
+                    let _permit = gate.acquire_owned().await;
+                    if me.stop.is_cancelled() {
+                        return;
+                    }
+                    if let Err(e) = me.session_check(&row.name).await {
+                        tracing::warn!(session = %row.name, "re-driving: {e}");
+                    }
+                });
             }
         }
     }
@@ -1182,6 +1292,7 @@ fn driver_job(
     let spec = JobSpec {
         job_id: String::new(),
         attempt: 0,
+        shared_with: String::new(),
         image: s.image.clone(),
         kind: cua_cluster::model::normalize_auto(&s.kind),
         runtime: s.runtime.clone(),
@@ -1230,6 +1341,27 @@ fn driver_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Neither a session nor what records it shows its environment.
+    #[test]
+    fn a_sessions_debug_has_no_environment_values() {
+        let mut row = Row {
+            name: "s-1".into(),
+            ..Default::default()
+        };
+        row.spec
+            .env
+            .insert("API_TOKEN".into(), "s3cret-value".into());
+        let op = super::super::store::Op::SessionSave {
+            row: serde_json::to_value(&row).unwrap(),
+            expect_rev: None,
+        };
+        let entry = super::super::journal::LogEntry::of(&op, "p");
+        for said in [format!("{row:?}"), format!("{op:?}"), format!("{entry:?}")] {
+            assert!(!said.contains("s3cret-value"), "{said}");
+        }
+        assert!(format!("{row:?}").contains("API_TOKEN"));
+    }
 
     fn row(rev: u64, epoch: u64) -> serde_json::Value {
         serde_json::to_value(Row {

@@ -135,22 +135,21 @@ export function snapshotPath(platform: ReferencePlatform, dir = SPEC_DIR): strin
 export const CLI_GROUPS: CliGroup[] = [
   {
     slug: 'serve-and-configure',
-    title: 'Serve, configure and update',
+    title: 'Serve and configure',
     summary:
-      'Serve MCP and call tools from the shell; run the daemon; grant permissions and diagnose; configure the driver, telemetry and cursor; update and pick a release channel',
+      'Serve MCP and call tools from the shell; run the daemon; grant permissions and diagnose; configure the driver and telemetry',
     commands: [
-      'mcp', 'connect', 'mcp-config', 'list-tools', 'describe', 'call', 'manifest', 'dump-docs',
-      'serve', 'stop', 'status', 'sessions', 'revoke', 'autostart',
-      'permissions', 'kwin-capture', 'doctor', 'diagnose', 'test',
-      'config', 'telemetry', 'cursor-theme', 'cursor',
-      'check-update', 'update', 'channel',
+      'mcp', 'list-tools', 'describe', 'call', 'dump-docs',
+      'serve', 'stop', 'status', 'sessions', 'grant', 'revoke', 'autostart',
+      'permissions', 'kwin-capture', 'doctor',
+      'config', 'telemetry', 'version',
     ],
   },
   {
-    slug: 'skills-and-recording',
-    title: 'Skills and recording',
-    summary: 'The agent skill pack, signed extensions, perception and trajectory recording',
-    commands: ['skills', 'extension', 'perception', 'recording'],
+    slug: 'perception-and-recording',
+    title: 'Perception and recording',
+    summary: 'Perception and trajectory recording',
+    commands: ['perception', 'recording'],
   },
 ];
 
@@ -170,8 +169,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'window-state',
     title: 'Window state tools',
-    summary: 'Screenshots, accessibility trees, verification and visual regions of a window',
-    tools: ['get_window_state', 'verify_state', 'parse_visual_regions'],
+    summary: 'Screenshots, accessibility trees and visual regions of a window',
+    tools: ['get_window_state', 'parse_visual_regions'],
   },
   {
     slug: 'screen',
@@ -182,14 +181,14 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'click',
     title: 'Click tool',
-    summary: 'Click by element or pixel, choose a button and count, or hover',
+    summary: 'Click by element or pixel and choose a button and count',
     tools: ['click'],
   },
   {
     slug: 'pointer',
     title: 'Pointer tools',
-    summary: 'Drag and scroll',
-    tools: ['drag', 'scroll', 'parallel_mouse_drag'],
+    summary: 'Hover, drag and scroll',
+    tools: ['hover', 'drag', 'scroll', 'parallel_mouse_drag'],
   },
   {
     slug: 'keyboard',
@@ -211,22 +210,13 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   },
   {
     slug: 'batch',
-    title: 'Batch and script tools',
-    summary: 'Run several action tools, or a script that drives them, in one call',
+    title: 'Batch tools',
+    summary: 'Run several action tools in one call',
     intro: [
-      'Use `run_steps` for a fixed list of actions you have already decided. Use `run_script` when the flow needs',
-      'logic between actions (a loop over rows, a branch on what the app shows, a retry): it runs a JavaScript',
-      'program over the driver\'s own tools in one call and returns only its result. Every driver call either',
-      'tool makes passes the same session, permission and approval checks as a direct call.',
-      '',
-      '`run_script` runs in a QuickJS sandbox with no filesystem, network, process, timers or environment.',
-      'Limits: `timeout_ms` (default 30 s, max 120 s), `max_calls` (default 100, max 500), a 32 MiB heap and',
-      'a 64 KiB script. It is on by default. Whoever runs the driver turns it off with',
-      '`CUA_DRIVER_DISABLE_RUN_SCRIPT=1` or `"disable_run_script": true` in `~/.cua-driver/config.json`',
-      '(`CUA_DRIVER_EXPERIMENTAL_SCRIPT=0` and `"experimental_script": false` also work); `set_config` cannot',
-      'change it.',
+      'Use `run_steps` for a fixed list of actions you have already decided. Every step passes the same',
+      'session, permission and approval checks as a direct call.',
     ].join('\n'),
-    tools: ['run_steps', 'run_script'],
+    tools: ['run_steps'],
   },
   {
     slug: 'browser',
@@ -255,8 +245,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'maintenance',
     title: 'Configuration and maintenance tools',
-    summary: 'Configuration, permissions, health, updates, extensions and on-demand guides',
-    tools: ['get_config', 'set_config', 'check_permissions', 'health_report', 'check_for_update', 'install_extension', 'get_guide'],
+    summary: 'Configuration, permissions and health',
+    tools: ['get_config', 'set_config', 'check_permissions', 'health_report'],
   },
 ];
 

@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, watch};
 
 const STDOUT_PREFIX: &[u8] = b"\x01\x01\x01";
 const STDERR_PREFIX: &[u8] = b"\x02\x02\x02";
@@ -316,6 +316,9 @@ pub(super) async fn run_collect(
         .map(|(code, a, o, e, _)| (code, a, o, e))
 }
 
+/// Most output of one command returned in an answer.
+const MAX_OUTPUT: usize = 64 << 20;
+
 /// [`run_collect`] that also says whether the timeout ended the command.
 pub(super) async fn run_collect_t(
     c: &cua_spacesd_client::SpacesdClient,
@@ -357,18 +360,27 @@ pub(super) async fn run_collect_t(
     let mut timed_out = false;
     while let Some(m) = s.next().await {
         match m?.event.and_then(|e| e.event) {
-            Some(Event::Data(dd)) => match dd.output {
-                Some(Output::Stdout(b)) => {
-                    all.extend_from_slice(&b);
-                    out.extend_from_slice(&b);
+            Some(Event::Data(dd)) => {
+                match dd.output {
+                    Some(Output::Stdout(b)) => {
+                        all.extend_from_slice(&b);
+                        out.extend_from_slice(&b);
+                    }
+                    Some(Output::Stderr(b)) => {
+                        all.extend_from_slice(&b);
+                        err.extend_from_slice(&b);
+                    }
+                    Some(Output::Pty(b)) => all.extend_from_slice(&b),
+                    None => {}
                 }
-                Some(Output::Stderr(b)) => {
-                    all.extend_from_slice(&b);
-                    err.extend_from_slice(&b);
+                // Leaving ends the process (`kill_on_disconnect`).
+                if all.len() > MAX_OUTPUT {
+                    return Err(tonic::Status::resource_exhausted(format!(
+                        "the command wrote more than {} MiB; send its output to a file",
+                        MAX_OUTPUT >> 20
+                    )));
                 }
-                Some(Output::Pty(b)) => all.extend_from_slice(&b),
-                None => {}
-            },
+            }
             Some(Event::End(e)) => {
                 timed_out = e.timed_out;
                 code = if e.timed_out { -1 } else { end_code(&e) };
@@ -457,6 +469,67 @@ async fn execute(
     }
 }
 
+const TSX_MANIFEST: &str = include_str!("tsx/package.json");
+const TSX_LOCK: &str = include_str!("tsx/package-lock.json");
+
+/// Runs `tsx "$@"`: the project's or the user's own when there is one, as
+/// `npx` picks it, else the one pinned in `tsx/`. That one is installed on
+/// first use into a directory of its own, so no package of the user's
+/// changes, and with every package checked against its hash. `$0` is the
+/// link that makes it available ([`tsx_link`]): it appears last, so a failed
+/// install leaves none.
+const RUN_TSX: &str = concat!(
+    r#"at="$PWD"
+while :; do
+  [ -x "${at%/}/node_modules/.bin/tsx" ] && exec "${at%/}/node_modules/.bin/tsx" "$@"
+  case "$at" in */*[!/]*) at="${at%/*}" ;; *) break ;; esac
+done
+command -v tsx >/dev/null 2>&1 && exec tsx "$@"
+global="$(npm prefix -g 2>/dev/null)/bin/tsx"
+[ -x "$global" ] && exec "$global" "$@"
+base="$HOME/.local/share/cua-tsx"
+if ! [ -x "$base/$0" ]; then
+# Not `( ... ) || exit`: `set -e` has no effect there.
+(
+set -e
+mkdir -p "$base"
+dir="$(mktemp -d "$base/install.XXXXXX")"
+trap 'rm -rf "${dir:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+cat >"$dir/package.json" <<'CUA_TSX_LOCK'
+"#,
+    include_str!("tsx/package.json"),
+    r#"CUA_TSX_LOCK
+cat >"$dir/package-lock.json" <<'CUA_TSX_LOCK'
+"#,
+    include_str!("tsx/package-lock.json"),
+    r#"CUA_TSX_LOCK
+cd "$dir"
+npm ci --ignore-scripts --no-audit --no-fund --include=optional >npm.log 2>&1 || { cat npm.log >&2; exit 1; }
+node_modules/.bin/tsx -e 0 >npm.log 2>&1 || { cat npm.log >&2; exit 1; }
+# Only one of several first runs makes the link; the others drop their copy.
+target="${dir##*/}/node_modules/.bin/tsx"
+if ! ln -s "$target" "$base/$0" 2>/dev/null; then
+  [ -x "$base/$0" ] && exit 0
+  ln -s "$target" link
+  mv -f link "$base/$0"
+fi
+trap - EXIT
+)
+[ $? -eq 0 ] || exit 1
+fi
+exec "$base/$0" "$@"
+"#
+);
+
+/// The name [`RUN_TSX`] gives its `tsx`: another lock file is another name,
+/// so a sandbox that has an older one installs the new one.
+fn tsx_link() -> String {
+    use sha2::Digest;
+    let lock = sha2::Sha256::digest([TSX_MANIFEST, TSX_LOCK].concat());
+    format!("tsx-{}", &hex::encode(lock)[..16])
+}
+
 /// `POST /process/code-run` `{code, language?, argv?, envs?, timeout?}`.
 async fn code_run(
     State(d): State<Arc<Daytona>>,
@@ -489,9 +562,10 @@ async fn code_run(
         "python" => vec!["python3".into(), "-c".into(), super::charts::wrap(code)],
         "javascript" => vec!["node".into(), "-e".into(), code.into()],
         "typescript" => vec![
-            "npx".into(),
-            "--yes".into(),
-            "tsx".into(),
+            "/bin/sh".into(),
+            "-c".into(),
+            RUN_TSX.into(),
+            tsx_link(),
             "-e".into(),
             code.into(),
         ],
@@ -537,13 +611,57 @@ async fn code_run(
 
 // ── sessions ────────────────────────────────────────────────────────────
 
+/// The end of an output that may go on forever.
+#[derive(Default)]
+pub struct Tail {
+    kept: Vec<u8>,
+    /// Bytes that were before `kept`.
+    dropped: u64,
+}
+
+impl Tail {
+    /// Bytes always kept.
+    const MAX: usize = 8 << 20;
+
+    fn push(&mut self, b: &[u8]) {
+        self.kept.extend_from_slice(b);
+        // Not on every push: moving the rest costs its length.
+        if self.kept.len() > 2 * Self::MAX {
+            let cut = self.kept.len() - Self::MAX;
+            self.kept.drain(..cut);
+            self.dropped += cut as u64;
+        }
+    }
+
+    /// What came after the first `at` bytes (as far as it is kept), and
+    /// where the output ends now.
+    fn since(&self, at: u64) -> (&[u8], u64) {
+        let from = at.saturating_sub(self.dropped) as usize;
+        let end = self.dropped + self.kept.len() as u64;
+        (self.kept.get(from..).unwrap_or_default(), end)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.kept).into_owned()
+    }
+}
+
+/// A command's output: both streams as they came, and each alone.
+#[derive(Default)]
+pub struct Logs {
+    all: Tail,
+    out: Tail,
+    err: Tail,
+}
+
 /// One session command's state and output.
 pub struct Cmd {
     pub id: String,
     pub command: String,
     pub exit: watch::Receiver<Option<i32>>,
-    pub logs: Mutex<(Vec<u8>, Vec<u8>, Vec<u8>)>,
-    pub live: broadcast::Sender<(bool, Bytes)>,
+    pub logs: Mutex<Logs>,
+    /// Marked when `logs` grew.
+    pub grown: watch::Sender<()>,
     pub pid: Mutex<Option<u32>>,
 }
 
@@ -598,7 +716,8 @@ async fn create_session(
     else {
         return error(StatusCode::BAD_REQUEST, "sessionId is required");
     };
-    if sid.contains('/') || sid == "entrypoint" {
+    // It names a directory in the guest.
+    if sid.contains(['/', '\0']) || matches!(sid, "entrypoint" | "." | "..") {
         return error(StatusCode::BAD_REQUEST, "invalid sessionId");
     }
     let mut all = d.sessions.0.lock().await;
@@ -696,12 +815,13 @@ async fn delete_session(
 /// The session wrapper: restore cwd and exports, run, save them.
 fn session_script(sid: &str) -> String {
     format!(
-        "d=/tmp/.cua-sessions/{sid}; mkdir -p \"$d\"; \
+        "d=/tmp/.cua-sessions/{}; mkdir -p \"$d\"; \
          [ -f \"$d/env\" ] && . \"$d/env\"; \
          [ -f \"$d/cwd\" ] && cd \"$(cat \"$d/cwd\")\"; \
          __c=\"$CUA_SESSION_CMD\"; unset CUA_SESSION_CMD; \
          eval \"$__c\"; __e=$?; \
-         pwd > \"$d/cwd\"; export -p > \"$d/env\"; exit $__e"
+         pwd > \"$d/cwd\"; export -p > \"$d/env\"; exit $__e",
+        super::dockerfile::shell_quote(sid)
     )
 }
 
@@ -719,6 +839,30 @@ async fn wait_exit(mut p: watch::Receiver<Option<i32>>) {
 mod session_order_tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn a_session_id_is_one_word_of_the_script() {
+        let s = session_script("a; touch /tmp/x; '$(id)");
+        assert!(
+            s.starts_with("d=/tmp/.cua-sessions/'a; touch /tmp/x; '\\''$(id)'; mkdir"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn a_tail_keeps_the_end_and_its_place() {
+        let mut t = Tail::default();
+        let chunk = vec![b'x'; 1 << 20];
+        for _ in 0..40 {
+            t.push(&chunk);
+        }
+        t.push(b"end");
+        assert!(t.kept.len() <= 2 * Tail::MAX);
+        let total = (40u64 << 20) + 3;
+        assert_eq!(t.since(total - 3), (&b"end"[..], total));
+        assert_eq!(t.since(total).0, b"");
+        assert_eq!(t.since(0).0.len(), t.kept.len());
+    }
 
     /// Commands submitted together run one after another, whatever their
     /// own durations, and each reports its exit code only after it ran.
@@ -821,8 +965,8 @@ async fn session_exec(
         id: super::api_uuid(),
         command,
         exit: exit_rx,
-        logs: Mutex::new((Vec::new(), Vec::new(), Vec::new())),
-        live: broadcast::channel(256).0,
+        logs: Mutex::default(),
+        grown: watch::channel(()).0,
         pid: Mutex::new(None),
     });
     // Registered in submission order, with the command it must wait for: a
@@ -867,18 +1011,15 @@ async fn session_exec(
                             Some(Output::Stderr(b)) => (true, b),
                             None => continue,
                         };
-                        // Appended and broadcast under one lock: a
-                        // follower that snapshots and subscribes under it
-                        // misses nothing and sees nothing twice.
                         let mut l = cmd.logs.lock().await;
-                        l.0.extend_from_slice(&b);
+                        l.all.push(&b);
                         if is_err {
-                            l.2.extend_from_slice(&b);
+                            l.err.push(&b);
                         } else {
-                            l.1.extend_from_slice(&b);
+                            l.out.push(&b);
                         }
-                        let _ = cmd.live.send((is_err, Bytes::from(b)));
                         drop(l);
+                        cmd.grown.send_replace(());
                     }
                     Some(Event::End(e)) => {
                         code = end_code(&e);
@@ -891,21 +1032,24 @@ async fn session_exec(
             Ok(())
         }
     };
+    // Read to its end even when the client leaves: the next command of the
+    // session waits for it.
+    let work = tokio::spawn(work);
     if run_async {
-        tokio::spawn(work);
         return ok_json(json!({"cmdId": cmd.id}));
     }
-    if let Err(s) = work.await {
-        return status_err(s);
+    match work.await {
+        Ok(Ok(())) => {}
+        Ok(Err(s)) => return status_err(s),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
     let l = cmd.logs.lock().await;
-    let s = |b: &Vec<u8>| String::from_utf8_lossy(b).into_owned();
     ok_json(json!({
         "cmdId": cmd.id,
         "exitCode": *cmd.exit.borrow(),
-        "output": s(&l.0),
-        "stdout": s(&l.1),
-        "stderr": s(&l.2),
+        "output": l.all.text(),
+        "stdout": l.out.text(),
+        "stderr": l.err.text(),
     }))
 }
 
@@ -962,8 +1106,7 @@ async fn command_logs(
         return ws.on_upgrade(move |socket| follow(socket, cmd));
     }
     let l = cmd.logs.lock().await;
-    let s = |b: &Vec<u8>| String::from_utf8_lossy(b).into_owned();
-    ok_json(json!({"output": s(&l.0), "stdout": s(&l.1), "stderr": s(&l.2)}))
+    ok_json(json!({"output": l.all.text(), "stdout": l.out.text(), "stderr": l.err.text()}))
 }
 
 async fn follow(mut socket: WebSocket, cmd: Arc<Cmd>) {
@@ -976,37 +1119,38 @@ async fn follow(mut socket: WebSocket, cmd: Arc<Cmd>) {
         v.extend_from_slice(b);
         Message::Binary(v.into())
     };
-    let (mut live, out, err) = {
-        let l = cmd.logs.lock().await;
-        (cmd.live.subscribe(), l.1.clone(), l.2.clone())
-    };
-    if !out.is_empty() && socket.send(frame(false, &out)).await.is_err() {
-        return;
-    }
-    if !err.is_empty() && socket.send(frame(true, &err)).await.is_err() {
-        return;
-    }
+    let mut grown = cmd.grown.subscribe();
     let mut exit = cmd.exit.clone();
+    // How much of stdout and stderr was sent: a slow reader falls behind the
+    // log, not off a queue.
+    let (mut out_at, mut err_at) = (0, 0);
     loop {
-        if exit.borrow().is_some() {
-            while let Ok((is_err, b)) = live.try_recv() {
-                if socket.send(frame(is_err, &b)).await.is_err() {
+        // Before the log is read: nothing is added to it after the exit. (An
+        // error: the command's task is gone.)
+        let ended = exit.borrow().is_some() || exit.has_changed().is_err();
+        let (out, err) = {
+            let l = cmd.logs.lock().await;
+            let (out, out_end) = l.out.since(out_at);
+            let (err, err_end) = l.err.since(err_at);
+            (out_at, err_at) = (out_end, err_end);
+            (out.to_vec(), err.to_vec())
+        };
+        for (is_err, data) in [(false, &out), (true, &err)] {
+            for piece in data.chunks(1 << 20) {
+                if socket.send(frame(is_err, piece)).await.is_err() {
                     return;
                 }
             }
+        }
+        if ended {
             break;
         }
         tokio::select! {
-            m = live.recv() => match m {
-                Ok((is_err, b)) => {
-                    if socket.send(frame(is_err, &b)).await.is_err() {
-                        return;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
+            _ = grown.changed() => {}
             _ = exit.changed() => {}
+            m = socket.recv() => if matches!(m, None | Some(Err(_)) | Some(Ok(Message::Close(_)))) {
+                return;
+            },
         }
     }
     let _ = socket
@@ -2406,6 +2550,9 @@ async fn bulk_download(
         .expect("response")
 }
 
+/// Longest path in an upload form (Linux's own limit is 4 KiB).
+const MAX_PATH: usize = 64 << 10;
+
 /// `POST /files/bulk-upload` multipart: `files[i].path` then `files[i].file`.
 async fn bulk_upload(
     State(d): State<Arc<Daytona>>,
@@ -2444,6 +2591,12 @@ async fn bulk_upload(
             let mut v = Vec::new();
             loop {
                 match parts.read_chunk().await {
+                    Ok(Some(ch)) if v.len() + ch.len() > MAX_PATH => {
+                        return error(
+                            StatusCode::BAD_REQUEST,
+                            format!("files[{i}].path is too long"),
+                        );
+                    }
                     Ok(Some(ch)) => v.extend_from_slice(&ch),
                     Ok(None) => break,
                     Err(e) => return error(StatusCode::BAD_REQUEST, e),
@@ -2749,5 +2902,106 @@ mod find_tests {
         assert_eq!(v[1]["permissions"], "0640");
         assert_eq!(v[1]["mode"], "-rw-r-----");
         assert!(parse_find("garbage\0").is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tsx_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn tool(at: &Path, script: &str) {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Runs `code` the way `code_run` does, with `home` as home and cwd.
+    fn run(home: &Path, code: &str) -> (bool, String) {
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", RUN_TSX, &tsx_link(), "-e", code, "an arg"])
+            .env("HOME", home)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", home.join("bin").display()),
+            )
+            .current_dir(home)
+            .output()
+            .unwrap();
+        let text = [o.stdout, o.stderr].concat();
+        (o.status.success(), String::from_utf8(text).unwrap())
+    }
+
+    /// An `npm` whose `ci` writes a `tsx` that prints `pinned` and its arguments.
+    const NPM: &str = r#"case "$*" in
+"prefix -g") echo "$HOME/global" ;;
+"ci --ignore-scripts --no-audit --no-fund "*)
+  echo installed >>"$HOME/installs"
+  mkdir -p node_modules/.bin
+  printf '#!/bin/sh\necho pinned "$@"\n' >node_modules/.bin/tsx
+  chmod +x node_modules/.bin/tsx ;;
+*) exit 2 ;;
+esac"#;
+
+    #[test]
+    fn tsx_is_locked() {
+        let manifest: Value = serde_json::from_str(TSX_MANIFEST).unwrap();
+        let lock: Value = serde_json::from_str(TSX_LOCK).unwrap();
+        let packages = lock["packages"].as_object().unwrap();
+        assert_eq!(packages[""]["dependencies"], manifest["dependencies"]);
+        assert_eq!(
+            packages["node_modules/tsx"]["version"],
+            manifest["dependencies"]["tsx"]
+        );
+        for (at, p) in packages.iter().filter(|(at, _)| !at.is_empty()) {
+            assert!(
+                p["integrity"].as_str().unwrap().starts_with("sha512-"),
+                "{at}"
+            );
+            let from = p["resolved"].as_str().unwrap();
+            assert!(from.starts_with("https://registry.npmjs.org/"), "{at}");
+        }
+    }
+
+    #[test]
+    fn tsx_is_installed_once_and_after_the_users_own() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        tool(&home.join("bin/npm"), NPM);
+        for _ in 0..2 {
+            let r = run(home, "let a = '$b'");
+            assert_eq!(r, (true, "pinned -e let a = '$b' an arg\n".into()));
+        }
+        let installs = std::fs::read_to_string(home.join("installs")).unwrap();
+        assert_eq!(installs, "installed\n");
+        // Each of these comes before the ones above it.
+        for own in ["global/bin/tsx", "bin/tsx", "node_modules/.bin/tsx"] {
+            tool(&home.join(own), &format!("echo {own} \"$@\""));
+            assert_eq!(run(home, "1"), (true, format!("{own} -e 1 an arg\n")));
+        }
+    }
+
+    /// Without a directory of its own, `npm ci` would run in the user's.
+    #[test]
+    fn no_install_directory_means_no_install() {
+        let d = tempfile::tempdir().unwrap();
+        tool(&d.path().join("bin/npm"), NPM);
+        std::fs::write(d.path().join(".local"), "").unwrap();
+        assert!(!run(d.path(), "1").0);
+        assert!(!d.path().join("installs").exists());
+        assert!(!d.path().join("node_modules").exists());
+    }
+
+    #[test]
+    fn a_refused_tsx_install_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        tool(
+            &d.path().join("bin/npm"),
+            "[ \"$1\" = ci ] && mkdir node_modules && echo EINTEGRITY >&2; exit 1",
+        );
+        assert_eq!(run(d.path(), "1"), (false, "EINTEGRITY\n".into()));
+        let base = d.path().join(".local/share/cua-tsx");
+        assert_eq!(std::fs::read_dir(base).unwrap().count(), 0);
     }
 }

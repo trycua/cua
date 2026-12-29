@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use std::cell::RefCell;
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 #[cfg(target_os = "macos")]
+use std::io::Read as _;
+#[cfg(target_os = "macos")]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -55,9 +59,11 @@ use tokio::sync::watch;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::WindowBuilderExtMacOS as _;
+#[cfg(target_os = "macos")]
+use winit::platform::scancode::PhysicalKeyExtScancode as _;
 #[cfg(target_os = "macos")]
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::{Window, WindowBuilder};
@@ -209,8 +215,15 @@ fn encode_local_clipboard_files(
             .and_then(|name| name.to_str())
             .filter(|name| safe_clipboard_filename(name))
             .ok_or_else(|| "clipboard file has an unsafe or non-UTF-8 name".to_owned())?;
-        let bytes =
-            std::fs::read(path).map_err(|error| format!("clipboard file read failed: {error}"))?;
+        // Read at most one byte past the limit: any file can be on the
+        // clipboard, also one larger than memory or one still growing.
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| {
+                file.take(MAX_CLIPBOARD_FILE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|error| format!("clipboard file read failed: {error}"))?;
         if bytes.len() > MAX_CLIPBOARD_FILE_BYTES {
             return Err(format!(
                 "clipboard file exceeds {MAX_CLIPBOARD_FILE_BYTES} bytes"
@@ -544,6 +557,35 @@ fn bundled_remote_app_config() -> ClientResult<BundledRemoteAppConfig> {
     })
 }
 
+/// The endpoints to try, in order. The bundled token, pin and fallbacks belong
+/// to the bundled server: another `--url` gets none of them.
+fn connection_endpoints(
+    url: Option<String>,
+    token: Option<String>,
+    quic_cert_sha256: Option<String>,
+    bundled: &mut BundledRemoteAppConfig,
+) -> ClientResult<Vec<ConnectionEndpoint>> {
+    let bundled_url = bundled.url.take();
+    let mut endpoint = ConnectionEndpoint {
+        url: url
+            .or_else(|| bundled_url.clone())
+            .ok_or("--url is required (or install a bundle with Resources/remote-app.json)")?,
+        token,
+        quic_cert_sha256,
+    };
+    validate_connection_url(&endpoint.url)?;
+    if bundled_url.as_ref() != Some(&endpoint.url) {
+        return Ok(vec![endpoint]);
+    }
+    endpoint.token = endpoint.token.or(bundled.token.take());
+    endpoint.quic_cert_sha256 = endpoint
+        .quic_cert_sha256
+        .or(bundled.quic_cert_sha256.take());
+    let mut endpoints = vec![endpoint];
+    endpoints.append(&mut bundled.fallback_endpoints);
+    Ok(endpoints)
+}
+
 impl Arguments {
     fn parse() -> ClientResult<Self> {
         let values = std::env::args().skip(1).collect::<Vec<_>>();
@@ -569,17 +611,13 @@ impl Arguments {
                 .and_then(|index| values.get(index + 1))
                 .cloned()
         };
-        let bundled = bundled_remote_app_config()?;
-        let url = option("--url")
-            .or(bundled.url)
-            .ok_or("--url is required (or install a bundle with Resources/remote-app.json)")?;
-        validate_connection_url(&url)?;
-        let mut endpoints = vec![ConnectionEndpoint {
-            url,
-            token: option("--token").or(bundled.token),
-            quic_cert_sha256: option("--quic-cert-sha256").or(bundled.quic_cert_sha256),
-        }];
-        endpoints.extend(bundled.fallback_endpoints);
+        let mut bundled = bundled_remote_app_config()?;
+        let endpoints = connection_endpoints(
+            option("--url"),
+            option("--token"),
+            option("--quic-cert-sha256"),
+            &mut bundled,
+        )?;
         let max_fps = option("--max-fps")
             .map(|value| value.parse())
             .transpose()?
@@ -1314,6 +1352,12 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
 const REMOTE_RESIZE_SUPPRESSION: Duration = Duration::from_millis(750);
 const WINDOW_SIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CONNECTION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Longest the server may take to answer one handshake step.
+const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(15);
+/// The same, once the server said a person has to approve the session.
+const HANDSHAKE_CONSENT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Largest remote window edge, in points, the local window is resized to.
+const MAX_REMOTE_WINDOW_POINTS: f64 = 65_536.0;
 const SESSION_HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 const SESSION_VIDEO_IDLE_PROBE_AFTER: Duration = Duration::from_secs(5);
 const SESSION_VIDEO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1568,6 +1612,32 @@ impl AdaptivePreferences {
     }
 }
 
+/// Keys the remote side holds down, by the name sent for them. The release of
+/// a key can arrive under another name (Command-C with Command released
+/// first), or go to another application.
+#[derive(Clone, Default)]
+struct HeldKeys(Rc<RefCell<Vec<(PhysicalKey, String)>>>);
+
+impl HeldKeys {
+    fn press(&self, physical_key: PhysicalKey, name: &str) {
+        let mut held = self.0.borrow_mut();
+        // Caps Lock is a state, not a key that is held.
+        if name != "capslock" && !held.iter().any(|(key, _)| *key == physical_key) {
+            held.push((physical_key, name.to_owned()));
+        }
+    }
+
+    fn release(&self, physical_key: PhysicalKey) -> Option<String> {
+        let mut held = self.0.borrow_mut();
+        let index = held.iter().position(|(key, _)| *key == physical_key)?;
+        Some(held.remove(index).1)
+    }
+
+    fn release_all(&self) -> Vec<String> {
+        self.0.take().into_iter().map(|(_, name)| name).collect()
+    }
+}
+
 struct AppState {
     frame: Option<NativeFrame>,
     frame_dirty: bool,
@@ -1576,7 +1646,9 @@ struct AppState {
     modifiers: ModifiersState,
     last_pointer_press: Option<PointerPress>,
     active_pointer_gesture: Option<PointerGesture>,
-    interactive_pressed_button: Option<MouseButton>,
+    /// Buttons the remote side holds down, latest last.
+    interactive_pressed_buttons: Vec<MouseButton>,
+    held_keys: HeldKeys,
     scroll_residual_x: f64,
     scroll_residual_y: f64,
     geometry_control: bool,
@@ -1601,7 +1673,8 @@ impl Default for AppState {
             modifiers: ModifiersState::empty(),
             last_pointer_press: None,
             active_pointer_gesture: None,
-            interactive_pressed_button: None,
+            interactive_pressed_buttons: Vec::new(),
+            held_keys: HeldKeys::default(),
             scroll_residual_x: 0.0,
             scroll_residual_y: 0.0,
             geometry_control: false,
@@ -1690,6 +1763,9 @@ pub(super) fn run() -> ClientResult<()> {
     let shortcut_interactive_input = interactive_input_enabled.clone();
     #[cfg(target_os = "macos")]
     let shortcut_telemetry = telemetry.clone();
+    let mut state = AppState::default();
+    #[cfg(target_os = "macos")]
+    let shortcut_held_keys = state.held_keys.clone();
     #[cfg(target_os = "macos")]
     let monitored_scroll_events = native_scroll_events.clone();
     #[cfg(target_os = "macos")]
@@ -1711,6 +1787,7 @@ pub(super) fn run() -> ClientResult<()> {
             &shortcut_sender,
             event,
             shortcut_interactive_input.load(Ordering::Acquire),
+            &shortcut_held_keys,
         ) {
             telemetry_record_capture(&shortcut_telemetry, 1, false);
             std::ptr::null_mut()
@@ -1749,7 +1826,6 @@ pub(super) fn run() -> ClientResult<()> {
         },
     );
 
-    let mut state = AppState::default();
     event_loop.run(move |event, target| {
         #[cfg(target_os = "macos")]
         let _keep_shortcut_monitor_alive = &shortcut_monitor;
@@ -1803,17 +1879,29 @@ pub(super) fn run() -> ClientResult<()> {
                         send_latest_interactive_pointer(
                             &pointer_move_tx,
                             &state,
-                            state.interactive_pressed_button,
+                            state.interactive_pressed_buttons.last().copied(),
                         );
                     }
                 }
                 WindowEvent::CursorLeft { .. }
                     if interactive_input_enabled.load(Ordering::Acquire)
-                        && state.interactive_pressed_button.is_some() =>
+                        && !state.interactive_pressed_buttons.is_empty() =>
                 {
-                    let button = state.interactive_pressed_button.take();
                     pointer_move_tx.send_replace(None);
-                    send_interactive_pointer(&input_tx, &state, InputPointerPhase::Cancel, button);
+                    for button in std::mem::take(&mut state.interactive_pressed_buttons) {
+                        send_interactive_pointer(
+                            &input_tx,
+                            &state,
+                            InputPointerPhase::Cancel,
+                            Some(button),
+                        );
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    let held_keys = state.held_keys.release_all();
+                    if interactive_input_enabled.load(Ordering::Acquire) {
+                        release_interactive_keys(&input_tx, held_keys);
+                    }
                 }
                 WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
                 WindowEvent::MouseInput {
@@ -1887,6 +1975,7 @@ pub(super) fn run() -> ClientResult<()> {
                         send_interactive_keyboard(
                             &input_tx,
                             &state,
+                            event.physical_key,
                             &event.logical_key,
                             event.state,
                             event.repeat,
@@ -3154,8 +3243,14 @@ async fn wait_for_control(
     transport: &mut ClientTransport,
     predicate: impl Fn(&ServerMessage) -> bool,
 ) -> ClientResult<ServerMessage> {
+    let mut deadline = tokio::time::Instant::now() + HANDSHAKE_STEP_TIMEOUT;
     loop {
-        let message = next_server(transport).await?;
+        let message = tokio::time::timeout_at(deadline, next_server(transport))
+            .await
+            .map_err(|_| "the server did not answer the handshake in time")??;
+        if matches!(message, ServerMessage::ConsentRequired { .. }) {
+            deadline = tokio::time::Instant::now() + HANDSHAKE_CONSENT_TIMEOUT;
+        }
         if predicate(&message) {
             return Ok(message);
         }
@@ -3241,6 +3336,9 @@ fn drain_ui_events(
                 geometry_control,
             } => {
                 reset_local_input_state(state);
+                // A new session holds nothing down. One that is only
+                // suspended still needs the release.
+                state.interactive_pressed_buttons.clear();
                 state.status = "Waiting for remote video".into();
                 state.connection_phase = ConnectionPhase::WaitingForVideo;
                 state.title.clone_from(&title);
@@ -3324,7 +3422,6 @@ fn drain_ui_events(
 fn reset_local_input_state(state: &mut AppState) {
     state.last_pointer_press = None;
     state.active_pointer_gesture = None;
-    state.interactive_pressed_button = None;
     state.scroll_residual_x = 0.0;
     state.scroll_residual_y = 0.0;
 }
@@ -3456,10 +3553,10 @@ fn remote_logical_size(geometry: &SurfaceGeometry) -> Option<LogicalSize<f64>> {
     {
         return None;
     }
-    Some(LogicalSize::new(
-        f64::from(geometry.width_px) / geometry.scale_factor,
-        f64::from(geometry.height_px) / geometry.scale_factor,
-    ))
+    let width = f64::from(geometry.width_px) / geometry.scale_factor;
+    let height = f64::from(geometry.height_px) / geometry.scale_factor;
+    (width <= MAX_REMOTE_WINDOW_POINTS && height <= MAX_REMOTE_WINDOW_POINTS)
+        .then(|| LogicalSize::new(width, height))
 }
 
 fn draw(
@@ -3543,8 +3640,34 @@ fn current_frame_point(state: &AppState) -> Option<(u32, u32)> {
 }
 
 fn current_normalized_frame_point(state: &AppState) -> Option<(f64, f64)> {
+    normalized_frame_point(state, state.cursor?)
+}
+
+/// [`current_normalized_frame_point`], or the picture's closest point to a
+/// cursor outside it.
+fn nearest_normalized_frame_point(state: &AppState) -> Option<(f64, f64)> {
+    let viewport = state.viewport?;
+    let cursor = state.cursor?;
+    let nearest = |value: f64, start: u32, length: u32| {
+        value.clamp(
+            f64::from(start),
+            f64::from(start + length.saturating_sub(1)),
+        )
+    };
+    normalized_frame_point(
+        state,
+        PhysicalPosition::new(
+            nearest(cursor.x, viewport.left, viewport.width),
+            nearest(cursor.y, viewport.top, viewport.height),
+        ),
+    )
+}
+
+fn normalized_frame_point(state: &AppState, position: PhysicalPosition<f64>) -> Option<(f64, f64)> {
     let frame = state.frame.as_ref()?;
-    let (x, y) = current_frame_point(state)?;
+    let (x, y) = state
+        .viewport?
+        .frame_point(position, frame.width_px, frame.height_px)?;
     Some((
         f64::from(x) / f64::from(frame.width_px.max(1)),
         f64::from(y) / f64::from(frame.height_px.max(1)),
@@ -3660,6 +3783,7 @@ fn send_appkit_command_shortcut(
     sender: &UnboundedSender<InputCommand>,
     event: &NSEvent,
     interactive: bool,
+    held_keys: &HeldKeys,
 ) -> bool {
     // SAFETY: This is called synchronously by the local NSEvent monitor while
     // AppKit owns and dispatches `event` on the main thread.
@@ -3692,6 +3816,14 @@ fn send_appkit_command_shortcut(
             InputKeyState::Down
         };
         let repeat = unsafe { event.isARepeat() };
+        // SAFETY: As above.
+        let physical_key = PhysicalKey::from_scancode(u32::from(unsafe { event.keyCode() }));
+        let key = if state == InputKeyState::Down {
+            held_keys.press(physical_key, &key);
+            key
+        } else {
+            held_keys.release(physical_key).unwrap_or(key)
+        };
         let _ = sender.send(InputCommand::Interactive(InteractiveInputEvent::Key {
             key,
             state,
@@ -3817,13 +3949,18 @@ fn handle_interactive_pointer_input(
         if !accept_pointer_press(&mut state.last_pointer_press, button, point, Instant::now()) {
             return;
         }
-        state.interactive_pressed_button = Some(button);
+        state
+            .interactive_pressed_buttons
+            .retain(|held| *held != button);
+        state.interactive_pressed_buttons.push(button);
         send_interactive_pointer(sender, state, InputPointerPhase::Down, Some(button));
-    } else {
+    } else if let Some(index) = state
+        .interactive_pressed_buttons
+        .iter()
+        .position(|held| *held == button)
+    {
+        state.interactive_pressed_buttons.remove(index);
         send_interactive_pointer(sender, state, InputPointerPhase::Up, Some(button));
-        if state.interactive_pressed_button == Some(button) {
-            state.interactive_pressed_button = None;
-        }
     }
 }
 
@@ -3879,7 +4016,13 @@ fn interactive_pointer_event(
     phase: InputPointerPhase,
     button: Option<MouseButton>,
 ) -> Option<InteractiveInputEvent> {
-    let (x_normalized, y_normalized) = current_normalized_frame_point(state)?;
+    // A drag goes on outside the picture. Its end must always reach the remote
+    // side, which otherwise keeps the button pressed.
+    let (x_normalized, y_normalized) = if button.is_some() && phase != InputPointerPhase::Down {
+        nearest_normalized_frame_point(state)?
+    } else {
+        current_normalized_frame_point(state)?
+    };
     let button = match button {
         Some(button) => Some(input_pointer_button(button)?),
         None => None,
@@ -4194,6 +4337,7 @@ fn send_key(sender: &UnboundedSender<InputCommand>, state: &AppState, key: &Key)
 fn send_interactive_keyboard(
     sender: &UnboundedSender<InputCommand>,
     state: &AppState,
+    physical_key: PhysicalKey,
     key: &Key,
     element_state: ElementState,
     repeat: bool,
@@ -4235,6 +4379,11 @@ fn send_interactive_keyboard(
         }
         _ => None,
     };
+    let key_name = key_name.map(str::to_lowercase);
+    let key_name = match element_state {
+        ElementState::Pressed => key_name.inspect(|name| state.held_keys.press(physical_key, name)),
+        ElementState::Released => state.held_keys.release(physical_key).or(key_name),
+    };
     if let Some(key_name) = key_name {
         let key_state = match element_state {
             ElementState::Pressed => InputKeyState::Down,
@@ -4253,7 +4402,7 @@ fn send_interactive_keyboard(
             "queued client key event"
         );
         let _ = sender.send(InputCommand::Interactive(InteractiveInputEvent::Key {
-            key: key_name.to_lowercase(),
+            key: key_name,
             state: key_state,
             modifiers: input_modifiers(state.modifiers),
             repeat,
@@ -4262,6 +4411,18 @@ fn send_interactive_keyboard(
         if let Some(text) = text {
             send_interactive_text(sender, text);
         }
+    }
+}
+
+/// Releases keys whose own release goes to the application that took focus.
+fn release_interactive_keys(sender: &UnboundedSender<InputCommand>, keys: Vec<String>) {
+    for key in keys {
+        let _ = sender.send(InputCommand::Interactive(InteractiveInputEvent::Key {
+            key,
+            state: InputKeyState::Up,
+            modifiers: Vec::new(),
+            repeat: false,
+        }));
     }
 }
 
@@ -4445,8 +4606,66 @@ fn replaceable_scroll_sample(phase: InputGesturePhase, momentum_phase: InputGest
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use winit::keyboard::KeyCode;
+
+    /// A transport whose server upgrades the socket and then does nothing.
+    pub(super) async fn silent_websocket() -> ClientTransport {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        ClientTransport::connect(&url, None, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_fails_the_handshake() {
+        let mut transport = silent_websocket().await;
+        tokio::time::pause();
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            wait_for_control(&mut transport, |message| {
+                matches!(message, ServerMessage::Authenticated)
+            }),
+        )
+        .await
+        .expect("the handshake must end so the viewer can reconnect")
+        .unwrap_err();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn oversized_clipboard_file_is_refused_without_reading_it() {
+        let path =
+            std::env::temp_dir().join(format!("cua-viewer-oversized-{}", std::process::id()));
+        // Sparse, so it takes no disk space; reading it would need 64 TiB.
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(1 << 46)
+            .unwrap();
+        let result = encode_local_clipboard_files(std::slice::from_ref(&path));
+        std::fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn unusable_remote_geometry_is_ignored() {
+        for (width_px, scale_factor) in [(1280, f64::MIN_POSITIVE), (u32::MAX, 1.0)] {
+            assert_eq!(
+                remote_logical_size(&SurfaceGeometry {
+                    width_px,
+                    height_px: 640,
+                    scale_factor,
+                }),
+                None
+            );
+        }
+    }
 
     #[test]
     fn parses_fallback_connection_endpoint() {
@@ -4461,6 +4680,40 @@ mod tests {
         assert_eq!(
             endpoint.quic_cert_sha256.as_deref(),
             Some("unused-for-websocket")
+        );
+    }
+
+    #[test]
+    fn bundled_credentials_are_not_sent_to_another_server() {
+        let bundled = || BundledRemoteAppConfig {
+            url: Some("wss://bundled.example".into()),
+            token: Some("secret".into()),
+            quic_cert_sha256: Some("pin".into()),
+            fallback_endpoints: vec![ConnectionEndpoint {
+                url: "quic://bundled.example:1".into(),
+                token: Some("secret".into()),
+                quic_cert_sha256: Some("pin".into()),
+            }],
+            ..BundledRemoteAppConfig::default()
+        };
+        let own = connection_endpoints(None, None, None, &mut bundled()).unwrap();
+        assert_eq!(own.len(), 2);
+        assert_eq!(own[0].token.as_deref(), Some("secret"));
+        assert_eq!(own[0].quic_cert_sha256.as_deref(), Some("pin"));
+        let other = connection_endpoints(
+            Some("ws://other.example".into()),
+            None,
+            None,
+            &mut bundled(),
+        )
+        .unwrap();
+        assert!(
+            other
+                == [ConnectionEndpoint {
+                    url: "ws://other.example".into(),
+                    token: None,
+                    quic_cert_sha256: None,
+                }]
         );
     }
 
@@ -4973,6 +5226,7 @@ mod tests {
         send_interactive_keyboard(
             &sender,
             &state,
+            PhysicalKey::Code(KeyCode::ArrowLeft),
             &Key::Named(NamedKey::ArrowLeft),
             ElementState::Pressed,
             false,
@@ -4981,6 +5235,7 @@ mod tests {
         send_interactive_keyboard(
             &sender,
             &state,
+            PhysicalKey::Code(KeyCode::ArrowLeft),
             &Key::Named(NamedKey::ArrowLeft),
             ElementState::Released,
             false,
@@ -5002,6 +5257,105 @@ mod tests {
         }
     }
 
+    fn sent_keys(receiver: &mut UnboundedReceiver<InputCommand>) -> Vec<(String, InputKeyState)> {
+        std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|command| match command {
+                InputCommand::Interactive(InteractiveInputEvent::Key { key, state, .. }) => {
+                    (key, state)
+                }
+                other => panic!("expected a key event, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_shortcut_key_is_released_after_its_modifier() {
+        let (sender, mut receiver) = unbounded_channel();
+        let mut state = AppState {
+            modifiers: ModifiersState::CONTROL,
+            ..AppState::default()
+        };
+        let key = |state: &AppState, element_state| {
+            send_interactive_keyboard(
+                &sender,
+                state,
+                PhysicalKey::Code(KeyCode::KeyC),
+                &Key::Character("c".into()),
+                element_state,
+                false,
+                None,
+            );
+        };
+        key(&state, ElementState::Pressed);
+        state.modifiers = ModifiersState::empty();
+        key(&state, ElementState::Released);
+        assert_eq!(
+            sent_keys(&mut receiver),
+            [
+                ("c".into(), InputKeyState::Down),
+                ("c".into(), InputKeyState::Up)
+            ]
+        );
+    }
+
+    #[test]
+    fn losing_focus_releases_the_keys_still_held() {
+        let (sender, mut receiver) = unbounded_channel();
+        let state = AppState::default();
+        send_interactive_keyboard(
+            &sender,
+            &state,
+            PhysicalKey::Code(KeyCode::SuperLeft),
+            &Key::Named(NamedKey::Super),
+            ElementState::Pressed,
+            false,
+            None,
+        );
+        release_interactive_keys(&sender, state.held_keys.release_all());
+        release_interactive_keys(&sender, state.held_keys.release_all());
+        assert_eq!(
+            sent_keys(&mut receiver),
+            [
+                ("command".into(), InputKeyState::Down),
+                ("command".into(), InputKeyState::Up)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drag_released_outside_the_picture_still_releases_the_button() {
+        let (sender, mut receiver) = unbounded_channel();
+        let mut state = interactive_state((10.0, 20.0));
+        for (element_state, cursor) in [
+            (ElementState::Pressed, (10.0, 20.0)),
+            (ElementState::Released, (-30.0, 500.0)),
+            // A press outside the picture is not sent, and neither is its end.
+            (ElementState::Pressed, (-30.0, 500.0)),
+            (ElementState::Released, (-30.0, 500.0)),
+        ] {
+            state.cursor = Some(PhysicalPosition::new(cursor.0, cursor.1));
+            handle_interactive_pointer_input(&sender, &mut state, element_state, MouseButton::Left);
+        }
+        let sent: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|command| match command {
+                InputCommand::Interactive(InteractiveInputEvent::Pointer {
+                    phase,
+                    x_normalized,
+                    y_normalized,
+                    ..
+                }) => (phase, x_normalized, y_normalized),
+                other => panic!("expected a pointer event, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (InputPointerPhase::Down, 0.1, 0.2),
+                (InputPointerPhase::Up, 0.0, 0.99)
+            ]
+        );
+    }
+
     #[test]
     fn interactive_pointer_streams_live_drag_samples() {
         let (sender, mut receiver) = unbounded_channel();
@@ -5017,7 +5371,7 @@ mod tests {
             &sender,
             &state,
             InputPointerPhase::Move,
-            state.interactive_pressed_button,
+            state.interactive_pressed_buttons.last().copied(),
         );
         handle_interactive_pointer_input(
             &sender,
@@ -5080,7 +5434,11 @@ mod tests {
             MouseButton::Left,
         );
         state.cursor = Some(PhysicalPosition::new(40.0, 50.0));
-        send_latest_interactive_pointer(&pointer_sender, &state, state.interactive_pressed_button);
+        send_latest_interactive_pointer(
+            &pointer_sender,
+            &state,
+            state.interactive_pressed_buttons.last().copied(),
+        );
 
         let mut deferred = None;
         assert!(matches!(

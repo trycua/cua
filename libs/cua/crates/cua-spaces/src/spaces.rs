@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::id::{Provider, SpaceId, authority};
+use crate::instance::SpaceEnd;
 use crate::operator::{ControlServerDisplay, OperatorDisplay};
 use crate::registry::{Credential, Registry, cua_home};
 use crate::space::{Gateway, Space, SpaceInfo, SpacePower, SpaceResize};
@@ -74,6 +75,15 @@ pub struct SpaceCreate {
     /// [`Spaces::cancel_create`] finds the create by it, before its name
     /// or id is known.
     pub create_id: Option<String>,
+    /// Never adopt what already has the name (`on` local only): a taken name
+    /// is refused with "already exists", and nothing under it is touched.
+    /// Every Space made for another account is created this way.
+    pub create_new: bool,
+    /// Pull the image with nobody's login and only as its registry has it
+    /// (`on` local only): what this computer is signed in to, and what it
+    /// only has itself under that name, are never used. For an image named by
+    /// someone who may not read what this computer's owner can.
+    pub public_image: bool,
     /// A GPU option of the runtime the Space runs on (see
     /// [`Spaces::gpu_support`]): `paravirtual` for a macOS VM on Lume
     /// ("GPU acceleration"), `virgl` for QEMU, `nvidia` for a container;
@@ -173,6 +183,8 @@ impl std::fmt::Debug for SpaceCreate {
             .field("env_token", &self.env_token.as_ref().map(|_| "<redacted>"))
             .field("progress", &self.progress)
             .field("create_id", &self.create_id)
+            .field("create_new", &self.create_new)
+            .field("public_image", &self.public_image)
             .field("gpu", &self.gpu)
             .field("durable", &self.durable)
             .field("mounts", &self.mounts)
@@ -261,6 +273,10 @@ struct FailedConnect {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LocalProvision {
+    /// Refuse a taken name ([`SpaceCreate::create_new`]).
+    pub create_new: bool,
+    /// Pull anonymously ([`SpaceCreate::public_image`]).
+    pub public_image: bool,
     /// Image. Default: the canonical Linux image.
     pub image: Option<String>,
     /// What kind of machine.
@@ -515,12 +531,14 @@ impl SpacesBuilder {
                 default_cache: std::sync::Mutex::new(None),
                 team_facts: std::sync::Mutex::new(Default::default()),
                 relay_reported: std::sync::Mutex::new(relay_reported),
+                run_ends: Default::default(),
                 reported_saves: Default::default(),
                 relay_read: tokio::sync::Mutex::new(None),
                 relay_confirmed: std::sync::atomic::AtomicBool::new(false),
                 rounds: Default::default(),
                 list_watch: Default::default(),
                 site_login: std::sync::RwLock::new(None),
+                retirement: std::sync::RwLock::new(None),
                 pool: std::sync::RwLock::new(None),
                 durable: std::sync::Mutex::new(Vec::new()),
                 elastic: Default::default(),
@@ -698,6 +716,13 @@ pub fn sanitize_label(value: &str) -> String {
         .to_string()
 }
 
+/// The refusal of a create whose name is taken.
+pub(crate) fn already_exists(name: &str) -> Error {
+    Error::Sandbox(cua_sandbox_core::Error::Runtime(
+        cua_sandbox_core::RuntimeError::AlreadyExists(name.to_string()),
+    ))
+}
+
 pub(crate) fn random_suffix() -> String {
     format!("{:010x}", rand::random::<u64>() & 0xff_ffff_ffff)
 }
@@ -711,6 +736,21 @@ pub fn is_generated_name(name: &str) -> bool {
         || name.strip_prefix("space-").is_some_and(|hex| {
             hex.len() == 10 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
+}
+
+/// An open connection to a Space.
+struct Connection {
+    space: Space,
+    /// The instance id recorded for the Space when it was made
+    /// ([`crate::instance`]): what has the name or address under another one
+    /// is another Space, never reached through this.
+    instance: Option<String>,
+}
+
+/// What was recorded about a Space before it was connected to.
+pub(crate) struct Recorded {
+    endpoint: Option<String>,
+    instance: Option<String>,
 }
 
 pub(crate) struct Inner {
@@ -730,7 +770,7 @@ pub(crate) struct Inner {
     pub(crate) operator_display: Arc<dyn OperatorDisplay>,
     probe_timeout: Duration,
     pub(crate) download_dir: PathBuf,
-    connections: tokio::sync::Mutex<HashMap<String, Space>>,
+    connections: tokio::sync::Mutex<HashMap<String, Connection>>,
     /// The relay session (online, connected at) of the computer behind each
     /// cached connection when it was made: a computer that reconnected since
     /// (its cua-spacesd restarted) is dialed again ([`session_changed`]).
@@ -775,7 +815,9 @@ pub(crate) struct Inner {
     /// when it was read: lists mark it without asking every time.
     pub(crate) default_cache: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
     /// Team names and roles from the Spaces API ([`crate::sharing`]).
-    pub(crate) team_facts: std::sync::Mutex<crate::sharing::TeamFacts>,
+    pub(crate) team_facts: std::sync::Mutex<crate::sharing::TeamFactsState>,
+    /// How often this runtime ended each Space's run ([`Spaces::run_ends`]).
+    run_ends: std::sync::Mutex<HashMap<String, u64>>,
     /// What each relay machine's cua-spacesd said about itself when this
     /// process last connected to it (by `relay:<id>`): the directory
     /// listing carries no OS, so without it a Mac lists as Linux.
@@ -796,6 +838,9 @@ pub(crate) struct Inner {
     /// The Keyvault broker `request_site_login` signs in through (the
     /// daemon sets it once its Keyvault is up).
     site_login: std::sync::RwLock<Option<Arc<dyn crate::site_login::SiteLoginBroker>>>,
+    /// What closes the Keyvault state of a Space that ends (set with
+    /// `site_login`).
+    pub(crate) retirement: std::sync::RwLock<Option<Arc<dyn crate::instance::SpaceRetirement>>>,
     /// What reaches the coordinator of the account's machines (durable
     /// Spaces; the cua daemon of Cua Spaces sets it).
     pub(crate) pool: std::sync::RwLock<Option<Arc<dyn crate::durable::PoolRequests>>>,
@@ -1105,12 +1150,12 @@ impl Spaces {
         // A Space this machine provides is in the registry as a local Space,
         // and its relay machine lists it again under the host: once, as the
         // local one (CUA-1527).
-        let provided: Vec<cua_host::provided::ProvidedSpace> =
-            cua_host::provided::load_provided(&cua_host::Host::new(self.home_dir()).paths().dir)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|p| out.iter().any(|i| i.id == p.local_space))
-                .collect();
+        let provided: Vec<cua_host::provided::ProvidedSpace> = self
+            .provided_now()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| out.iter().any(|i| i.id == p.local_space))
+            .collect();
         let facts = self.team_facts();
         let provided_here: std::collections::HashSet<String> =
             provided.iter().map(|p| p.relay_machine.clone()).collect();
@@ -1225,7 +1270,9 @@ impl Spaces {
     /// signed in at all: that
     /// is the normal state of many hosts, so this machine's own Spaces are
     /// listed without the account's machines (and any listed before the
-    /// sign-out are dropped). [`Self::list`] remains the cached, local read.
+    /// sign-out are dropped). Team names and roles that the Spaces API is slow
+    /// to answer are left for the next listing. [`Self::list`] remains the
+    /// cached, local read.
     pub async fn list_all(&self) -> Result<Vec<SpaceInfo>> {
         if let Err(e) = self.durable_spaces().await {
             tracing::debug!(error = %e, "durable Spaces not listed");
@@ -1313,6 +1360,7 @@ impl Spaces {
         self.inner
             .relay_confirmed
             .store(false, std::sync::atomic::Ordering::Release);
+        self.inner.team_facts.lock().expect("team facts").reset();
         self.inner.rounds.reset();
     }
 
@@ -1440,6 +1488,7 @@ impl Spaces {
         // relay answers it (`Spaces::list_known`).
         if changed || first {
             crate::listing::save_directory(self.home_dir(), &relay.url, &machines);
+            self.end_unlisted_relay_instances(&machines);
         }
         Ok(machines)
     }
@@ -1673,6 +1722,19 @@ impl Spaces {
             }
             Err(e) => return Err(e),
         };
+        // Added again by address or machine id: it is the Space known here
+        // only if it is recorded with the same token. Anything else may be
+        // another computer that now has it, so it starts as another Space.
+        if matches!(id, SpaceId::Direct { .. } | SpaceId::Relay { .. }) {
+            let known = self
+                .inner
+                .registry
+                .credential(&id.to_string())?
+                .and_then(|c| c.token);
+            if known.is_none_or(|t| t.is_empty() || credential.token.as_ref() != Some(&t)) {
+                self.end_instance(&id).await?;
+            }
+        }
         self.store(&space, credential)?;
         self.cache_connection(id.to_string(), space.clone(), None)
             .await;
@@ -1689,7 +1751,14 @@ impl Spaces {
         }
         #[cfg(feature = "spaces-stream")]
         self.drop_stream_entries(&canonical);
+        self.end_run(&id);
         let info = self.info(&id).ok();
+        // A local sandbox stays, as the Space it is; any other Space is out
+        // of reach once its record is gone.
+        if !matches!(id, SpaceId::Local { .. }) {
+            self.end_instance(&id).await?;
+            self.forget_trust(&id, None);
+        }
         let _ = crate::lifetimes::forget(self.home_dir(), &canonical);
         self.drop_connection(&id).await;
         // A Space that registered itself on the relay and is gone (its
@@ -1775,6 +1844,18 @@ impl Spaces {
             volume_setting: Default::default(),
             sharing: None,
         }))
+    }
+
+    /// How often this runtime stopped, suspended, deleted or forgot the Space
+    /// `id`: what was handed out for one run of it ends when this changes.
+    pub fn run_ends(&self, id: &str) -> u64 {
+        let ends = self.inner.run_ends.lock().expect("run ends");
+        ends.get(id).copied().unwrap_or(0)
+    }
+
+    fn end_run(&self, id: &SpaceId) {
+        let mut ends = self.inner.run_ends.lock().expect("run ends");
+        *ends.entry(id.to_string()).or_default() += 1;
     }
 
     pub(crate) async fn drop_connection(&self, id: &SpaceId) {
@@ -2115,7 +2196,7 @@ impl Spaces {
         let me = self.clone();
         let attempt = tokio::spawn(async move {
             let _turn = gate.turn.clone().lock_owned().await;
-            if let Some(s) = me.inner.connections.lock().await.get(&key).cloned() {
+            if let Some(s) = me.open_connection(&key).await {
                 return Ok(s);
             }
             // What the relay says about the computer now: one that came
@@ -2166,13 +2247,33 @@ impl Spaces {
         )
     }
 
+    /// The open connection to `key`, unless the Space there is another one
+    /// than it was made for (then it is dropped).
+    async fn open_connection(&self, key: &str) -> Option<Space> {
+        let (space, instance) = {
+            let all = self.inner.connections.lock().await;
+            let c = all.get(key)?;
+            (c.space.clone(), c.instance.clone())
+        };
+        if self.instance_of_key(key) == instance {
+            return Some(space);
+        }
+        tracing::info!(space = %key, "another Space is there now; reconnecting");
+        self.forget_stale_connection(key).await;
+        None
+    }
+
+    fn instance_of_key(&self, key: &str) -> Option<String> {
+        self.recorded_instance_id(&SpaceId::parse(key).ok()?)
+    }
+
     /// The open connection to `key`, unless its route went stale or it can
     /// move to the mesh now (then it is dropped, to connect again).
-    async fn cached_connection(&self, key: &str) -> Option<Space> {
+    pub(crate) async fn cached_connection(&self, key: &str) -> Option<Space> {
         let key = key.to_string();
         // Bound first: the cache's guard must be gone before the lock is
         // taken again below.
-        let cached = self.inner.connections.lock().await.get(&key).cloned();
+        let cached = self.open_connection(&key).await;
         // Connected while its cua-spacesd didn't answer (the Space was still
         // waking, as after a daemon restart): dial again, or the Space stays
         // without spacesd until it is restarted and agents can't start there.
@@ -2290,8 +2391,9 @@ impl Spaces {
             return Err(Error::SpacesdNotAvailable { space: key, reason });
         }
         // Read before connecting so a restart in between looks stale instead
-        // of matching the old endpoint.
-        let local_ep = self.local_recorded_endpoint(&key);
+        // of matching the old endpoint, and a Space replaced in between is not
+        // taken for the one that answered.
+        let recorded = self.recorded_for(&key);
         let s = match self
             .connect(&id, &credential, name.as_deref(), record.as_ref())
             .await
@@ -2330,7 +2432,7 @@ impl Spaces {
             .lock()
             .expect("sessions")
             .insert(key.clone(), session);
-        self.cache_connection(key, s.clone(), Some(local_ep)).await;
+        self.cache_connection(key, s.clone(), Some(recorded)).await;
         // Probing a persisted local sandbox that is not in `spaces.json` must
         // stay side-effect-free (no automatic extension/volume attachment).
         #[cfg(feature = "mcp")]
@@ -2415,21 +2517,29 @@ impl Spaces {
         }
     }
 
-    async fn cache_connection(
+    pub(crate) async fn cache_connection(
         &self,
         key: String,
         space: Space,
-        local_endpoint: Option<Option<String>>,
+        recorded: Option<Recorded>,
     ) {
+        let Recorded { endpoint, instance } = recorded.unwrap_or_else(|| self.recorded_for(&key));
         if key.starts_with("local:") {
-            let ep = local_endpoint.unwrap_or_else(|| self.local_recorded_endpoint(&key));
             self.inner
                 .connected_local_endpoints
                 .lock()
                 .expect("local endpoints")
-                .insert(key.clone(), ep);
+                .insert(key.clone(), endpoint);
         }
-        self.inner.connections.lock().await.insert(key, space);
+        let connection = Connection { space, instance };
+        self.inner.connections.lock().await.insert(key, connection);
+    }
+
+    fn recorded_for(&self, key: &str) -> Recorded {
+        Recorded {
+            endpoint: self.local_recorded_endpoint(key),
+            instance: self.instance_of_key(key),
+        }
     }
 
     /// Forgets the cached connection to `key` (its next use dials again),
@@ -2596,7 +2706,7 @@ impl Spaces {
         name: Option<&str>,
         record: Option<&dpb::Space>,
     ) -> Result<Space> {
-        self.connect_with(id, credential, name, record, self.inner.probe_timeout)
+        self.connect_with(id, credential, name, record, self.inner.probe_timeout, None)
             .await
     }
 
@@ -2613,9 +2723,12 @@ impl Spaces {
         name: Option<&str>,
         record: Option<&dpb::Space>,
         probe: Duration,
+        expect_spacesd: Option<bool>,
     ) -> Result<Space> {
         let mut services: BTreeMap<String, SpaceService> = BTreeMap::new();
         let mut image: Option<(String, String)> = None;
+        let mut local_image_spacesd: Option<bool> = None;
+        let mut local_injected = false;
         let mut platform: Option<(String, String)> = None;
         // The token the spacesd connection uses: the stored one, or for a
         // Local Space without one, the sandbox's own.
@@ -2777,9 +2890,11 @@ impl Spaces {
             }
             SpaceId::Local { name } => {
                 let sandbox = self.inner.sandboxes.connect(name).await?;
-                image = sandbox
-                    .image_info()
-                    .map(|i| (i.reference.clone(), i.digest.clone()));
+                if let Some(i) = sandbox.image_info() {
+                    image = Some((i.reference.clone(), i.digest.clone()));
+                    local_image_spacesd = i.spacesd;
+                    local_injected = i.injected;
+                }
                 let placed = sandbox.placement().0;
                 let runtime = sandbox.runtime_type().to_string();
                 platform = sandbox.image_info().map(|i| {
@@ -2888,8 +3003,25 @@ impl Spaces {
                             reason,
                         });
                     }
+                    let is_unreachable = matches!(id, SpaceId::Local { .. })
+                        && crate::space::unreachable_reason_label(&reason).is_some();
+                    let expected = expect_spacesd.unwrap_or_else(|| {
+                        local_injected
+                            || record_runs_spacesd(record)
+                            || match id {
+                                SpaceId::Local { name } => self.local_expects_spacesd(
+                                    name,
+                                    record,
+                                    image.as_ref().map(|(r, _)| r.as_str()),
+                                    local_image_spacesd,
+                                ),
+                                _ => false,
+                            }
+                    });
                     tracing::debug!(space = %id, %reason, "no cua-spacesd; a Space of declared services");
-                    unavailable = Some((endpoint, reason));
+                    if is_unreachable || expected {
+                        unavailable = Some((endpoint, reason));
+                    }
                     None
                 }
                 Err(e) => return Err(e.into()),
@@ -2951,12 +3083,48 @@ impl Spaces {
         Ok(space)
     }
 
+    /// Whether a local Space's image metadata or sandbox state indicates it
+    /// runs cua-spacesd (so a refused connect is treated as waking/unreachable
+    /// rather than an image without cua-spacesd).
+    fn local_expects_spacesd(
+        &self,
+        name: &str,
+        record: Option<&dpb::Space>,
+        image_ref: Option<&str>,
+        image_spacesd: Option<bool>,
+    ) -> bool {
+        if let Some(flag) = image_spacesd {
+            return flag;
+        }
+        let known = image_ref
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .or_else(|| record.map(|r| r.image.trim()).filter(|r| !r.is_empty()));
+        if let Some(r) = known {
+            return expects_spacesd(Some(r), None);
+        }
+        self.inner
+            .sandboxes
+            .state()
+            .load(name)
+            .and_then(|s| match s {
+                cua_sandbox_core::SandboxState::Local(l) => {
+                    let (img, _) = crate::resources::disk::image_of(&l);
+                    (!img.trim().is_empty()).then_some(img)
+                }
+                _ => None,
+            })
+            .is_some_and(|r| expects_spacesd(Some(&r), None))
+    }
+
     /// Connects once the sandbox is ready. When the image is expected to run
     /// cua-spacesd, retries until the driver answers or `budget` runs out
     /// (the driver may start a moment after the port is published; bounded:
-    /// at most `budget / 2s` attempts). Otherwise one bounded handshake, and
-    /// a Space of declared services when no driver answers. `name` is the
-    /// Space's name (without one, the guest's hostname).
+    /// at most `budget / 2s` attempts). Fails promptly after
+    /// [`cua_vmm::probe::unreachable_grace`] when a local Space remains blocked
+    /// by a route error (such as macOS Local Network privacy). Otherwise one
+    /// bounded handshake, and a Space of declared services when no driver
+    /// answers. `name` is the Space's name (without one, the guest's hostname).
     async fn connect_when_ready(
         &self,
         id: &SpaceId,
@@ -2972,33 +3140,34 @@ impl Spaces {
                 .inner
                 .probe_timeout
                 .min(budget.max(Duration::from_secs(1)));
-            return self.connect_with(id, credential, name, record, probe).await;
+            return self
+                .connect_with(id, credential, name, record, probe, Some(false))
+                .await;
         }
         let deadline = tokio::time::Instant::now() + budget;
-        let max_attempts = (budget.as_secs() / 2).max(1) + 1;
-        let mut last = None;
-        for _ in 0..max_attempts {
-            match self.connect(id, credential, name, record).await {
-                Ok(s) if s.has_spacesd() => {
-                    wait_serving(&s, deadline).await;
-                    return Ok(s);
-                }
-                Ok(_) => last = Some("cua-spacesd did not answer yet".to_string()),
-                Err(e @ Error::Env(cua_spacesd_client::Error::Unauthenticated(_))) => {
-                    return Err(e);
-                }
-                Err(e) => last = Some(e.to_string()),
-            }
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-        Err(Error::Timeout(format!(
-            "{id}: spacesd did not answer within {budget:?} ({}); pass spacesd=false \
-             for an image without it",
-            last.unwrap_or_default()
-        )))
+        // Resolve the grace and final unreachable cause lazily on a blocking
+        // thread: on macOS both `unreachable_grace()` and
+        // `unreachable_error()` spawn `ioreg`, so neither runs on the happy
+        // path, during retries, or directly on Tokio worker threads.
+        let space = retry_connect_when_ready(
+            id,
+            budget,
+            cua_vmm::probe::unreachable_grace,
+            |endpoint, label| crate::space::format_unreachable_cause(&endpoint, label),
+            || {
+                self.connect_with(
+                    id,
+                    credential,
+                    name,
+                    record,
+                    self.inner.probe_timeout,
+                    Some(true),
+                )
+            },
+        )
+        .await?;
+        wait_serving(&space, deadline).await;
+        Ok(space)
     }
 
     // ---------------------------------------------------------- provisioning
@@ -3658,6 +3827,8 @@ impl Spaces {
         }
         let name = sanitize_label(&opts.name.unwrap_or_else(|| self.fresh_name()));
         let local = LocalProvision {
+            create_new: opts.create_new,
+            public_image: opts.public_image,
             image: opts.image,
             kind: opts.kind,
             runtime: opts.runtime,
@@ -3715,8 +3886,13 @@ impl Spaces {
         // A name that already has a sandbox keeps the token that sandbox was
         // started with: a new one would be recorded but never reach the
         // guest, and the existing Space would answer UNAUTHENTICATED to its
-        // own record.
-        let existing_token = self.inner.sandboxes.recorded_env_token(&name);
+        // own record. A create that must be new never gets that far.
+        if opts.create_new && self.inner.sandboxes.local_name_taken(&name).await {
+            return Err(already_exists(&name));
+        }
+        let existing_token = (!opts.create_new)
+            .then(|| self.inner.sandboxes.recorded_env_token(&name))
+            .flatten();
         let token = existing_token.unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
         // Until the Space is registered, the create's journal holds its
         // token and what it made: a process that dies mid-create (a daemon
@@ -3724,7 +3900,7 @@ impl Spaces {
         // then recovers it or retains it for manual cleanup; an explicit
         // cancel removes what it made. Only a name nothing used before is
         // this create's to delete.
-        let fresh = !self.inner.sandboxes.local_name_in_use(&name).await;
+        let fresh = opts.create_new || !self.inner.sandboxes.local_name_in_use(&name).await;
         let create_token = fresh.then(|| format!("{:032x}", rand::random::<u128>()));
         crate::creating::set_token(&token);
         crate::creating::record(crate::creating::Made::LocalSandbox {
@@ -3735,6 +3911,10 @@ impl Spaces {
         let timeout = opts.timeout.unwrap_or(Duration::from_secs(600));
         let mut create = CreateOptions::new(ProviderKind::Local, &image).name(&name);
         create.create_id = create_token.clone();
+        create.create_new = opts.create_new;
+        create.registry_credentials = opts
+            .public_image
+            .then(cua_sandbox_core::RegistryCredentials::anonymous);
         create.kind = opts.kind;
         create.runtime = opts.runtime.clone();
         // The catalog knows the guest OS of its images. A Windows disk built
@@ -3822,7 +4002,11 @@ impl Spaces {
             // `fresh` says the name had nothing before this create, so
             // whatever is under it is this attempt's: delete it, whoever
             // chose the name.
-            if let Some(cid) = create_token.as_deref() {
+            let taken = matches!(
+                &e,
+                cua_sandbox_core::Error::Runtime(cua_sandbox_core::RuntimeError::AlreadyExists(_))
+            );
+            if let Some(cid) = create_token.as_deref().filter(|_| !taken) {
                 match self
                     .inner
                     .sandboxes
@@ -3900,6 +4084,22 @@ impl Spaces {
     /// forks a host makes for other machines
     /// (`CreateHostSpaceRequest.fork_source`) all end here.
     pub async fn fork_local(&self, source: &str, name: Option<String>) -> Result<SpaceInfo> {
+        self.fork_local_for(source, name, false, false).await
+    }
+
+    /// [`Spaces::fork_local`]; with `crosses_accounts` the fork is for
+    /// another account than the source's: it gets none of the source's
+    /// volume mounts, and an engine whose forks keep the source's
+    /// cua-spacesd token is refused (the source's owner could open the fork).
+    /// `apart` puts the fork in a tree of its own whatever tree its source is
+    /// in; a fork for another account always is.
+    pub(crate) async fn fork_local_for(
+        &self,
+        source: &str,
+        name: Option<String>,
+        crosses_accounts: bool,
+        apart: bool,
+    ) -> Result<SpaceInfo> {
         // A local Space's id (`local:<name>`) names its sandbox.
         let source = match SpaceId::parse(source) {
             Ok(SpaceId::Local { name }) => name,
@@ -3911,14 +4111,34 @@ impl Spaces {
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| format!("{source}-{}", random_suffix())),
         );
+        // The token its source answers to (a sandbox wins over a checkpoint).
+        let source_token = self.inner.sandboxes.recorded_env_token(source).or_else(|| {
+            let rec = self.inner.sandboxes.checkpoint_record(source)?;
+            rec.template
+                .extra
+                .get("env_token")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        });
         // A sandbox or checkpoint of that name wins; failing that, the name
         // may be a build's tag (or its key).
         let mut built_from: Option<String> = None;
-        let sandbox = match self.inner.sandboxes.fork(source, &name).await {
+        let apart = apart || crosses_accounts;
+        let fork = |from: String| {
+            let (sandboxes, name) = (&self.inner.sandboxes, &name);
+            async move {
+                if apart {
+                    sandboxes.fork_apart(&from, name).await
+                } else {
+                    sandboxes.fork(&from, name).await
+                }
+            }
+        };
+        let sandbox = match fork(source.to_string()).await {
             Err(cua_sandbox_core::Error::NotFound(m)) => match self.build_checkpoint(source) {
                 Some(checkpoint) => {
                     built_from = Some(source.to_string());
-                    self.inner.sandboxes.fork(&checkpoint, &name).await?
+                    fork(checkpoint).await?
                 }
                 None => return Err(cua_sandbox_core::Error::NotFound(m).into()),
             },
@@ -3930,10 +4150,17 @@ impl Spaces {
             built_from = Some(source.to_string());
         }
         let token = sandbox.env_token();
+        if crosses_accounts && token.is_some() && token == source_token {
+            let refused = Err(Error::invalid(format!(
+                "{source} belongs to another account and its runtime gives a fork the same \
+                 access token, so it is not forked; create a new Space instead"
+            )));
+            return teardown_on_error(refused, "fork", &name, sandbox.delete()).await;
+        }
         let id = SpaceId::Local { name: name.clone() };
         // A fork mounts what its source does (its guest memory still has the
         // source's mount; the volume is attached to the fork again).
-        if let Ok(mounts) = self.volume_mounts(&format!("local:{source}")) {
+        if !crosses_accounts && let Ok(mounts) = self.volume_mounts(&format!("local:{source}")) {
             self.expect_volumes(&id.to_string(), mounts);
         }
         let credential = Credential {
@@ -3969,14 +4196,17 @@ impl Spaces {
         })();
         teardown_on_error(registered, "fork", &name, sandbox.delete()).await?;
         // A fork starts with its source Space's labels and egress policy (a
-        // checkpoint source has none).
-        let _ = self.inherit_meta(
-            &SpaceId::Local {
-                name: source.to_string(),
-            }
-            .to_string(),
-            &id.to_string(),
-        );
+        // checkpoint source has none); another account's only with what
+        // limits its network.
+        let from = SpaceId::Local {
+            name: source.to_string(),
+        }
+        .to_string();
+        let _ = if crosses_accounts {
+            self.inner.registry.inherit_limits(&from, &id.to_string())
+        } else {
+            self.inherit_meta(&from, &id.to_string())
+        };
         self.cache_connection(id.to_string(), space, None).await;
         #[cfg(feature = "mcp")]
         self.notify_connected(&id);
@@ -4175,7 +4405,16 @@ impl Spaces {
         if matches!(id, SpaceId::Direct { .. }) {
             self.detach_attached_space(&id.to_string()).await;
         }
-        let message = self.delete_space(&id).await?;
+        let instance = self.recorded_instance_id(&id);
+        let (message, end) = self.delete_space(&id).await?;
+        self.forget_trust(&id, instance.as_deref());
+        // Its Keyvault logins, grants and rules end with it. (One that was
+        // only forgotten ended while it still answered.)
+        if end == SpaceEnd::Deleted
+            && let Some(instance) = instance
+        {
+            self.retire_instance(&id.to_string(), &instance, end).await;
+        }
         // What lived in the Space (its persistent agents) ends with it.
         #[cfg(feature = "mcp")]
         for e in &self.inner.extensions {
@@ -4192,25 +4431,31 @@ impl Spaces {
         Ok(message)
     }
 
-    async fn delete_space(&self, id: &SpaceId) -> Result<String> {
+    /// Deletes the Space, or only forgets one that keeps running: its
+    /// instance is ended then, over the connection that is open, before that
+    /// is dropped. Says which.
+    async fn delete_space(&self, id: &SpaceId) -> Result<(String, SpaceEnd)> {
         let id = id.clone();
-        self.drop_connection(&id).await;
+        self.end_run(&id);
         self.inner.thumbnails.remove(&id.to_string());
         // A Space in your cloud: its sandbox goes, with everything the
         // sandbox layer made for it (instance, relay machine).
         if let Some(sandbox) = self.cloud_sandbox_of(&id.to_string())? {
+            self.drop_connection(&id).await;
             self.inner.sandboxes.delete(&sandbox).await?;
             let _ = self.inner.registry.remove(&id.to_string());
             if let SpaceId::Relay { machine_id } = &id {
                 self.relay_forget(machine_id);
             }
-            return Ok(format!("Deleted {id} (sandbox {sandbox} in your cloud)."));
+            let message = format!("Deleted {id} (sandbox {sandbox} in your cloud).");
+            return Ok((message, SpaceEnd::Deleted));
         }
         let what = match &id {
             // Cua Cloud has ended: a legacy `cloud:` Space has nothing to
             // delete. `remove` forgets its record.
             SpaceId::Cloud { .. } => return Err(cua_sandbox_core::Error::CloudEnded.into()),
             SpaceId::Local { name } => {
+                self.drop_connection(&id).await;
                 // By name: a stopped or unreachable Space deletes too (a
                 // handle needs it running), with no connect round trip.
                 match self.inner.sandboxes.delete(name).await {
@@ -4220,7 +4465,8 @@ impl Spaces {
                 // A Space this machine provides to another device leaves
                 // the relay and the host's list too (audited).
                 crate::host_spaces::forget_provided(self, &id.to_string()).await;
-                format!("Deleted {id} (local sandbox {name}).")
+                let message = format!("Deleted {id} (local sandbox {name}).");
+                (message, SpaceEnd::Deleted)
             }
             SpaceId::Direct { .. } => {
                 // A Space a direct host created (`on="host:<name>"`): that
@@ -4228,16 +4474,20 @@ impl Spaces {
                 if let Some((host, on_host)) =
                     self.inner.registry.direct_host_of(&id.to_string())?
                 {
+                    self.drop_connection(&id).await;
                     let message = self
                         .delete_on_direct_host_space(&id, &host, &on_host)
                         .await?;
                     self.inner.registry.remove(&id.to_string())?;
-                    return Ok(message);
+                    return Ok((message, SpaceEnd::Deleted));
                 }
+                self.end_instance(&id).await?;
+                self.drop_connection(&id).await;
                 let _ = self.inner.registry.forget_direct(&id.to_string());
-                format!(
+                let message = format!(
                     "Removed {id} (added by address, so only forgotten; the computer is untouched)."
-                )
+                );
+                (message, SpaceEnd::Forgotten)
             }
             SpaceId::Relay { machine_id } => {
                 // A Space one of your machines provides is deleted there.
@@ -4246,36 +4496,45 @@ impl Spaces {
                 // that device deletes it (asked through the relay), or the
                 // refusal says where.
                 if let Some(m) = row.as_ref().filter(|m| crate::cloud::is_cloud_machine(m)) {
+                    self.drop_connection(&id).await;
                     let message = self.delete_cloud_elsewhere(m).await?;
                     let _ = self.inner.registry.remove(&id.to_string());
                     self.relay_forget(machine_id);
-                    return Ok(message);
+                    return Ok((message, SpaceEnd::Deleted));
                 }
                 match row.as_ref().and_then(|m| m.host.clone().map(|h| (m, h))) {
                     Some((m, host)) => {
+                        self.drop_connection(&id).await;
                         let message = self.delete_on_host(m, &host).await?;
                         let _ = self.inner.registry.remove(&id.to_string());
                         self.relay_forget(machine_id);
-                        return Ok(message);
+                        return Ok((message, SpaceEnd::Deleted));
                     }
                     // A Space that registered itself as a machine of yours:
                     // its record leaves the relay directory.
-                    None => match row {
-                        Some(m) if m.role == "owner" && crate::relay::is_registered_space(&m) => {
-                            self.forget_relay_machine(machine_id, false).await?;
-                            format!("Removed {id} from your relay directory.")
-                        }
-                        Some(m) if m.role != "owner" => format!(
-                            "Removed {id} (disconnected; it is shared with you, so only its \
-                             owner can remove it from the relay directory)."
-                        ),
-                        Some(_) => format!(
-                            "Removed {id} (disconnected; it is one of your computers, so it stays \
-                             in your relay directory: run `cua host remove` on it, or if that \
-                             computer is gone, `cua spaces relay-unregister {id}`)."
-                        ),
-                        None => format!("Removed {id} (disconnected)."),
-                    },
+                    None => {
+                        self.end_instance(&id).await?;
+                        self.drop_connection(&id).await;
+                        let message = match row {
+                            Some(m)
+                                if m.role == "owner" && crate::relay::is_registered_space(&m) =>
+                            {
+                                self.forget_relay_machine(machine_id, false).await?;
+                                format!("Removed {id} from your relay directory.")
+                            }
+                            Some(m) if m.role != "owner" => format!(
+                                "Removed {id} (disconnected; it is shared with you, so only its \
+                                 owner can remove it from the relay directory)."
+                            ),
+                            Some(_) => format!(
+                                "Removed {id} (disconnected; it is one of your computers, so it \
+                                 stays in your relay directory: run `cua host remove` on it, or if \
+                                 that computer is gone, `cua spaces relay-unregister {id}`)."
+                            ),
+                            None => format!("Removed {id} (disconnected)."),
+                        };
+                        (message, SpaceEnd::Forgotten)
+                    }
                 }
             }
         };
@@ -4564,6 +4823,7 @@ impl Spaces {
         if sandboxes.power_control(name).is_none() {
             return Err(Error::invalid(format!("{space} cannot be suspended")));
         }
+        self.end_run(&id);
         self.drop_connection(&id).await;
         let state = sandboxes
             .power_off_as(name, cua_sandbox_core::PowerControl::Suspend)
@@ -4636,6 +4896,9 @@ impl Spaces {
 
     pub(crate) async fn set_power(&self, space: &str, on: bool) -> Result<SpacePower> {
         let id = self.resolve(space)?;
+        if !on {
+            self.end_run(&id);
+        }
         let cloud = self.cloud_sandbox_of(&id.to_string())?;
         let refuse = |provider: &str| Error::WrongProvider {
             op: if on { "Turning on" } else { "Turning off" }.into(),
@@ -4782,6 +5045,145 @@ impl Drop for UndoOnDrop {
 /// Whether `record` remembers cua-spacesd answering: its image runs one.
 fn record_runs_spacesd(record: Option<&dpb::Space>) -> bool {
     record.is_some_and(|r| !r.spacesd_version.is_empty() || !r.features.is_empty())
+}
+
+enum RouteFailure {
+    Route {
+        endpoint: String,
+        label: &'static str,
+    },
+    Error(Error),
+}
+
+async fn finish_route_failure<C>(id: &SpaceId, failure: RouteFailure, resolve_cause: C) -> Error
+where
+    C: FnOnce(String, &'static str) -> String + Send + 'static,
+{
+    match failure {
+        RouteFailure::Error(err) => err,
+        RouteFailure::Route { endpoint, label } => {
+            let fallback = endpoint.clone();
+            let reason =
+                match tokio::task::spawn_blocking(move || resolve_cause(endpoint, label)).await {
+                    Ok(cause) => format!("cua-spacesd is not reachable: {cause}"),
+                    Err(_) => crate::space::unavailable_reason(&fallback, label),
+                };
+            Error::SpacesdNotAvailable {
+                space: id.to_string(),
+                reason,
+            }
+        }
+    }
+}
+
+/// Retry loop for [`Spaces::connect_when_ready`] when cua-spacesd is expected.
+/// Preserves the recorded unavailability reason from `Ok(space)` instead of
+/// discarding it, omits the `pass spacesd=false` hint when cua-spacesd was
+/// unreachable rather than absent, and fails promptly once a local route error
+/// persists for `unreachable_grace` (or once `budget` ends while unreachable).
+///
+/// Both `unreachable_grace` and `resolve_cause` run on a blocking thread:
+/// `unreachable_grace` runs at most once on the first route error, and
+/// `resolve_cause` runs at most once when actually returning a route error.
+async fn retry_connect_when_ready<F, Fut>(
+    id: &SpaceId,
+    budget: Duration,
+    unreachable_grace: impl FnOnce() -> Duration + Send + 'static,
+    resolve_cause: impl FnOnce(String, &'static str) -> String + Send + 'static,
+    mut attempt: F,
+) -> Result<Space>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Space>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let max_attempts = (budget.as_secs() / 2).max(1) + 1;
+    let mut last: Option<String> = None;
+    let mut last_unreachable = false;
+    let mut last_route_error: Option<RouteFailure> = None;
+    let mut unreachable = cua_vmm::probe::UnreachableWatch::default();
+    let mut resolve_grace = Some(unreachable_grace);
+    let mut grace: Option<Duration> = None;
+    for attempt_idx in 0..max_attempts {
+        let now = tokio::time::Instant::now();
+        let route_failure = match attempt().await {
+            Ok(s) if s.has_spacesd() => return Ok(s),
+            Ok(s) => {
+                if let Some((endpoint, label)) = s.spacesd_unreachable_route() {
+                    Some(RouteFailure::Route { endpoint, label })
+                } else {
+                    unreachable.reset();
+                    last_route_error = None;
+                    if let Some(reason) = s.spacesd_unavailable_reason() {
+                        last = Some(reason);
+                        last_unreachable = true;
+                    } else {
+                        last = Some("cua-spacesd did not answer yet".to_string());
+                        last_unreachable = false;
+                    }
+                    None
+                }
+            }
+            Err(e @ Error::Env(cua_spacesd_client::Error::Unauthenticated(_))) => {
+                return Err(e);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let is_route = matches!(id, SpaceId::Local { .. })
+                    && crate::space::unreachable_reason_label(&msg).is_some();
+                if is_route {
+                    Some(RouteFailure::Error(e))
+                } else {
+                    unreachable.reset();
+                    last_route_error = None;
+                    last_unreachable = matches!(
+                        &e,
+                        Error::SpacesdNotAvailable { reason, .. }
+                            if crate::error::says_spacesd_unreachable(reason)
+                    );
+                    last = Some(msg);
+                    None
+                }
+            }
+        };
+        if let Some(blocked) = route_failure {
+            let current_grace = match grace {
+                Some(g) => g,
+                None => {
+                    let f = resolve_grace.take().expect("grace resolver used once");
+                    let g = tokio::task::spawn_blocking(f)
+                        .await
+                        .unwrap_or(cua_vmm::probe::UNREACHABLE_GRACE);
+                    grace = Some(g);
+                    g
+                }
+            };
+            if unreachable.observe(now) >= current_grace || tokio::time::Instant::now() >= deadline
+            {
+                return Err(finish_route_failure(id, blocked, resolve_cause).await);
+            }
+            last_route_error = Some(blocked);
+        }
+        let now = tokio::time::Instant::now();
+        if attempt_idx + 1 >= max_attempts || now >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2).min(deadline - now)).await;
+    }
+    if let Some(failure) = last_route_error {
+        return Err(finish_route_failure(id, failure, resolve_cause).await);
+    }
+    let detail = last.unwrap_or_default();
+    if last_unreachable {
+        Err(Error::Timeout(format!(
+            "{id}: cua-spacesd did not answer within {budget:?} ({detail})"
+        )))
+    } else {
+        Err(Error::Timeout(format!(
+            "{id}: spacesd did not answer within {budget:?} ({detail}); pass spacesd=false \
+             for an image without it"
+        )))
+    }
 }
 
 /// How long a new local Space's cua-spacesd has to accept the connection
@@ -5416,5 +5818,188 @@ mod tests {
         ] {
             assert!(!is_generated_name(other), "{other}");
         }
+    }
+
+    fn local_space_without_spacesd(id: &SpaceId, unavailable: Option<(&str, &str)>) -> Space {
+        let s = Space::new(
+            id.clone(),
+            id.short_name().to_string(),
+            None,
+            Default::default(),
+            None,
+            None,
+            BTreeMap::new(),
+        );
+        if let Some((endpoint, reason)) = unavailable {
+            s.set_spacesd_unavailable(endpoint.into(), reason.into());
+        }
+        s
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_when_ready_fails_promptly_on_persistent_unreachable_route() {
+        let id = SpaceId::Local {
+            name: "blocked-vm".into(),
+        };
+        let started = tokio::time::Instant::now();
+        let mut attempts = 0usize;
+        let cause_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cause_calls_for_resolver = Arc::clone(&cause_calls);
+        let err = retry_connect_when_ready(
+            &id,
+            Duration::from_secs(120),
+            || Duration::from_secs(6),
+            move |endpoint, label| {
+                assert_eq!(
+                    cause_calls_for_resolver.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                    0
+                );
+                format!(
+                    "resolved unreachable cause for {} ({label})",
+                    endpoint.trim_start_matches("http://").trim_end_matches('/')
+                )
+            },
+            || {
+                assert_eq!(
+                    cause_calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "unreachable cause resolver must not run during retry attempts"
+                );
+                attempts += 1;
+                let s = local_space_without_spacesd(
+                    &id,
+                    Some((
+                        "http://192.0.2.20:3211/",
+                        "nothing answered at http://192.0.2.20:3211/: grpc: transport error \
+                         (No route to host (os error 65))",
+                    )),
+                );
+                async move { Ok(s) }
+            },
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(elapsed, Duration::from_secs(6), "{err}");
+        assert_eq!(attempts, 4, "{err}");
+        assert_eq!(cause_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(err.tag(), "spacesd_not_available", "{err}");
+        assert!(matches!(err, Error::SpacesdNotAvailable { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("192.0.2.20:3211"), "{msg}");
+        assert!(msg.contains("No route to host"), "{msg}");
+        assert!(msg.contains("resolved unreachable cause"), "{msg}");
+        assert!(!msg.contains("pass spacesd=false"), "{msg}");
+        assert!(!msg.contains("has no cua-spacesd"), "{msg}");
+        assert!(!msg.contains("runs no cua-spacesd"), "{msg}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_when_ready_reports_route_cause_when_budget_shorter_than_grace() {
+        let id = SpaceId::Local {
+            name: "short-budget-vm".into(),
+        };
+        let cause_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cause_calls_for_resolver = Arc::clone(&cause_calls);
+        let err = retry_connect_when_ready(
+            &id,
+            Duration::from_secs(3),
+            || Duration::from_secs(20),
+            move |endpoint, label| {
+                cause_calls_for_resolver.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                format!(
+                    "resolved unreachable cause for {} ({label})",
+                    endpoint.trim_start_matches("http://").trim_end_matches('/')
+                )
+            },
+            || {
+                assert_eq!(
+                    cause_calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "unreachable cause resolver must not run during retry attempts"
+                );
+                let s = local_space_without_spacesd(
+                    &id,
+                    Some((
+                        "http://192.0.2.21:3211/",
+                        "grpc: transport error (Network is unreachable)",
+                    )),
+                );
+                async move { Ok(s) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cause_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(err.tag(), "spacesd_not_available", "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("192.0.2.21:3211"), "{msg}");
+        assert!(msg.contains("Network is unreachable"), "{msg}");
+        assert!(!msg.contains("pass spacesd=false"), "{msg}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_when_ready_resets_unreachable_watch_and_keeps_refused_reason() {
+        let id = SpaceId::Local {
+            name: "waking-vm".into(),
+        };
+        let started = tokio::time::Instant::now();
+        let mut attempts = 0usize;
+        let err = retry_connect_when_ready(
+            &id,
+            Duration::from_secs(10),
+            || Duration::from_secs(4),
+            |_, _| panic!("unreachable cause resolver must not run on transient route errors"),
+            || {
+                attempts += 1;
+                let s = if attempts <= 2 {
+                    local_space_without_spacesd(
+                        &id,
+                        Some(("http://192.0.2.22:3211/", "No route to host")),
+                    )
+                } else {
+                    local_space_without_spacesd(
+                        &id,
+                        Some(("http://127.0.0.1:3211/", "connection refused")),
+                    )
+                };
+                async move { Ok(s) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(started.elapsed(), Duration::from_secs(10), "{err}");
+        assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("127.0.0.1:3211"), "{msg}");
+        assert!(msg.contains("connection refused"), "{msg}");
+        assert!(!msg.contains("No route to host"), "{msg}");
+        assert!(!msg.contains("pass spacesd=false"), "{msg}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_when_ready_keeps_spacesd_false_hint_when_spacesd_is_absent() {
+        let id = SpaceId::Local {
+            name: "plain-box".into(),
+        };
+        let err = retry_connect_when_ready(
+            &id,
+            Duration::from_secs(2),
+            || panic!("grace resolver must not run without a route error"),
+            |_, _| panic!("unreachable cause resolver must not run without a route error"),
+            || {
+                let s = local_space_without_spacesd(&id, None);
+                async move { Ok(s) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("cua-spacesd did not answer yet"), "{msg}");
+        assert!(
+            msg.contains("pass spacesd=false for an image without it"),
+            "{msg}"
+        );
     }
 }

@@ -19,10 +19,11 @@
 //!   Spaces with the app. Every Space's media tickets are safe in a URL, so
 //!   the webview attaches to them directly.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use cua_daemon::client::{DaemonAddress, DaemonClient};
@@ -32,7 +33,9 @@ use cua_sandbox_core::LocalRuntime;
 use cua_spaces::files::SendFileOptions;
 use cua_spaces::hotspot::HotspotOptions;
 use cua_spaces::operator::OperatorDisplay;
+use cua_spaces::reattach::{Backoff, Policy};
 use cua_spaces::{Provider, Space, SpaceCreate, SpaceInfo, Spaces};
+use cua_spaces_app_core::installer::cli_file_name;
 use cua_spaces_ext::teleport::{
     AppSessions, ImportOptions, SpaceTeleport as _, TeleportManifest, TeleportScope,
 };
@@ -40,7 +43,9 @@ use cua_spaces_ext::teleport_app::{SpaceAppTeleport as _, SpaceAppTeleportFacts 
 use cua_spacesd_client::pb;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{Credentials, SessionHandle, Store};
+use crate::auth::{PendingLogin, SessionHandle, Store};
+use crate::hotspot::HotspotTracker;
+use crate::telemetry::UsageLink;
 
 /// Result type of every command: the error is the user-facing message.
 pub type CmdResult<T> = Result<T, String>;
@@ -121,6 +126,9 @@ pub struct CoreConfig {
     pub teleport_app_roots: Option<Vec<PathBuf>>,
     /// Teleport recents file; `None` is `~/.cua/teleport-recents.json`.
     pub teleport_recents: Option<PathBuf>,
+    /// Usage data's link to the signed-in account; `None` in tests and
+    /// tools that send none.
+    pub usage: Option<Arc<UsageLink>>,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -141,26 +149,35 @@ fn canonical_linux_image() -> String {
     canonical_image("linux", None).unwrap_or_else(|_| canonical_for(CanonicalOs::Linux, None))
 }
 
-/// The `cua` binary: `$CUA_BIN`, a `cua` next to the app executable
-/// (bundled sidecar), then `cua` on `PATH`.
+/// The `cua` binary: `$CUA_BIN`, the CLI next to the app executable
+/// (bundled sidecar), then the CLI on `PATH`. Its file name is the
+/// platform's ([`cli_file_name`]: `cua.exe` on Windows).
 pub fn find_cua_bin() -> Option<PathBuf> {
-    if let Some(p) = non_empty_env("CUA_BIN").map(PathBuf::from) {
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf))
-    {
-        let sidecar = dir.join("cua");
-        if sidecar.is_file() {
-            return Some(sidecar);
-        }
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join("cua"))
+    resolve_cua_bin(
+        cli_file_name(),
+        non_empty_env("CUA_BIN").map(PathBuf::from),
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+/// [`find_cua_bin`] for a CLI named `file_name`, over an explicit
+/// environment.
+fn resolve_cua_bin(
+    file_name: &str,
+    cua_bin: Option<PathBuf>,
+    exe: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let sidecar = exe.and_then(Path::parent).map(|dir| dir.join(file_name));
+    let on_path = path_env
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(file_name));
+    cua_bin
+        .into_iter()
+        .chain(sidecar)
+        .chain(on_path)
         .find(|p| p.is_file())
 }
 
@@ -203,6 +220,7 @@ impl CoreConfig {
             relay: None,
             teleport_app_roots: None,
             teleport_recents: Some(home.join("teleport-recents.json")),
+            usage: None,
             home,
         }
     }
@@ -227,6 +245,7 @@ impl CoreConfig {
             local_macos_image: None,
             teleport_app_roots: Some(vec![home.join("Applications")]),
             teleport_recents: Some(home.join("teleport-recents.json")),
+            usage: None,
         }
     }
 }
@@ -736,7 +755,7 @@ pub struct TeleportResult {
 }
 
 /// `hotspot_*`.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HotspotStatus {
     pub active: bool,
@@ -745,18 +764,54 @@ pub struct HotspotStatus {
 
 // ------------------------------------------------------------------ core
 
+/// A sign-in the user has yet to finish ([`AppCore::begin_sign_in`]).
+pub struct StartedSignIn {
+    /// What to show and open.
+    pub pending: PendingLogin,
+    seq: u64,
+}
+
+/// How a started sign-in ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignInOutcome {
+    /// Signed in, as this identity when the session names one.
+    SignedIn(Option<String>),
+    /// A later attempt replaced it; that one reports the result.
+    Superseded,
+    /// It failed or was stopped: the user-facing reason.
+    Failed(String),
+}
+
+/// The sign-in being waited for. There is at most one: a tab left open from
+/// an earlier attempt must not sign in, or switch accounts, later on.
+#[derive(Default)]
+struct SignIns {
+    seq: u64,
+    waiting: Option<cua_auth::LoginCanceller>,
+}
+
 /// The app's SDK state. Cheap to share (`Arc<AppCore>`).
 pub struct AppCore {
     home: PathBuf,
     session: Arc<SessionHandle>,
     signed_in: Arc<AtomicBool>,
+    /// The subject `spaces` was built for (`None` also when signed out).
+    bound_subject: Mutex<Option<String>>,
+    sign_ins: Mutex<SignIns>,
     spaces: RwLock<Spaces>,
     app_sessions: Arc<AppSessions>,
     teleport_app_roots: Option<Vec<PathBuf>>,
     teleport_recents: Option<PathBuf>,
     daemon_mode: DaemonMode,
     daemon: tokio::sync::Mutex<Option<DaemonClient>>,
-    hotspot: Mutex<Option<String>>,
+    hotspot: HotspotTracker,
+    /// Held while a hotspot starts or stops, or `spaces` is replaced: one
+    /// started on a handle being replaced would run where nothing sees it.
+    hotspot_turn: tokio::sync::Mutex<()>,
+    usage: Option<Arc<UsageLink>>,
+    /// Held while a sign-in is installed or a sign-out runs, so the two
+    /// never interleave.
+    identity_turn: tokio::sync::Mutex<()>,
     local_container_image: String,
     local_macos_image: Option<String>,
     has_local: bool,
@@ -784,6 +839,9 @@ impl AppCore {
         let device_keys = cfg.token_store.clone();
         let (session, restored) = SessionHandle::new(cfg.token_store);
         let signed_in = Arc::new(AtomicBool::new(restored));
+        let subject = restored
+            .then(|| session.profile().and_then(|p| p.subject))
+            .flatten();
         let rebuild = SpacesParts {
             local_runtime: cfg.local_runtime,
             state_dir: cfg.state_dir,
@@ -799,12 +857,17 @@ impl AppCore {
             home: cfg.home,
             session,
             signed_in,
+            bound_subject: Mutex::new(subject),
+            sign_ins: Mutex::default(),
             app_sessions: cfg.app_sessions,
             teleport_app_roots: cfg.teleport_app_roots,
             teleport_recents: cfg.teleport_recents,
             daemon_mode: cfg.daemon,
             daemon: tokio::sync::Mutex::new(None),
-            hotspot: Mutex::new(None),
+            hotspot: HotspotTracker::default(),
+            hotspot_turn: tokio::sync::Mutex::new(()),
+            usage: cfg.usage,
+            identity_turn: tokio::sync::Mutex::new(()),
             local_container_image: cfg.local_container_image,
             local_macos_image: cfg.local_macos_image,
             rebuild,
@@ -918,12 +981,13 @@ impl AppCore {
         &self.home
     }
 
-    /// Rebuilds the Spaces handle after the signed-in identity changed (the
-    /// relay account follows it). Hotspots stop.
-    async fn identity_changed(&self) {
-        let old = self.spaces();
-        let _ = old.hotspot_stop(None).await;
-        *self.hotspot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    /// Rebuilds the Spaces handle after the signed-in identity changed to
+    /// `subject` (the relay account follows it). Hotspots stop. Call with
+    /// `identity_turn` held.
+    async fn identity_changed(&self, subject: Option<String>) {
+        *self.bound_subject.lock().unwrap_or_else(|p| p.into_inner()) = subject;
+        let _hotspot = self.hotspot_turn.lock().await;
+        let _ = self.end_hotspot(&self.spaces()).await;
         // A new identity gets a fresh device session.
         *self.device.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let fresh = self.build_spaces();
@@ -932,9 +996,45 @@ impl AppCore {
 
     // --------------------------------------------------------- account
 
+    /// Whether `stored` is the account this core runs as.
+    fn is_bound_to(&self, stored: Option<&cua_auth::Identity>) -> bool {
+        let bound = self.bound_subject.lock().unwrap_or_else(|p| p.into_inner());
+        self.signed_in.load(Ordering::Relaxed) == stored.is_some()
+            && *bound == stored.and_then(|i| i.subject.clone())
+    }
+
+    /// Follows a sign-in or sign-out the CLI or the daemon made in the shared
+    /// store, and a session that could not be read before (a keychain locked
+    /// at launch). A store that cannot be read changes nothing.
+    async fn follow_store(&self) {
+        match self.session.stored().await {
+            Ok(stored) if !self.is_bound_to(stored.as_ref()) => {}
+            _ => return,
+        }
+        let _turn = self.identity_turn.lock().await;
+        // Again: our own sign-in or sign-out may have been under way.
+        let Ok(stored) = self.session.stored().await else {
+            return;
+        };
+        if self.is_bound_to(stored.as_ref()) {
+            return;
+        }
+        let was_signed_in = self.signed_in.load(Ordering::Relaxed);
+        if let Some(usage) = &self.usage {
+            if stored.is_some() {
+                usage.signed_in(was_signed_in);
+            } else {
+                drop(usage.sign_out());
+            }
+        }
+        self.signed_in.store(stored.is_some(), Ordering::Relaxed);
+        self.identity_changed(stored.and_then(|i| i.subject)).await;
+    }
+
     /// `account_status`: who is signed in. Reads the local session; no
     /// network call.
     pub async fn account_status(&self) -> AccountStatus {
+        self.follow_store().await;
         let signed_in = self.signed_in.load(Ordering::Relaxed);
         let identity = if signed_in {
             self.session.identity().await
@@ -957,29 +1057,111 @@ impl AppCore {
         self.session.clone()
     }
 
-    /// Installs a freshly approved user session.
-    pub async fn install_user_session(&self, c: Credentials) -> CmdResult<Option<String>> {
-        let identity = self.session.install(c).await?;
-        self.signed_in.store(true, Ordering::Relaxed);
-        self.identity_changed().await;
-        self.sync_usage_link().await;
-        Ok(identity)
+    fn sign_ins(&self) -> std::sync::MutexGuard<'_, SignIns> {
+        self.sign_ins.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Starts a sign-in and stops the one still waiting, if any. Finish it
+    /// with [`Self::finish_sign_in`].
+    pub async fn begin_sign_in(&self) -> CmdResult<StartedSignIn> {
+        let pending = self.session.begin_login().await?;
+        let mut sign_ins = self.sign_ins();
+        if let Some(earlier) = sign_ins.waiting.replace(pending.canceller()) {
+            earlier.cancel();
+        }
+        sign_ins.seq += 1;
+        Ok(StartedSignIn {
+            pending,
+            seq: sign_ins.seq,
+        })
+    }
+
+    /// Waits for the user to approve `started`, then installs the session.
+    /// It is stored before the browser's page is answered, so the page never
+    /// says "signed in" for a session the store refused.
+    pub async fn finish_sign_in(&self, started: StartedSignIn) -> SignInOutcome {
+        let StartedSignIn { pending, seq } = started;
+        let canceller = pending.canceller();
+        // The turn taken to store the session, kept until it is in use.
+        let mut turn = None;
+        let mut before = None;
+        let finished = pending
+            .complete_with(|c| async {
+                let held = self.identity_turn.lock().await;
+                // Approved, but stopped before its turn came: a sign-out or a
+                // later attempt wins.
+                if canceller.is_cancelled() {
+                    return Err(cua_auth::Error::Timeout(format!(
+                        "{}; start it again",
+                        cua_auth::LOGIN_STOPPED
+                    )));
+                }
+                before = self.subject();
+                self.session.install(c).await?;
+                turn = Some(held);
+                Ok(())
+            })
+            .await;
+        let outcome = match finished {
+            Ok(c) => {
+                let identity = c.identity();
+                let shown = identity.display();
+                if let Some(usage) = &self.usage {
+                    usage.signed_in(before.is_some() && before != identity.subject);
+                }
+                self.signed_in.store(true, Ordering::Relaxed);
+                self.identity_changed(identity.subject).await;
+                drop(turn);
+                // Outside the turn: a sign-out never waits for this request,
+                // and its answer is dropped when one runs meanwhile.
+                self.sync_usage_link().await;
+                SignInOutcome::SignedIn(shown)
+            }
+            Err(_) if canceller.is_cancelled() && self.sign_ins().seq != seq => {
+                SignInOutcome::Superseded
+            }
+            Err(e) => SignInOutcome::Failed(e.to_string()),
+        };
+        let mut sign_ins = self.sign_ins();
+        if sign_ins.seq == seq {
+            sign_ins.waiting = None;
+        }
+        outcome
     }
 
     /// Links usage data to the signed-in account when the Spaces API offers
     /// an account id (CUA-1881); none unlinks. Best effort: offline or
     /// signed out, nothing changes. Called at launch and after a sign-in.
     pub async fn sync_usage_link(&self) {
-        crate::telemetry::sync_account(&self.session).await;
+        if let Some(usage) = &self.usage {
+            if self.signed_in.load(Ordering::Relaxed) {
+                crate::telemetry::sync_account(usage, &self.session).await;
+            }
+        }
     }
 
-    /// Signs out.
-    pub async fn sign_out(&self) {
-        // Usage data goes back to a new anonymous install id.
-        let _ = cua_telemetry::global().forget_account();
-        self.session.clear().await;
+    /// The signed-in account's opaque subject.
+    fn subject(&self) -> Option<String> {
+        self.session.profile().and_then(|p| p.subject)
+    }
+
+    /// Signs out, and stops a sign-in still waiting for approval. On an error
+    /// the session may still be stored, so the user stays signed in.
+    pub async fn sign_out(&self) -> CmdResult<()> {
+        if let Some(waiting) = self.sign_ins().waiting.take() {
+            waiting.cancel();
+        }
+        let _turn = self.identity_turn.lock().await;
+        // Usage data goes back to a new anonymous install id now, and no
+        // account is linked until the sign-out is over.
+        let _unlinked = self.usage.as_ref().map(|usage| usage.sign_out());
+        self.session
+            .clear()
+            .await
+            .map_err(|e| format!("could not sign out: {e}"))?;
         self.signed_in.store(false, Ordering::Relaxed);
-        self.identity_changed().await;
+        self.identity_changed(None).await;
+        Ok(())
     }
 
     // ---------------------------------------------------------- daemon
@@ -1334,8 +1516,9 @@ impl AppCore {
     pub async fn delete_space(&self, space: &str) -> CmdResult<String> {
         let spaces = self.spaces();
         let id = spaces.resolve(space).map_err(msg)?.to_string();
-        self.forget_hotspot(&id);
-        spaces.delete(&id).await.map_err(msg)
+        let r = spaces.delete(&id).await.map_err(msg);
+        self.space_ended(&id, r.is_ok()).await;
+        r
     }
 
     /// Turns a Space off (`on` false: suspended or stopped, as its provider
@@ -1350,8 +1533,9 @@ impl AppCore {
         if on {
             spaces.start(&id).await.map_err(msg)
         } else {
-            self.forget_hotspot(&id);
-            spaces.stop(&id).await.map_err(msg)
+            let r = spaces.stop(&id).await.map_err(msg);
+            self.space_ended(&id, r.is_ok()).await;
+            r
         }
     }
 
@@ -1359,8 +1543,9 @@ impl AppCore {
     pub async fn remove_space(&self, space: &str) -> CmdResult<()> {
         let spaces = self.spaces();
         let id = spaces.resolve(space).map_err(msg)?.to_string();
-        self.forget_hotspot(&id);
-        spaces.remove(&id).await.map(drop).map_err(msg)
+        let r = spaces.remove(&id).await.map(drop).map_err(msg);
+        self.space_ended(&id, r.is_ok()).await;
+        r
     }
 
     async fn space(&self, space: &str) -> CmdResult<Space> {
@@ -1557,7 +1742,7 @@ impl AppCore {
         space: &str,
     ) -> CmdResult<Vec<crate::agents::SpaceAgentRun>> {
         let s = self.space(space).await?;
-        let runs = s.agents().await.map_err(msg)?.list().await.map_err(msg)?;
+        let runs = s.agent_runs().await.map_err(msg)?;
         Ok(runs.iter().map(crate::agents::space_agent_run).collect())
     }
 
@@ -1655,6 +1840,33 @@ impl AppCore {
             .close_stream(media_session_id)
             .await
             .map_err(msg)
+    }
+
+    /// The Space's current clipboard policy (`viewing`, `ask`, or `off`), read
+    /// fresh from its record (`viewing` when unset).
+    pub fn clipboard_setting(&self, space: &str) -> String {
+        self.spaces().clipboard(space).as_str().to_string()
+    }
+
+    /// Sends `text` to the Space's clipboard (`ComputerService.SetClipboard`)
+    /// when its clipboard policy is `viewing`. Returns `false` when the policy
+    /// forbids it, the text is empty, or it exceeds 1 MiB.
+    pub async fn set_clipboard(&self, space: &str, text: &str) -> CmdResult<bool> {
+        const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+        if self.spaces().clipboard(space) != cua_spaces::clipboard::ClipboardSetting::Viewing {
+            return Ok(false);
+        }
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            return Ok(false);
+        }
+        self.space(space)
+            .await?
+            .spacesd()
+            .map_err(msg)?
+            .set_clipboard(text)
+            .await
+            .map_err(msg)?;
+        Ok(true)
     }
 
     // -------------------------------------------------------- teleport
@@ -1831,43 +2043,83 @@ impl AppCore {
 
     // --------------------------------------------------------- hotspot
 
-    fn forget_hotspot(&self, id: &str) {
-        let mut h = self.hotspot.lock().unwrap_or_else(|p| p.into_inner());
-        if h.as_deref() == Some(id) {
-            *h = None;
+    /// `id` was deleted, removed or turned off, and its hotspot with it; when
+    /// that failed (`ended` false), its hotspot may still be running.
+    async fn space_ended(&self, id: &str, ended: bool) {
+        if ended {
+            self.hotspot.clear_space(id);
+        } else {
+            self.refresh_hotspot().await;
         }
+    }
+
+    /// Stops every hotspot on `spaces`. The runtime closes its end even when
+    /// the Space cannot be told, so nothing is shared after this either way.
+    /// Call with `hotspot_turn` held.
+    async fn end_hotspot(&self, spaces: &Spaces) -> CmdResult<()> {
+        let mut stopped = Ok(vec![]);
+        if let Some((id, _)) = self.hotspot.tracked() {
+            // First: stopping every hotspot ends at the first failure.
+            stopped = spaces.hotspot_stop(Some(&id)).await;
+        }
+        let rest = spaces.hotspot_stop(None).await;
+        self.hotspot.clear();
+        stopped.and(rest).map(drop).map_err(msg)
     }
 
     /// Shares this machine's network with one Space (replaces any other).
     pub async fn start_hotspot(&self, space: &str) -> CmdResult<HotspotStatus> {
+        let _turn = self.hotspot_turn.lock().await;
         let spaces = self.spaces();
         let id = spaces.resolve(space).map_err(msg)?.to_string();
-        let _ = spaces.hotspot_stop(None).await;
+        let _ = self.end_hotspot(&spaces).await;
         spaces
             .hotspot_start(&id, HotspotOptions::default())
             .await
             .map_err(msg)?;
-        *self.hotspot.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
-        Ok(self.hotspot_status())
+        self.hotspot.track(id);
+        Ok(self.hotspot.status())
     }
 
     /// Stops sharing. Idempotent.
     pub async fn stop_hotspot(&self) -> CmdResult<HotspotStatus> {
-        self.spaces().hotspot_stop(None).await.map_err(msg)?;
-        *self.hotspot.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        Ok(self.hotspot_status())
+        let _turn = self.hotspot_turn.lock().await;
+        self.end_hotspot(&self.spaces()).await?;
+        Ok(self.hotspot.status())
     }
 
-    /// Current hotspot.
-    pub fn hotspot_status(&self) -> HotspotStatus {
-        let id = self
-            .hotspot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        HotspotStatus {
-            active: id.is_some(),
-            space_id: id,
+    /// Whether a hotspot runs now, asked of the runtime.
+    pub async fn refresh_hotspot(&self) -> HotspotStatus {
+        if let Some((id, epoch)) = self.hotspot.tracked() {
+            let live = crate::hotspot::probe(&self.spaces(), &id).await;
+            self.hotspot.settle(epoch, live, Instant::now());
+        }
+        self.hotspot.status()
+    }
+
+    /// Follows the hotspot's status.
+    pub fn hotspot_changes(&self) -> tokio::sync::watch::Receiver<HotspotStatus> {
+        self.hotspot.subscribe()
+    }
+
+    /// Keeps the hotspot's status true while one is wanted: the tunnel can
+    /// drop, and come back, on its own. Runs for the app's life.
+    pub async fn watch_hotspot(&self) {
+        let mut down = Backoff::new(&Policy {
+            initial_backoff: crate::hotspot::POLL,
+            max_backoff: crate::hotspot::POLL_DOWN_MAX,
+            ..Policy::default()
+        });
+        loop {
+            self.hotspot.wait_tracked().await;
+            let wait = if self.hotspot.status().active {
+                down.reset();
+                crate::hotspot::POLL
+            } else {
+                down.fail()
+            };
+            tokio::time::sleep(wait).await;
+            self.refresh_hotspot().await;
         }
     }
 }
@@ -1991,10 +2243,10 @@ fn ticket_info(
         media_session_id: raw.media_session_id.clone(),
         ws_url,
         ticket,
-        ticket_expires_at: raw.ticket_expires_at.as_ref().map(|t| {
-            let at = std::time::UNIX_EPOCH + Duration::from_secs(t.seconds.max(0) as u64);
-            format_rfc3339(at)
-        }),
+        ticket_expires_at: raw
+            .ticket_expires_at
+            .as_ref()
+            .and_then(|t| format_rfc3339(t.seconds)),
         codec: codec_name(raw.codec),
         wire_version: raw.wire_version,
         frame_size: size,
@@ -2003,21 +2255,25 @@ fn ticket_info(
     }
 }
 
-fn format_rfc3339(at: std::time::SystemTime) -> String {
-    // Seconds precision, UTC, without a date crate.
-    let secs = at
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+/// The last second RFC 3339 can write (year 9999).
+const RFC3339_MAX: i64 = 253_402_300_799;
+
+/// `secs` since the epoch at seconds precision, UTC, without a date crate.
+/// The Space sends the number, so any value may come: `None` when it is no
+/// date RFC 3339 can write (`SystemTime` arithmetic panics on some).
+fn format_rfc3339(secs: i64) -> Option<String> {
+    if !(0..=RFC3339_MAX).contains(&secs) {
+        return None;
+    }
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
-    format!(
+    Some(format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
         rem / 3600,
         (rem % 3600) / 60,
         rem % 60
-    )
+    ))
 }
 
 /// Howard Hinnant's days-to-civil.
@@ -2050,14 +2306,21 @@ mod tests {
 
     #[test]
     fn rfc3339_matches_known_instants() {
-        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_758_300_000);
-        assert_eq!(format_rfc3339(at), "2025-09-19T16:40:00Z");
-        assert_eq!(
-            format_rfc3339(std::time::UNIX_EPOCH),
-            "1970-01-01T00:00:00Z"
-        );
-        let leap = std::time::UNIX_EPOCH + Duration::from_secs(951_782_400); // 2000-02-29
-        assert_eq!(format_rfc3339(leap), "2000-02-29T00:00:00Z");
+        for (secs, text) in [
+            (1_758_300_000, "2025-09-19T16:40:00Z"),
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (RFC3339_MAX, "9999-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(format_rfc3339(secs).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn a_ticket_expiry_that_is_no_date_is_left_out() {
+        for secs in [i64::MIN, -1, RFC3339_MAX + 1, i64::MAX] {
+            assert_eq!(format_rfc3339(secs), None, "{secs}");
+        }
     }
 
     #[test]
@@ -2083,6 +2346,136 @@ mod tests {
 }
 
 #[cfg(test)]
+mod cua_bin_tests {
+    use super::{cli_file_name, resolve_cua_bin};
+    use std::path::{Path, PathBuf};
+
+    /// The CLI's file name on Unix and on Windows, whatever OS runs the test.
+    const NAMES: [&str; 2] = ["cua", "cua.exe"];
+
+    fn touch(path: PathBuf) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        path
+    }
+
+    fn app_exe(root: &Path) -> PathBuf {
+        root.join("app").join("cua-spaces")
+    }
+
+    #[test]
+    fn the_file_name_is_the_platforms() {
+        assert_eq!(
+            cli_file_name(),
+            format!("cua{}", std::env::consts::EXE_SUFFIX)
+        );
+    }
+
+    #[test]
+    fn the_sidecar_is_found_by_its_unix_and_windows_name() {
+        for name in NAMES {
+            let d = tempfile::tempdir().unwrap();
+            let exe = app_exe(d.path());
+            let sidecar = touch(d.path().join("app").join(name));
+            assert_eq!(
+                resolve_cua_bin(name, None, Some(&exe), None),
+                Some(sidecar),
+                "{name}"
+            );
+            // The other platform's file name is not this platform's CLI.
+            let other = NAMES.into_iter().find(|n| *n != name).unwrap();
+            assert_eq!(resolve_cua_bin(other, None, Some(&exe), None), None);
+        }
+    }
+
+    #[test]
+    fn the_cli_on_path_is_found_by_its_unix_and_windows_name() {
+        for name in NAMES {
+            let d = tempfile::tempdir().unwrap();
+            let on_path = touch(d.path().join("bin").join(name));
+            let path =
+                std::env::join_paths([d.path().join("empty"), d.path().join("bin")]).unwrap();
+            assert_eq!(
+                resolve_cua_bin(name, None, Some(&app_exe(d.path())), Some(&path)),
+                Some(on_path),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn cua_bin_wins_over_the_sidecar_and_the_sidecar_over_path() {
+        for name in NAMES {
+            let d = tempfile::tempdir().unwrap();
+            let exe = app_exe(d.path());
+            let explicit = touch(d.path().join("custom-cua"));
+            let sidecar = touch(d.path().join("app").join(name));
+            touch(d.path().join("bin").join(name));
+            let path = std::env::join_paths([d.path().join("bin")]).unwrap();
+            let find = |cua_bin| resolve_cua_bin(name, cua_bin, Some(&exe), Some(&path));
+            assert_eq!(find(Some(explicit.clone())), Some(explicit));
+            assert_eq!(find(None), Some(sidecar.clone()));
+            // A CUA_BIN that is not a file is passed over.
+            assert_eq!(find(Some(d.path().join("gone"))), Some(sidecar));
+        }
+    }
+}
+
+#[cfg(test)]
+mod hotspot_tests {
+    use super::*;
+    use cua_spacesd_client::testing::{MockAuth, MockServer};
+
+    /// A core with a Space whose guest offers a hotspot but refuses to start
+    /// it, and that Space's id.
+    async fn core_with_space(home: &Path) -> (Arc<AppCore>, MockServer, String) {
+        let guest = MockServer::start(MockAuth::default()).await;
+        guest.state.advertise(&["hotspot"]);
+        let core = AppCore::new(CoreConfig::hermetic(home));
+        let row = core
+            .add_space(&guest.addr.to_string(), None, Some("a".into()))
+            .await
+            .unwrap();
+        (core, guest, row.id)
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_does_not_leave_the_last_space_sharing() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _guest, id) = core_with_space(home.path()).await;
+        core.hotspot.track("direct:127.0.0.1:9".into());
+        assert!(core.start_hotspot(&id).await.is_err());
+        assert_eq!(core.hotspot.status(), HotspotStatus::default());
+        assert!(core.hotspot.tracked().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_space_that_really_ended_ends_its_hotspot() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _guest, id) = core_with_space(home.path()).await;
+        core.hotspot.track(id.clone());
+        // A Space added by address cannot be turned off.
+        assert!(core.set_space_power(&id, false).await.is_err());
+        assert!(core.hotspot.tracked().is_some());
+        core.remove_space(&id).await.unwrap();
+        assert!(core.hotspot.tracked().is_none());
+        assert!(!core.hotspot.status().active);
+    }
+
+    #[tokio::test]
+    async fn signing_out_ends_the_hotspot() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _guest, id) = core_with_space(home.path()).await;
+        let mut changes = core.hotspot_changes();
+        core.hotspot.track(id);
+        assert!(changes.borrow_and_update().active);
+        core.sign_out().await.unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert!(!changes.borrow_and_update().active);
+    }
+}
+
+#[cfg(test)]
 mod display_name_tests {
     use super::display_name;
 
@@ -2097,5 +2490,287 @@ mod display_name_tests {
             display_name("direct:10.0.0.5:3211", "69af41d9344c"),
             "69af41d9344c"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::auth::Credentials;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// Credentials whose access token names `sub`.
+    fn credentials(sub: &str) -> serde_json::Value {
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({ "sub": sub, "email": format!("{sub}@b.c") }).to_string());
+        serde_json::json!({ "access_token": format!("h.{claims}.s"), "expires_in": 3600 })
+    }
+
+    /// Reads one request's head and body; `None` when the peer hung up.
+    async fn request(stream: &mut TcpStream) -> Option<(String, String)> {
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0u8; 4096];
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let length = head
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse().ok())
+                .unwrap_or(0);
+            if body.len() >= length {
+                return Some((head.to_string(), body.to_string()));
+            }
+        }
+    }
+
+    /// An identity provider that offers browser sign-in and answers the code
+    /// `<sub>` with a session for `<sub>`. Returns its issuer.
+    async fn identity_provider() -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let base = issuer.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let base = base.clone();
+                tokio::spawn(async move {
+                    let Some((head, body)) = request(&mut stream).await else {
+                        return;
+                    };
+                    let answer = if head.contains("openid-configuration") {
+                        serde_json::json!({
+                            "token_endpoint": format!("{base}/token"),
+                            "authorization_endpoint": format!("{base}/auth"),
+                        })
+                    } else if head.starts_with("POST /token") {
+                        let code = body
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("code="))
+                            .unwrap_or_default();
+                        credentials(code)
+                    } else {
+                        serde_json::json!({})
+                    }
+                    .to_string();
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                                answer.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        issuer
+    }
+
+    fn store(home: &Path) -> Store {
+        Store::File(home.join("session").join("credentials.json"))
+    }
+
+    /// A core on `store(home)` that signs in at `issuer`.
+    fn core_at(home: &Path, issuer: &str) -> Arc<AppCore> {
+        let mut config = CoreConfig::hermetic(home);
+        config.token_store = store(home);
+        let mut core = AppCore::new(config);
+        let (session, _) =
+            SessionHandle::with_oidc(cua_auth::Oidc::new(issuer, "cua-cli"), store(home));
+        Arc::get_mut(&mut core).unwrap().session = session;
+        core
+    }
+
+    /// The browser coming back from the provider with `code`: the page it is
+    /// shown, or `None` when nothing listens any more.
+    async fn approve(url: &str, code: &str) -> Option<String> {
+        let param = |name: &str| {
+            let (_, rest) = url.split_once(&format!("{name}=")).unwrap();
+            rest.split('&').next().unwrap().to_string()
+        };
+        let redirect = param("redirect_uri")
+            .replace("%3A", ":")
+            .replace("%2F", "/");
+        let address = redirect
+            .strip_prefix("http://")
+            .and_then(|r| r.strip_suffix("/callback"))
+            .unwrap()
+            .to_string();
+        let mut stream = TcpStream::connect(&address).await.ok()?;
+        let state = param("state");
+        stream
+            .write_all(
+                format!(
+                    "GET /callback?code={code}&state={state} HTTP/1.1\r\nHost: {address}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .ok()?;
+        let mut page = String::new();
+        stream.read_to_string(&mut page).await.ok()?;
+        (!page.is_empty()).then_some(page)
+    }
+
+    /// Runs a sign-in to its end, which must come soon.
+    fn finish(
+        core: &Arc<AppCore>,
+        started: StartedSignIn,
+    ) -> impl std::future::Future<Output = SignInOutcome> {
+        let core = core.clone();
+        let task = tokio::spawn(async move { core.finish_sign_in(started).await });
+        async move {
+            tokio::time::timeout(Duration::from_secs(20), task)
+                .await
+                .expect("the sign-in ends")
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_sign_in_cannot_replace_the_one_that_followed() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core_at(home.path(), &identity_provider().await);
+        let first = core.begin_sign_in().await.unwrap();
+        let first_url = first.pending.url.clone();
+        let first = finish(&core, first);
+        let second = core.begin_sign_in().await.unwrap();
+        let second_url = second.pending.url.clone();
+        let second = finish(&core, second);
+
+        assert_eq!(first.await, SignInOutcome::Superseded);
+        assert!(approve(&second_url, "bob").await.is_some());
+        assert_eq!(
+            second.await,
+            SignInOutcome::SignedIn(Some("bob@b.c".into()))
+        );
+        // The tab left open from the first attempt signs nobody in.
+        assert_eq!(approve(&first_url, "alice").await, None);
+        assert_eq!(
+            core.account_status().await.identity.as_deref(),
+            Some("bob@b.c")
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_out_stops_a_sign_in_still_waiting() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core_at(home.path(), &identity_provider().await);
+        let started = core.begin_sign_in().await.unwrap();
+        let url = started.pending.url.clone();
+        let ended = finish(&core, started);
+        core.sign_out().await.unwrap();
+        let outcome = ended.await;
+        assert!(
+            matches!(&outcome, SignInOutcome::Failed(why) if why.starts_with(cua_auth::LOGIN_STOPPED)),
+            "{outcome:?}"
+        );
+        assert_eq!(approve(&url, "alice").await, None);
+        assert!(!core.account_status().await.configured);
+        assert!(store(home.path()).load().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_approval_waiting_for_a_sign_out_is_dropped() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core_at(home.path(), &identity_provider().await);
+        let started = core.begin_sign_in().await.unwrap();
+        let url = started.pending.url.clone();
+        let ended = finish(&core, started);
+        // Another change of account is under way when the approval arrives.
+        let turn = core.identity_turn.lock().await;
+        let page = tokio::spawn(async move { approve(&url, "alice").await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let signing_out = core.clone();
+        let signing_out = tokio::spawn(async move { signing_out.sign_out().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(turn);
+        signing_out.await.unwrap().unwrap();
+        assert!(matches!(ended.await, SignInOutcome::Failed(_)));
+        assert!(!page.await.unwrap().unwrap().starts_with("HTTP/1.1 200"));
+        assert!(store(home.path()).load().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_browser_is_not_told_of_a_sign_in_that_was_not_stored() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core_at(home.path(), &identity_provider().await);
+        let started = core.begin_sign_in().await.unwrap();
+        let url = started.pending.url.clone();
+        let ended = finish(&core, started);
+        // The store's directory is a file: nothing can be saved there.
+        let _ = std::fs::remove_dir_all(home.path().join("session"));
+        std::fs::write(home.path().join("session"), "").unwrap();
+        let page = approve(&url, "alice").await.unwrap();
+        assert!(page.starts_with("HTTP/1.1 500"), "{page}");
+        assert!(matches!(ended.await, SignInOutcome::Failed(_)));
+        assert!(!core.signed_in.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_sign_out_is_reported_and_leaves_the_user_signed_in() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let session = Credentials::from_token_response(&credentials("alice")).unwrap();
+        store(home.path()).save(&session).unwrap();
+        let core = core_at(home.path(), "http://127.0.0.1:9");
+        let dir = home.path().join("session");
+        let mode = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        let refused = core.sign_out().await;
+        let status = core.account_status().await;
+        mode(0o700);
+        assert!(refused.is_err(), "the session is still stored");
+        assert!(status.configured);
+        assert_eq!(status.identity.as_deref(), Some("alice@b.c"));
+        core.sign_out().await.unwrap();
+        assert!(!core.account_status().await.configured);
+    }
+
+    #[tokio::test]
+    async fn the_account_follows_the_cli_through_the_shared_store() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core_at(home.path(), "http://127.0.0.1:9");
+        assert!(!core.account_status().await.configured);
+        assert!(core.devices().is_err());
+        let cli = store(home.path());
+        for who in ["alice", "bob"] {
+            let session = Credentials::from_token_response(&credentials(who)).unwrap();
+            cli.save(&session).unwrap();
+            let status = core.account_status().await;
+            assert!(status.configured, "{who}");
+            assert_eq!(status.identity, Some(format!("{who}@b.c")));
+            assert_eq!(core.bound_subject.lock().unwrap().as_deref(), Some(who));
+            assert!(core.devices().is_ok());
+        }
+        cli.clear().unwrap();
+        assert!(!core.account_status().await.configured);
+        assert!(core.devices().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_be_read_is_not_a_sign_out() {
+        let home = tempfile::tempdir().unwrap();
+        let session = Credentials::from_token_response(&credentials("alice")).unwrap();
+        store(home.path()).save(&session).unwrap();
+        let core = core_at(home.path(), "http://127.0.0.1:9");
+        let file = home.path().join("session").join("credentials.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(core.account_status().await.configured);
     }
 }

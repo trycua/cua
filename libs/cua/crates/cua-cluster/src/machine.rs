@@ -161,6 +161,10 @@ impl MachineExecutor {
         out: &mut ExecOutcome,
         extras: Option<MemberExtras>,
     ) -> Result<ExecEnd, String> {
+        // This computer itself is its owner's.
+        if let Some(why) = crate::model::shared_refusal(job) {
+            return Err(why);
+        }
         // A member that asks for host services runs only with them: never
         // without (its credentials and endpoints would be missing).
         if !job.services.is_empty() && extras.is_none() {
@@ -171,9 +175,10 @@ impl MachineExecutor {
         }
         let extras = extras.unwrap_or_default();
         let files = extras.files;
-        if let Some((bad, _)) = files.iter().find(|(rel, _)| {
-            rel.starts_with('/') || rel.split('/').any(|c| c == ".." || c.is_empty())
-        }) {
+        if let Some((bad, _)) = files
+            .iter()
+            .find(|(rel, _)| !crate::beneath::is_inside(rel))
+        {
             return Err(format!("a job service wrote a bad path: {bad}"));
         }
         let t0 = Instant::now();
@@ -181,23 +186,11 @@ impl MachineExecutor {
         let isolate = self.per_run_users;
         let j = job.clone();
         let space_owned = space.to_string();
-        if isolate {
-            *self
-                .users
-                .lock()
-                .expect("users")
-                .entry(run_user::name(jobdir::run_of(job)))
-                .or_default() += 1;
-        }
         let user = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
             dirs.prepare(&j, isolate)?;
             let work = dirs.work_dir(&j.job_id, j.attempt);
             for (rel, data) in &files {
-                let p = work.join(rel);
-                if let Some(dir) = p.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                }
-                std::fs::write(&p, data).map_err(|e| format!("{}: {e}", p.display()))?;
+                dirs.write_work_file(&j.job_id, j.attempt, rel, data)?;
             }
             if !isolate {
                 return Ok(None);
@@ -207,10 +200,11 @@ impl MachineExecutor {
             run_user::ensure(&user, &work)?;
             run_user::own(&user, &[&work, &data])?;
             // A host that restarts mid-attempt finds whose it was.
-            let _ = std::fs::write(
-                dirs.attempt_dir(&j.job_id, j.attempt)
+            jobdir::append(
+                &dirs
+                    .attempt_dir(&j.job_id, j.attempt)
                     .join(run_user::RECORD),
-                format!("{user}\n"),
+                format!("{user}\n").as_bytes(),
             );
             let _ = space_owned;
             Ok(Some(user))
@@ -318,6 +312,16 @@ impl MachineExecutor {
     ) -> ExecOutcome {
         let mut out = ExecOutcome::ended(ExecEnd::Exited(0));
         let t0 = Instant::now();
+        // Counted before anything can refuse the member: `end_attempt` takes
+        // exactly this one off again, never another member's.
+        if self.per_run_users {
+            *self
+                .users
+                .lock()
+                .expect("users")
+                .entry(run_user::name(jobdir::run_of(job)))
+                .or_default() += 1;
+        }
         out.end = match self.run_inner(job, space, &cancel, &mut out, extras).await {
             Ok(end) => end,
             Err(e) => {
@@ -351,6 +355,9 @@ impl JobExecutor for MachineExecutor {
     }
 
     async fn remove_space(&self, space: &str) {
+        if !crate::model::is_job_space(space) {
+            return;
+        }
         // A member a crash left: stop what still runs of it.
         let attempt = self.dirs.jobs_dir().join(space);
         if !attempt.is_dir() {
@@ -366,11 +373,11 @@ impl JobExecutor for MachineExecutor {
         }
         if let Ok(user) = std::fs::read_to_string(attempt.join(run_user::RECORD)) {
             let user = user.trim().to_string();
-            if user.starts_with(run_user::PREFIX) {
+            if run_user::is_one(&user) {
                 let _ = tokio::task::spawn_blocking(move || run_user::scrub(&user)).await;
             }
         }
-        let _ = jobdir::open_tree(&attempt.join(jobdir::WORK));
+        let _ = crate::beneath::open_tree(&attempt.join(jobdir::WORK));
         let _ = std::fs::remove_dir_all(attempt.join(jobdir::WORK));
     }
 
@@ -414,6 +421,14 @@ pub mod run_user {
         use sha2::Digest as _;
         let digest = hex::encode(sha2::Sha256::digest(run.as_bytes()));
         format!("{PREFIX}{}", &digest[..12])
+    }
+
+    /// Whether `user` is a name [`name`] makes: only such a user's processes
+    /// and files are ever removed.
+    pub fn is_one(user: &str) -> bool {
+        user.strip_prefix(PREFIX).is_some_and(|hash| {
+            hash.len() == 12 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
     }
 
     fn run(program: &str, args: &[&str]) -> Result<(), String> {
@@ -475,7 +490,7 @@ pub mod run_user {
     pub fn own(user: &str, dirs: &[&Path]) -> Result<(), String> {
         for d in dirs {
             let d = d.display().to_string();
-            run("chown", &["-R", &format!("{user}:{user}"), &d])?;
+            run("chown", &["-Rh", &format!("{user}:{user}"), &d])?;
             run("chmod", &["0700", &d])?;
         }
         Ok(())
@@ -486,7 +501,7 @@ pub mod run_user {
     pub fn disown(dir: &Path) {
         if dir.is_dir() {
             let d = dir.display().to_string();
-            let _ = run("chown", &["-R", "0:0", &d]);
+            let _ = run("chown", &["-Rh", "0:0", &d]);
             let _ = run("chmod", &["0700", &d]);
         }
     }
@@ -495,7 +510,7 @@ pub mod run_user {
     /// directories, the user itself.
     pub fn scrub(user: &str) {
         let _one_at_a_time = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
-        if !user.starts_with(PREFIX) || !exists(user) {
+        if !is_one(user) || !exists(user) {
             return;
         }
         let _ = run("pkill", &["-KILL", "-u", user]);
@@ -514,6 +529,48 @@ pub mod run_user {
             assert_eq!(a, super::name("acct/run-1"));
             assert_ne!(a, super::name("acct/run-2"));
             assert!(a.starts_with("cuaj-") && a.len() == 17, "{a}");
+            assert!(super::is_one(&a));
+            for other in [
+                "",
+                "root",
+                "cuaj-",
+                "cuaj-0123456789a",
+                "cuaj-0123456789ab,root",
+            ] {
+                assert!(!super::is_one(other), "{other:?}");
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A member refused before it started takes no other member of its run
+    /// off the count: the run's user (and everything it runs) goes with the
+    /// last one.
+    #[tokio::test]
+    async fn a_refused_member_leaves_the_runs_other_members_their_user() {
+        let home = tempfile::tempdir().unwrap();
+        let mut exec = MachineExecutor::new(home.path(), || Err("no spacesd".into()));
+        exec.dirs = JobDirs::new(home.path());
+        exec.per_run_users = true;
+        let job = JobSpec {
+            job_id: "j-2".into(),
+            attempt: 1,
+            run_id: "run-1".into(),
+            argv: vec!["true".into()],
+            services: vec!["compat:e2b".into()],
+            ..Default::default()
+        };
+        let user = run_user::name(jobdir::run_of(&job));
+        // Another member of the run is running.
+        exec.users.lock().unwrap().insert(user.clone(), 1);
+        let out = exec
+            .run_with(&job, "space-2", CancellationToken::new(), None)
+            .await;
+        assert!(matches!(out.end, ExecEnd::Error(_)), "{:?}", out.end);
+        assert_eq!(exec.users.lock().unwrap().get(&user), Some(&1));
     }
 }

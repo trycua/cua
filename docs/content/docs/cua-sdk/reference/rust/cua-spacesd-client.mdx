@@ -15,6 +15,7 @@ Ergonomic async client for cua-spacesd (`cua.env.v1`).
 
 ## Modules
 
+- `accept`: Accepting local connections without giving up.
 - `diagnose`: `SystemService.Diagnose`: client calls, and the ...
 - `error`: Typed errors.
 - `expect`: `--expect COMPONENT=WANT`: fail a doctor report unless ...
@@ -24,6 +25,17 @@ Ergonomic async client for cua-spacesd (`cua.env.v1`).
 - `tunnel`: Client side of `TunnelService.Forward`: a loopback TCP ...
 
 ## Types
+
+### `accept::Listener`
+
+A listener `accept` can wait on.
+
+```rust
+pub trait Listener: Send + 'static {
+  type Conn: Send + 'static;;
+  fn accept_once(&self) -> impl Future<Output = Result<Self::Conn>> + Send;
+}
+```
 
 ### `BearerProvider`
 
@@ -98,6 +110,9 @@ pub struct ConnectOptions {
   pub connect_timeout: Duration,
   pub probe_timeout: Duration,
   pub start_timeout: Duration,
+  pub call_timeout: Duration,
+  pub idle_timeout: Duration,
+  pub max_collected_bytes: u64,
   pub keepalive: Keepalive,
   pub retry: RetryPolicy,
   pub probe: bool,
@@ -114,6 +129,9 @@ impl ConnectOptions {
   fn keepalive(self, keepalive: Keepalive) -> Self;
   fn probe_timeout(self, timeout: Duration) -> Self;
   fn start_timeout(self, timeout: Duration) -> Self;
+  fn call_timeout(self, timeout: Duration) -> Self;
+  fn idle_timeout(self, timeout: Duration) -> Self;
+  fn max_collected_bytes(self, bytes: u64) -> Self;
   fn header(self, name: impl Into<String>, value: impl Into<String>) -> Self;
   fn probe(self, probe: bool) -> Self;
 }
@@ -931,6 +949,7 @@ pub struct Output {
   pub stdout: Vec<u8>,
   pub stderr: Vec<u8>,
   pub pty: Vec<u8>,
+  pub dropped_bytes: u64,
 }
 impl Output {
   fn success(&self) -> bool;
@@ -1134,6 +1153,7 @@ impl SpacesdClient {
   fn channel(&self) -> GrpcChannel;
   fn system(&self) -> SystemServiceClient<GrpcChannel>;
   fn process(&self) -> ProcessServiceClient<GrpcChannel>;
+  fn agent_runs(&self) -> AgentRunsServiceClient<GrpcChannel>;
   fn filesystem(&self) -> FilesystemServiceClient<GrpcChannel>;
   fn computer(&self) -> ComputerServiceClient<GrpcChannel>;
   fn windows(&self) -> WindowsServiceClient<GrpcChannel>;
@@ -1183,6 +1203,7 @@ impl SpacesdClient {
   async fn download(&self, path: &str) -> Result<Bytes>;
   async fn download_vec(&self, path: &str) -> Result<Vec<u8>>;
   async fn download_to_file(&self, path: &str, local: &Path, options: DownloadOptions) -> Result<DownloadResult>;
+  async fn download_under(&self, path: &str, root: &Path, rel: &str, options: DownloadOptions) -> Result<DownloadResult>;
   async fn download_with<S: DownloadSink>(&self, path: &str, options: DownloadOptions, sink: &mut S) -> Result<DownloadResult>;
   async fn require_file_features(&self, run_as: Option<&str>, metadata: bool) -> Result<()>;
   async fn stat(&self, path: &str) -> Result<EntryInfo>;
@@ -1202,6 +1223,7 @@ impl SpacesdClient {
   async fn attach(&self, selector: ProcessRef, replay: Replay) -> Result<ProcessHandle>;
   async fn signal_group(&self, selector: ProcessRef, signal: Signal) -> Result<()>;
   async fn list_processes(&self, include_exited: bool) -> Result<Vec<ProcessInfo>>;
+  async fn agent_run_records(&self) -> Result<Option<Vec<AgentRunRecord>>>;
   async fn record_screen(&self, opts: RecordOptions) -> Result<ScreenRecording>;
   async fn supports_tunnel_forward(&self) -> Result<bool>;
   async fn forward_tcp(&self, options: ForwardOptions) -> Result<TcpForward>;
@@ -1311,12 +1333,22 @@ pub enum UploadSource {
 ## Functions
 
 ```rust
+/// Checks one guest file name as a single ...
+pub fn check_host_component(name: &str) -> Result<(), String>
+/// Checks a `/`-separated relative path ...
+pub fn check_host_relative_path(rel: &str) -> Result<(), String>
 /// Opens a `ws://` or `wss://` WebSocket ...
 pub async fn connect_websocket(request: Request, config: Option<WebSocketConfig>, connect_timeout: Duration) -> Result<(RoutedWebSocket, Response), Error>
+/// Creates the folder `rel` (checked by ...
+pub async fn create_host_dir_under(root: &Path, rel: &str) -> Result<PathBuf>
 /// The `ffmpeg` to use.
 pub fn find_ffmpeg() -> Option<PathBuf>
 /// Sets the principal every client in this ...
 pub fn set_process_principal(principal: Option<Principal>)
+
+// mod accept
+/// The next connection on `listener`.
+pub async fn accept<L: Listener + Sync>(listener: &L, what: &str) -> L::Conn
 
 // mod diagnose
 /// Encodes artifact bytes for display ...

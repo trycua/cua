@@ -277,7 +277,8 @@ pool = batchmodels.PoolAddParameter(
         ),
         container_configuration=batchmodels.ContainerConfiguration(
             type='dockerCompatible',
-            container_image_names=[]  # Pulled in start task
+            container_image_names=[],  # Pulled when the first task starts
+            container_registries=[...]  # From AZURE_ACR_*; Batch logs in itself
         ),
         os_disk=batchmodels.OSDisk(
             disk_size_gb=128  # Large enough for ~40GB container
@@ -288,11 +289,11 @@ pool = batchmodels.PoolAddParameter(
 
 ### Start Task (Node Preparation)
 
-Each node runs a start task that:
-
-1. Reconfigures Docker to use OS disk (not temp disk)
-2. Logs into Azure Container Registry
-3. Pulls the ~40GB container image
+Each node runs a start task that reconfigures Docker to use the OS disk (not
+the temp disk). Batch then pulls the ~40GB container image when the first task
+starts on the node, with the credentials of the pool's `container_registries`.
+Never put credentials in a start task or task command line: anyone who can read
+the pool or job can read them.
 
 ```bash
 # Configure Docker to use OS disk
@@ -302,9 +303,6 @@ cat > /etc/docker/daemon.json << 'EOF'
 {"data-root": "/var/lib/docker_new", "storage-driver": "overlay2"}
 EOF
 systemctl start docker
-
-# Pull container image
-docker pull winarenamlacr.azurecr.io/winarena:latest
 ```
 
 ### Task Execution
@@ -376,10 +374,10 @@ COPY src/win-arena-container/vm/setup/. /shared/
 COPY src/win-arena-container/client /client
 # Copy entrypoint scripts
 COPY src/win-arena-container/entry*.sh start*.sh /
-# Install azcopy for Azure Blob downloads
-RUN apt-get install -y fuse curl && \
-    curl -L https://aka.ms/downloadazcopy-v10-linux | tar xz && \
-    mv azcopy_linux*/azcopy /usr/local/bin/
+# Install azcopy for Azure Blob downloads: a pinned version, checked against
+# its SHA-256 (see Dockerfile-WinArena for the full step)
+ARG AZCOPY_VERSION=...
+ARG AZCOPY_SHA256=...
 ```
 
 ### Environment Variables
@@ -391,7 +389,7 @@ ENV RAM_SIZE="8G"       # VM memory
 ENV CPU_CORES="8"       # VM CPU cores
 ENV DISK_SIZE="30G"     # VM disk size
 ENV VERSION="win11x64-enterprise-eval"
-ENV ARGUMENTS="-qmp tcp:0.0.0.0:7200,server,nowait"
+ENV ARGUMENTS="-qmp unix:/run/cua-qmp/qmp.sock,server=on,wait=off"
 ```
 
 ---
@@ -886,9 +884,31 @@ rsync -avz --exclude='.git' --exclude='vm/storage' ./ user@vm:/path/
 | Port | Purpose                              |
 | ---- | ------------------------------------ |
 | 5000 | WAA control server (internal)        |
-| 7200 | QEMU QMP Protocol                    |
 | 3390 | RDP (dev mode only)                  |
 | 8006 | noVNC browser access (dev mode only) |
+
+### QEMU control socket
+
+QEMU's control protocol (QMP) has no authentication, so it is not on the network.
+It listens on `/run/cua-qmp/qmp.sock` inside the container, in a directory only
+root can open. Use `docker exec` to reach it, for example to query the VM state:
+
+```bash
+docker exec -i winarena python3 - <<'EOF'
+import json, socket
+
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.connect("/run/cua-qmp/qmp.sock")
+    with sock.makefile("rw") as qmp:
+        qmp.readline()  # greeting
+        for command in ("qmp_capabilities", "query-status"):
+            print(json.dumps({"execute": command}), file=qmp, flush=True)
+            reply = json.loads(qmp.readline())
+            while "event" in reply:
+                reply = json.loads(qmp.readline())
+        print(reply)
+EOF
+```
 
 ### Key IPs
 

@@ -49,7 +49,6 @@ for a missing citation.
 | cua-sandbox-apps (PyPI) | `libs/python/cua-sandbox-apps` | `sandbox-apps-v*` | `cd-py-sandbox-apps.yml` |
 | @trycua/core (npm) | `libs/typescript/core` | `npm-core-v*` | `cd-ts-core.yml` |
 | @trycua/playground (npm) | `libs/typescript/playground` | `npm-playground-v*` | `cd-ts-playground.yml` |
-| cuabot (npm) | `libs/cuabot` | `cuabot-v*` | `cd-ts-cuabot.yml` |
 
 The PyPI and npm packages above moved off the legacy bump2version workflow with
 their tag formats and versions unchanged. Their CD workflows publish through
@@ -127,8 +126,8 @@ complete ledgers. The workflow emits a deterministic archive, SPDX SBOM, signed
 catalog, redacted provenance, and checksums as retained CI artifacts; only the
 release workflow publishes them.
 
-Candidate catalogs use the same Ed25519 envelope consumed by Cua Driver's
-extension manager: `{ "payload": <compact catalog payload>,
+Candidate catalogs use the same Ed25519 envelope that
+`cua-driver perception install` verifies: `{ "payload": <compact catalog payload>,
 "signature_algorithm": "ed25519", "signature": <base64> }`. The active public
 key and rotation window are recorded in `cua-perception/trust-root.json`; the
 matching private key is never generated,

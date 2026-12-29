@@ -76,6 +76,10 @@ pub struct Granted {
 /// Building a client reads the operating system's root store (expensive on
 /// macOS), and the lease loop makes a `RelayPool` every few seconds while
 /// this device is signed out (F53): every `RelayPool` shares one client.
+///
+/// It follows no redirect: every call carries the account token and the
+/// device session in headers, which would go along to wherever an answer
+/// points.
 fn shared_http() -> reqwest::Client {
     static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     HTTP.get_or_init(|| {
@@ -83,14 +87,69 @@ fn shared_http() -> reqwest::Client {
         CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default()
+            // As `Client::new` does: a default client in its place would
+            // follow redirects.
+            .expect("the HTTP client")
     })
     .clone()
 }
 
 #[cfg(test)]
 static CLIENT_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The largest answer read: a page of the log is at most the 128 MiB the
+/// relay keeps of one, plus its framing.
+const MAX_ANSWER: usize = 256 << 20;
+
+/// The largest log append the relay takes.
+const MAX_APPEND: usize = 64 << 20;
+
+/// The JSON body of `resp`, at most `max` bytes. A body that broke off, is too
+/// large or is no JSON is an error when the call succeeded (it is no answer);
+/// a refusal without a JSON body still says its status.
+async fn json_body(mut resp: reqwest::Response, max: usize) -> Result<Value, String> {
+    let ok = resp.status().is_success();
+    let mut body = Vec::new();
+    let read = loop {
+        match resp.chunk().await {
+            Ok(Some(c)) if body.len() + c.len() > max => {
+                break Err(format!("the answer is over {max} bytes"));
+            }
+            Ok(Some(c)) => body.extend_from_slice(&c),
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(format!("the answer broke off: {e}")),
+        }
+    };
+    let parsed = read.and_then(|()| {
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&body).map_err(|e| format!("the answer is no JSON: {e}"))
+    });
+    match parsed {
+        Err(_) if !ok => Ok(Value::Null),
+        r => r,
+    }
+}
+
+/// The size of `v` as JSON.
+fn json_len(v: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    let _ = serde_json::to_writer(&mut n, v);
+    n.0
+}
 
 impl RelayPool {
     /// The pool API of the relay at `base` for `account` (who is signed
@@ -156,7 +215,9 @@ impl RelayPool {
             .await
             .map_err(|e| PoolError::Unavailable(format!("relay {}: {e}", self.base)))?;
         let status = resp.status().as_u16();
-        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        let v = json_body(resp, MAX_ANSWER)
+            .await
+            .map_err(|e| PoolError::Unavailable(format!("relay {}: {e}", self.base)))?;
         Ok((status, v))
     }
 
@@ -180,7 +241,7 @@ impl RelayPool {
             .unwrap_or_else(|| status.to_string());
         match status.as_u16() {
             404 if code.is_empty() || code == "not_found" => Err(PoolError::Unsupported(message)),
-            409 | 403 | 401 | 410 | 507 | 503 | 504 | 429 => Err(PoolError::Refused {
+            409 | 403 | 401 | 410 | 413 | 507 | 503 | 504 | 429 => Err(PoolError::Refused {
                 code: if code.is_empty() {
                     status.as_u16().to_string()
                 } else {
@@ -347,6 +408,9 @@ fn journal_error(e: PoolError) -> JournalError {
         {
             JournalError::Full(format!("{code}: {message}"))
         }
+        PoolError::Refused { code, message, .. } if code == "413" => {
+            JournalError::TooLarge(message)
+        }
         PoolError::Refused { code, message, .. } => {
             JournalError::Unavailable(format!("{code}: {message}"))
         }
@@ -360,13 +424,26 @@ impl Journal for RelayLog {
         true
     }
 
+    fn term(&self) -> u64 {
+        self.epoch
+    }
+
     async fn append(&self, from: u64, entries: Vec<LogEntry>) -> Result<u64, JournalError> {
+        let body = json!({"epoch": self.epoch, "from": from, "entries": entries});
+        // Not sent to be refused: a server that refuses an upload half-way
+        // looks like one out of reach.
+        let size = json_len(&body);
+        if size > MAX_APPEND {
+            return Err(JournalError::TooLarge(format!(
+                "{size} bytes, the pool log takes {MAX_APPEND} at once"
+            )));
+        }
         let v = self
             .pool
             .call(
                 reqwest::Method::POST,
                 "/v1/pool/log",
-                Some(json!({"epoch": self.epoch, "from": from, "entries": entries})),
+                Some(body),
                 Duration::from_secs(30),
             )
             .await

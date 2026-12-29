@@ -23,9 +23,11 @@
 //! - **Self-fence.** A gang member whose scheduler has not called the feed
 //!   for [`NodeJobs::set_self_fence_after`] (default 60 s) is stopped here:
 //!   a host cut off from its scheduler never runs a member next to the
-//!   attempt that replaced it ([`FENCED`]).
+//!   attempt that replaced it ([`FENCED`]). A scheduler that names its term
+//!   ([`lease_ref`]) keeps its members alive only with feed calls that carry
+//!   it, and one whose term is over keeps nothing alive.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,7 +37,7 @@ use cua_proto::env::v1 as pb;
 use tokio_util::sync::CancellationToken;
 
 use crate::ledger::{self, JobRecord, StateWord, Writer};
-use crate::model::{HostJobState, JobSpec, MAX_BATCH, now_ms, space_name, tail};
+use crate::model::{HostJobState, JobSpec, MAX_BATCH, MAX_ID, now_ms, space_name, tail};
 
 /// How a job's command ended, as the executor saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +186,37 @@ fn self_fence_default() -> Duration {
         .map_or(SELF_FENCE_AFTER, Duration::from_secs)
 }
 
+/// How a [`lease_ref`] starts: no job id a scheduler makes does.
+const LEASE_REF: &str = "lease:";
+
+/// A scheduler's sign of life for its gang members on a host, sent among a
+/// feed call's releases ([`NodeJobs::release`]). `scheduler` is the prefix of
+/// its job ids (`<scheduler>-<n>`) and `term` its lease's epoch: once a host
+/// has seen a term, an older one of the same scheduler keeps nothing alive.
+/// A host from before leases finds no such job running and ignores it.
+pub fn lease_ref(scheduler: &str, term: u64) -> pb::HostJobRef {
+    pb::HostJobRef {
+        job_id: format!("{LEASE_REF}{term}:{scheduler}"),
+        attempt: 0,
+    }
+}
+
+/// The (term, scheduler) of a [`lease_ref`].
+fn parse_lease(r: &pb::HostJobRef) -> Option<(u64, &str)> {
+    // A job's own attempts start at 1.
+    if r.attempt != 0 {
+        return None;
+    }
+    let (term, scheduler) = r.job_id.strip_prefix(LEASE_REF)?.split_once(':')?;
+    Some((term.parse().ok()?, scheduler))
+}
+
+/// The scheduler of a job id, as [`lease_ref`] names it (with the owner's
+/// prefix on a shared host).
+fn scheduler_key(job_id: &str) -> &str {
+    job_id.rsplit_once('-').map_or(job_id, |(s, _)| s)
+}
+
 /// Whether a job is a gang member (the coordinator gives each its rank and
 /// peers).
 fn is_gang_member(spec: &JobSpec) -> bool {
@@ -206,6 +239,76 @@ pub struct External {
     /// Running Spaces by kind.
     pub running: BTreeMap<String, u32>,
 }
+
+/// What the running jobs of the accounts a host is shared with use together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharedUse {
+    /// Jobs (each a Space).
+    pub jobs: u32,
+    /// Memory reserved (MiB).
+    pub memory_mb: u64,
+    /// The macOS VMs among them.
+    pub macos_vms: u32,
+}
+
+impl SharedUse {
+    /// What one job of `spec` uses.
+    fn of(spec: &JobSpec) -> Self {
+        Self {
+            jobs: 1,
+            memory_mb: spec.memory_mb,
+            macos_vms: u32::from(cua_host::provided::is_macos_image(&spec.image)),
+        }
+    }
+}
+
+/// The most those jobs may use: what the owner's limits for others leave
+/// (`None`: no limit).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharedRoom {
+    /// Jobs at once.
+    pub jobs: Option<u32>,
+    /// Memory (MiB).
+    pub memory_mb: Option<u64>,
+    /// macOS VMs.
+    pub macos_vms: Option<u32>,
+}
+
+impl SharedRoom {
+    /// Why a job of `spec` does not fit next to `used`, if it does not.
+    fn refusal(&self, used: &SharedUse, spec: &JobSpec) -> Option<String> {
+        let one = SharedUse::of(spec);
+        let full = if self.jobs.is_some_and(|max| used.jobs + one.jobs > max) {
+            "Spaces"
+        } else if self
+            .memory_mb
+            .is_some_and(|max| used.memory_mb.saturating_add(one.memory_mb) > max)
+        {
+            "memory"
+        } else if one.macos_vms > 0
+            && self
+                .macos_vms
+                .is_some_and(|max| used.macos_vms + one.macos_vms > max)
+        {
+            "macOS VMs"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "no room for another job: this host's owner limits the {full} other accounts may use"
+        ))
+    }
+}
+
+/// Most jobs of one account the host is shared with kept on record (ended
+/// ones stay for [`NodeConfig::retention`]).
+pub const MAX_SHARED_RECORDS: usize = 20_000;
+/// Most bytes of output of such an account's ended jobs held in memory.
+pub const MAX_SHARED_OUTPUT: usize = 256 * 1024 * 1024;
+/// Most schedulers of one account whose terms are kept.
+const MAX_LEASES: usize = 1024;
+/// Longest reason of a cancel kept.
+const MAX_REASON: usize = 1000;
 
 /// How a [`NodeJobs`] runs.
 #[derive(Clone, Debug)]
@@ -304,7 +407,28 @@ struct RunHandle {
     token: CancellationToken,
     /// A gang member: stopped here when its scheduler goes silent.
     gang: bool,
+    /// Its scheduler held a lease here when it started: only that lease
+    /// keeps it alive. One started after the lease lapsed (by an older
+    /// scheduler that took over and names no term) lives by feed calls.
+    leased: bool,
     started: Instant,
+}
+
+/// The newest term of a scheduler seen here, and when it last said so.
+struct Lease {
+    term: u64,
+    at: Instant,
+}
+
+/// What a feed call says of its scheduler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    /// It names no term (from before leases).
+    NoTerm,
+    /// It renewed its lease.
+    Leased,
+    /// Its term is over (a newer coordinator of the same jobs has called).
+    Stale,
 }
 
 #[derive(Default)]
@@ -319,8 +443,11 @@ struct Inner {
     last_seq: u64,
     /// Running attempts, for cancels.
     runs: HashMap<String, RunHandle>,
-    /// The last feed call of each scheduler ([`owner_key`]).
+    /// The last feed call without a term of each account ([`owner_key`]).
     contact: HashMap<String, Instant>,
+    /// The lease of each scheduler that names its term ([`scheduler_key`]):
+    /// its members live by it, not by `contact`.
+    leases: HashMap<String, Lease>,
     used_millicpus: u64,
     used_memory_mb: u64,
     /// Video memory the accepted jobs asked for (MiB).
@@ -332,20 +459,31 @@ struct Inner {
     /// to take once started: their Spaces may not have allocated it yet, so
     /// the available-memory floor counts it as already gone.
     warming: std::collections::VecDeque<(std::time::Instant, u64)>,
+    /// What the running jobs of other accounts than the owner's use.
+    shared: SharedUse,
     /// `vm` jobs accepted in the last [`WARMUP`] and the VM memory each is
     /// expected to take ([`expected_vm_mb`]).
     vm_warming: std::collections::VecDeque<(std::time::Instant, u64)>,
 }
 
+/// How long the runner waits for a job Space it removes itself.
+const REMOVE_WITHIN: Duration = Duration::from_secs(300);
+
 /// Job Spaces a restarted runner removes at once.
 const RECOVER_PARALLEL: usize = 32;
 
 /// How often the host checks whether a gang member's scheduler went silent.
-const SELF_FENCE_TICK: Duration = Duration::from_secs(1);
+pub const SELF_FENCE_TICK: Duration = Duration::from_secs(1);
 
 /// How long a newly accepted job counts against available memory before
 /// its Space has started and shows up in what the machine reports.
 const WARMUP: Duration = Duration::from_secs(90);
+
+/// Bytes of output one answer of the change feed holds (one record always
+/// goes, whatever its size). Far enough under the links'
+/// [`cua_spacesd_client::MAX_MESSAGE_BYTES`] that the rest of the answer fits
+/// too: an answer over it would fail at the same cursor forever.
+const MAX_FEED_BYTES: usize = 32 * 1024 * 1024;
 
 /// What one delivered job came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -358,6 +496,18 @@ pub enum Ack {
     Rejected(String),
     /// Older than an attempt seen, or fenced.
     Stale(String),
+}
+
+/// The answer to a batch: one acknowledgement per spec, in order.
+fn answer(specs: &[JobSpec], acks: Vec<Option<Ack>>) -> Vec<pb::HostJobAck> {
+    specs
+        .iter()
+        .zip(acks)
+        .map(|(s, a)| {
+            a.unwrap_or_else(|| Ack::Rejected("not decided".into()))
+                .to_pb(&s.job_id, s.attempt)
+        })
+        .collect()
 }
 
 impl Ack {
@@ -475,7 +625,7 @@ impl NodeJobs {
             }
             publish_changed.send_replace(last);
         });
-        let writer = Writer::start(&cfg.dir, loaded.last_seq, publish)?;
+        let writer = Writer::start(&cfg.dir, loaded.last_seq, cfg.retention, publish)?;
         let me = Arc::new(Self {
             cfg,
             exec,
@@ -534,18 +684,21 @@ impl NodeJobs {
         if after.is_zero() {
             return;
         }
-        let mut g = self.inner.lock().expect("jobs");
+        let mut guard = self.inner.lock().expect("jobs");
+        let g = &mut *guard;
         let due: Vec<(String, u64)> = g
             .runs
             .iter()
             .filter(|(_, r)| r.gang && !r.token.is_cancelled())
             .filter_map(|(id, r)| {
-                // Silent since its last feed call, or since it started when
-                // there was none since.
-                let last = g
-                    .contact
-                    .get(owner_key(id))
-                    .map_or(r.started, |c| (*c).max(r.started));
+                // Silent since its lease was last renewed (its last feed
+                // call, for a scheduler that names no term), or since it
+                // started when there was none since.
+                let last = match g.leases.get(scheduler_key(id)) {
+                    Some(l) if r.leased || l.at > r.started => Some(l.at),
+                    _ => g.contact.get(owner_key(id)).copied(),
+                }
+                .map_or(r.started, |c| c.max(r.started));
                 let silent = last.elapsed();
                 (silent >= after).then(|| (id.clone(), silent.as_secs()))
             })
@@ -561,14 +714,57 @@ impl NodeJobs {
                 r.token.cancel();
             }
         }
+        // A term is remembered as long as any other fence here, so that an
+        // older one cannot come back once it lapsed, and at least until the
+        // members that live by it ended.
+        let keep = after.max(self.cfg.retention);
+        let live: HashSet<&str> = g
+            .runs
+            .iter()
+            .filter(|(_, r)| r.gang)
+            .map(|(id, _)| scheduler_key(id))
+            .collect();
+        g.leases
+            .retain(|k, l| l.at.elapsed() < keep || live.contains(k.as_str()));
     }
 
-    /// Releases the start barriers a scheduler names (`owner`: its account
-    /// on a shared host): only attempts running here.
+    /// Renews the lease `refs` carry, if any.
+    fn renew(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) -> Caller {
+        let Some((term, scheduler)) = refs.iter().find_map(parse_lease) else {
+            return Caller::NoTerm;
+        };
+        let key = match owner {
+            Some(o) => Self::owned_id(o, scheduler),
+            None => scheduler.to_string(),
+        };
+        let mut g = self.inner.lock().expect("jobs");
+        if !g.leases.contains_key(&key) {
+            let of = owner_key(&key);
+            let held = g.leases.keys().filter(|k| owner_key(k) == of).count();
+            if key.len() > 2 * MAX_ID || held >= MAX_LEASES {
+                return Caller::NoTerm;
+            }
+        }
+        let at = Instant::now();
+        let l = g.leases.entry(key).or_insert(Lease { term, at });
+        if term < l.term {
+            return Caller::Stale;
+        }
+        *l = Lease { term, at };
+        Caller::Leased
+    }
+
+    /// Renews the scheduler's lease ([`lease_ref`]) and releases the start
+    /// barriers it names (`owner`: its account on a shared host): only
+    /// attempts running here, and nothing for a scheduler whose term is over.
     pub fn release(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) {
-        if refs.is_empty() {
+        if refs.is_empty() || self.renew(owner, refs) == Caller::Stale {
             return;
         }
+        self.release_barriers(owner, refs);
+    }
+
+    fn release_barriers(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) {
         let live: Vec<(String, u32)> = {
             let g = self.inner.lock().expect("jobs");
             refs.iter()
@@ -643,16 +839,18 @@ impl NodeJobs {
         let want_mem: u64 = specs
             .iter()
             .filter(|s| s.invalid().is_none())
-            .map(|s| s.memory_mb)
-            .sum();
+            .fold(0, |sum, s| sum.saturating_add(s.memory_mb));
         let cpu = (g.used_millicpus + u64::from(ext.millicpus) + want_cpu)
             .saturating_sub(u64::from(self.cfg.millicpus_total));
         let mut mem =
-            (g.used_memory_mb + ext.memory_mb + want_mem).saturating_sub(self.cfg.memory_total_mb);
+            memory_with(g.used_memory_mb, &ext, want_mem).saturating_sub(self.cfg.memory_total_mb);
         if self.cfg.min_available_mb > 0
             && let Some(avail) = crate::sysinfo::available_memory_mb()
         {
-            let need = self.cfg.min_available_mb + self.expected_mb(want_mem);
+            let need = self
+                .cfg
+                .min_available_mb
+                .saturating_add(self.expected_mb(want_mem));
             mem = mem.max(need.saturating_sub(avail));
         }
         (cpu.min(u64::from(u32::MAX)) as u32, mem)
@@ -692,42 +890,52 @@ impl NodeJobs {
     async fn recover(self: Arc<Self>, crashed: Vec<JobRecord>) {
         use futures_util::StreamExt as _;
         // Many at once: a busy host restarts with hundreds of job Spaces,
-        // and each delete takes seconds under load.
-        let removed: Vec<JobRecord> = futures_util::stream::iter(crashed)
-            .map(|r| {
+        // and each delete takes seconds under load. Each job ends as its own
+        // Space is gone: one slow delete does not hold back the others.
+        futures_util::stream::iter(crashed)
+            .for_each_concurrent(RECOVER_PARALLEL, |mut r| {
                 let me = self.clone();
                 async move {
                     if !r.space.is_empty() {
-                        me.exec.remove_space(&r.space).await;
+                        me.remove_space(&r.space).await;
                     }
                     me.recovering
                         .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    r
+                    r.state = StateWord(HostJobState::Error);
+                    r.error = "the host's job runner restarted during the job".into();
+                    r.finished_at_ms = now_ms();
+                    {
+                        let mut g = me.inner.lock().expect("jobs");
+                        match g.jobs.get_mut(&r.job_id) {
+                            Some(live)
+                                if live.attempt == r.attempt
+                                    && live.state() == HostJobState::Running =>
+                            {
+                                *live = r.clone();
+                            }
+                            _ => return,
+                        }
+                    }
+                    let _ = me.writer.append(vec![r], false).await;
                 }
             })
-            .buffer_unordered(RECOVER_PARALLEL)
-            .collect()
             .await;
-        let mut ended = Vec::new();
-        for mut r in removed {
-            r.state = StateWord(HostJobState::Error);
-            r.error = "the host's job runner restarted during the job".into();
-            r.finished_at_ms = now_ms();
-            {
-                let mut g = self.inner.lock().expect("jobs");
-                if let Some(live) = g.jobs.get_mut(&r.job_id)
-                    && live.attempt == r.attempt
-                    && live.state() == HostJobState::Running
-                {
-                    *live = r.clone();
-                } else {
-                    continue;
-                }
-            }
-            ended.push(r);
-        }
-        if !ended.is_empty() {
-            let _ = self.writer.append(ended, false).await;
+    }
+
+    /// [`JobExecutor::remove_space`], waited for at most [`REMOVE_WITHIN`]: a
+    /// runtime that hangs keeps its Space, not the whole host. The removal
+    /// itself goes on.
+    async fn remove_space(&self, space: &str) {
+        let (exec, name) = (self.exec.clone(), space.to_string());
+        let removal = tokio::spawn(async move { exec.remove_space(&name).await });
+        match tokio::time::timeout(REMOVE_WITHIN, removal).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(space, "removing a job's Space failed: {e}"),
+            Err(_) => tracing::warn!(
+                space,
+                "removing a job's Space takes over {} s; not waiting for it any longer",
+                REMOVE_WITHIN.as_secs()
+            ),
         }
     }
 
@@ -913,6 +1121,14 @@ impl NodeJobs {
             ));
         }
         let kind = self.exec.kind_of(spec);
+        // What the host picked for another account must be what it offers:
+        // the owner's own Space is not a fallback.
+        if !spec.shared_with.is_empty() && !offers.kinds.contains(&kind) {
+            return Some(format!(
+                "this host does not create {kind} Spaces (it offers {})",
+                offers.kinds.join(", ")
+            ));
+        }
         if let Some((max, why)) = self.exec.kind_limit(&kind) {
             let running = g.running_by_kind.get(&kind).copied().unwrap_or(0);
             if running >= max {
@@ -960,7 +1176,7 @@ impl NodeJobs {
                 ));
             }
         }
-        let mem = g.used_memory_mb + ext.memory_mb + want_mem;
+        let mem = memory_with(g.used_memory_mb, ext, want_mem);
         if mem > self.cfg.memory_total_mb {
             return Some(format!(
                 "not enough memory free ({} of {} MiB reserved)",
@@ -1006,7 +1222,17 @@ impl NodeJobs {
         specs: Vec<pb::HostJobSpec>,
         scheduler: &str,
     ) -> Vec<pb::HostJobAck> {
-        let specs: Vec<JobSpec> = specs.iter().take(MAX_BATCH).map(JobSpec::from_pb).collect();
+        let specs = specs.iter().take(MAX_BATCH).map(JobSpec::from_pb).collect();
+        self.run_specs(specs, scheduler, &SharedRoom::default())
+            .await
+    }
+
+    async fn run_specs(
+        self: &Arc<Self>,
+        specs: Vec<JobSpec>,
+        scheduler: &str,
+        room: &SharedRoom,
+    ) -> Vec<pb::HostJobAck> {
         // Reclaiming comes before refusing: what idle warm members and
         // expired or orphaned Spaces hold is freed, then the batch is judged.
         let reclaim = self.reclaim.lock().expect("reclaim").clone();
@@ -1025,8 +1251,16 @@ impl NodeJobs {
         let mut to_write = Vec::new();
         {
             let mut g = self.inner.lock().expect("jobs");
+            // One batch is one account's.
+            let mut on_record = specs
+                .iter()
+                .find(|s| !s.shared_with.is_empty())
+                .map(|s| OnRecord::of(&g, owner_key(&s.job_id)));
             for (i, spec) in specs.iter().enumerate() {
-                if let Some(why) = spec.invalid() {
+                if let Some(why) = spec
+                    .invalid()
+                    .or_else(|| crate::model::shared_refusal(spec))
+                {
                     acks[i] = Some(Ack::Rejected(why));
                     continue;
                 }
@@ -1059,7 +1293,17 @@ impl NodeJobs {
                         continue;
                     }
                 }
-                if let Some(why) = self.no_room(&g, &ext, spec) {
+                let shared = !spec.shared_with.is_empty();
+                let why = self.no_room(&g, &ext, spec).or_else(|| {
+                    if !shared {
+                        return None;
+                    }
+                    on_record
+                        .as_ref()
+                        .and_then(|r| r.refusal(prev.is_none()))
+                        .or_else(|| room.refusal(&g.shared, spec))
+                });
+                if let Some(why) = why {
                     acks[i] = Some(Ack::Rejected(why));
                     continue;
                 }
@@ -1079,7 +1323,9 @@ impl NodeJobs {
                 let (cpu, mem) = reservation(spec);
                 g.used_millicpus += cpu;
                 g.used_memory_mb += mem;
-                g.used_vram_mb += crate::model::vram_request_mb(&spec.accelerator);
+                g.used_vram_mb = g
+                    .used_vram_mb
+                    .saturating_add(crate::model::vram_request_mb(&spec.accelerator));
                 if spec.kind == "vm"
                     && let Some(v) = crate::sysinfo::vm_capacity()
                 {
@@ -1096,16 +1342,30 @@ impl NodeJobs {
                     let mb = self.expected_mb(spec.memory_mb);
                     g.warming.push_back((now, mb));
                 }
+                if shared {
+                    let one = SharedUse::of(spec);
+                    g.shared.jobs += one.jobs;
+                    g.shared.memory_mb = g.shared.memory_mb.saturating_add(one.memory_mb);
+                    g.shared.macos_vms += one.macos_vms;
+                    if let Some(r) = on_record.as_mut().filter(|_| prev.is_none()) {
+                        r.jobs += 1;
+                    }
+                }
                 g.running += 1;
                 *g.running_by_kind.entry(kinds[i].clone()).or_default() += 1;
                 // Make the attempt cancelable as soon as it is visible as
                 // running. A cancel or a newer attempt can arrive while the
                 // ledger write below is still in flight.
                 let token = CancellationToken::new();
+                let leased = g
+                    .leases
+                    .get(scheduler_key(&spec.job_id))
+                    .is_some_and(|l| l.at.elapsed() < self.fence_after());
                 let run = RunHandle {
                     attempt: spec.attempt,
                     token: token.clone(),
                     gang: is_gang_member(spec),
+                    leased,
                     started: Instant::now(),
                 };
                 if let Some(old) = g.runs.insert(spec.job_id.clone(), run) {
@@ -1117,61 +1377,77 @@ impl NodeJobs {
                 accepted.push((i, prev, token));
             }
         }
-        if !to_write.is_empty() {
-            match self.writer.append(to_write, true).await {
-                Ok(seqs) => {
-                    for ((i, _, token), seq) in accepted.into_iter().zip(seqs) {
-                        let mut spec = specs[i].clone();
-                        // The executor sees the kind it runs as here.
-                        spec.kind = kinds[i].clone();
-                        if let Some(Ack::Accepted(rec)) = &mut acks[i] {
-                            rec.seq = seq;
-                        }
-                        let me = self.clone();
-                        tokio::spawn(async move { me.execute(spec, token).await });
+        if to_write.is_empty() {
+            return answer(&specs, acks);
+        }
+        // From here the jobs are on record as running and hold their
+        // capacity, so this part must reach its end even when the caller
+        // stops waiting (an RPC whose client hung up drops its handler).
+        let commit = self.clone().commit(specs, kinds, accepted, acks, to_write);
+        match tokio::spawn(commit).await {
+            Ok(acks) => acks,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // Only a runtime that is shutting down cancels it: the next open
+            // of the ledger settles what was written.
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Makes the acceptances durable, then starts them (or takes them back).
+    async fn commit(
+        self: Arc<Self>,
+        specs: Vec<JobSpec>,
+        kinds: Vec<String>,
+        accepted: Vec<(usize, Option<JobRecord>, CancellationToken)>,
+        mut acks: Vec<Option<Ack>>,
+        to_write: Vec<JobRecord>,
+    ) -> Vec<pb::HostJobAck> {
+        match self.writer.append(to_write, true).await {
+            Ok(seqs) => {
+                for ((i, _, token), seq) in accepted.into_iter().zip(seqs) {
+                    let mut spec = specs[i].clone();
+                    // The executor sees the kind it runs as here.
+                    spec.kind = kinds[i].clone();
+                    if let Some(Ack::Accepted(rec)) = &mut acks[i] {
+                        rec.seq = seq;
                     }
+                    let me = self.clone();
+                    tokio::spawn(async move { me.execute(spec, token).await });
                 }
-                Err(e) => {
-                    let mut g = self.inner.lock().expect("jobs");
-                    for (i, prev, _) in accepted.into_iter().rev() {
-                        let spec = &specs[i];
-                        release(&mut g, spec, &kinds[i]);
-                        acks[i] = Some(Ack::Rejected(format!(
-                            "this host could not record the job: {e}"
-                        )));
-                        if g.runs
-                            .get(&spec.job_id)
-                            .is_some_and(|r| r.attempt == spec.attempt)
-                        {
-                            g.runs.remove(&spec.job_id);
+            }
+            Err(e) => {
+                let mut g = self.inner.lock().expect("jobs");
+                for (i, prev, _) in accepted.into_iter().rev() {
+                    let spec = &specs[i];
+                    release(&mut g, spec, &kinds[i]);
+                    acks[i] = Some(Ack::Rejected(format!(
+                        "this host could not record the job: {e}"
+                    )));
+                    if g.runs
+                        .get(&spec.job_id)
+                        .is_some_and(|r| r.attempt == spec.attempt)
+                    {
+                        g.runs.remove(&spec.job_id);
+                    }
+                    // Do not roll back a newer delivery or fence.
+                    if g.jobs
+                        .get(&spec.job_id)
+                        .is_some_and(|r| r.attempt != spec.attempt)
+                    {
+                        continue;
+                    }
+                    match prev {
+                        Some(p) => {
+                            g.jobs.insert(spec.job_id.clone(), p);
                         }
-                        // Do not roll back a newer delivery or fence.
-                        if g.jobs
-                            .get(&spec.job_id)
-                            .is_some_and(|r| r.attempt != spec.attempt)
-                        {
-                            continue;
-                        }
-                        match prev {
-                            Some(p) => {
-                                g.jobs.insert(spec.job_id.clone(), p);
-                            }
-                            None => {
-                                g.jobs.remove(&spec.job_id);
-                            }
+                        None => {
+                            g.jobs.remove(&spec.job_id);
                         }
                     }
                 }
             }
         }
-        specs
-            .iter()
-            .zip(acks)
-            .map(|(s, a)| {
-                a.unwrap_or_else(|| Ack::Rejected("not decided".into()))
-                    .to_pb(&s.job_id, s.attempt)
-            })
-            .collect()
+        answer(&specs, acks)
     }
 
     async fn execute(self: Arc<Self>, spec: JobSpec, token: CancellationToken) {
@@ -1180,7 +1456,20 @@ impl NodeJobs {
         let outcome = if token.is_cancelled() {
             ExecOutcome::ended(ExecEnd::Canceled)
         } else {
-            self.exec.run(&spec, &space, token).await
+            // In a task of its own: an executor that panics ends this job,
+            // and what the job holds here is given back.
+            let (exec, job, name) = (self.exec.clone(), spec.clone(), space.clone());
+            let run = tokio::spawn(async move { exec.run(&job, &name, token).await });
+            match run.await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    tracing::error!(job = %spec.job_id, "running the job failed: {e}");
+                    self.remove_space(&space).await;
+                    ExecOutcome::ended(ExecEnd::Error(
+                        "the host's job runner failed while running the job".into(),
+                    ))
+                }
+            }
         };
         tracing::debug!(job = %spec.job_id, attempt = spec.attempt, ms = started.elapsed().as_millis() as u64, end = ?outcome.end, "job ended");
         let max = spec.max_output_bytes as usize;
@@ -1267,13 +1556,16 @@ impl NodeJobs {
         let reason = if reason.trim().is_empty() {
             "canceled".to_string()
         } else {
-            reason.trim().to_string()
+            reason.trim().chars().take(MAX_REASON).collect()
         };
         let tombstone = {
             let mut g = self.inner.lock().expect("jobs");
             if let Some(r) = g.jobs.get(job_id).cloned() {
                 if r.state() == HostJobState::Running && (attempt == 0 || r.attempt <= attempt) {
-                    if let Some(l) = g.jobs.get_mut(job_id) {
+                    // Why it stops is what stopped it, not a cancel that
+                    // was sent again meanwhile.
+                    let stopping = g.runs.get(job_id).is_some_and(|r| r.token.is_cancelled());
+                    if !stopping && let Some(l) = g.jobs.get_mut(job_id) {
                         l.error = reason.clone();
                     }
                     if let Some(run) = g.runs.get(job_id) {
@@ -1303,8 +1595,46 @@ impl NodeJobs {
         tombstone
     }
 
-    /// `ListHostJobs`: changes after `after_seq`, holding the call up to
-    /// `wait` while there are none.
+    /// One `ListHostJobs` call of a scheduler (`owner`: its account on a
+    /// shared host): [`NodeJobs::release`], then the feed. A call that names
+    /// a term is a sign of life only for the members of that scheduler, not
+    /// for others of the same account; one whose term is over is answered,
+    /// but nothing here lives by it.
+    pub async fn feed(
+        &self,
+        owner: Option<&str>,
+        req: &pb::ListHostJobsRequest,
+    ) -> pb::ListHostJobsResponse {
+        let prefix = owner.map(|o| format!("{o}/"));
+        let caller = self.renew(owner, &req.release);
+        if caller == Caller::NoTerm {
+            self.heard_from(prefix.as_deref());
+        }
+        if caller != Caller::Stale {
+            self.release_barriers(owner, &req.release);
+        }
+        self.changes(
+            req.after_seq,
+            req.limit,
+            Duration::from_millis(u64::from(req.wait_ms)),
+            !req.without_output,
+            prefix.as_deref(),
+        )
+        .await
+    }
+
+    /// A feed call is the sign of life of a scheduler that names no term
+    /// (self-fence); one that does lives by its lease ([`NodeJobs::renew`]).
+    fn heard_from(&self, prefix: Option<&str>) {
+        self.inner
+            .lock()
+            .expect("jobs")
+            .contact
+            .insert(prefix.unwrap_or("").to_string(), Instant::now());
+    }
+
+    /// The feed for a scheduler that names no term: changes after
+    /// `after_seq`, holding the call up to `wait` while there are none.
     pub async fn list(
         &self,
         after_seq: u64,
@@ -1312,11 +1642,12 @@ impl NodeJobs {
         wait: Duration,
         with_output: bool,
     ) -> pb::ListHostJobsResponse {
-        self.list_inner(after_seq, limit, wait, with_output, None)
+        self.heard_from(None);
+        self.changes(after_seq, limit, wait, with_output, None)
             .await
     }
 
-    async fn list_inner(
+    async fn changes(
         &self,
         after_seq: u64,
         limit: u32,
@@ -1326,12 +1657,6 @@ impl NodeJobs {
     ) -> pb::ListHostJobsResponse {
         let limit = if limit == 0 { 1000 } else { limit.min(5000) } as usize;
         let wait = wait.min(Duration::from_secs(30));
-        // A feed call is its scheduler's sign of life (self-fence).
-        self.inner
-            .lock()
-            .expect("jobs")
-            .contact
-            .insert(prefix.unwrap_or("").to_string(), Instant::now());
         let deadline = tokio::time::Instant::now() + wait;
         let mut rx = self.changed.subscribe();
         loop {
@@ -1357,22 +1682,29 @@ impl NodeJobs {
                 };
                 let mut next = after_seq;
                 let mut more = false;
+                let mut bytes = 0usize;
                 for (seq, id) in g.feed.range(after_seq.saturating_add(1)..) {
                     if jobs.len() >= limit {
                         more = true;
                         break;
                     }
-                    if let Some(r) = g.published.get(id) {
-                        match prefix {
-                            None => jobs.push(r.to_pb(with_output)),
-                            Some(p) => {
-                                if let Some(rest) = r.job_id.strip_prefix(p) {
-                                    let mut j = r.to_pb(with_output);
-                                    j.job_id = rest.to_string();
-                                    jobs.push(j);
-                                }
-                            }
+                    let mine = g.published.get(id).and_then(|r| {
+                        let name = match prefix {
+                            None => r.job_id.as_str(),
+                            Some(p) => r.job_id.strip_prefix(p)?,
+                        };
+                        Some((r, name))
+                    });
+                    if let Some((r, name)) = mine {
+                        let size = r.error.len() + if with_output { r.output_bytes() } else { 0 };
+                        if !jobs.is_empty() && bytes.saturating_add(size) > MAX_FEED_BYTES {
+                            more = true;
+                            break;
                         }
+                        bytes = bytes.saturating_add(size);
+                        let mut j = r.to_pb(with_output);
+                        j.job_id = name.to_string();
+                        jobs.push(j);
                     }
                     next = *seq;
                 }
@@ -1424,17 +1756,54 @@ impl NodeJobs {
     pub async fn run_batch_for(
         self: &Arc<Self>,
         owner: &str,
-        mut specs: Vec<pb::HostJobSpec>,
+        specs: Vec<pb::HostJobSpec>,
         scheduler: &str,
     ) -> Vec<pb::HostJobAck> {
-        for s in &mut specs {
-            s.job_id = Self::owned_id(owner, &s.job_id);
-            // A run's data on this host is the account's own too.
-            if !s.run_id.is_empty() {
-                s.run_id = Self::owned_id(owner, &s.run_id);
-            }
-        }
-        let mut acks = self.run_batch(specs, &format!("{owner}/{scheduler}")).await;
+        self.run_owned(owner, specs, scheduler, None).await
+    }
+
+    /// [`NodeJobs::run_batch_for`] for `account`, one this host is shared
+    /// with, not its owner: its jobs get nothing that is the owner's
+    /// ([`crate::model::shared_refusal`], [`JobSpec::shared_with`]) and fit in
+    /// `room` together with those of the other accounts. What each names
+    /// (its image) is the caller's to check first.
+    pub async fn run_batch_shared(
+        self: &Arc<Self>,
+        account: &str,
+        specs: Vec<pb::HostJobSpec>,
+        scheduler: &str,
+        room: &SharedRoom,
+    ) -> Vec<pb::HostJobAck> {
+        let scheduler: String = scheduler.chars().take(MAX_ID).collect();
+        self.run_owned(account, specs, &scheduler, Some(room)).await
+    }
+
+    async fn run_owned(
+        self: &Arc<Self>,
+        owner: &str,
+        specs: Vec<pb::HostJobSpec>,
+        scheduler: &str,
+        shared: Option<&SharedRoom>,
+    ) -> Vec<pb::HostJobAck> {
+        let specs = specs
+            .iter()
+            .take(MAX_BATCH)
+            .map(|s| {
+                let mut s = JobSpec::from_pb(s);
+                s.job_id = Self::owned_id(owner, &s.job_id);
+                // A run's data on this host is the account's own too.
+                if !s.run_id.is_empty() {
+                    s.run_id = Self::owned_id(owner, &s.run_id);
+                }
+                if shared.is_some() {
+                    s.shared_with = owner.to_string();
+                }
+                s
+            })
+            .collect();
+        let scheduler = format!("{owner}/{scheduler}");
+        let room = shared.copied().unwrap_or_default();
+        let mut acks = self.run_specs(specs, &scheduler, &room).await;
         for a in &mut acks {
             if let Some(rest) = a.job_id.strip_prefix(&format!("{owner}/")) {
                 a.job_id = rest.to_string();
@@ -1459,14 +1828,38 @@ impl NodeJobs {
         wait: Duration,
         with_output: bool,
     ) -> pb::ListHostJobsResponse {
-        self.list_inner(
-            after_seq,
-            limit,
-            wait,
-            with_output,
-            Some(&format!("{owner}/")),
-        )
-        .await
+        let prefix = format!("{owner}/");
+        self.heard_from(Some(&prefix));
+        self.changes(after_seq, limit, wait, with_output, Some(&prefix))
+            .await
+    }
+
+    /// What the running jobs of the accounts this host is shared with use.
+    pub fn shared_use(&self) -> SharedUse {
+        self.inner.lock().expect("jobs").shared
+    }
+
+    /// [`NodeJobs::cancel_for`] for `account`, one this host is shared with:
+    /// a cancel of a job never seen here is a record too, and refused when
+    /// the account has its most.
+    pub async fn cancel_shared(
+        &self,
+        account: &str,
+        job_id: &str,
+        attempt: u32,
+        reason: &str,
+    ) -> Result<pb::HostJob, String> {
+        let id = Self::owned_id(account, job_id);
+        let refused = {
+            let g = self.inner.lock().expect("jobs");
+            (!g.jobs.contains_key(&id))
+                .then(|| OnRecord::of(&g, owner_key(&id)).too_many())
+                .flatten()
+        };
+        match refused {
+            Some(why) => Err(why),
+            None => Ok(self.cancel_for(account, job_id, attempt, reason).await),
+        }
     }
 
     /// [`NodeJobs::cancel`] for `owner`.
@@ -1484,6 +1877,45 @@ impl NodeJobs {
     }
 }
 
+/// What the host keeps of one account's jobs.
+struct OnRecord {
+    jobs: usize,
+    output: usize,
+}
+
+impl OnRecord {
+    /// Of the jobs under `prefix` ([`owner_key`]).
+    fn of(g: &Inner, prefix: &str) -> Self {
+        Self {
+            jobs: g.jobs.keys().filter(|id| id.starts_with(prefix)).count(),
+            output: g
+                .published
+                .iter()
+                .filter(|(id, _)| id.starts_with(prefix))
+                .map(|(_, r)| r.output_bytes())
+                .sum(),
+        }
+    }
+
+    fn too_many(&self) -> Option<String> {
+        (self.jobs >= MAX_SHARED_RECORDS).then(|| {
+            format!("this account has its most jobs on record here ({MAX_SHARED_RECORDS})")
+        })
+    }
+
+    /// Why the account runs no more jobs now, if so (`new`: one not on
+    /// record yet).
+    fn refusal(&self, new: bool) -> Option<String> {
+        if self.output >= MAX_SHARED_OUTPUT {
+            return Some(format!(
+                "this account's ended jobs hold their most output here ({} MiB)",
+                MAX_SHARED_OUTPUT / (1024 * 1024)
+            ));
+        }
+        self.too_many().filter(|_| new)
+    }
+}
+
 /// What a job of `spec` reserves here, (millicpus, MiB): a `vm` Space's
 /// vCPUs share host CPUs by the VM runtime's overcommit, and its memory is
 /// measured ([`crate::sysinfo::vm_capacity`]) rather than reserved when a
@@ -1494,6 +1926,12 @@ fn reservation(spec: &JobSpec) -> (u64, u64) {
     } else {
         (u64::from(spec.millicpus), spec.memory_mb)
     }
+}
+
+/// Memory reserved with `want` more, a number a caller picks (never wrapped
+/// around to one that fits).
+fn memory_with(used: u64, ext: &External, want: u64) -> u64 {
+    used.saturating_add(ext.memory_mb).saturating_add(want)
 }
 
 /// What one more VM of `memory_mb` is expected to use on a host whose
@@ -1523,6 +1961,12 @@ fn release(g: &mut Inner, spec: &JobSpec, kind: &str) {
     g.used_vram_mb = g
         .used_vram_mb
         .saturating_sub(crate::model::vram_request_mb(&spec.accelerator));
+    if !spec.shared_with.is_empty() {
+        let one = SharedUse::of(spec);
+        g.shared.jobs = g.shared.jobs.saturating_sub(one.jobs);
+        g.shared.memory_mb = g.shared.memory_mb.saturating_sub(one.memory_mb);
+        g.shared.macos_vms = g.shared.macos_vms.saturating_sub(one.macos_vms);
+    }
     g.running = g.running.saturating_sub(1);
     if let Some(n) = g.running_by_kind.get_mut(kind) {
         *n = n.saturating_sub(1);

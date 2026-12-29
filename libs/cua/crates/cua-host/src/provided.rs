@@ -166,6 +166,27 @@ pub struct ProvidedSpace {
     /// loopback), not on the host's direct address.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub routed: bool,
+    /// The creator's role on this host then: `owner` or `shared` (empty: a
+    /// record from before it was kept).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_by_role: String,
+    /// The key of the create that made it: the same account asking again
+    /// with it gets this Space, not a second one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub create_key: String,
+    /// The network tree it is in (empty: its own).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree: String,
+    /// Which sandbox of its name it is, with `sandbox_created_at`: the
+    /// ownership id of the create that made the sandbox (`None`: it has none,
+    /// as a fork).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_create_id: Option<String>,
+    /// When its sandbox was created, as the sandbox's own state says (empty:
+    /// a record from before it was kept). A sandbox of the same name with
+    /// another identity is not this Space.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sandbox_created_at: String,
 }
 
 impl std::fmt::Debug for ProvidedSpace {
@@ -188,6 +209,11 @@ impl std::fmt::Debug for ProvidedSpace {
             .field("memory_mb", &self.memory_mb)
             .field("disk_gb", &self.disk_gb)
             .field("routed", &self.routed)
+            .field("created_by_role", &self.created_by_role)
+            .field("create_key", &self.create_key)
+            .field("tree", &self.tree)
+            .field("sandbox_create_id", &self.sandbox_create_id)
+            .field("sandbox_created_at", &self.sandbox_created_at)
             .finish()
     }
 }
@@ -359,8 +385,16 @@ struct AuditLine {
 }
 
 const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-/// Lines read at most.
-const MAX_AUDIT_LINES: usize = 200_000;
+/// Lines read of one file at most: more than a build that never moved a full
+/// log aside could write (200,001).
+const MAX_AUDIT_LINES: usize = 250_000;
+/// A log with this many lines is moved to `<path>.1` (replacing the one
+/// before) and the chain goes on in a new file, so the work and the disk an
+/// entry takes stay bounded and a flood of them never stops the audit.
+const ROTATE_AUDIT_LINES: usize = 20_000;
+/// Characters kept of a detail, and of each other field.
+const MAX_AUDIT_DETAIL: usize = 500;
+const MAX_AUDIT_FIELD: usize = 200;
 
 fn audit_hash(body: &AuditBody) -> String {
     let json = serde_json::to_string(body).expect("serializable");
@@ -396,14 +430,23 @@ pub struct SpacesAuditReport {
     pub error: Option<String>,
 }
 
-fn read_chain(path: &Path) -> std::result::Result<(Vec<AuditLine>, Option<String>), Error> {
+fn rotated_audit_path(host_dir: &Path) -> PathBuf {
+    host_dir.join("spaces-audit.jsonl.1")
+}
+
+/// The verified lines of one audit file and what is wrong after them. The
+/// first follows `prev`; `None`: whatever it names (what came before it was
+/// moved aside).
+fn read_chain(
+    path: &Path,
+    mut prev: Option<String>,
+) -> std::result::Result<(Vec<AuditLine>, Option<String>), Error> {
     let f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], None)),
         Err(e) => return Err(e.into()),
     };
     let mut out = Vec::new();
-    let mut prev = GENESIS.to_string();
     for (i, line) in BufReader::new(f).lines().enumerate() {
         if i >= MAX_AUDIT_LINES {
             return Ok((out, Some("audit log too long to verify".into())));
@@ -417,47 +460,77 @@ fn read_chain(path: &Path) -> std::result::Result<(Vec<AuditLine>, Option<String
         let Ok(e) = serde_json::from_str::<AuditLine>(&line) else {
             return Ok((out, Some(format!("line {}: malformed", i + 1))));
         };
-        if e.body.prev != prev {
+        if prev.as_ref().is_some_and(|prev| e.body.prev != *prev) {
             return Ok((out, Some(format!("line {}: chain broken", i + 1))));
         }
         if audit_hash(&e.body) != e.hash {
             return Ok((out, Some(format!("line {}: altered", i + 1))));
         }
-        prev = e.hash.clone();
+        prev = Some(e.hash.clone());
         out.push(e);
     }
     Ok((out, None))
 }
 
+/// The verified lines of the log moved aside, what is wrong in it, and the
+/// hash the current log goes on from (the genesis when none was moved aside).
+#[allow(clippy::type_complexity)]
+fn read_rotated(
+    host_dir: &Path,
+) -> std::result::Result<(Vec<AuditLine>, Option<String>, String), Error> {
+    let (lines, error) = read_chain(&rotated_audit_path(host_dir), None)?;
+    let tail = lines
+        .last()
+        .map_or_else(|| GENESIS.to_string(), |l| l.hash.clone());
+    Ok((lines, error, tail))
+}
+
 /// Appends one event to the host's Spaces audit (hash-chained after the
 /// last verified line; a log that no longer verifies is refused rather
 /// than extended, so tampering stays visible).
+///
+/// One writer at a time, in every process (the daemon and the CLI both
+/// write): two that chained after the same line broke the chain, and with it
+/// every later entry.
 pub fn audit(host_dir: &Path, action: &str, who: &str, space: &str, detail: &str) -> Result<()> {
     std::fs::create_dir_all(host_dir)?;
     let path = audit_path(host_dir);
-    let (lines, error) = read_chain(&path)?;
-    if let Some(e) = error {
+    let lock = cua_home::open_private(
+        &host_dir.join("spaces-audit.lock"),
+        std::fs::File::options().create(true).append(true),
+    )?;
+    // Released when `lock` is closed, also if this process dies.
+    lock.lock()?;
+    let (older, older_error, tail) = read_rotated(host_dir)?;
+    let (lines, error) = read_chain(&path, Some(tail))?;
+    if let Some(e) = older_error.or(error) {
         return Err(Error::Internal(format!(
             "{}: {e}; not appending to an altered audit log",
             path.display()
         )));
     }
+    if lines.len() >= ROTATE_AUDIT_LINES {
+        std::fs::rename(&path, rotated_audit_path(host_dir))?;
+    }
     let (seq, prev) = lines
         .last()
+        .or(older.last())
         .map(|l| (l.body.seq + 1, l.hash.clone()))
         .unwrap_or((0, GENESIS.to_string()));
+    let field = |s: &str| s.chars().take(MAX_AUDIT_FIELD).collect::<String>();
     let body = AuditBody {
         seq,
         ts_ms: crate::host::now_ms(),
-        action: action.into(),
-        who: who.into(),
-        space: space.into(),
-        detail: detail.chars().take(500).collect(),
+        action: field(action),
+        who: field(who),
+        space: field(space),
+        detail: detail.chars().take(MAX_AUDIT_DETAIL).collect(),
         prev,
     };
     let hash = audit_hash(&body);
     let line = serde_json::to_string(&AuditLine { body, hash })
-        .map_err(|e| Error::Internal(e.to_string()))?;
+        .map_err(|e| Error::Internal(e.to_string()))?
+        + "\n";
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -466,7 +539,12 @@ pub fn audit(host_dir: &Path, action: &str, who: &str, space: &str, detail: &str
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut f = opts.open(&path)?;
-    writeln!(f, "{line}")?;
+    let before = f.metadata()?.len();
+    if let Err(e) = f.write_all(line.as_bytes()) {
+        // Half a line (a full disk) would break the chain for good.
+        let _ = f.set_len(before);
+        return Err(e.into());
+    }
     f.sync_all()?;
     Ok(())
 }
@@ -474,10 +552,20 @@ pub fn audit(host_dir: &Path, action: &str, who: &str, space: &str, detail: &str
 /// The newest `limit` audit events, newest first, and whether the chain
 /// verified.
 pub fn read_audit(host_dir: &Path, limit: usize) -> SpacesAuditReport {
-    match read_chain(&audit_path(host_dir)) {
-        Ok((lines, error)) => SpacesAuditReport {
-            recent: lines
+    // Not while an entry is written or the log is moved aside.
+    let lock = std::fs::File::open(host_dir.join("spaces-audit.lock"));
+    if let Ok(lock) = &lock {
+        let _ = lock.lock_shared();
+    }
+    let read = read_rotated(host_dir).and_then(|(older, older_error, tail)| {
+        let (lines, error) = read_chain(&audit_path(host_dir), Some(tail))?;
+        Ok((older, lines, older_error.or(error)))
+    });
+    match read {
+        Ok((older, lines, error)) => SpacesAuditReport {
+            recent: older
                 .into_iter()
+                .chain(lines)
                 .rev()
                 .take(limit)
                 .map(|l| SpacesAuditRecord {
@@ -620,6 +708,73 @@ pub fn describe_choices(machines: &[Machine]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Writes `n` entries to the log at once; the hash of the last.
+    fn many_entries(host_dir: &Path, n: usize) -> String {
+        let mut prev = GENESIS.to_string();
+        let mut text = String::new();
+        for seq in 0..n as u64 {
+            let body = AuditBody {
+                seq,
+                ts_ms: seq,
+                action: "refused".into(),
+                who: "a".into(),
+                space: "s".into(),
+                detail: String::new(),
+                prev,
+            };
+            let hash = audit_hash(&body);
+            prev = hash.clone();
+            text += &serde_json::to_string(&AuditLine { body, hash }).unwrap();
+            text.push('\n');
+        }
+        std::fs::write(audit_path(host_dir), text).unwrap();
+        prev
+    }
+
+    /// However many entries there are, the next one is written and the chain
+    /// holds across the file that was moved aside.
+    #[test]
+    fn a_flood_of_entries_never_stops_the_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // What a build that kept one file ended with.
+        many_entries(d, 200_001);
+        audit(d, "create", "ada", "relay:x", "first").unwrap();
+        audit(d, "delete", "ada", "relay:x", "second").unwrap();
+        let r = read_audit(d, 3);
+        assert_eq!(r.error, None);
+        let actions: Vec<&str> = r.recent.iter().map(|e| e.action.as_str()).collect();
+        assert_eq!(actions, ["delete", "create", "refused"]);
+        let now = std::fs::read_to_string(audit_path(d)).unwrap();
+        assert_eq!(now.lines().count(), 2, "an entry reads a bounded log");
+    }
+
+    /// A change in the file that was moved aside, or its loss, shows.
+    #[test]
+    fn a_log_moved_aside_is_still_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        many_entries(d, ROTATE_AUDIT_LINES);
+        audit(d, "create", "ada", "relay:x", "").unwrap();
+        let aside = rotated_audit_path(d);
+        let text = std::fs::read_to_string(&aside).unwrap();
+        std::fs::write(&aside, text.replacen("refused", "allowed", 1)).unwrap();
+        assert!(read_audit(d, 1).error.unwrap().contains("altered"));
+        assert!(audit(d, "create", "ada", "relay:x", "").is_err());
+        std::fs::remove_file(&aside).unwrap();
+        assert!(read_audit(d, 1).error.unwrap().contains("chain broken"));
+    }
+
+    #[test]
+    fn an_audit_entry_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "x".repeat(100_000);
+        audit(dir.path(), &long, &long, &long, &long).unwrap();
+        let len = std::fs::metadata(audit_path(dir.path())).unwrap().len();
+        assert!(len < 2_000, "{len} bytes");
+        assert_eq!(read_audit(dir.path(), 1).error, None);
+    }
 
     /// Records added from many threads at once are all kept.
     #[test]
@@ -774,6 +929,26 @@ mod tests {
                 .contains("altered")
         );
         assert!(audit(dir.path(), "create", "x", "y", "").is_err());
+    }
+
+    /// Creates and deletes running at once each get their line, and the chain
+    /// still verifies.
+    #[test]
+    fn concurrent_audits_keep_one_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let dir = dir.path();
+                s.spawn(move || {
+                    for i in 0..10 {
+                        audit(dir, "create", "ada", &format!("space-{t}-{i}"), "").unwrap();
+                    }
+                });
+            }
+        });
+        let r = read_audit(dir.path(), 1000);
+        assert_eq!(r.error, None);
+        assert_eq!(r.recent.len(), 80);
     }
 
     #[test]

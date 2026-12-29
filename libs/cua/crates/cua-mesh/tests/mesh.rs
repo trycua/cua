@@ -523,7 +523,7 @@ async fn removed_peers_are_cut() {
     roundtrip(&mut s, 1024).await;
     // The machine revokes the client; the next map drops it and its
     // connection ends.
-    assert!(machine.revoke(&client.node_key()));
+    assert!(machine.revoke(&client.node_key()).unwrap());
     coord.restart().await; // a fresh map is pushed on reconnect
     machine.wait_ready(READY).await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -974,4 +974,48 @@ async fn a_machine_back_online_is_dialed_again_at_once() {
         .await
         .expect("a machine back online is dialed again");
     roundtrip(&mut s, 1024).await;
+}
+
+/// A stream carries the role its peer had when it was opened, so a changed
+/// role ends the streams open then; the next one has the new role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_role_ends_the_streams_opened_with_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let coord = FakeCoordinator::start(Mode::Account).await;
+    let machine = node(&coord, NodeKind::Machine, dir.path(), "m", true).await;
+    let client = node(&coord, NodeKind::Client, dir.path(), "c", true).await;
+    wait_peer(&client, &machine.node_key()).await;
+    let roles = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (m, seen) = (machine.clone(), roles.clone());
+    tokio::spawn(async move {
+        while let Some(incoming) = m.accept().await {
+            let role = incoming.peer.grant.as_ref().map(|g| g.role.clone());
+            seen.lock().unwrap().push(role.unwrap_or_default());
+            tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(incoming.stream);
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    let key = machine.node_key();
+    let open = || client.open_stream(&key, "echo", None);
+    let mut s = open().await.unwrap();
+    roundtrip(&mut s, 1024).await;
+    // A map that changes nothing for the peer leaves its stream alone.
+    coord.set_client_role("owner");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    roundtrip(&mut s, 1024).await;
+
+    coord.set_client_role("viewer");
+    let mut buf = [0u8; 1];
+    let ended = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await;
+    assert!(
+        matches!(ended, Ok(Ok(0) | Err(_))),
+        "the stream opened as owner is still open"
+    );
+    let mut s = open().await.unwrap();
+    roundtrip(&mut s, 1024).await;
+    assert_eq!(*roles.lock().unwrap(), ["owner", "viewer"]);
+    client.shutdown();
+    machine.shutdown();
 }

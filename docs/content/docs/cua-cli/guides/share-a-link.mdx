@@ -30,6 +30,12 @@ prints the share instead: `id`, `url`, `access`, `target`, `owner`,
 | `--team` | Members of your team, signed in | Until you stop it |
 | `--public --ttl 1h` | Anyone with the link | After the TTL (60 s to 24 h, default 1 h) |
 
+A `--team` or `--public` share asks you to confirm it on this computer first,
+with Touch ID, Windows Hello or your password. The prompt names what is shared,
+with whom and for how long. An agent, a script or `--yes` cannot answer it for
+you, and nothing is shared if you decline or if this computer cannot ask: one
+with no desktop session, or a `cua` that does not come with the Cua app.
+
 `--ttl 10m` also works on private and team shares. `--name NAME` labels a share
 in the list.
 
@@ -82,7 +88,8 @@ one is sent to the same share on `m.cua.sh`.
 | Private and team links | Need the owner's account (or a team member for `--team`), checked for every request |
 | Public links | A random 160-bit token, an expiry, revocable with `cua share stop`, rate limited |
 | Nothing exposed without a check | The share gateway has no network address; only your relay-joined host reaches it |
-| Files and folders | Read-only (GET and HEAD), no `..`, no hidden files (`.git`, `.env`), no symlink that leaves the folder |
+| Team and public links | Go live only after you confirm them on this computer |
+| Files and folders | Read-only (GET and HEAD), no `..`, no hidden files (`.git`, `.env`), no symlink that leaves the folder or leads to a hidden file |
 | Audit | Every create, open and stop is a line in `<cua home>/share/audit.jsonl` (hash-chained) |
 
 ## From code and agents

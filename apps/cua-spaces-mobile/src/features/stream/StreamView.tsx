@@ -9,12 +9,17 @@ import Animated, { useAnimatedStyle, useSharedValue } from "react-native-reanima
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { WebView } from "react-native-webview";
 
-import { ControlNotAllowedError, type Scene, type StreamTicket } from "../../data/types";
+import { needsUnlock, useLock, VIEWER_FRESH_MS } from "../../auth/lock";
+import { ControlNotAllowedError, type InputAction, type Scene, type StreamTicket } from "../../data/types";
 import { useBackend } from "../../state/backend";
+import { usePrefs } from "../../state/prefs";
+import { isNetworkError } from "../../store/network";
 import { useTheme } from "../../theme/theme";
 import { Icon } from "../../ui/Icon";
 import { Text } from "../../ui/Text";
 import { Thumbnail } from "../../ui/Thumbnail";
+import { LockScreen } from "../auth/LockScreen";
+import { createInputQueue, type InputQueue } from "./inputQueue";
 
 export interface StreamProps {
   spaceId: string;
@@ -67,7 +72,9 @@ function Surface({ ticket, scene, loading, error }: { ticket: StreamTicket | nul
       source={{ uri: ticket.viewerUrl }}
       pointerEvents="none"
       style={{ flex: 1, backgroundColor: "#0b0c0f" }}
-      originWhitelist={origin ? [`${origin}/*`] : []}
+      // Every address comes to `allowedNavigation`. One left out of this list would be handed to the system instead, and the
+      // page could open other apps and sites on the phone by itself.
+      originWhitelist={["*"]}
       onShouldStartLoadWithRequest={(request) => allowedNavigation(origin, request.url)}
       javaScriptCanOpenWindowsAutomatically={false}
       setSupportMultipleWindows={false}
@@ -109,8 +116,50 @@ const KEYS = [
   ["Enter", "return"],
 ] as const;
 
-/** The live desktop of a Space: compact in the thread, full screen with touch controls. */
-export function StreamView({ spaceId, scene, mode, embedded, controlled, onClose, onExpand, onToggleControl }: StreamProps) {
+/** How soon a ticket that could not be renewed (or, offline, not made) is asked for again. */
+const TICKET_AGAIN_MS = 5_000;
+
+/**
+ * The live desktop of a Space: compact in the thread, full screen with touch controls. Wherever it is shown, it opens
+ * after an unlock no older than five minutes, and stays open until the app locks. Another Space is another desktop: no
+ * picture, zoom or typing carries over.
+ */
+export function StreamView(p: StreamProps) {
+  return (
+    <Unlocked key={p.spaceId} compact={p.mode === "compact"} onClose={p.onClose}>
+      <LiveDesktop {...p} />
+    </Unlocked>
+  );
+}
+
+function Unlocked({ compact, onClose, children }: { compact: boolean; onClose(): void; children: React.ReactNode }) {
+  const { c } = useTheme();
+  const backend = useBackend();
+  const required = usePrefs((s) => s.requireUnlock) && !backend.capabilities.sample;
+  const unlockedAt = useLock((s) => s.unlockedAt);
+  const open = useRef(false);
+  if (!needsUnlock({ required, unlockedAt, now: Date.now(), maxAgeMs: VIEWER_FRESH_MS })) open.current = true;
+  else if (unlockedAt === null) open.current = false;
+  if (open.current) return <>{children}</>;
+  const lock = <LockScreen title="Unlock to see this desktop" reason="Open the desktop of a computer" />;
+  if (!compact) return lock;
+  return (
+    <View style={{ marginHorizontal: 12, borderRadius: 12, overflow: "hidden", aspectRatio: 16 / 9 }}>
+      {lock}
+      <Pressable
+        onPress={onClose}
+        accessibilityRole="button"
+        accessibilityLabel="Fold back into the header"
+        hitSlop={6}
+        style={{ position: "absolute", top: 8, right: 8, width: 38, height: 38, borderRadius: 19, alignItems: "center", justifyContent: "center" }}
+      >
+        <Icon name="collapse" size={17} color={c.foreground} />
+      </Pressable>
+    </View>
+  );
+}
+
+function LiveDesktop({ spaceId, scene, mode, embedded, controlled, onClose, onExpand, onToggleControl }: StreamProps) {
   const insets = useSafeAreaInsets();
   const { c, reduceMotion } = useTheme();
   const backend = useBackend();
@@ -137,6 +186,7 @@ export function StreamView({ spaceId, scene, mode, embedded, controlled, onClose
         (t) => {
           if (!alive) return;
           setTicket(t);
+          setError(null);
           setLoading(false);
           // A ticket is short. The page is loaded again with a new one a minute before this one ends.
           if (t) timer = setTimeout(() => load(false), Math.max(30_000, t.expiresAtMs - Date.now() - 60_000));
@@ -145,6 +195,9 @@ export function StreamView({ spaceId, scene, mode, embedded, controlled, onClose
           if (!alive) return;
           setError(e instanceof Error ? e.message : String(e));
           setLoading(false);
+          // A renewal that fails leaves the picture running until its ticket ends, so it is asked for again before that.
+          // A first ticket is asked for again only when the connection was the reason: a refusal does not change by itself.
+          if (!first || isNetworkError(e)) timer = setTimeout(() => load(false), TICKET_AGAIN_MS);
         },
       );
     };
@@ -165,17 +218,26 @@ export function StreamView({ spaceId, scene, mode, embedded, controlled, onClose
     [size],
   );
   const [controlNote, setControlNote] = useState<string | null>(null);
-  const send = useCallback(
-    (a: Parameters<typeof backend.sendInput>[1]) =>
-      backend.sendInput(spaceId, a).then(
-        () => setControlNote(null),
-        (e) => {
-          // Waiting for the person at the computer is a state with words; any other failure stays quiet as before.
-          if (e instanceof ControlNotAllowedError) setControlNote("You can only look at this desktop. Its owner can let you control it in the share.");
-        },
-      ),
-    [backend, spaceId],
-  );
+  const queue = useRef<InputQueue | null>(null);
+  useEffect(() => {
+    // Without control there is nowhere for a touch or a key to go, a keyboard that is still up included.
+    if (!controlled) return;
+    const q = createInputQueue(
+      (a) => backend.sendInput(spaceId, a),
+      (e) => {
+        if (!e) setControlNote(null);
+        // Waiting for the person at the computer is a state with words; any other failure stays quiet as before.
+        else if (e instanceof ControlNotAllowedError) setControlNote("You can only look at this desktop. Its owner can let you control it in the share.");
+      },
+    );
+    queue.current = q;
+    return () => {
+      q.clear();
+      queue.current = null;
+      setTyping(false);
+    };
+  }, [backend, spaceId, controlled]);
+  const send = useCallback((a: InputAction) => queue.current?.push(a), []);
   const at = (p: Pt) => (trackpad ? { x: cursor.x, y: cursor.y } : toDesktop(p));
 
   const full = mode === "full";
@@ -423,18 +485,20 @@ export function StreamView({ spaceId, scene, mode, embedded, controlled, onClose
           )}
         </View>
       ) : null}
-      <TextInput
-        ref={hiddenInput}
-        value=""
-        onChangeText={(t) => t && send({ type: "type", text: t })}
-        onSubmitEditing={() => send({ type: "key", key: "return" })}
-        onBlur={() => setTyping(false)}
-        autoCapitalize="none"
-        autoCorrect={false}
-        blurOnSubmit={false}
-        style={{ position: "absolute", width: 1, height: 1, opacity: 0 }}
-        accessibilityLabel="Type on the desktop"
-      />
+      {controlled ? (
+        <TextInput
+          ref={hiddenInput}
+          value=""
+          onChangeText={(t) => t && send({ type: "type", text: t })}
+          onSubmitEditing={() => send({ type: "key", key: "return" })}
+          onBlur={() => setTyping(false)}
+          autoCapitalize="none"
+          autoCorrect={false}
+          blurOnSubmit={false}
+          style={{ position: "absolute", width: 1, height: 1, opacity: 0 }}
+          accessibilityLabel="Type on the desktop"
+        />
+      ) : null}
     </View>
   );
 }

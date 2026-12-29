@@ -22,8 +22,8 @@ use std::sync::Arc;
 use cua_teleport_bundle::bundle::{BundleReader, DEFAULT_MAX_TOTAL_BYTES};
 
 use crate::host::{EffectKind, HostCommand, HostEffects};
-use crate::ledger::{ImportRecord, Ledger, WipeReport};
-use crate::{ImportRegistry, Platform};
+use crate::ledger::{ImportRecord, LedgerStore};
+use crate::{ImportProvider, ImportRegistry, LaunchSpec, Platform};
 
 /// Shared configuration and importer registry.
 pub struct Receiver {
@@ -35,6 +35,17 @@ pub struct Receiver {
     pub max_total_bytes: u64,
     /// Where imported apps are launched.
     pub host: Arc<dyn HostEffects>,
+}
+
+/// How one import is ledgered.
+#[derive(Clone, Copy, Debug)]
+pub struct Delivery<'a> {
+    /// Where the ledger goes, and the files the import replaces are kept.
+    pub ledgers: &'a LedgerStore,
+    /// Client-chosen id; a repeated one adds to the earlier import.
+    pub import_id: &'a str,
+    /// Unix ms after which the import is wiped; 0 = never.
+    pub expires_at_ms: u64,
 }
 
 /// Outcome of one import.
@@ -73,8 +84,11 @@ pub enum ImportError {
         /// Provider id in the bundle.
         bundle: String,
     },
-    /// The provider failed.
+    /// The provider failed. What it wrote was undone.
     Failed(String),
+    /// The import could not be ledgered, so it was undone: a session nobody
+    /// can wipe must not stay in the guest.
+    NotLedgered(String),
 }
 
 impl std::fmt::Display for ImportError {
@@ -87,6 +101,9 @@ impl std::fmt::Display for ImportError {
                 "bundle is for provider {bundle:?}, but app {requested:?} was requested"
             ),
             Self::Failed(e) => write!(f, "import failed: {e}"),
+            Self::NotLedgered(e) => {
+                write!(f, "could not record the import ledger, import undone: {e}")
+            }
         }
     }
 }
@@ -117,12 +134,15 @@ impl Receiver {
     /// provider. With `launch`, the returned launch spec is spawned detached
     /// through the host (a launch failure is not an import failure). The
     /// bundle is fully verified (header, size limits) before any importer
-    /// runs; entries are checksum-verified before each is written.
+    /// runs; entries are checksum-verified before each is written. The import
+    /// is ledgered in `delivery` before the app is launched; one that fails
+    /// is undone, and the files it replaced are put back.
     pub fn import_bundle<R: Read + Seek>(
         &self,
         mut bundle: R,
         app: &str,
         launch: bool,
+        delivery: &Delivery<'_>,
     ) -> Result<ImportOutcome, ImportError> {
         let header = BundleReader::open_with_limit(&mut bundle, self.max_total_bytes)
             .map_err(|e| ImportError::InvalidBundle(e.to_string()))?
@@ -142,21 +162,7 @@ impl Receiver {
             .registry
             .find_by_id(&provider_id)
             .ok_or_else(|| ImportError::UnknownProvider(provider_id.clone()))?;
-        let mut record = ImportRecord::default();
-        let spec = match provider.import_recorded(
-            &mut bundle,
-            &self.dest_home,
-            Platform::current(),
-            &mut record,
-        ) {
-            Ok(spec) => spec,
-            Err(e) => {
-                // Undo the partial import: nothing it wrote is ledgered.
-                let partial = Ledger::new("", &provider_id, &record, 0, 0);
-                let _ = self.wipe(&partial);
-                return Err(ImportError::Failed(e.to_string()));
-            }
-        };
+        let (spec, mut record) = self.deliver(provider, &mut bundle, delivery)?;
         let mut imported: Vec<String> = header
             .entries
             .iter()
@@ -194,10 +200,65 @@ impl Receiver {
         })
     }
 
-    /// Undoes a ledgered import under [`Self::dest_home`] through
-    /// [`Self::host`] (see [`crate::ledger::wipe`]).
-    pub fn wipe(&self, ledger: &Ledger) -> WipeReport {
-        crate::ledger::wipe(ledger, &self.dest_home, &*self.host)
+    /// Imports `bundle` with `provider` and ledgers it, or undoes it.
+    fn deliver(
+        &self,
+        provider: &dyn ImportProvider,
+        bundle: &mut dyn Read,
+        delivery: &Delivery<'_>,
+    ) -> Result<(LaunchSpec, ImportRecord), ImportError> {
+        let ledgers = delivery.ledgers;
+        let _changes = ledgers.lock();
+        // An import that was cut off must not be taken for the user's files.
+        for bad in ledgers.recover(&self.dest_home, &*self.host).1 {
+            eprintln!(
+                "warning: teleport: unfinished import {}: {}",
+                bad.path.display(),
+                bad.error
+            );
+        }
+        let mut record = ledgers
+            .begin(&self.dest_home, delivery.import_id, provider.id())
+            .map_err(|e| ImportError::NotLedgered(e.to_string()))?;
+        let imported = provider
+            .import_recorded(bundle, &self.dest_home, Platform::current(), &mut record)
+            .map_err(|e| ImportError::Failed(e.to_string()))
+            .and_then(|spec| {
+                ledgers
+                    .commit(
+                        &record,
+                        delivery.import_id,
+                        provider.id(),
+                        delivery.expires_at_ms,
+                    )
+                    .map_err(|e| ImportError::NotLedgered(e.to_string()))?;
+                Ok(spec)
+            });
+        let failure = match imported {
+            Ok(spec) => return Ok((spec, record)),
+            Err(failure) => failure,
+        };
+        let left = match ledgers.roll_back(provider.id(), &record, &self.dest_home, &*self.host) {
+            Ok(undone) if undone.complete() => return Err(failure),
+            Ok(undone) => {
+                let refused = undone.refused.iter();
+                let refused = refused.map(|(path, why)| format!("{}: {why}", path.display()));
+                undone.errors.iter().cloned().chain(refused).collect()
+            }
+            // The journal stays, so the next sweep tries again.
+            Err(e) => vec![e.to_string()],
+        };
+        let note = |why: String| {
+            format!(
+                "{why}; part of the import could not be undone yet: {}",
+                left.join("; ")
+            )
+        };
+        Err(match failure {
+            ImportError::NotLedgered(why) => ImportError::NotLedgered(note(why)),
+            ImportError::Failed(why) => ImportError::Failed(note(why)),
+            other => other,
+        })
     }
 
     /// Convenience for in-memory bundles.
@@ -206,8 +267,9 @@ impl Receiver {
         bytes: &[u8],
         app: &str,
         launch: bool,
+        delivery: &Delivery<'_>,
     ) -> Result<ImportOutcome, ImportError> {
-        self.import_bundle(Cursor::new(bytes), app, launch)
+        self.import_bundle(Cursor::new(bytes), app, launch, delivery)
     }
 }
 
@@ -333,8 +395,10 @@ pub fn validate_relative_path(relative: &str) -> Result<PathBuf, String> {
 }
 
 /// `name (1).ext`, `name (2).ext`, ... — the first path that does not exist.
+/// A symlink that leads nowhere is there too: writing to it creates its target.
 pub fn conflict_free_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+    let taken = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if !taken(path) {
         return path.to_path_buf();
     }
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -348,7 +412,7 @@ pub fn conflict_free_path(path: &Path) -> PathBuf {
         .unwrap_or_default();
     for n in 1..10_000 {
         let candidate = parent.join(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
+        if !taken(&candidate) {
             return candidate;
         }
     }
@@ -547,6 +611,15 @@ mod tests {
         assert_eq!(conflict_free_path(&path), dir.path().join("report (2).pdf"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_a_conflict_not_a_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.pdf");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &path).unwrap();
+        assert_eq!(conflict_free_path(&path), dir.path().join("report (1).pdf"));
+    }
+
     #[test]
     fn request_patterns_and_nested_gitignores() {
         let mut rules = IgnoreRules::from_patterns(&["*.log".into(), "build/".into()]).unwrap();
@@ -565,6 +638,21 @@ mod tests {
             "negation wins when deeper"
         );
         assert!(!rules.is_ignored(Path::new("src/main.rs"), false));
+    }
+
+    fn delivery<'a>(ledgers: &'a LedgerStore, import_id: &'a str) -> Delivery<'a> {
+        Delivery {
+            ledgers,
+            import_id,
+            expires_at_ms: 0,
+        }
+    }
+
+    fn wipe(receiver: &Receiver, ledgers: &LedgerStore, id: &str) -> crate::WipeReport {
+        ledgers
+            .wipe_and_forget(id, &receiver.dest_home, &*receiver.host)
+            .unwrap()
+            .expect("ledgered")
     }
 
     fn chrome_bundle() -> Vec<u8> {
@@ -600,24 +688,28 @@ mod tests {
         std::fs::create_dir_all(&parent).unwrap();
         std::fs::write(parent.join("unrelated"), b"keep").unwrap();
         let receiver = Receiver::with_host(h.to_path_buf(), Arc::new(crate::FakeHost::new()));
+        let state = tempfile::tempdir().unwrap();
+        let ledgers = LedgerStore::new(state.path());
         let outcome = receiver
-            .import_bytes(&chrome_bundle(), "chrome", false)
+            .import_bytes(&chrome_bundle(), "chrome", false, &delivery(&ledgers, "i"))
             .unwrap();
         let record = &outcome.record;
         // The two profile files, and the note that a signed-in browser is there.
         let note = h.join(crate::importers::chrome::SIGNED_IN_BROWSER_NOTE);
         assert_eq!(record.files.len(), 3, "{record:?}");
-        assert!(record.files.contains(&note));
-        assert!(record.files.iter().all(|f| f.is_file() && f.starts_with(h)));
+        assert!(record.wrote(&note));
+        assert!(record
+            .files
+            .iter()
+            .all(|f| f.path.is_file() && f.path.starts_with(h)));
         assert!(!record.created_dirs.contains(&parent));
         assert!(record
             .created_dirs
             .iter()
             .all(|d| (d.starts_with(&parent) || note.starts_with(d)) && d.is_dir()));
-        let ledger = Ledger::new("i", &outcome.provider_id, record, 0, 1);
-        let report = receiver.wipe(&ledger);
+        let report = wipe(&receiver, &ledgers, "i");
         assert!(report.complete() && report.refused.is_empty(), "{report:?}");
-        assert!(record.files.iter().all(|f| !f.exists()));
+        assert!(record.files.iter().all(|f| !f.path.exists()));
         assert!(record.created_dirs.iter().all(|d| !d.exists()));
         assert_eq!(std::fs::read(parent.join("unrelated")).unwrap(), b"keep");
     }
@@ -637,7 +729,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let receiver =
             Receiver::with_host(home.path().to_path_buf(), Arc::new(crate::FakeHost::new()));
-        let error = receiver.import_bytes(&bytes, "chrome", false).unwrap_err();
+        let state = tempfile::tempdir().unwrap();
+        let ledgers = LedgerStore::new(state.path());
+        let error = receiver
+            .import_bytes(&bytes, "chrome", false, &delivery(&ledgers, "i"))
+            .unwrap_err();
         assert!(matches!(error, ImportError::Failed(_)), "{error}");
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
     }

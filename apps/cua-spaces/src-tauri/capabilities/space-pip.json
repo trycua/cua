@@ -1,0 +1,24 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability",
+  "identifier": "space-pip",
+  "description": "View-only picture-in-picture mirror of one Space: its stream, presence and window size, promoting it to the Space window, and opening the teleport picker for an app dropped on it.",
+  "windows": ["pip-*"],
+  "permissions": [
+    "core:default",
+    "allow-hotspot-status",
+    "allow-open-space-stream",
+    "allow-open-space-window",
+    "allow-open-teleport-picker",
+    "allow-presence-join",
+    "allow-presence-leave",
+    "allow-presence-publish",
+    "allow-set-pip-aspect",
+    "allow-space-info",
+    "allow-telemetry-record-stream",
+    "allow-telemetry-set-ui-locale",
+    "allow-teleport-entry-for-path",
+    "allow-teleport-parse-drop",
+    "allow-unpin-space-pip",
+    "allow-viewer-config"
+  ]
+}

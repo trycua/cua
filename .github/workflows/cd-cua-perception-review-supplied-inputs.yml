@@ -138,7 +138,7 @@ jobs:
           print({"sha256": digest, "size": size})
           PY
       - name: Upload the immutable reviewed model handoff
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
           name: reviewed-cua-perception-model
           path: reviewed-inputs/
@@ -149,7 +149,7 @@ jobs:
     name: native review input (${{ matrix.target }})
     needs: reviewed-model
     env:
-      MSYS2_ENV_CONV_EXCL: CUA_DRIVER_REVIEW_EXTENSION_PUBLIC_KEY_BASE64
+      MSYS2_ENV_CONV_EXCL: CUA_PERCEPTION_REVIEW_PUBLIC_KEY_BASE64
     permissions:
       actions: read
       contents: read
@@ -187,7 +187,9 @@ jobs:
           ref: ${{ inputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
@@ -261,7 +263,7 @@ jobs:
           print(json.dumps({"asset_id": int(asset_id), "review_only": True,
                             "sha256": digest, "size": size}, sort_keys=True))
           PY
-      - name: Generate an ephemeral review trust root
+      - name: Generate an ephemeral review signing key
         shell: bash
         run: |
           set -euo pipefail
@@ -276,9 +278,9 @@ jobs:
           if (rawPublicKey.length !== 32) throw new Error("unexpected Ed25519 public key length");
           fs.writeFileSync(path.join(process.env.RUNNER_TEMP, "review-private-key.der"), privateDer, {mode: 0o600});
           fs.appendFileSync(process.env.GITHUB_ENV,
-            `CUA_DRIVER_REVIEW_EXTENSION_PUBLIC_KEY_BASE64=${rawPublicKey.toString("base64")}\n`);
+            `CUA_PERCEPTION_REVIEW_PUBLIC_KEY_BASE64=${rawPublicKey.toString("base64")}\n`);
           JS
-      - name: Build the native worker and measured review Driver
+      - name: Build the native worker and review Driver
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -287,7 +289,7 @@ jobs:
           cargo build --manifest-path libs/cua-driver/rust/Cargo.toml \
             -p cua-perception --release --locked
           cargo build --manifest-path libs/cua-driver/rust/Cargo.toml \
-            -p cua-driver --features review-trust-root --locked
+            -p cua-driver --locked
       - name: Assemble and execute native health, self-test, and real parse
         shell: bash
         env:
@@ -332,7 +334,7 @@ jobs:
               (pathlib.Path("perception-input") / stale).unlink()
           PY
       - name: Preserve exact candidate packaging input
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
           name: ${{ matrix.input_artifact }}
           path: perception-input/
@@ -397,14 +399,14 @@ jobs:
           const publicKey = crypto.createPublicKey(privateKey);
           const publicRaw = publicKey.export({format: "der", type: "spki"}).subarray(-32);
           const publicBase64 = publicRaw.toString("base64");
-          if (publicBase64 !== process.env.CUA_DRIVER_REVIEW_EXTENSION_PUBLIC_KEY_BASE64) {
-            throw new Error("review Driver trust root differs from the signing key");
+          if (publicBase64 !== process.env.CUA_PERCEPTION_REVIEW_PUBLIC_KEY_BASE64) {
+            throw new Error("the published review key differs from the signing key");
           }
           const payloadPath = path.join(root, "catalog-payload.json");
           const payload = JSON.parse(fs.readFileSync(payloadPath));
           payload.publisher_id = "cua-review-only";
           payload.publisher_name = "Cua REVIEW ONLY";
-          payload.key_id = "review-only-build-override";
+          payload.key_id = "review-only-ephemeral";
           payload.next_key = null;
           const payloadBytes = Buffer.from(JSON.stringify(payload));
           fs.writeFileSync(payloadPath, payloadBytes);
@@ -440,7 +442,7 @@ jobs:
             catalog_sha256: digest("signed-catalog.json"),
             archive_sha256: digest(archiveName),
             review_driver_relative_path: driverName,
-            review_driver_build_profile: "debug-review-trust-root",
+            review_driver_build_profile: "debug",
             review_driver_sha256: digest(driverName),
             code_signing: codeSigning,
           };
@@ -575,113 +577,24 @@ jobs:
               for name in sorted(signed_files)
           ))
           PY
-      - name: Inspect the signed candidate with the native review Driver
+      - name: Install, parse, and remove the candidate with the native review Driver
         shell: bash
         env:
+          DRIVER: ${{ matrix.driver }}
           PLATFORM: ${{ matrix.platform }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          root="review-staging/$PLATFORM"
-          driver="$root/review-${{ matrix.driver }}"
-          catalog="$root/signed-catalog.json"
-          preview="$RUNNER_TEMP/cua-perception-producer-inspect.json"
-          inspect_home="$RUNNER_TEMP/cua-perception-producer-inspect-home"
-          test ! -e "$inspect_home"
-          mkdir "$inspect_home"
-          CUA_DRIVER_RS_HOME="$inspect_home" \
-            "$driver" extension inspect cua-perception --catalog "$catalog" --json > "$preview"
-          python3 - "$preview" "$catalog" "$root/review-measurements.json" <<'PY'
-          import hashlib, json, pathlib, re, sys
-
-          preview_path, catalog_path, measurements_path = map(pathlib.Path, sys.argv[1:])
-          preview = json.loads(preview_path.read_text())
-          catalog = json.loads(catalog_path.read_text())
-          measurements = json.loads(measurements_path.read_text())
-          payload = catalog["payload"]
-
-          assert preview["trust"] == "review-only-publisher-verified"
-          assert preview["evidence_class"] == "review-only-not-release-evidence"
-          assert preview["publisher_signature_verified"] is True
-          assert preview["publisher_id"] == measurements["publisher_id"] == "cua-review-only"
-          assert preview["publisher_key_id"] == measurements["key_id"] == "review-only-build-override"
-          assert preview["signing_key_algorithm"] == measurements["signature_algorithm"] == "ed25519"
-          assert preview["archive_sha256"] == measurements["archive_sha256"] == payload["archive_sha256"]
-          archive_relative = pathlib.PurePosixPath(payload["archive"])
-          assert not archive_relative.is_absolute() and ".." not in archive_relative.parts
-          archive = catalog_path.parent.joinpath(*archive_relative.parts).resolve()
-          archive.relative_to(catalog_path.parent.resolve())
-          assert hashlib.sha256(archive.read_bytes()).hexdigest() == preview["archive_sha256"]
-          assert preview["authorization"] == {
-              "request": "cli-inspect",
-              "confirmation_required": False,
-              "confirmation_received": False,
-              "mutation_authorized": False,
-              "mutation_performed": False,
-          }
-          assert preview["mutation_performed"] is False
-          assert preview["installed"] is False
-          assert preview["ran"] is False
-
-          files = {item["path"]: item["sha256"] for item in preview["files"]}
-          assert len(files) == len(preview["files"])
-
-          def assert_binding(label, binding):
-              assert set(binding) == {"path", "sha256"}, label
-              assert re.fullmatch(r"[0-9a-f]{64}", binding["sha256"]), label
-              assert files.get(binding["path"]) == binding["sha256"], label
-
-          model_licenses = {item["model"]: item["file"] for item in preview["model_licenses"]}
-          assert len(model_licenses) == len(preview["models"]) == 3
-          for model in preview["models"]:
-              assert files.get(model["path"]) == model["conversion_sha256"]
-              assert_binding(f"model license {model['path']}", model["license_file"])
-              assert model_licenses[model["path"]] == model["license_file"]
-
-          notices = {item["component"]: item["file"] for item in preview["license_notices"]}
-          assert len(notices) == len(preview["components"]) > 0
-          for component in preview["components"]:
-              assert_binding(f"component notice {component['name']}", component["notice_file"])
-              assert notices[component["name"]] == component["notice_file"]
-
-          source = preview["corresponding_source"]
-          assert_binding("corresponding source", source["file"])
-          assert source["uri"] == preview["corresponding_source_uri"] == payload["corresponding_source_uri"]
-          assert source["revision"] == preview["corresponding_source_revision"] == payload["corresponding_source_revision"]
-          PY
-      - name: Install and self-test the packaged candidate with the native review Driver
-        shell: bash
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          set -euo pipefail
-          root="review-staging/$PLATFORM"
-          driver="$root/review-${{ matrix.driver }}"
-          catalog="$root/signed-catalog.json"
-          measurements="$root/review-measurements.json"
-          status="$RUNNER_TEMP/cua-perception-producer-status.json"
-          install_home="$RUNNER_TEMP/cua-perception-producer-install-home"
-          test ! -e "$install_home"
-          CUA_DRIVER_RS_HOME="$install_home" \
-            "$driver" extension install cua-perception --catalog "$catalog"
-          CUA_DRIVER_RS_HOME="$install_home" \
-            "$driver" extension status cua-perception --self-test --json > "$status"
-          python3 - "$status" "$measurements" <<'PY'
-          import json, pathlib, sys
-
-          status_path, measurements_path = map(pathlib.Path, sys.argv[1:])
-          installed = json.loads(status_path.read_text())
-          measurements = json.loads(measurements_path.read_text())
-
-          assert installed["id"] == "cua-perception"
-          assert installed["installed"] is True
-          assert installed["healthy"] is True
-          assert installed["trust"] == "review-only-publisher-verified"
-          assert installed["evidence_class"] == "review-only-not-release-evidence"
-          assert installed["publisher_id"] == measurements["publisher_id"] == "cua-review-only"
-          assert installed["publisher_key_id"] == measurements["key_id"] == "review-only-build-override"
-          assert installed["active_version"] == measurements["extension_version"]
-          assert installed["protocol_version"] == measurements["protocol_version"]
-          PY
+          python3 .github/scripts/perception_release_install_check.py \
+            --driver "review-staging/$PLATFORM/review-$DRIVER" \
+            --catalog "review-staging/$PLATFORM/signed-catalog.json" \
+            --version "$(tr -d '[:space:]' < libs/cua-driver/rust/crates/cua-perception/VERSION)" \
+            --target "$TARGET" \
+            --source-sha "$SOURCE_SHA" \
+            --image libs/cua-driver/tests/fixtures/apps/cross-platform/tauri/src-tauri/icons/icon.png \
+            --home "$RUNNER_TEMP/cua-perception-producer-home" \
+            --evidence "$RUNNER_TEMP/cua-perception-producer-check.json"
       - name: Destroy any remaining ephemeral private key
         if: always()
         shell: bash
@@ -697,7 +610,7 @@ jobs:
           }
           JS
       - name: Preserve signed review-only target without publishing
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
           name: review-cua-perception-${{ matrix.platform }}-${{ inputs.source_sha }}
           path: review-staging/
@@ -756,7 +669,7 @@ jobs:
               assert len(measurements["sealed_artifact_manifest_sha256"]) == len(measurements["sealed_extension_manifest_sha256"]) == 64
               assert payload["publisher_id"] == "cua-review-only"
               assert payload["publisher_name"] == "Cua REVIEW ONLY"
-              assert payload["key_id"] == "review-only-build-override"
+              assert payload["key_id"] == "review-only-ephemeral"
               assert catalog["signature_algorithm"] == "ed25519"
               archive = directory / payload["archive"]
               assert archive.is_file()
@@ -765,7 +678,7 @@ jobs:
               assert not driver_relative.is_absolute() and ".." not in driver_relative.parts
               driver = directory.joinpath(*driver_relative.parts)
               assert driver.is_file()
-              assert measurements["review_driver_build_profile"] == "debug-review-trust-root"
+              assert measurements["review_driver_build_profile"] == "debug"
               assert hashlib.sha256(driver.read_bytes()).hexdigest() == measurements["review_driver_sha256"]
               signing = measurements["code_signing"]
               assert set(signing) == {"status", "format", "identity", "certificate_sha256", "designated_requirement"}
@@ -799,7 +712,7 @@ jobs:
           JS
       - id: upload
         name: Upload one immutable staged artifact for the authorized live workflow
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
           name: STAGING-cua-perception-review-candidates-${{ inputs.source_sha }}
           path: staged/

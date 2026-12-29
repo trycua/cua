@@ -3,46 +3,15 @@
 
 //! Parity check for `list_windows`.
 
-#[cfg(target_os = "windows")]
-use std::io::{Read, Write};
-#[cfg(target_os = "windows")]
-use std::time::{Duration, Instant};
+#[cfg(windows)]
+pub mod support;
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 fn main() {
-    let mut pipe = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(r"\\.\pipe\cua-driver")
-        .expect("open pipe — start daemon first");
+    use serde_json::json;
+    let mut client = support::Client::connect(4);
 
-    fn req(p: &mut std::fs::File, json: &str) -> String {
-        p.write_all(format!("{json}\n").as_bytes()).unwrap();
-        p.flush().ok();
-        let mut out = Vec::new();
-        let mut buf = [0u8; 65536];
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            if Instant::now() > deadline {
-                panic!("response timeout");
-            }
-            let n = p.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n]);
-            if out.contains(&b'\n') {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
-    let resp = req(
-        &mut pipe,
-        r#"{"method":"call","name":"list_windows","args":{}}"#,
-    );
-    let v: serde_json::Value = serde_json::from_str(resp.trim()).expect("parse JSON");
+    let v = client.call("list_windows", json!({}));
     let text = v
         .pointer("/result/content/0/text")
         .and_then(|t| t.as_str())
@@ -120,11 +89,7 @@ fn main() {
     );
 
     // Pid-filter warning path.
-    let resp2 = req(
-        &mut pipe,
-        r#"{"method":"call","name":"list_windows","args":{"pid":4294967295}}"#,
-    );
-    let v2: serde_json::Value = serde_json::from_str(resp2.trim()).expect("parse JSON");
+    let v2 = client.call("list_windows", json!({"pid":u32::MAX}));
     let t2 = v2
         .pointer("/result/content/0/text")
         .and_then(|t| t.as_str())

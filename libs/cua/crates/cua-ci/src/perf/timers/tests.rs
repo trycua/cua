@@ -182,6 +182,37 @@ fn iso_stamps() {
 }
 
 #[test]
+fn a_stamp_or_mark_a_guest_made_up_never_panics() {
+    for s in [
+        "2026-10-28T12:00:01.\u{e9}\u{e9}Z",
+        "2026-10-28T12:00:01.-12Z",
+        "9223372036854775807-01-01T00:00:00Z",
+        "-9223372036854775808-01-01T00:00:00Z",
+        "2026-9223372036854775807-01T00:00:00Z",
+        "2026-10-9223372036854775807T00:00:00Z",
+        "2026-10-28T9223372036854775807:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-10-28T24:00:00Z",
+        "2026-10-28T12:00",
+    ] {
+        assert_eq!(parse_iso_ms(s), None, "{s}");
+    }
+    let marks = format!(
+        "{{\"k\":\"job_end\",\"at\":{max}}}\n\
+         {{\"k\":\"cache_restore\",\"at\":1,\"ms\":{max},\"bytes\":{max},\"hit\":true}}\n\
+         {{\"k\":\"cache_restore\",\"at\":1,\"ms\":{max},\"bytes\":{max},\"hit\":true}}\n",
+        max = u64::MAX
+    );
+    let m = parse_guest_marks(&marks, i64::MIN);
+    assert_eq!(m.job_end_ms, Some(u64::MAX));
+    let (_d, t, _log) = timers();
+    t.guest_marks("s1", &m);
+    let line = t.timeline("s1").unwrap();
+    assert_eq!(line.cache_bytes, u64::MAX);
+    assert_eq!(line.phases().cache_restore_total, Some(u64::MAX));
+}
+
+#[test]
 fn step_telemetry_gives_the_checkout_duration() {
     let log = r#"[2026-10-28 12:00:00Z INFO Worker] something else
 [2026-10-28 12:00:03Z INFO ExecutionContext] Publish step telemetry for current step {"action":"actions/checkout","displayName":"Run actions/checkout@v4","startTime":"2026-10-28T12:00:01.000Z","finishTime":"2026-10-28T12:00:02.500Z","result":"Succeeded"}

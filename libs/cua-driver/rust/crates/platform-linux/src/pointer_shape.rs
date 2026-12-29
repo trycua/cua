@@ -28,6 +28,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use crate::atspi::native::hit::{chain_at_point, HitCoords};
+use crate::wayland::compositor::pointer_probe;
 use cua_driver_core::pointer_shape_map::{shape_for_atspi_chain, shape_for_xcursor_name};
 
 /// AT-SPI descent budget per hit-test.
@@ -43,19 +44,18 @@ const CORNER: f64 = 16.0;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Session {
     X11,
-    Hyprland,
+    /// A Wayland compositor with a [`PointerProbe`](crate::wayland::compositor::PointerProbe).
+    ProbedWayland,
     OtherWayland,
 }
 
 fn session() -> Session {
-    if crate::wayland::is_wayland() {
-        if crate::wayland::hyprland::is_session() {
-            Session::Hyprland
-        } else {
-            Session::OtherWayland
-        }
-    } else {
+    if !crate::wayland::is_wayland() {
         Session::X11
+    } else if pointer_probe().is_some() {
+        Session::ProbedWayland
+    } else {
+        Session::OtherWayland
     }
 }
 
@@ -222,10 +222,8 @@ impl LinuxPointerShape {
         })
     }
 
-    fn hyprland_top_level_at(&self, x: f64, y: f64) -> Option<TopLevel> {
-        let mut windows = crate::wayland::hyprland::list_windows().ok()?;
-        windows.retain(|w| w.visible);
-        windows.sort_by_key(|w| w.focus_order);
+    fn probed_top_level_at(&self, x: f64, y: f64) -> Option<TopLevel> {
+        let windows = pointer_probe()?.windows().ok()?;
         windows.into_iter().find_map(|w| {
             let client = ScreenRect::new(
                 f64::from(w.x),
@@ -234,8 +232,8 @@ impl LinuxPointerShape {
                 f64::from(w.height),
             );
             client.inflate(MIN_BAND).contains(x, y).then_some(TopLevel {
-                id: w.address,
-                pid: Some(w.pid),
+                id: w.xid,
+                pid: w.pid,
                 title: w.title,
                 client,
                 frame: client,
@@ -362,7 +360,7 @@ impl PointerShapeBackend for LinuxPointerShape {
                 system: "xfixes",
                 probe: "xtest",
             },
-            Session::Hyprland => BackendNames {
+            Session::ProbedWayland => BackendNames {
                 hit_test: "atspi",
                 system: "",
                 probe: "",
@@ -374,7 +372,7 @@ impl PointerShapeBackend for LinuxPointerShape {
     fn hit_test(&self, x: f64, y: f64) -> Option<HitTest> {
         let top = match self.session {
             Session::X11 => self.x11_top_level_at(x, y),
-            Session::Hyprland => self.hyprland_top_level_at(x, y),
+            Session::ProbedWayland => self.probed_top_level_at(x, y),
             Session::OtherWayland => return None,
         };
         match top {
@@ -396,7 +394,7 @@ impl PointerShapeBackend for LinuxPointerShape {
                 let p = conn.query_pointer(root).ok()?.reply().ok()?;
                 Some((f64::from(p.root_x), f64::from(p.root_y)))
             }),
-            Session::Hyprland => crate::wayland::hyprland::cursor_position().ok(),
+            Session::ProbedWayland => pointer_probe()?.position().ok(),
             Session::OtherWayland => None,
         }
     }
@@ -422,7 +420,7 @@ impl PointerShapeBackend for LinuxPointerShape {
                     Some(())
                 })
                 .is_some(),
-            Session::Hyprland => crate::wayland::hyprland::move_cursor(x, y).is_ok(),
+            Session::ProbedWayland => pointer_probe().is_some_and(|probe| probe.warp(x, y).is_ok()),
             Session::OtherWayland => false,
         }
     }
@@ -430,7 +428,7 @@ impl PointerShapeBackend for LinuxPointerShape {
     fn limitation(&self) -> Option<String> {
         match self.session {
             Session::X11 => None,
-            Session::Hyprland => Some(
+            Session::ProbedWayland => Some(
                 "Wayland does not expose the compositor's cursor shape to clients; shapes come from the accessibility hit-test only.".into(),
             ),
             Session::OtherWayland => Some(

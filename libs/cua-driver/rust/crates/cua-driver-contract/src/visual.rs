@@ -72,6 +72,10 @@ pub enum VisualCaptureSource {
         #[schemars(schema_with = "primary_display_schema")]
         display_id: String,
     },
+    BrowserTab {
+        target_id: String,
+        tab_id: String,
+    },
 }
 
 /// Screenshot identity and geometry retained by the Driver capture registry.
@@ -556,6 +560,11 @@ impl ParseVisualRegionsOutput {
             return Err(VisualContractValidationError::EmptyCaptureId);
         }
         match &self.capture.source {
+            VisualCaptureSource::BrowserTab { target_id, tab_id }
+                if !nonempty(target_id) || !nonempty(tab_id) =>
+            {
+                return Err(VisualContractValidationError::InvalidCaptureSource);
+            }
             VisualCaptureSource::Window { pid, window_id } if *pid == 0 || *window_id == 0 => {
                 return Err(VisualContractValidationError::InvalidCaptureSource);
             }

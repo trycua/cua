@@ -22,6 +22,7 @@ struct CreateOptionsTests {
                              onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                              settingsPath: dir.appendingPathComponent("settings.json").path,
                              telemetry: FixtureTelemetry())
+            .withTestDeadline()
         return (WebUIBridge(model: model, allowedOrigins: []), model)
     }
 
@@ -210,6 +211,22 @@ struct CreateOptionsTests {
         """
         #expect(LiveSpacesBackend.runningMacosVms(lumeVms: Data(vms.utf8)) == 2)
         #expect(LiveSpacesBackend.runningMacosVms(lumeVms: Data("nope".utf8)) == nil)
+    }
+
+    @Test func lumeTokenGoesToThisMacsLumeOnly() throws {
+        let home = FileManager.default.temporaryDirectory.appending(path: "lume-token-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let lume = home.appending(path: ".lume")
+        try FileManager.default.createDirectory(at: lume, withIntermediateDirectories: true)
+        try "file-token\n".write(to: lume.appending(path: "server.token"), atomically: true, encoding: .utf8)
+        func token(_ url: String, _ environment: [String: String] = [:]) -> String? {
+            LiveSpacesBackend.lumeAPIToken(for: URL(string: url)!, environment: environment, home: home)
+        }
+        #expect(token("http://127.0.0.1:7777/lume/vms") == "file-token")
+        #expect(token("http://[::1]:7777/lume/vms") == "file-token")
+        #expect(token("http://mac.example:7777/lume/vms") == nil)
+        #expect(token("http://mac.example:7777/lume/vms", ["LUME_API_TOKEN": "given"]) == "given")
+        #expect(token("http://127.0.0.1:7777/lume/vms", ["LUME_HOME": "/nonexistent"]) == "file-token")
     }
 
     @Test func newSpaceEnvIncludesDirectHostsAndSurfacesLookupFailures() async throws {

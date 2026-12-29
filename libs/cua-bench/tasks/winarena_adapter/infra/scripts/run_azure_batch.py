@@ -8,6 +8,7 @@ Usage:
 """
 
 import argparse
+import base64
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ import time
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 import azure.batch.models as batchmodels
 
@@ -143,6 +144,30 @@ def create_blob_client(azure_config: Dict[str, Any]) -> BlobServiceClient:
 # ============================================================================
 
 
+def container_registries(
+    docker_image: str, azure_config: Dict[str, Any]
+) -> Optional[List[batchmodels.ContainerRegistry]]:
+    """The private registry ``docker_image`` needs, for the pool's container configuration.
+
+    This is the field Batch has for registry credentials, and Batch logs in with
+    them itself. A command line is shown to everyone who can read the pool.
+    (A managed identity here needs a pool that has one. Only the management API
+    creates such pools; this script uses the account key.)
+    """
+    server = azure_config.get("AZURE_ACR_SERVER", "")
+    if not server or docker_image.split("/", 1)[0] != server:
+        return None
+    username = azure_config.get("AZURE_ACR_USERNAME")
+    password = azure_config.get("AZURE_ACR_PASSWORD")
+    if not username or not password:
+        raise ValueError(
+            f"{docker_image} is in {server}: set AZURE_ACR_USERNAME and AZURE_ACR_PASSWORD"
+        )
+    return [
+        batchmodels.ContainerRegistry(registry_server=server, user_name=username, password=password)
+    ]
+
+
 def create_pool(
     batch_client: BatchServiceClient,
     pool_id: str,
@@ -157,10 +182,12 @@ def create_pool(
 
     # Container configuration
     # Note: We don't pre-fetch the image here because it's ~40GB and would fill the temp disk
-    # Instead, we configure Docker to use the OS disk in the start task, then pull the image
+    # Instead, the start task moves Docker to the OS disk, and Batch pulls the image
+    # (logged in to container_registries) when the first task starts on a node
     container_conf = batchmodels.ContainerConfiguration(
         type="dockerCompatible",
-        container_image_names=[],  # Don't pre-fetch, will pull after Docker is reconfigured
+        container_image_names=[],
+        container_registries=container_registries(docker_image, azure_config),
     )
 
     # Virtual machine configuration using Ubuntu with container support
@@ -186,29 +213,12 @@ def create_pool(
         os_disk=os_disk,
     )
 
-    # Start task to prepare the node:
-    # 1. Configure Docker to use OS disk instead of temp disk (for large images)
-    # 2. Pull the container image
+    # Start task to prepare the node: configure Docker to use the OS disk instead of
+    # the temp disk (for large images).
+    # Its command line is readable by anyone who can read the pool: no secrets in it.
     # Note: No need to stop systemd-resolved/named/nginx - with --privileged mode,
     # the container has its own network namespace and dnsmasq runs isolated inside it.
-    # Using base64 encoded script to avoid shell escaping issues
-    import base64
-
-    # Get ACR credentials if available
-    acr_server = azure_config.get("AZURE_ACR_SERVER", "")
-    acr_username = azure_config.get("AZURE_ACR_USERNAME", "")
-    acr_password = azure_config.get("AZURE_ACR_PASSWORD", "")
-
-    # Add docker login if using ACR
-    docker_login_cmd = ""
-    if acr_server and docker_image.startswith(acr_server):
-        docker_login_cmd = f"""
-# Login to Azure Container Registry for faster pulls
-echo "Logging into ACR: {acr_server}..."
-echo '{acr_password}' | docker login {acr_server} -u {acr_username} --password-stdin
-"""
-
-    start_task_script = f"""#!/bin/bash
+    start_task_script = """#!/bin/bash
 set -ex
 echo "Starting node configuration..."
 
@@ -220,26 +230,17 @@ systemctl stop docker 2>/dev/null || true
 # Create Docker daemon config to use the new data-root
 mkdir -p /etc/docker
 cat > /etc/docker/daemon.json << 'DOCKEREOF'
-{{"data-root": "/var/lib/docker_new", "storage-driver": "overlay2"}}
+{"data-root": "/var/lib/docker_new", "storage-driver": "overlay2"}
 DOCKEREOF
 
 cat /etc/docker/daemon.json
 
 # Start Docker with new config
 systemctl start docker
-{docker_login_cmd}
-echo "Docker configured. Pulling container image..."
-df -h
-
-# Pull the container image
-docker pull {docker_image}
-
-echo "Image pulled successfully"
-docker images
 df -h
 echo "Node startup complete"
 """
-    # Encode the script as base64
+    # Encode the script as base64 to avoid shell escaping issues
     encoded_script = base64.b64encode(start_task_script.encode()).decode()
 
     start_task = batchmodels.StartTask(

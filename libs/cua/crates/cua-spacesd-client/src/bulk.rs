@@ -22,6 +22,12 @@ use std::{
 use cua_proto::bulk::{HEADER_BYTES, Header};
 use tokio::sync::Notify;
 
+/// Largest slot and slot-area offset accepted from a guest's header (the
+/// standard layout has 16 MiB slots at 1 MiB): a window is a buffer on this
+/// machine, and the layout's arithmetic must not overflow.
+const MAX_SLOT_BYTES: u64 = 64 << 20;
+const MAX_DATA_OFFSET: u64 = 1 << 40;
+
 /// What the process shares for one bulk file: its descriptor, which slots
 /// its transfers hold, and the machine-wide lock (a transfer from another
 /// process waits no longer than it takes to fall back to the network).
@@ -104,7 +110,9 @@ impl Lane {
         let Some(header) = Header::decode(&block) else {
             return Ok(None);
         };
-        if header.id.as_slice() != id
+        if header.slot_bytes > MAX_SLOT_BYTES
+            || header.data_offset > MAX_DATA_OFFSET
+            || header.id.as_slice() != id
             || header.slots != slots
             || header.slot_bytes != slot_bytes
             || header.data_offset != data_offset
@@ -242,15 +250,16 @@ impl PrivateMode for std::fs::OpenOptions {
 use crate::{
     client::SpacesdClient,
     error::{Error, Result},
-    fs::{DownloadOptions, DownloadSink, UploadOptions, UploadSource},
+    fs::{DownloadOptions, DownloadSink, UploadOptions, UploadSource, next_message},
 };
 use bytes::Bytes;
 use cua_proto::env::v1::{self as pb, read_file_response::Message as ReadMsg};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
-/// A window being read: its bytes and the file's size.
-type Window = tokio::task::JoinHandle<Result<(Vec<u8>, u64)>>;
+/// A window being read (its bytes and the file's size), and how many bytes
+/// were asked for.
+type Window = (tokio::task::JoinHandle<Result<(Vec<u8>, u64)>>, u64);
 
 /// Windows a transfer keeps in flight (bounded by the lane's slots).
 const DEPTH: usize = 3;
@@ -330,9 +339,13 @@ impl SpacesdClient {
             xattr_namespace: String::new(),
             run_as: String::new(),
         };
-        let mut stream = self.filesystem().read_file(req).await?.into_inner();
+        let idle = self.inner.options.idle_timeout;
+        let mut stream = tokio::time::timeout(idle, self.filesystem().read_file(req))
+            .await
+            .map_err(|_| Error::Timeout(idle))??
+            .into_inner();
         let (mut size, mut end) = (0u64, None);
-        while let Some(msg) = stream.message().await? {
+        while let Some(msg) = next_message(&mut stream, idle).await? {
             match msg.message {
                 Some(ReadMsg::Entry(e)) => size = e.size,
                 Some(ReadMsg::End(e)) => end = Some(e),
@@ -343,6 +356,12 @@ impl SpacesdClient {
             }
         }
         let end = end.ok_or_else(|| Error::Protocol("bulk read without an end".into()))?;
+        if end.bytes_read > len {
+            return Err(Error::Protocol(format!(
+                "the Space read {} bytes into a window of {len}",
+                end.bytes_read
+            )));
+        }
         let n = end.bytes_read as usize;
         let data = tokio::task::spawn_blocking(move || slot.read(n))
             .await
@@ -364,9 +383,9 @@ impl SpacesdClient {
     }
 
     /// Downloads through the lane from `options.offset`, feeding `sink` and
-    /// `total`. Returns `Ok(true)` when the whole range arrived. On `Err`
-    /// (or `Ok(false)`) the first `received` bytes were delivered and the
-    /// caller continues over the network from there.
+    /// `total`. Returns `Ok(true)` when the whole range arrived. On
+    /// `Ok(false)` the first `received` bytes were delivered and the caller
+    /// continues over the network from there. `Err` is the sink's failure.
     // The caller's running state (hash, byte count, size hint) is passed
     // piece by piece: the network path below continues from it on failure.
     #[allow(clippy::too_many_arguments)]
@@ -381,12 +400,11 @@ impl SpacesdClient {
         sized: &mut bool,
     ) -> Result<bool> {
         let window = lane.header.slot_bytes;
-        let end_limit = (options.length > 0).then(|| options.offset + options.length);
+        let end_limit = (options.length > 0).then(|| options.offset.saturating_add(options.length));
         let mut size_end: Option<u64> = None;
         let mut next = options.offset + *received;
         let mut inflight: VecDeque<Window> = VecDeque::new();
-        let mut asked = 0u64;
-        let result = loop {
+        let stopped = loop {
             // The file's size is known after the first window: until then
             // one request is in flight.
             while inflight.len() < DEPTH.min(lane.header.slots as usize)
@@ -404,19 +422,18 @@ impl SpacesdClient {
                 let len = window.min(stop - next);
                 let (client, lane, path) = (self.clone(), lane.clone(), path.to_string());
                 let off = next;
-                inflight.push_back(tokio::spawn(async move {
-                    client.bulk_window(&lane, &path, off, len).await
-                }));
+                let read =
+                    tokio::spawn(async move { client.bulk_window(&lane, &path, off, len).await });
+                inflight.push_back((read, len));
                 next += len;
-                asked += len;
             }
-            let Some(handle) = inflight.pop_front() else {
-                break Ok(true);
+            let Some((handle, asked)) = inflight.pop_front() else {
+                break None;
             };
             let (data, size) = match handle.await {
                 Ok(Ok(w)) => w,
-                Ok(Err(e)) => break Err(e),
-                Err(e) => break Err(Error::Protocol(e.to_string())),
+                Ok(Err(e)) => break Some(e),
+                Err(e) => break Some(Error::Protocol(e.to_string())),
             };
             if !*sized {
                 *sized = true;
@@ -424,32 +441,35 @@ impl SpacesdClient {
                 sink.size_hint(end_limit.map_or(rest, |_| options.length.min(rest)));
             }
             size_end = Some(size);
-            let short = (data.len() as u64) < window.min(asked);
+            let short = (data.len() as u64) < asked;
             total.update(&data);
             *received += data.len() as u64;
             if let Some(p) = &options.progress {
                 p.store(*received, Ordering::Relaxed);
             }
             if let Err(e) = sink.write(Bytes::from(data)).await {
-                break Err(e);
+                abort(inflight);
+                return Err(e);
             }
-            // A window shorter than asked is the end of the file.
-            if short && inflight.is_empty() {
-                break Ok(true);
+            // A window shorter than asked ends at the end of the file, and
+            // the ones after it are empty. Anywhere else it leaves a gap
+            // before them.
+            if short {
+                if options.offset.saturating_add(*received) >= size {
+                    break None;
+                }
+                break Some(Error::Protocol("the Space read a short window".into()));
             }
         };
-        for h in inflight {
-            h.abort();
+        abort(inflight);
+        let Some(e) = stopped else {
+            return Ok(true);
+        };
+        tracing::debug!(error = %e, received = *received, "bulk download stopped; continuing over the network");
+        if is_no_lane(&e) {
+            self.drop_bulk();
         }
-        // The delivered prefix is exact only for in-order windows; a failed
-        // window ends the pull with everything before it written.
-        if let Err(e) = &result {
-            tracing::debug!(error = %e, received = *received, "bulk download stopped; continuing over the network");
-            if is_no_lane(e) {
-                self.drop_bulk();
-            }
-        }
-        result
+        Ok(false)
     }
 
     /// Uploads through the lane. `Ok(None)`: the lane could not carry it
@@ -469,7 +489,7 @@ impl SpacesdClient {
             upload_id: String::new(),
             ttl: options.ttl.map(crate::process::duration_pb),
         };
-        let started = self.filesystem().begin_upload(begin).await?.into_inner();
+        let started = self.call(self.filesystem().begin_upload(begin)).await?;
         let upload_id = started.upload_id;
         let window = lane.header.slot_bytes;
         let run = async {
@@ -512,7 +532,7 @@ impl SpacesdClient {
                     bulk_slot: slot.wire(),
                     bulk_len: len,
                 };
-                let resp = self.filesystem().upload_chunk(req).await?.into_inner();
+                let resp = self.long_call(self.filesystem().upload_chunk(req)).await?;
                 drop(slot);
                 offset += len;
                 if resp.received_bytes != offset {
@@ -526,13 +546,11 @@ impl SpacesdClient {
                 }
             }
             let committed = self
-                .filesystem()
-                .commit_upload(pb::CommitUploadRequest {
+                .long_call(self.filesystem().commit_upload(pb::CommitUploadRequest {
                     upload_id: upload_id.clone(),
                     sha256: sha.to_string(),
-                })
-                .await?
-                .into_inner();
+                }))
+                .await?;
             Ok(committed)
         };
         match run.await {
@@ -546,10 +564,9 @@ impl SpacesdClient {
             Err(e) => {
                 tracing::debug!(error = %e, "bulk upload failed; using the network");
                 let _ = self
-                    .filesystem()
-                    .abort_upload(pb::AbortUploadRequest {
+                    .call(self.filesystem().abort_upload(pb::AbortUploadRequest {
                         upload_id: upload_id.clone(),
-                    })
+                    }))
                     .await;
                 if let Some(p) = &options.progress {
                     p.store(0, Ordering::Relaxed);
@@ -592,6 +609,12 @@ impl UploadSource {
             }
         }
         Ok(())
+    }
+}
+
+fn abort(windows: VecDeque<Window>) {
+    for (read, _) in windows {
+        read.abort();
     }
 }
 

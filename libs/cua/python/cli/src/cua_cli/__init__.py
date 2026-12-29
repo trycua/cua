@@ -23,6 +23,7 @@ uses that and never downloads.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -30,9 +31,11 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 EXE = "cua.exe" if os.name == "nt" else "cua"
@@ -94,7 +97,7 @@ def _download(url: str, dest: Path, size: int, sha256: str) -> None:
                     raise FetchError(f"{url} is larger than the {size} bytes the wheel expects")
                 h.update(chunk)
                 out.write(chunk)
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         raise FetchError(f"cannot download {url}: {e}") from e
     if got != size or h.hexdigest() != sha256:
         raise FetchError(
@@ -127,6 +130,20 @@ def _unpack(archive: Path, dest: Path) -> None:
                 (dest / name).chmod(0o755)
 
 
+def _verified(final: Path, sha256: str) -> bool:
+    """Whether `final` holds the complete, checked CLI of this release."""
+    marker = final / VERIFIED
+    return (final / EXE).is_file() and marker.is_file() and marker.read_text().strip() == sha256
+
+
+def _base_url(manifest: dict[str, Any]) -> str:
+    base = os.environ.get(BASE_ENV) or manifest["base_url"]
+    if "@" in urllib.parse.urlsplit(base).netloc:
+        # Not echoed: urllib cannot use it and would print the password.
+        raise FetchError(f"{BASE_ENV} must not contain a user name or password")
+    return base.rstrip("/") + "/"
+
+
 def fetch(manifest: dict | None = None, *, quiet: bool = False) -> Path:
     """Download, verify and cache this platform's CLI; return the binary."""
     manifest = manifest or release()
@@ -138,13 +155,15 @@ def fetch(manifest: dict | None = None, *, quiet: bool = False) -> Path:
         raise FetchError(f"cua-cli {manifest['version']} has no build for {key}")
     final = _cached(manifest, key)
     exe = final / EXE
-    if exe.is_file() and (final / VERIFIED).is_file() and (final / VERIFIED).read_text().strip() == asset["sha256"]:
+    if _verified(final, asset["sha256"]):
         return exe
 
-    base = os.environ.get(BASE_ENV) or manifest["base_url"]
-    url = base.rstrip("/") + "/" + asset["name"]
-    final.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=f".{key}-", dir=final.parent))
+    url = _base_url(manifest) + asset["name"]
+    try:
+        final.parent.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix=f".{key}-", dir=final.parent))
+    except OSError as e:
+        raise FetchError(f"cannot write the cua CLI to {final.parent}: {e}") from e
     try:
         if not quiet:
             mb = asset["size"] / 1e6
@@ -157,14 +176,19 @@ def fetch(manifest: dict | None = None, *, quiet: bool = False) -> Path:
         if not (unpacked / EXE).is_file():
             raise FetchError(f"{asset['name']} has no {EXE}")
         (unpacked / VERIFIED).write_text(asset["sha256"] + "\n")
-        if final.exists():
-            shutil.rmtree(final, ignore_errors=True)
+        # Another process may have finished first, and may be running its copy:
+        # a good one is used, never replaced.
+        if _verified(final, asset["sha256"]):
+            return exe
         try:
+            if final.exists():
+                os.replace(final, work / "broken")
             os.replace(unpacked, final)
         except OSError:
-            # Another process finished first; use its copy if it is complete.
-            if not ((final / EXE).is_file() and (final / VERIFIED).is_file()):
+            if not _verified(final, asset["sha256"]):
                 raise
+    except OSError as e:
+        raise FetchError(f"cannot install the cua CLI in {final}: {e}") from e
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return exe

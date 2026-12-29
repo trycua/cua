@@ -81,12 +81,9 @@ fn parse(key: &str, value: &Value, limits: WalkLimits) -> Result<Option<usize>, 
 
 impl WalkDefaults {
     /// A saved budget replaces both the normal and first-snapshot defaults.
-    pub fn resolve_timeout(self, value: Option<&Value>, first_read: Option<u64>) -> u64 {
-        if value.is_some() {
-            return crate::tool_schema::resolve_timeout_ms(value);
-        }
-        self.timeout_ms
-            .map(|ms| ms as u64)
+    pub fn resolve_timeout(self, requested: Option<u64>, first_read: Option<u64>) -> u64 {
+        requested
+            .or(self.timeout_ms.map(|ms| ms as u64))
             .or(first_read)
             .unwrap_or(TIMEOUT_MS_DEFAULT)
             .clamp(TIMEOUT_MS_MIN, TIMEOUT_MS_MAX)
@@ -301,7 +298,7 @@ pub fn config_schema_properties(limits: WalkLimits) -> Map<String, Value> {
             "description": format!(
                 "Save the tree walk budget in milliseconds ({TIMEOUT_MS_MIN} to {TIMEOUT_MS_MAX}, or 0 to clear). \
                  Applies immediately to every get_window_state read that omits timeout_ms, including \
-                 the first read, run_steps observe and run_script getState. An explicit timeout_ms wins."
+                 the first read and run_steps observe. An explicit timeout_ms wins."
             ),
         }),
     );
@@ -437,15 +434,15 @@ mod tests {
             let saved = load_from(&path, LINUX);
             for first_read in [None, Some(2_000), Some(4_000)] {
                 assert_eq!(saved.resolve_timeout(None, first_read), ms);
-                assert_eq!(saved.resolve_timeout(Some(&json!(750)), first_read), 750);
+                assert_eq!(saved.resolve_timeout(Some(750), first_read), 750);
             }
         }
         let (cleared, _) = set_at(&path, &json!({TIMEOUT_KEY: 0}), LINUX).unwrap();
         assert_eq!(cleared.resolve_timeout(None, None), TIMEOUT_MS_DEFAULT);
         assert_eq!(cleared.resolve_timeout(None, Some(2_000)), 2_000);
         assert_eq!(cleared.resolve_timeout(None, Some(4_000)), 4_000);
-        assert_eq!(cleared.resolve_timeout(Some(&json!(750)), Some(2_000)), 750);
-        assert_eq!(cleared.resolve_timeout(Some(&json!(750)), Some(4_000)), 750);
+        assert_eq!(cleared.resolve_timeout(Some(750), Some(2_000)), 750);
+        assert_eq!(cleared.resolve_timeout(Some(750), Some(4_000)), 750);
     }
 
     #[test]

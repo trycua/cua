@@ -79,6 +79,7 @@ struct WebUIHostTests {
                              account: FailingAccount(error: CuaError.Http(message: "could not reach the sign-in service: x"),
                                                      whileStarting: false),
                              telemetry: FixtureTelemetry())
+            .withTestDeadline()
         let bridge = WebUIBridge(model: model, allowedOrigins: [])
         let started = try await bridge.handle("session.signIn", [:]) as? [String: Any]
         #expect(started?["signIn"] as? String == "starting")
@@ -98,6 +99,7 @@ struct WebUIHostTests {
                              onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                              settingsPath: dir.appendingPathComponent("settings.json").path,
                              telemetry: FixtureTelemetry())
+            .withTestDeadline()
         let bridge = WebUIBridge(model: model, allowedOrigins: [])
         do {
             _ = try await bridge.handle("spaces.teleport", [:])
@@ -126,6 +128,7 @@ struct WebUIHostTests {
                              onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                              settingsPath: dir.appendingPathComponent("settings.json").path,
                              host: host, telemetry: FixtureTelemetry(), agentSetup: agentSetup)
+            .withTestDeadline()
         return (WebUIBridge(model: model, allowedOrigins: []), model)
     }
 
@@ -770,6 +773,7 @@ struct WebUIHostTests {
                              onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                              settingsPath: dir.appendingPathComponent("settings.json").path,
                              telemetry: FixtureTelemetry(), devices: relay)
+            .withTestDeadline()
         model.devices.signedIn = true
         let bridge = WebUIBridge(model: model, allowedOrigins: [])
         // The page still draws (this device "Needs enrollment", Enroll…),

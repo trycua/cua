@@ -34,7 +34,8 @@
 
 use std::collections::BTreeMap;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -88,6 +89,10 @@ pub struct MachineView {
     pub connected_at: Option<u64>,
     /// Client URL: `<public_url>/m/<id>`.
     pub url: String,
+    /// [`MachineRecord::share_label`]: names the machine in the origins of
+    /// its share links (`<s|p><key>-<share label>.<host domain>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_label: Option<String>,
     /// Allowlist (owner view only).
     pub allow: Vec<String>,
     /// View-only accounts (owner view only).
@@ -151,7 +156,16 @@ pub(crate) fn routes() -> Router<Relay> {
         .route("/v1/machines/{id}/leave", post(leave))
 }
 
+/// A standard JSON API error (`{"error": message}`).
+///
+/// `401 Unauthorized` also includes `"code": "unauthenticated"` so every
+/// `/v1/*` JSON route matches `device_api` and `push_api`. Other statuses omit
+/// `code` unless passed explicitly to [`coded_error`] (for example, `cua-host`
+/// attaches `code` suffixes to `403` errors).
 pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    if status == StatusCode::UNAUTHORIZED {
+        return coded_error(status, "unauthenticated", message);
+    }
     (status, Json(serde_json::json!({"error": message.into()}))).into_response()
 }
 
@@ -251,7 +265,7 @@ pub(crate) async fn caller(relay: &Relay, headers: &HeaderMap) -> Result<Caller,
     let machine_token = bearer(headers, header::AUTHORIZATION.as_str())
         .filter(|t| t.starts_with(MACHINE_TOKEN_PREFIX));
     if let Some(token) = machine_token {
-        let record = relay.directory.machine_for_token(token).ok_or_else(|| {
+        let record = relay.machine_for_token(token).ok_or_else(|| {
             auth_log::rejected(headers, Route::Machines, Reason::UnknownMachineToken, None);
             error(StatusCode::UNAUTHORIZED, "invalid computer token")
         })?;
@@ -270,7 +284,8 @@ pub(crate) async fn caller(relay: &Relay, headers: &HeaderMap) -> Result<Caller,
         auth_log::rejected(headers, Route::Machines, Reason::MissingToken, None);
         return Err(error(StatusCode::UNAUTHORIZED, "missing account token"));
     };
-    oidc.validate(token)
+    relay
+        .account_for_token(oidc, token)
         .await
         .map(|who| {
             let g = gate(relay, session_header(headers), &who);
@@ -283,6 +298,92 @@ pub(crate) async fn caller(relay: &Relay, headers: &HeaderMap) -> Result<Caller,
                 format!("invalid account token: {e}"),
             )
         })
+}
+
+impl FromRequestParts<Relay> for Caller {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        caller(state, &parts.headers).await
+    }
+}
+
+struct AccountCaller(Identity, Result<Gate, String>);
+
+impl FromRequestParts<Relay> for AccountCaller {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let (who, gate) = account_caller(state, &parts.headers).await?;
+        Ok(Self(who, gate))
+    }
+}
+
+/// Returns `true` when the device that minted `p` is missing or revoked.
+fn pairing_creator_revoked(relay: &Relay, p: &crate::pairing::PairingRecord) -> bool {
+    p.created_by.as_deref().is_some_and(|d| {
+        relay.devices.get(d).is_none_or(|r| {
+            r.state(crate::assertion::now_secs()) == crate::devices::DeviceState::Revoked
+        })
+    })
+}
+
+struct RegisterCaller {
+    who: Identity,
+    device: Result<Gate, String>,
+    pairing: Option<crate::pairing::PairingRecord>,
+}
+
+impl FromRequestParts<Relay> for RegisterCaller {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        // A machine added by link or QR presents the pairing code an enrolled
+        // device minted, instead of an account token: it registers as that
+        // account (see `crate::pairing`). The code is spent only once the
+        // registration goes through.
+        if let Some(code) = bearer(&parts.headers, header::AUTHORIZATION.as_str())
+            .filter(|t| t.starts_with(crate::pairing::PAIRING_TOKEN_PREFIX))
+        {
+            let pairing = state
+                .pairing
+                .peek(code)
+                .and_then(|p| {
+                    // Revoking a device also voids the codes it made.
+                    // So does erasing the account.
+                    if pairing_creator_revoked(state, &p) || state.admit(&p.identity()).is_err() {
+                        Err(crate::pairing::PairingError::Invalid)
+                    } else {
+                        Ok(p)
+                    }
+                })
+                .map_err(|e| {
+                    auth_log::rejected(
+                        &parts.headers,
+                        Route::Machines,
+                        Reason::InvalidPairingCode,
+                        None,
+                    );
+                    error(StatusCode::UNAUTHORIZED, e.to_string())
+                })?;
+            return Ok(Self {
+                who: pairing.identity(),
+                device: Err("registered with a pairing code".to_string()),
+                pairing: Some(pairing),
+            });
+        }
+        match caller(state, &parts.headers).await? {
+            Caller::Account(who, device) => Ok(Self {
+                who,
+                device,
+                pairing: None,
+            }),
+            Caller::Machine(_) => Err(error(
+                StatusCode::FORBIDDEN,
+                "register with an account token",
+            )),
+        }
+    }
 }
 
 /// An account caller (never a machine token) and how its device stands.
@@ -333,6 +434,7 @@ fn view(relay: &Relay, headers: &HeaderMap, record: &MachineRecord, role: Role) 
                 .unwrap_or(0)
         }),
         url: relay.machine_url(headers, &record.id),
+        share_label: Some(record.share_label.clone()).filter(|l| !l.is_empty()),
         allow: if role == Role::Owner {
             record.allow.clone()
         } else {
@@ -365,8 +467,7 @@ fn authorize(caller: &Caller, relay: &Relay, id: &str) -> Result<(MachineRecord,
         )),
         Caller::Account(who, _) => {
             let record = relay
-                .directory
-                .get(id)
+                .machine_record(id)
                 .ok_or_else(|| directory_error(DirectoryError::NotFound))?;
             // Machines not shared with the caller are indistinguishable from
             // missing ones.
@@ -407,64 +508,24 @@ async fn info(State(relay): State<Relay>, headers: HeaderMap) -> Response {
 
 async fn register(
     State(relay): State<Relay>,
+    RegisterCaller {
+        who,
+        device,
+        pairing,
+    }: RegisterCaller,
     headers: HeaderMap,
     body: Json<RegisterBody>,
 ) -> Response {
-    // A machine added by link or QR presents the pairing code an enrolled
-    // device minted, instead of an account token: it registers as that
-    // account (see `crate::pairing`). The code is spent only once the
-    // registration goes through.
-    let pairing = match bearer(&headers, header::AUTHORIZATION.as_str())
-        .filter(|t| t.starts_with(crate::pairing::PAIRING_TOKEN_PREFIX))
-    {
-        Some(code) => match relay.pairing.peek(code).and_then(|p| {
-            // Revoking a device also voids the codes it made.
-            let revoked = p.created_by.as_deref().is_some_and(|d| {
-                relay.devices.get(d).is_none_or(|r| {
-                    r.state(crate::assertion::now_secs()) == crate::devices::DeviceState::Revoked
-                })
-            });
-            if revoked {
-                Err(crate::pairing::PairingError::Invalid)
-            } else {
-                Ok(p)
-            }
-        }) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                auth_log::rejected(&headers, Route::Machines, Reason::InvalidPairingCode, None);
-                return error(StatusCode::UNAUTHORIZED, e.to_string());
-            }
-        },
-        None => None,
-    };
-    let (who, device) = match &pairing {
-        Some(p) => {
-            if body.host.is_some() {
-                return error(
-                    StatusCode::FORBIDDEN,
-                    "a pairing code adds a machine, not a Space on a host",
-                );
-            }
-            (
-                p.identity(),
-                Err("registered with a pairing code".to_string()),
-            )
-        }
-        None => match caller(&relay, &headers).await {
-            Ok(Caller::Account(who, device)) => (who, device),
-            Ok(Caller::Machine(_)) => {
-                return error(StatusCode::FORBIDDEN, "register with an account token")
-            }
-            Err(r) => return r,
-        },
-    };
+    if pairing.is_some() && body.host.is_some() {
+        return error(
+            StatusCode::FORBIDDEN,
+            "a pairing code adds a machine, not a Space on a host",
+        );
+    }
     // An id currently connected with a static relay token belongs to that
-    // (self-hosted) machine: an account cannot take it over.
-    if relay
-        .machine(&body.id)
-        .is_some_and(|m| matches!(m.registrant, Registrant::Static(_)))
-    {
+    // (self-hosted) machine: an account cannot take it over. Checked here to
+    // refuse early; `Relay::register_machine` settles it.
+    if relay.static_connected(&body.id) {
         return error(
             StatusCode::CONFLICT,
             "computer id is connected with a relay token",
@@ -492,13 +553,14 @@ async fn register(
     if let Some(record) = &existing {
         if record.owner.id == who.account {
             let by_machine = bearer(&headers, MACHINE_AUTHORIZATION_HEADER)
-                .and_then(|t| relay.directory.machine_for_token(t))
+                .and_then(|t| relay.machine_for_token(t))
                 .is_some_and(|m| m.id == record.id);
             let live = relay.machine(&record.id).filter(|m| {
                 matches!(&m.registrant, Registrant::Account(owner) if owner == &record.owner.id)
             });
             let heartbeat_age = live.as_ref().map(|m| m.heartbeat_age().as_secs());
-            let online = heartbeat_age.is_some_and(|age| age <= LIVE_HEARTBEAT_SECS);
+            let on_mesh = relay.mesh.account_connected(&record.id, &record.owner.id);
+            let online = on_mesh || heartbeat_age.is_some_and(|age| age <= LIVE_HEARTBEAT_SECS);
             let path = if by_machine {
                 "machine_token"
             } else if device.is_ok() {
@@ -511,7 +573,7 @@ async fn register(
             tracing::info!(
                 target: REGISTER_LOG_TARGET,
                 path,
-                connected = live.is_some(),
+                connected = live.is_some() || on_mesh,
                 heartbeat_age_secs = heartbeat_age,
                 "machine re-register"
             );
@@ -597,6 +659,15 @@ async fn register(
     }
     // Single use: of two registrations racing on one code only one spends it.
     if let Some(p) = &pairing {
+        // Re-check after body extraction: the minting device may have been
+        // revoked while the caller was sending the request body.
+        if pairing_creator_revoked(&relay, p) {
+            auth_log::rejected(&headers, Route::Machines, Reason::InvalidPairingCode, None);
+            return error(
+                StatusCode::UNAUTHORIZED,
+                crate::pairing::PairingError::Invalid.to_string(),
+            );
+        }
         if let Err(e) = relay.pairing.spend(&p.id, &body.id).await {
             return error(StatusCode::UNAUTHORIZED, e.to_string());
         }
@@ -606,8 +677,7 @@ async fn register(
         .and_then(|p| p.name.clone())
         .or_else(|| body.name.clone());
     let registered = relay
-        .directory
-        .register(
+        .register_machine(
             &who,
             &body.id,
             name.as_deref(),
@@ -634,10 +704,6 @@ async fn register(
                 },
                 None => record,
             };
-            // A rotated token invalidates the running session's credential.
-            if existed {
-                relay.drop_machine(&record.id);
-            }
             tracing::info!(machine = %record.id, account = %crate::ident::tag(&who.account), confirmed = %record.confirmed, "machine registered");
             relay.devices.audit(
                 &who.account,
@@ -714,11 +780,7 @@ async fn register(
     }
 }
 
-async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let caller = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
+async fn list(State(relay): State<Relay>, caller: Caller, headers: HeaderMap) -> Response {
     // A signed-in device that is not enrolled (never, waiting for
     // approval, expired) and so sends no device session still sees which
     // machines the account has, so the apps can list them with a
@@ -892,6 +954,7 @@ fn locked_view(relay: &Relay, record: &MachineRecord, role: Role) -> MachineView
         version: String::new(),
         connected_at: None,
         url: String::new(),
+        share_label: None,
         allow: Vec::new(),
         viewers: Vec::new(),
         clients: Vec::new(),
@@ -914,13 +977,10 @@ fn locked_view(relay: &Relay, record: &MachineRecord, role: Role) -> MachineView
 
 async fn get_one(
     State(relay): State<Relay>,
+    caller: Caller,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     if let Err(r) = caller.require_device() {
         return r;
     }
@@ -949,14 +1009,11 @@ fn apply_sharing(relay: &Relay, record: &MachineRecord) {
 
 async fn patch_one(
     State(relay): State<Relay>,
+    caller: Caller,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(patch): Json<MachinePatch>,
 ) -> Response {
-    let caller = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     if let Caller::Machine(_) = caller {
         return error(
             StatusCode::FORBIDDEN,
@@ -1017,18 +1074,14 @@ pub const DETACHED_MESSAGE: &str = "its computer was removed from the account";
 /// them, files included, the next time it dials the relay.
 async fn delete_one(
     State(relay): State<Relay>,
+    caller: Caller,
     Path(id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
-    headers: HeaderMap,
 ) -> Response {
     let delete_spaces = match query.get("spaces").map(String::as_str) {
         None => false,
         Some("delete") => true,
         Some(_) => return error(StatusCode::BAD_REQUEST, "spaces: delete"),
-    };
-    let caller = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
     };
     if let Err(r) = caller.require_device() {
         return r;
@@ -1090,18 +1143,8 @@ async fn delete_one(
                 if !delete_spaces {
                     continue;
                 }
-                match relay.directory.remove(&child.id).await {
-                    Ok(_) | Err(DirectoryError::NotFound) => {
-                        relay.teams.forget_machine(&child.id);
-                        relay.devices.audit(
-                            &child.owner.id,
-                            AuditEvent::new("machine_removed")
-                                .device(caller.actor().as_deref())
-                                .machine(&child.id)
-                                .detail(format!("Space of removed computer {id}")),
-                        );
-                    }
-                    Err(e) => return directory_error(e),
+                if let Err(e) = remove_space(&relay, &child, &id, caller.actor()).await {
+                    return directory_error(e);
                 }
             }
             tracing::info!(machine = %id, "machine removed");
@@ -1117,11 +1160,53 @@ async fn delete_one(
     }
 }
 
-async fn set_sharing(relay: Relay, id: String, headers: HeaderMap, sharing: bool) -> Response {
-    let caller = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
+/// Removes `space`, which the removed computer `computer` provided, and writes
+/// so to its owner's audit log. The owner may be somebody else: their erasure
+/// waits for this write but does not end the caller's request, and a Space
+/// their erasure removes, or has removed, is left to it.
+async fn remove_space(
+    relay: &Relay,
+    space: &MachineRecord,
+    computer: &str,
+    actor: Option<String>,
+) -> Result<(), DirectoryError> {
+    let owner = &space.owner.id;
+    let Some(_hold) = relay.erasures.try_hold_sync(&[owner]) else {
+        return Ok(());
     };
+    // `space` was read before the hold: it may be gone, or somebody else's.
+    if relay
+        .directory
+        .get(&space.id)
+        .is_none_or(|now| now.owner.id != *owner)
+    {
+        return Ok(());
+    }
+    match relay.directory.remove(&space.id).await {
+        Ok(_) => {
+            relay.teams.forget_machine(&space.id);
+            relay.devices.audit(
+                owner,
+                AuditEvent::new("machine_removed")
+                    .device(actor.as_deref())
+                    .machine(&space.id)
+                    .detail(format!("Space of removed computer {computer}")),
+            );
+            Ok(())
+        }
+        // Whoever removed it wrote so.
+        Err(DirectoryError::NotFound) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+async fn set_sharing(
+    relay: Relay,
+    caller: Caller,
+    id: String,
+    headers: HeaderMap,
+    sharing: bool,
+) -> Response {
     if let Err(r) = caller.require_device() {
         return r;
     }
@@ -1168,13 +1253,10 @@ async fn set_sharing(relay: Relay, id: String, headers: HeaderMap, sharing: bool
 /// since the whole point is a second party's say-so).
 async fn confirm(
     State(relay): State<Relay>,
+    caller: Caller,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     if let Caller::Machine(_) = caller {
         return error(
             StatusCode::FORBIDDEN,
@@ -1213,18 +1295,20 @@ async fn confirm(
 
 async fn stop_sharing(
     State(relay): State<Relay>,
+    caller: Caller,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    set_sharing(relay, id, headers, false).await
+    set_sharing(relay, caller, id, headers, false).await
 }
 
 async fn start_sharing(
     State(relay): State<Relay>,
+    caller: Caller,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    set_sharing(relay, id, headers, true).await
+    set_sharing(relay, caller, id, headers, true).await
 }
 
 /// `POST /v1/machines/{id}/leave` answer.
@@ -1245,11 +1329,11 @@ pub struct LeaveReply {
 /// are cut. The owner's audit log records `share_left`; the caller's
 /// records `machine_left`. The owner cannot leave (they delete instead),
 /// and a machine token cannot leave on anyone's behalf.
-async fn leave(State(relay): State<Relay>, Path(id): Path<String>, headers: HeaderMap) -> Response {
-    let (who, gate) = match account_caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
+async fn leave(
+    State(relay): State<Relay>,
+    AccountCaller(who, gate): AccountCaller,
+    Path(id): Path<String>,
+) -> Response {
     let caller = Caller::Account(who.clone(), gate);
     if let Err(r) = caller.require_device() {
         return r;
@@ -1385,4 +1469,48 @@ fn audit_sharing(relay: &Relay, record: &MachineRecord, actor: Option<&str>) {
         .device(actor)
         .machine(&record.id),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::RelayConfig;
+
+    fn space(id: &str, owner: &str) -> MachineRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "owner": {"id": owner}, "token_sha256": id,
+            "host": "computer-1",
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn removing_a_space_writes_nothing_about_an_erased_owner() {
+        let relay = Relay::new(RelayConfig::default());
+        let bobs = space("space-0001", "bob");
+        relay.directory.insert_for_test(bobs.clone());
+        let remove = || remove_space(&relay, &bobs, "computer-1", Some("ada".into()));
+
+        // While bob is erased, the Space is left to the erasure.
+        let erasing = relay.begin_erase("bob");
+        remove().await.unwrap();
+        assert!(relay.directory.get("space-0001").is_some());
+        assert!(relay.audit_kinds("bob").is_empty());
+        drop(erasing);
+
+        remove().await.unwrap();
+        assert!(relay.directory.get("space-0001").is_none());
+        assert_eq!(relay.audit_kinds("bob"), ["machine_removed"]);
+
+        // Gone since it was read, or registered again by somebody else.
+        remove().await.unwrap();
+        relay
+            .directory
+            .insert_for_test(space("space-0001", "carol"));
+        remove().await.unwrap();
+        assert!(relay.directory.get("space-0001").is_some());
+        assert_eq!(relay.audit_kinds("bob"), ["machine_removed"]);
+        assert!(relay.audit_kinds("carol").is_empty());
+        relay.begin_erase("bob").requests_done().await;
+    }
 }

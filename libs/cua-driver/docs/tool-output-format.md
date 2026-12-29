@@ -24,9 +24,8 @@ closed shared `ActionResult` in `structuredContent`:
 
 Do not parse platform route names, coordinates, targets, or the removed
 `verified` bit from text. Use `effect`, `route`, `delivery`, `evidence`, and
-`escalation`, then call `verify_state` or take a fresh snapshot for the task
-postcondition. See [Action results and postcondition
-verification](action-result-contract.md).
+`escalation`, then take a fresh snapshot for the task postcondition. See
+[Action results](action-result-contract.md).
 
 ## Observation and state tools
 
@@ -52,9 +51,8 @@ not make the underlying snapshot incomplete; compare `total_element_count`
 with `returned_element_count` to measure that projection. Partial MSAA trees,
 unusable UIA trees, and process-root fallbacks remain incomplete because they
 cannot prove the exact target window's full UIA tree.
-Internal `verify_state` reads also remain incomplete while the Windows
-structured projection omits display-only UIA nodes. A complete native walk
-does not make that projection exhaustive.
+The Windows structured projection omits display-only UIA nodes, so a complete
+native walk does not make that projection exhaustive.
 
 `elements` holds addressable rows only. With `tree_format: "elements"` or
 `"both"`, `get_window_state` also returns `observations`: the display-only
@@ -64,11 +62,9 @@ or `element_token`. No action tool accepts them. A `query` keeps the
 observations whose role, label or value contains it. The list stops at 500
 rows and then carries `observations_truncated: true`. A platform that cannot
 observe these rows leaves `observations` out, which means not observed, never
-empty. `verify_state` searches `elements` first and `observations` after, so
-a predicate on display text such as Calculator's result can be satisfied.
-It treats a missing element as absent only when the walk is complete and
-`observations` is present and not truncated; otherwise the result is
-`unknown`. Values are compared exactly, including bidi marks such as U+200E.
+empty. Treat a missing element as absent only when the walk is complete and
+`observations` is present and not truncated. Values are verbatim, including
+bidi marks such as U+200E.
 
 Rows in `elements` and `observations` carry `automation_id` when the platform
 reports a stable control id: the UIA `AutomationId` on Windows, `AXIdentifier`

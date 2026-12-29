@@ -1,0 +1,197 @@
+import Foundation
+import Testing
+@testable import CuaSpaces
+
+/// A transport that answers one tool its own way (or holds it) and passes the
+/// rest to the fake backend.
+private struct OneToolTransport: SpacesTransport {
+    let backend: FakeSpacesBackend
+    let tool: String
+    let answer: @Sendable ([String: JSONValue], FakeSpacesBackend) async throws -> JSONValue
+
+    func callTool(_ name: String, _ arguments: [String: JSONValue]) async throws -> JSONValue {
+        name == tool ? try await answer(arguments, backend) : try await backend.callTool(name, arguments)
+    }
+}
+
+/// Holds callers until it is opened, and says when one arrived.
+private actor Gate {
+    private var opened = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private(set) var arrivals = 0
+
+    func pass() async {
+        arrivals += 1
+        if opened { return }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    func open() {
+        opened = true
+        for w in waiting { w.resume() }
+        waiting = []
+    }
+}
+
+private func eventually(_ what: String, _ check: () async -> Bool) async {
+    for _ in 0..<500 {
+        if await check() { return }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    Issue.record("never happened: \(what)")
+}
+
+@Suite("Hardening") struct HardeningTests {
+    private func space(_ tool: String = "", _ backend: FakeSpacesBackend = FakeSpacesBackend(),
+                       answer: @escaping @Sendable ([String: JSONValue], FakeSpacesBackend) async throws -> JSONValue
+                           = { _, _ in .null }) async throws -> Space {
+        let connection = SpacesConnection(
+            transport: OneToolTransport(backend: backend, tool: tool, answer: answer))
+        return try await connection.attach(to: "local:cua-space-test")
+    }
+
+    // MARK: - Run ids and the shell
+
+    /// `rm -rf '<agents dir>/<id>'` with an empty id is every run, and with a
+    /// quote is any command.
+    @Test(arguments: ["", ".", "..", "../../..", "a/b", "x'; touch /tmp/owned; '", "a b", "run-é",
+                      String(repeating: "x", count: 65)])
+    func aRunIdNoHarnessMintsNeverReachesTheShell(_ id: String) async throws {
+        let backend = FakeSpacesBackend()
+        let space = try await space("", backend)
+        await backend.resetCalls()
+        await #expect(throws: SpacesError.runNotFound(RunID(id))) { try await space.run(RunID(id)).delete() }
+        await #expect(throws: SpacesError.runNotFound(RunID(id))) { _ = try await space.window(for: RunID(id)) }
+        #expect(await backend.callCount("space_bash") == 0)
+        #expect(await backend.callCount("agent_stop") == 0)
+    }
+
+    // MARK: - Teleport consent
+
+    @Test func approvingNothingSendsNothingInsteadOfTheServersDefault() async throws {
+        let backend = FakeSpacesBackend()
+        let space = try await space("", backend)
+        let manifest = try await space.sessions.manifest(for: .claudeCode)
+        do {
+            _ = try await space.sessions.send(manifest.approving([], into: space))
+            Issue.record("an empty approval was sent")
+        } catch SpacesError.teleportRefused {}
+        #expect(await backend.callCount("teleport_app") == 0)
+    }
+
+    // MARK: - Scheduler
+
+    @Test func removingAScheduleWhileItsRunStartsIsSafe() async throws {
+        let gate = Gate()
+        let space = try await space("agent_start") { args, backend in
+            await gate.pass()
+            return try await backend.callTool("agent_start", args)
+        }
+        let scheduler = space.scheduler()
+        let gone = try await scheduler.add(.init(title: "gone", prompt: "a", cadence: .every(seconds: 3600)))
+        await scheduler.start(checkingEvery: .seconds(60))
+        await eventually("the run starts") { await gate.arrivals == 1 }
+        // The list the pass was walking shrinks to nothing under it.
+        try await scheduler.remove(gone.id)
+        await gate.open()
+        await eventually("the firing is recorded") { await scheduler.firedRuns(of: gone.id).count == 1 }
+        #expect(await scheduler.all().isEmpty)
+        await scheduler.stop()
+    }
+
+    @Test func aFiringIsRecordedOnItsOwnSchedule() async throws {
+        let gate = Gate()
+        let space = try await space("agent_start") { args, backend in
+            await gate.pass()
+            return try await backend.callTool("agent_start", args)
+        }
+        let scheduler = space.scheduler()
+        let first = try await scheduler.add(.init(title: "first", prompt: "a", cadence: .every(seconds: 3600)))
+        let far = ScheduledAgent(title: "weekend", prompt: "b", cadence: .dailyAt(hour: 99, minute: 0))
+        try await scheduler.add(far)
+        await scheduler.start(checkingEvery: .seconds(60))
+        await eventually("the run starts") { await gate.arrivals == 1 }
+        // Added again (edited), it moves to the end; `far` takes its place.
+        try await scheduler.add(first)
+        await gate.open()
+        await eventually("the firing is recorded") { await scheduler.firedRuns(of: first.id).count == 1 }
+        await eventually("on the schedule that fired") {
+            await scheduler.all().first { $0.id == first.id }?.lastRun != nil
+        }
+        #expect(await scheduler.all().first { $0.id == far.id }?.lastRun == nil)
+        await scheduler.stop()
+    }
+
+    // MARK: - Secrets in errors
+
+    @Test(arguments: ["stream_endpoint", "add_space", "create_space", "agent_start"])
+    func anUnexpectedAnswerIsDescribedWithoutItsValues(_ tool: String) async throws {
+        for payload: JSONValue in [.object(["ticket": "sekret-1", "nested": .object(["token": "sekret-1"])]),
+                                   .string("wss://host/?ticket=sekret-1")] {
+            let space = try await space(tool) { _, _ in payload }
+            do {
+                switch tool {
+                case "stream_endpoint": _ = try await space.streamEndpoint()
+                case "add_space": _ = try await space.connection.add(url: "10.0.0.5:3211")
+                case "create_space": _ = try await space.connection.createSpace(on: .local)
+                default: _ = try await space.startAgent(prompt: "x")
+                }
+                Issue.record("\(tool) accepted \(payload.shapeForTest)")
+            } catch let error as SpacesError {
+                #expect(!"\(error)".contains("sekret-1"), "\(tool) printed the answer")
+                #expect("\(error)".contains(tool))
+            }
+        }
+    }
+
+    @Test func aPrintedStreamEndpointLeavesItsTicketOut() {
+        let endpoint = StreamEndpoint(host: "10.0.0.5", token: "sekret-1",
+                                      webSocketURL: "ws://10.0.0.5:3211/media?ticket=sekret-1", codec: "h264")
+        var dumped = ""
+        dump(endpoint, to: &dumped)
+        for text in ["\(endpoint)", String(reflecting: endpoint), "\([endpoint])", dumped] {
+            #expect(!text.contains("sekret-1"))
+            #expect(text.contains("10.0.0.5"))
+        }
+    }
+
+    // MARK: - Smaller ones
+
+    @Test func aNumberTooLargeForAnIntIsNoIntRatherThanATrap() {
+        #expect(JSONValue.number(1e300).intValue == nil)
+        #expect(JSONValue.number(.infinity).intValue == nil)
+        #expect(JSONValue.number(3.9).intValue == 3)
+        #expect(JSONValue.number(-3.9).intValue == -3)
+    }
+
+    @Test func aRemovedSpaceKeepsNoStreamTicket() async throws {
+        let space = try await space()
+        _ = try await space.streamEndpoint()
+        #expect(await space.connection.cachedEndpoint(space.id) != nil)
+        try await space.connection.remove(space.id)
+        #expect(await space.connection.cachedEndpoint(space.id) == nil)
+    }
+
+    @Test func aCancelledWaitSaysCancelledNotTimedOut() async throws {
+        let space = try await space()
+        let run = try await space.startAgent(prompt: "x")
+        let waiting = Task { try await run.wait(upTo: .seconds(60), pollingEvery: .milliseconds(10)) { _ in false } }
+        try await Task.sleep(for: .milliseconds(50))
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await waiting.value }
+    }
+
+    @Test func anUploadIntoAHomeFolderLandsInTheHome() async throws {
+        let backend = FakeSpacesBackend()
+        let space = try await space("", backend)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("up-\(UUID().uuidString).txt")
+        try Data("x".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let sent = try await space.upload(file, to: .clobbering(in: "~/inbox"))
+        #expect(sent.path == "\(space.guestPath("~"))/inbox/\(file.lastPathComponent)")
+    }
+}
+
+private extension JSONValue {
+    var shapeForTest: String { objectValue == nil ? "text" : "an object" }
+}

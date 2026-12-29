@@ -6,6 +6,7 @@ use crate::{
     Discovery, Error, Result, Runtime, VERSION,
     convert::{self, from_dur, info_to_pb, probe_from_pb, provider_from_pb},
     passthrough,
+    service_grants::constant_time_eq,
 };
 use axum::body::Body as AxumBody;
 use cua_proto::daemon::v1::{
@@ -177,20 +178,14 @@ pub async fn home_watchdog(
     if !home.is_dir() {
         return;
     }
-    #[cfg(unix)]
-    let initial_id = crate::target_file_id(&home);
+    let home_id = crate::DirIdentity::capture(&home);
     let mut misses = 0;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
             _ = tokio::time::sleep(every) => {}
         }
-        #[cfg(unix)]
-        let intact =
-            home.is_dir() && initial_id.is_none_or(|id| crate::target_file_id(&home) == Some(id));
-        #[cfg(not(unix))]
-        let intact = home.is_dir();
-        if intact {
+        if home_id.is_intact(&home) {
             misses = 0;
             continue;
         }
@@ -415,8 +410,66 @@ pub struct DaemonHandle {
     shared: Arc<Shared>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     discovery_path: Option<PathBuf>,
+    watched_home: Option<(PathBuf, crate::DirIdentity)>,
     #[cfg(unix)]
     socket_id: Option<(u64, u64)>,
+}
+
+/// Aborts tasks spawned during [`start`] if startup returns an error before
+/// handing them to [`DaemonHandle`].
+#[derive(Default)]
+struct TaskList(Vec<tokio::task::JoinHandle<()>>);
+
+impl TaskList {
+    fn push(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.0.push(task);
+    }
+
+    fn extend(&mut self, tasks: impl IntoIterator<Item = tokio::task::JoinHandle<()>>) {
+        self.0.extend(tasks);
+    }
+
+    fn into_vec(mut self) -> Vec<tokio::task::JoinHandle<()>> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for TaskList {
+    fn drop(&mut self) {
+        for t in &self.0 {
+            t.abort();
+        }
+    }
+}
+
+/// Aborts a spawned task when dropped before it finishes.
+#[cfg(feature = "spaces")]
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+#[cfg(feature = "spaces")]
+impl<T> AbortOnDrop<T> {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(feature = "spaces")]
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+#[cfg(feature = "spaces")]
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl DaemonHandle {
@@ -466,9 +519,15 @@ impl DaemonHandle {
             after_ms = began.elapsed().as_millis() as u64,
             "shutdown: stopping tasks"
         );
-        for t in self.tasks.drain(..) {
+        for t in &self.tasks {
             t.abort();
+        }
+        for t in self.tasks.drain(..) {
             let _ = t.await;
+        }
+        #[cfg(feature = "spaces")]
+        if let Some(hub) = self.shared.runtime.share_hub() {
+            hub.stop_tasks().await;
         }
         tracing::info!(
             after_ms = began.elapsed().as_millis() as u64,
@@ -491,7 +550,9 @@ impl DaemonHandle {
                 cua_vmm::managed::RuntimeStop::Failed("stopping took too long".into())
             });
             tracing::info!(?stop, "the Linux runtime at daemon shutdown");
-            cua_vmm::managed::record_shutdown(&stop);
+            if self.home_intact() {
+                cua_vmm::managed::record_shutdown(&stop);
+            }
         }
         tracing::info!(
             after_ms = began.elapsed().as_millis() as u64,
@@ -533,6 +594,12 @@ impl DaemonHandle {
             &token,
         );
         false
+    }
+
+    fn home_intact(&self) -> bool {
+        self.watched_home
+            .as_ref()
+            .is_none_or(|(path, id)| id.is_intact(path))
     }
 
     fn cleanup(&self) {
@@ -617,6 +684,41 @@ impl Drop for DaemonHandle {
         for t in &self.tasks {
             t.abort();
         }
+        #[cfg(feature = "spaces")]
+        if let Some(hub) = self.shared.runtime.share_hub() {
+            hub.abort_tasks();
+        }
+    }
+}
+
+/// Clears the way for a daemon's socket at `path`: a socket nothing listens
+/// on is removed. Anything else there stays, and is an error.
+#[cfg(unix)]
+async fn remove_dead_socket(path: &std::path::Path) -> Result<()> {
+    use std::io::ErrorKind;
+    if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return Ok(());
+    }
+    if !crate::is_socket_file(path) {
+        return Err(Error::InvalidArgument(format!(
+            "{} is not a socket; move it away or use another socket path",
+            path.display()
+        )));
+    }
+    match tokio::net::UnixStream::connect(path).await {
+        // `WouldBlock` on a non-blocking Unix connect indicates a full
+        // listen backlog on a live (possibly stopped) listener, never a
+        // stale socket file.
+        Err(e) if e.kind() != ErrorKind::WouldBlock => match e.kind() {
+            ErrorKind::NotFound => Ok(()),
+            ErrorKind::ConnectionRefused => Ok(std::fs::remove_file(path)?),
+            // Out of files, not allowed: says nothing about who listens.
+            _ => Err(e.into()),
+        },
+        _ => Err(Error::InvalidArgument(format!(
+            "a daemon is already listening on {}",
+            path.display()
+        ))),
     }
 }
 
@@ -653,6 +755,7 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
         )));
     }
     let (tx, _) = watch::channel(false);
+    let mut tasks = TaskList::default();
     // The daemon hosts local public URLs itself.
     runtime.mark_share_host();
     let features = {
@@ -690,22 +793,33 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
     #[cfg(feature = "spaces")]
     {
         let h = host_spaces.clone();
-        tokio::spawn(async move { h.resume_jobs().await });
+        tasks.push(tokio::spawn(async move { h.resume_jobs().await }));
     }
     // Local sandbox lifetimes (`KeepAlive` on a local sandbox) end here,
     // whether or not the client that set them is still around.
     {
         let rt = runtime.clone();
-        tokio::spawn(async move {
+        let mut rx = tx.subscribe();
+        tasks.push(tokio::spawn(async move {
             let mut tick = tokio::time::interval(reap_interval());
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
-                rt.reap_expired().await;
-                #[cfg(feature = "spaces")]
-                rt.spaces().reap_expired().await;
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => return,
+                    _ = tick.tick() => {}
+                }
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => return,
+                    () = async {
+                        rt.reap_expired().await;
+                        #[cfg(feature = "spaces")]
+                        rt.spaces().reap_expired().await;
+                    } => {}
+                }
             }
-        });
+        }));
     }
     // A macOS Space whose network gateway ended under a running VM (the
     // gateway was stopped by something that stopped the whole app bundle)
@@ -713,14 +827,23 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
     // connections to it dropped.
     {
         let rt = runtime.clone();
-        tokio::spawn(async move {
+        let mut rx = tx.subscribe();
+        tasks.push(tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
-                rt.mend_local().await;
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => return,
+                    _ = tick.tick() => {}
+                }
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => return,
+                    () = rt.mend_local() => {}
+                }
             }
-        });
+        }));
     }
     // The elastic pool's scale-in: idle cloud hosts this home added go at
     // their billing boundary, the least-used one is cordoned when the
@@ -733,42 +856,53 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
             .unwrap_or(30);
         if every > 0 {
             let rt = runtime.clone();
-            tokio::spawn(async move {
+            let mut rx = tx.subscribe();
+            tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(every));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
-                    tick.tick().await;
-                    match rt.spaces().elastic_provision_pending().await {
-                        Ok(h) if !h.is_empty() => tracing::info!(
-                            hosts = h.len(),
-                            "elastic pool added hosts for waiting jobs"
-                        ),
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("elastic pool (waiting jobs): {e}"),
+                    tokio::select! {
+                        biased;
+                        _ = rx.changed() => return,
+                        _ = tick.tick() => {}
                     }
-                    match rt.spaces().elastic_reconcile().await {
-                        Ok(d) if !d.is_empty() => {
-                            tracing::debug!(decisions = d.len(), "elastic pool reconciled")
-                        }
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("elastic pool reconcile: {e}"),
+                    tokio::select! {
+                        biased;
+                        _ = rx.changed() => return,
+                        () = async {
+                            match rt.spaces().elastic_provision_pending().await {
+                                Ok(h) if !h.is_empty() => tracing::info!(
+                                    hosts = h.len(),
+                                    "elastic pool added hosts for waiting jobs"
+                                ),
+                                Ok(_) => {}
+                                Err(e) => tracing::warn!("elastic pool (waiting jobs): {e}"),
+                            }
+                            match rt.spaces().elastic_reconcile().await {
+                                Ok(d) if !d.is_empty() => {
+                                    tracing::debug!(decisions = d.len(), "elastic pool reconciled")
+                                }
+                                Ok(_) => {}
+                                Err(e) => tracing::warn!("elastic pool reconcile: {e}"),
+                            }
+                        } => {}
                     }
                 }
-            });
+            }));
         }
     }
     // Running Spaces' thumbnails stay fresh while a client asks for them
     // (the Spaces apps' notch and previews, SDK scripts); idle otherwise.
     #[cfg(feature = "spaces")]
-    let _thumbnails = runtime.spaces().spawn_thumbnail_refresh();
+    tasks.push(runtime.spaces().spawn_thumbnail_refresh());
     // This computer's processor, memory and disk, sampled every five
     // minutes while nobody watches (the menu bar warning), and published
     // into its relay machine record when it is one.
     #[cfg(feature = "spaces")]
-    let _resources = runtime.spaces().spawn_resources_publisher();
+    tasks.push(runtime.spaces().spawn_resources_publisher());
     // A local Space that stops on its own (out of memory, a crash) is
     // recorded as stopped, and why, for every client.
-    let _stop_watch = runtime.sandboxes().spawn_stop_watch();
+    tasks.push(runtime.sandboxes().spawn_stop_watch());
     let own = std::env::current_exe()
         .ok()
         .and_then(|e| crate::identity::of(&e));
@@ -814,9 +948,14 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
         last_activity: std::sync::atomic::AtomicU64::new(unix_now()),
     });
 
-    let mut tasks = Vec::new();
     let mut loopback_url = None;
     if let Some(addr) = config.loopback {
+        if config.token.is_empty() {
+            return Err(Error::InvalidArgument(
+                "the loopback listener needs a token: every user of this computer reaches it"
+                    .into(),
+            ));
+        }
         if !addr.ip().is_loopback() {
             return Err(Error::InvalidArgument(format!(
                 "refusing to listen on non-loopback address {addr}"
@@ -838,26 +977,19 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
     #[cfg(unix)]
     if let Some(path) = &config.socket_path {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
         }
-        if path.exists() {
-            // `WouldBlock` on a non-blocking Unix connect indicates a full
-            // listen backlog on a live (possibly stopped) listener, never a
-            // stale socket file.
-            let busy = match tokio::net::UnixStream::connect(path).await {
-                Ok(_) => true,
-                Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
-            };
-            if busy {
-                return Err(Error::InvalidArgument(format!(
-                    "a daemon is already listening on {}",
-                    path.display()
-                )));
-            }
-            std::fs::remove_file(path)?;
-        }
-        let listener = tokio::net::UnixListener::bind(path)?;
+        remove_dead_socket(path).await?;
+        // Its owner's alone before it accepts anything: a bound socket
+        // refuses every connection until it listens.
+        let socket = tokio::net::UnixSocket::new_stream()?;
+        socket.bind(path)?;
         crate::restrict_permissions(path)?;
+        let listener = socket.listen(1024)?;
         socket_id = crate::file_id(path);
         shared.info.lock().unwrap().socket_path = path.display().to_string();
         socket_path = Some(path.clone());
@@ -886,8 +1018,12 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
     {
         tasks.push(t);
     }
+    let home = crate::cua_home();
+    let watched_home = home
+        .is_dir()
+        .then(|| (home.clone(), crate::DirIdentity::capture(&home)));
     tasks.push(tokio::spawn(home_watchdog(
-        crate::cua_home(),
+        home,
         HOME_CHECK,
         shared.shutdown.clone(),
         shared.shutdown.subscribe(),
@@ -1013,15 +1149,18 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
                     }
                 }
                 // A shutdown never waits for a pass that is still working.
-                let pass = tokio::spawn({
+                let mut pass = AbortOnDrop(tokio::spawn({
                     let spaces = spaces.clone();
                     async move { spaces.publish_to_relay().await }
-                });
+                }));
                 let more = tokio::select! {
+                    biased;
                     _ = rx.changed() => {
+                        pass.abort();
+                        let _ = pass.await;
                         return;
                     }
-                    r = pass => match r {
+                    r = &mut pass => match r {
                         Ok(Ok(r)) => {
                             if !r.published.is_empty() || !r.unpublished.is_empty() {
                                 tracing::info!(
@@ -1084,15 +1223,21 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
             tasks.extend(a.daemon_tasks(&shared.runtime, extension_dir));
         }
     }
-    if let Some(p) = &config.discovery_path {
-        Discovery {
+    if let Some(p) = &config.discovery_path
+        && let Err(e) = (Discovery {
             pid: std::process::id(),
             socket_path: socket_path.as_ref().map(|p| p.display().to_string()),
             loopback_url: loopback_url.clone(),
             token: Some(config.token.clone()),
             version: VERSION.into(),
+        })
+        .write(p)
+    {
+        #[cfg(feature = "spaces")]
+        if let Some(hub) = shared.runtime.share_hub() {
+            hub.abort_tasks();
         }
-        .write(p)?;
+        return Err(e.into());
     }
     #[cfg(unix)]
     let watched_socket = socket_path.clone().zip(socket_id);
@@ -1126,8 +1271,9 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
         socket_path,
         token: config.token,
         shared,
-        tasks,
+        tasks: tasks.into_vec(),
         discovery_path: config.discovery_path,
+        watched_home,
         #[cfg(unix)]
         socket_id,
     })
@@ -1161,6 +1307,11 @@ impl Accept for tokio::net::UnixListener {
     }
 }
 
+/// How long the daemon waits after an accept that failed (out of file
+/// descriptors, say): the connection still waits, so trying again at once
+/// fails again at once.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 async fn accept_loop<L: Accept>(listener: L, app: BoxedApp, mut shutdown: watch::Receiver<bool>) {
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
@@ -1172,7 +1323,16 @@ async fn accept_loop<L: Accept>(listener: L, app: BoxedApp, mut shutdown: watch:
         tokio::select! {
             _ = shutdown.changed() => break,
             accepted = listener.accept_io() => {
-                let Ok(stream) = accepted else { continue };
+                let stream = match accepted {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not accept a connection");
+                        tokio::select! {
+                            _ = shutdown.changed() => break,
+                            _ = tokio::time::sleep(ACCEPT_RETRY) => continue,
+                        }
+                    }
+                };
                 let svc = TowerToHyperService::new(app.clone());
                 conns.spawn(async move {
                     let mut builder = Builder::new(TokioExecutor::new());
@@ -1320,11 +1480,12 @@ fn app(shared: Arc<Shared>, require_token: bool) -> BoxedApp {
         let mut web = web.clone();
         let mut router = router.clone();
         let token = token.clone();
+        let runtime = shared.runtime.clone();
         let busy = Busy::new(shared.clone());
         async move {
             let _busy = busy;
             let mut req = req.map(AxumBody::new);
-            if require_token && !authorized(&req, &token) {
+            if require_token && !authorized(&req, &token, &runtime) {
                 return Ok::<_, std::convert::Infallible>(unauthorized(&req));
             }
             if require_token {
@@ -1372,22 +1533,27 @@ fn app(shared: Arc<Shared>, require_token: bool) -> BoxedApp {
     tower::util::BoxCloneSyncService::new(svc)
 }
 
-fn authorized(req: &Request<AxumBody>, token: &str) -> bool {
+/// Whether a loopback request carries a credential for its route: the
+/// daemon's bearer (any route), or the token of the one service or env route
+/// it asks for ([`crate::service_grants`]).
+fn authorized(req: &Request<AxumBody>, token: &str, runtime: &Runtime) -> bool {
     let path = req.uri().path();
     // Ticket-authenticated route (browsers cannot set headers).
     if path == "/v1/bridge/media" {
         return true;
     }
-    let expected = format!("Bearer {token}");
-    let presented = req
+    let Some(presented) = req
         .headers()
         .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    presented.is_some_and(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()))
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    constant_time_eq(presented.as_bytes(), token.as_bytes())
+        || passthrough::service_mount(path)
+            .or_else(|| passthrough::env_mount(path))
+            .is_some_and(|mount| runtime.service_granted(mount, presented))
 }
 
 fn unauthorized(req: &Request<AxumBody>) -> Response<AxumBody> {
@@ -1954,28 +2120,27 @@ impl SandboxService for Svc {
     ) -> R<pb::GetServiceEndpointResponse> {
         let r = req.into_inner();
         // Fails with NotFound for an unknown sandbox or service.
+        let key = self.rt().route_key(&r.name).await.map_err(st)?;
         self.rt()
-            .service_endpoint(&r.name, &r.service)
+            .service_endpoint(&key, &r.service)
             .await
             .map_err(st)?;
-        let (base, token) = {
-            let info = self.0.info.lock().unwrap();
-            (info.loopback_url.clone(), info.loopback_token.clone())
-        };
+        let base = self.0.info.lock().unwrap().loopback_url.clone();
         if base.is_empty() {
             return Err(st(Error::Unsupported(
                 "the service passthrough needs the daemon's loopback listener".into(),
             )));
         }
+        let mount = format!(
+            "/v1/sandboxes/{}/svc/{}",
+            passthrough::encode_segment(&key),
+            passthrough::encode_segment(&r.service)
+        );
         ok(pb::GetServiceEndpointResponse {
-            url: format!(
-                "{base}/v1/sandboxes/{}/svc/{}",
-                passthrough::encode_segment(&r.name),
-                passthrough::encode_segment(&r.service)
-            ),
+            url: format!("{base}{mount}"),
             headers: vec![pb::HttpHeader {
                 name: "authorization".into(),
-                value: format!("Bearer {token}"),
+                value: format!("Bearer {}", self.rt().grant_service(&mount, &key)),
             }],
         })
     }
@@ -1985,27 +2150,23 @@ impl SandboxService for Svc {
         req: tonic::Request<pb::GetEnvEndpointRequest>,
     ) -> R<pb::GetEnvEndpointResponse> {
         let r = req.into_inner();
+        let key = self.rt().route_key(&r.name).await.map_err(st)?;
         let a = self
             .rt()
-            .env(&r.name, r.probe_timeout.as_ref().map(from_dur))
+            .env(&key, r.probe_timeout.as_ref().map(from_dur))
             .await
             .map_err(st)?;
         let caps = a.client.capabilities().await.map_err(|e| st(e.into()))?;
-        let (base, token) = {
-            let info = self.0.info.lock().unwrap();
-            (info.loopback_url.clone(), info.loopback_token.clone())
-        };
+        let base = self.0.info.lock().unwrap().loopback_url.clone();
         if base.is_empty() {
             return Err(st(Error::Unsupported(
                 "the env passthrough needs the daemon's loopback listener".into(),
             )));
         }
+        let mount = format!("/v1/sandboxes/{}/env", passthrough::encode_segment(&key));
         ok(pb::GetEnvEndpointResponse {
-            url: format!(
-                "{base}/v1/sandboxes/{}/env",
-                passthrough::encode_segment(&r.name)
-            ),
-            token,
+            url: format!("{base}{mount}"),
+            token: self.rt().grant_service(&mount, &key),
             spacesd_version: caps.version,
         })
     }
@@ -2247,5 +2408,130 @@ impl Shared {
             inflight: Default::default(),
             last_activity: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+}
+
+#[cfg(all(test, feature = "spaces"))]
+mod accept_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A listener of a process out of file descriptors.
+    struct Full(Arc<AtomicUsize>);
+
+    impl Accept for Full {
+        type Io = tokio::io::DuplexStream;
+        async fn accept_io(&self) -> std::io::Result<Self::Io> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Err(std::io::Error::other("too many open files"))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accept_that_keeps_failing_does_not_spin() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(crate::RuntimeConfig {
+            state_dir: Some(home.path().join("sandboxes")),
+            spaces_home: Some(home.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        let shared = Shared::for_tests(runtime);
+        let tries = Arc::new(AtomicUsize::new(0));
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(accept_loop(Full(tries.clone()), app(shared, false), rx));
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let tries = tries.load(Ordering::SeqCst);
+        assert!((1..=5).contains(&tries), "{tries} tries in 350 ms");
+    }
+}
+
+#[cfg(all(test, feature = "spaces"))]
+mod abort_on_drop_tests {
+    use super::AbortOnDrop;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::{Notify, watch};
+
+    struct DropFlag {
+        flag: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.flag.store(true, Ordering::SeqCst);
+            self.notify.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_guard_aborts_inner_task() {
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+
+        let s = started.clone();
+        let flag = DropFlag {
+            flag: dropped.clone(),
+            notify: done.clone(),
+        };
+        let outer = tokio::spawn(async move {
+            let mut pass = AbortOnDrop(tokio::spawn(async move {
+                let _flag = flag;
+                s.notify_one();
+                std::future::pending::<()>().await;
+            }));
+            let _ = (&mut pass).await;
+        });
+
+        started.notified().await;
+        outer.abort();
+        let _ = outer.await;
+        tokio::time::timeout(Duration::from_secs(5), done.notified())
+            .await
+            .expect("inner task should be aborted when outer task drops");
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn shutdown_branch_aborts_and_awaits_inner_task() {
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+        let (tx, mut rx) = watch::channel(false);
+
+        let s = started.clone();
+        let flag = DropFlag {
+            flag: dropped.clone(),
+            notify: done,
+        };
+        let outer = tokio::spawn(async move {
+            let mut pass = AbortOnDrop(tokio::spawn(async move {
+                let _flag = flag;
+                s.notify_one();
+                std::future::pending::<()>().await;
+            }));
+            tokio::select! {
+                biased;
+                _ = rx.changed() => {
+                    pass.abort();
+                    let _ = pass.await;
+                }
+                _ = &mut pass => {}
+            }
+        });
+
+        started.notified().await;
+        tx.send(true).unwrap();
+        outer.await.unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

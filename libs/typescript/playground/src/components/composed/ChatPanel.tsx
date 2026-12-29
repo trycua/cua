@@ -24,13 +24,23 @@ interface ChatPanelProps {
   onModelChange?: (modelId: string) => void;
   /** Optional callback when computer changes */
   onComputerChange?: (computerId: string) => void;
+  /** Whether to send the message the chat was created with */
+  shouldAutoSendFirstMessage?: boolean;
+  /** Called once that message has been handed to the agent */
+  onAutoSendComplete?: () => void;
 }
 
-export function ChatPanel({ className, onModelChange, onComputerChange }: ChatPanelProps) {
+export function ChatPanel({
+  className,
+  onModelChange,
+  onComputerChange,
+  shouldAutoSendFirstMessage = false,
+  onAutoSendComplete,
+}: ChatPanelProps) {
   const { state, dispatch: playgroundDispatch } = usePlayground();
   const chatState = useChat();
   const chatDispatch = useChatDispatch();
-  const { handleSendMessage, handleStopResponse } = useAgentRequest();
+  const { handleSendMessage, handleStopResponse, handleRetry } = useAgentRequest();
 
   const isGenerating = useIsChatGenerating(chatState.id);
   const chatContainerEnd = useRef<HTMLDivElement | null>(null);
@@ -43,11 +53,24 @@ export function ChatPanel({ className, onModelChange, onComputerChange }: ChatPa
     }
   }, [chatState.processedMessages.length]);
 
+  // Retrying sends the messages the chat already has
+  const readyToAutoSend = shouldAutoSendFirstMessage && chatState.messages.length > 0;
+  useEffect(() => {
+    if (!readyToAutoSend) return;
+    onAutoSendComplete?.();
+    handleRetry();
+  }, [readyToAutoSend, handleRetry, onAutoSendComplete]);
+
   const onSend = (e: FormEvent) => {
     e.preventDefault();
     if (!chatState.currentInput.trim()) return;
     setStopping(false);
     handleSendMessage();
+  };
+
+  const onRetry = () => {
+    setStopping(false);
+    handleRetry();
   };
 
   const onStop = () => {
@@ -182,6 +205,15 @@ export function ChatPanel({ className, onModelChange, onComputerChange }: ChatPa
               <div className="rounded-md border border-red-300 bg-red-50 p-3 text-red-800 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
                 <p className="font-medium">Error</p>
                 <p className="text-sm">{chatState.chatError.message}</p>
+                {chatState.messages.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="mt-2 rounded-md border border-red-300 px-3 py-1.5 text-sm hover:bg-red-100 dark:border-red-800 dark:hover:bg-red-900/40"
+                  >
+                    Try Again
+                  </button>
+                )}
               </div>
             )}
 

@@ -35,15 +35,15 @@ package: install one or the other in an environment.
 | `create(template=...)` | `template` names a Cua checkpoint: the sandbox is **forked** from it (memory and disk). Otherwise it is an image, and a new Space of kind `vm` boots from it. `None` / `"base"`: the canonical Linux image; `"macos"`, `"windows"`, `"linux"`: Cua's image of that OS. |
 | placement | `on="auto"`: the least-loaded of your machines (`CUA_E2B_ON`). |
 | `timeout`, `set_timeout`, `lifecycle` | a Space lifetime kept by the cua daemon: it deletes the Space (or suspends it, `on_timeout="pause"`) even after your process exits. |
-| `allow_internet_access=False`, `network={"deny_out": [ALL_TRAFFIC]}` | the VM gets no network (`network="none"`); the Cua channel and `get_host` still reach it. |
+| `allow_internet_access=False`, `network={"deny_out": [ALL_TRAFFIC]}` | the VM gets no network (`network="none"`); the Cua channel and `get_host` still reach it. Needs a new VM: see "Network restrictions" below. |
 | `sandbox_id` | the Space's name |
 | `commands.run` (foreground, background, `on_stdout`/`on_stderr`, `timeout`, `user`, `envs`, `cwd`, `stdin`), `list`, `kill`, `send_stdin`, `close_stdin`, `connect` | cua-spacesd processes, run as `/bin/bash -l -c <cmd>` like e2b; `user="root"` (or any other user) runs through `sudo -n` (natively, with no `sudo`, on a cua-spacesd that advertises `process.run_as`), and kill stops the whole process group |
 | `pty.create/send_stdin/resize/kill/connect` | a cua-spacesd PTY running `/bin/bash -i -l` |
 | `files.read/write/write_files/remove/list/exists/get_info/make_dir/rename/watch_dir` | cua-spacesd's file service (SHA-256 checked); files written for a user belong to that user; a refused call is repeated as root and given to the user; metadata is kept as `user.e2b.*` xattrs. A cua-spacesd that advertises `fs.run_as` / `fs.xattr` does all of this with its own file calls (read once per sandbox); an older image keeps the equivalent `sudo` / `python3` helper commands |
 | `files.read(format="stream")` | one resumable streamed read, a few chunks buffered (memory stays bounded) |
 | `download_url(path)`, `upload_url(path)` | Signed `/files` URLs minted by cua-spacesd (GET download; PUT or multipart POST upload; 24 hours at most; for another `user` they need a cua-spacesd with `fs.run_as`, which an older image lacks). |
-| `create(network=...)`, `update_network(...)` | `allow_out`/`deny_out` with IP addresses and CIDR blocks are rules the core enforces inside the Space (allow entries win over deny); hostnames, `rules` and `egress_proxy` raise `InvalidArgumentException` with the way out. Needs a Linux image with nftables. |
-| `create(mcp=...)`, `get_mcp_url`, `get_mcp_token` | Starts `mcp-gateway` as root with a fresh token, as e2b does; the template must provide the `mcp-gateway` program. |
+| `create(network=...)`, `update_network(...)` | `allow_out`/`deny_out` with IP addresses and CIDR blocks are rules the core enforces inside the Space (allow entries win over deny); hostnames, `rules` and `egress_proxy` raise `InvalidArgumentException` with the way out. Needs a Linux image with nftables. On `create`, needs a new VM: see "Network restrictions" below. |
+| `create(mcp=...)`, `get_mcp_url`, `get_mcp_token` | Starts `mcp-gateway --config <json>` as root with a fresh token in `GATEWAY_ACCESS_TOKEN`, as e2b does; the template must provide the `mcp-gateway` program. The token and the settings are sent over stdin, so neither is in the command cua-spacesd gets (and may log) or on a `sudo` command line. The program itself gets the settings as an argument, which other processes in the sandbox can read, as with e2b; the token is only in its environment. |
 | `get_host(port)` | a TCP forward through cua-spacesd's tunnel, `127.0.0.1:<port>` (plain TCP: use `http://`); works for a Space on any of your machines |
 | `kill()` | deletes the Space |
 | `create_snapshot(name, mode=)`, `list_snapshots()`, `delete_snapshot(id)` | a pinned Cua checkpoint (copy-on-write where the runtime can); `create(template=name)` forks it. `mode="filesystem"`: sandboxes made from it cold-boot from the disk |
@@ -77,6 +77,21 @@ package: install one or the other in an environment.
 | `Volume.create/connect/list/destroy/get_info`, instance `list(path, depth)` / `get_info(path)`, `read_file` (text, bytes, stream), `write_file`, `make_dir`, `exists`, `remove`, `update_metadata` | the folder `e2b-volumes/<name>/` of Cua Volume (one versioned volume per user: Finder, every Space, your own storage) | Needs the daemon Cua Spaces runs (Cua Volume ships with Cua Spaces); a plain `cua daemon` answers with a clear error. A volume is an object store: a directory exists while it holds files (`make_dir` keeps a marker), and `uid`/`gid`/`mode` are kept as metadata, returned by the stat calls and not enforced. `write_file` and `make_dir` need the parent directory unless `force=True` creates it. A volume has no token or content host: `token` is empty and `domain`/`proxy`/`http_version` are kept on the object and unused. Every write is a new version. |
 | `create(volume_mounts={"/data": volume})` | a symlink from the path to `/volume/e2b-volumes/<name>` where the Space mounts Cua Volume | A Space without the mount (QEMU VMs do not mount it yet) refuses with that reason; use `Volume.read_file/write_file` from your code, or `files.write` on the sandbox. |
 | `create(iam=...)` | none | The option asks e2b's control plane for short-lived cloud credentials inside the sandbox. Cua has no such broker: keep the credentials in Keyvault or pass them with `envs=` (`cua run --env KEY`), or run the Space in your own cloud account (`CUA_E2B_ON=aws`) so its machine role applies. |
+
+## Network restrictions
+
+`allow_internet_access=False` and `network` rules hold from the guest's first
+instruction, or `create` raises `InvalidArgumentException` and starts nothing.
+They apply to a sandbox booted from an image. They are refused for:
+
+- a sandbox forked from a snapshot, a checkpoint or a built template: a fork
+  keeps the network its snapshot was taken with. To fork offline sandboxes,
+  create one from an image with `allow_internet_access=False`, prepare it,
+  call `create_snapshot(name)`, and create from `name` without the option.
+  `get_info().allow_internet_access` of a fork is `None`: the network is the
+  snapshot's;
+- `CUA_E2B_ON=direct:<url>`: the machine exists already and Cua does not
+  control its network.
 
 ## Differences from e2b
 

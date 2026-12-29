@@ -109,7 +109,10 @@ Three more need no native library: `@trycua/cua/spaces/presence`
 recurring prompts, their clock and a `RoutineRunner`) and
 `@trycua/cua/spaces/groups` (`GroupChatStore`: two to six Bots in one thread
 over a `GroupMessenger`). The saved routine list is the same JSON the Rust
-(`cua_spaces::routines`) and Swift SDKs write.
+(`cua_spaces::routines`) and Swift SDKs write; in Node, `routineFileStorage`
+from `@trycua/cua/spaces/routines-file` keeps it in a file. Entries a newer SDK
+wrote are kept as they are, and a list that cannot be read is never written
+over: every change throws a `RoutineStoreError`.
 
 Webviews and browsers cannot load the native binding; they use
 `@trycua/cua/spaces/transport`: `McpSession` over `McpHttpTransport` (the

@@ -10,8 +10,9 @@ use crate::store::now_ms;
 
 const WEEK_MS: u64 = 7 * 24 * 3600 * 1000;
 /// The file is rewritten without what is older than a week when it is
-/// larger than this.
-const TRIM_AT: u64 = 256 * 1024;
+/// larger than this, and then keeps at most half of it: Spaces decide how
+/// many events there are, and every trim rewrites the file.
+const TRIM_AT: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Line {
@@ -46,10 +47,11 @@ fn append(root: &Path, line: &Line) {
     if std::fs::metadata(&p).is_ok_and(|m| m.len() > TRIM_AT) {
         trim(root);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&p)
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW);
+    if let Ok(mut f) = open.open(&p)
         && let Ok(mut s) = serde_json::to_string(line)
     {
         s.push('\n');
@@ -72,7 +74,17 @@ fn trim(root: &Path) {
         })
         .flat_map(|l| [l, "\n"])
         .collect();
-    let _ = crate::store::write_atomic(&p, kept.as_bytes());
+    // The newest whole lines that fit.
+    let kept = kept.as_bytes();
+    let over = kept.len().saturating_sub(TRIM_AT as usize / 2);
+    let start = match over.checked_sub(1) {
+        None => 0,
+        Some(before) => kept[before..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(kept.len(), |at| before + at + 1),
+    };
+    let _ = crate::store::write_atomic(&p, &kept[start..]);
 }
 
 /// A clone served from a mirror.
@@ -141,4 +153,28 @@ pub fn week(root: &Path) -> Week {
     }
     w.seconds_saved = secs.round() as u64;
     w
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Space can log as many events as it likes within a week.
+    #[test]
+    fn the_file_stays_small_when_every_line_is_new() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let line = format!("{{\"t\":{},\"k\":\"miss\",\"s\":0.0,\"b\":0}}\n", now_ms());
+        std::fs::write(path(root), line.repeat(1_500_000 / line.len())).unwrap();
+        hit(root, 2.0, 10);
+        let text = std::fs::read_to_string(path(root)).unwrap();
+        assert!(text.len() < 1_000_000, "{} bytes", text.len());
+        // Whole lines, and the newest is there.
+        assert!(
+            text.lines()
+                .all(|l| serde_json::from_str::<Line>(l).is_ok())
+        );
+        let w = week(root);
+        assert!(w.hits == 1 && w.misses > 1_000 && w.bytes_saved == 10);
+    }
 }

@@ -115,7 +115,7 @@ jobs:
       previous_sha: ${{ steps.plan.outputs.previous_sha }}
       previous_tree: ${{ steps.plan.outputs.previous_tree }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 100
           filter: blob:none
@@ -220,15 +220,15 @@ jobs:
       ELECTRON_VERSION: ${{ needs.plan.outputs.electron_version }}
       BASE_URL: https://github.com/${{ github.repository }}/releases/download/cua-spaces-nightly
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           filter: blob:none
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Download what built
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           pattern: part-*
@@ -465,7 +465,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Cost summary
         env:
           GH_TOKEN: ${{ github.token }}
@@ -488,7 +488,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: |
             .github/scripts

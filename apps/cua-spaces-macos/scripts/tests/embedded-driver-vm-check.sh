@@ -13,8 +13,8 @@
 #   scripts/tests/embedded-driver-vm-check.sh [/Applications/Cua Spaces.app]
 #
 # Checks (each prints ok/FAIL; exit 1 on any FAIL):
-#   1. Contents/Helpers has cua-driver and cua-cursor-theme, signed by the
-#      Cua team; Contents/MacOS has no cua-driver.
+#   1. Contents/Helpers has cua-driver, signed by the Cua team;
+#      Contents/MacOS has no cua-driver.
 #   2. The driver login item starts `cua-driver serve --embedded` (on by
 #      default) and is its parent process, also after the item restarts.
 #   3. The coding-agent route (`cua-driver mcp --embedded --socket ...`)
@@ -48,13 +48,11 @@ ok() { echo "ok: $*"; }
 fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
 
 # 1. Bundle layout and signatures.
-for f in cua-driver cua-cursor-theme; do
-  if codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7"' "$helpers/$f" 2>/dev/null; then
-    ok "$f is in Contents/Helpers, signed by the Cua team"
-  else
-    fail "$helpers/$f is missing or not signed by the Cua team"
-  fi
-done
+if codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7"' "$helpers/cua-driver" 2>/dev/null; then
+  ok "cua-driver is in Contents/Helpers, signed by the Cua team"
+else
+  fail "$helpers/cua-driver is missing or not signed by the Cua team"
+fi
 [ ! -e "$app/Contents/MacOS/cua-driver" ] && ok "no cua-driver in Contents/MacOS" || fail "cua-driver is in Contents/MacOS"
 
 # 2. Restart the driver login item: the driver comes back as its child.
@@ -89,9 +87,9 @@ out="$(mktemp)"
   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"vm-check","version":"1"}}}'
   printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_permissions","arguments":{"prompt":false}}}'
-  printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"click","arguments":{"button":"none","x":200,"y":200,"session":"vm-check"}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hover","arguments":{"x":200,"y":200,"session":"vm-check"}}}'
   sleep 2
-  printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"click","arguments":{"button":"none","x":900,"y":500,"session":"vm-check"}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hover","arguments":{"x":900,"y":500,"session":"vm-check"}}}'
   sleep 3
 } | "$helpers/cua-driver" mcp --embedded --socket "$socket" --host-bundle-id "$bundle_id" >"$out" 2>"$out.err"
 grep -q '"id":1,"result"' "$out" && ok "the agent route answers initialize" || fail "no initialize answer ($(tail -2 "$out.err"))"

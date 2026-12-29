@@ -24,6 +24,7 @@ import type { RemoteWindow } from "../model/teleport";
 import type { SpacesBridge, StreamOpts, StreamTarget, StreamTicketInfo, ViewerConfig } from "../native/spacesBridge";
 import { createTeleportBridge } from "../native/teleport";
 import { telemetryBridge, type TelemetryBridge } from "../native/telemetry";
+import { syncClipboardOnPaste } from "./clipboard";
 import { PresenceOverlay } from "./presence/PresenceOverlay";
 import {
   MediaSession,
@@ -85,6 +86,8 @@ export interface MediaCanvasProps {
   onOpened?: (opened: SessionOpenedPayload) => void;
   onTitle?: (title: string) => void;
   onGone?: (reason: string) => void;
+  /** Syncs the local clipboard before an interactive paste shortcut is sent. */
+  onBeforePaste?: () => Promise<unknown> | void;
   /** Receives the live session (for geometry sync), or null on teardown. */
   sessionRef?: (session: MediaSession | null) => void;
   /** Bump to force a fresh attach (user "Retry"). */
@@ -126,6 +129,7 @@ export function MediaCanvas(props: MediaCanvasProps) {
         onOpened: (o) => cb().onOpened?.(o),
         onTitle: (t) => cb().onTitle?.(t),
         onGone: (r) => cb().onGone?.(r),
+        onBeforePaste: cb().interactive && cb().onBeforePaste ? () => cb().onBeforePaste?.() : undefined,
       });
       cb().sessionRef?.(session);
       session.start();
@@ -298,6 +302,7 @@ function SingleWindowStream({ bridge, config }: { bridge: SpacesBridge; config: 
             interactive={!replica}
             audio={!replica}
             generation={generation}
+            onBeforePaste={!replica ? () => syncClipboardOnPaste(bridge, space.id) : undefined}
             sessionRef={(s) => {
               sessionRef.current = s;
             }}
@@ -310,14 +315,17 @@ function SingleWindowStream({ bridge, config }: { bridge: SpacesBridge; config: 
               if (opened.geometry) sizeHostTo(opened.geometry.width_px, opened.geometry.height_px, scale);
               console.info(`[Cua Spaces] stream window attached to media session ${opened.session_id}`);
               void (async () => {
+                let title: string;
                 try {
-                  const win = await currentWindow();
-                  // Append rather than replace; strip an id stamped earlier.
-                  const base = (await win.title()).split(SESSION_TITLE_SEP)[0];
-                  await win.setTitle(`${base}${SESSION_TITLE_SEP}${opened.session_id}`);
+                  title = await (await currentWindow()).title();
                 } catch {
-                  // not inside the Tauri shell
+                  return; // not inside the Tauri shell
                 }
+                // Append rather than replace; strip an id stamped earlier.
+                const base = title.split(SESSION_TITLE_SEP)[0];
+                await bridge
+                  .setOwnStreamWindowTitle(`${base}${SESSION_TITLE_SEP}${opened.session_id}`)
+                  .catch((error: unknown) => console.error("[Cua Spaces] title stream window failed", error));
               })();
             }}
             onGeometry={(w, h) => {
@@ -326,9 +334,9 @@ function SingleWindowStream({ bridge, config }: { bridge: SpacesBridge; config: 
             }}
             onGone={() => {
               // The dedicated remote window closed: close this OS window too.
-              void currentWindow()
-                .then((win) => win.close())
-                .catch(() => {});
+              void bridge
+                .closeOwnStreamWindow()
+                .catch((error: unknown) => console.error("[Cua Spaces] close stream window failed", error));
             }}
           />
           <PresenceOverlay
@@ -497,6 +505,7 @@ function WindowPanel({
         open={open}
         interactive
         audio={false}
+        onBeforePaste={() => syncClipboardOnPaste(bridge, spaceId)}
         sessionRef={(s) => {
           sessionRef.current = s;
         }}

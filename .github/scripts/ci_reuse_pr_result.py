@@ -8,7 +8,7 @@ GitHub's merge of the head onto main). Re-running those jobs on main spends
 runner time and proves nothing new.
 
 The same tree is not the same inputs. A job also reads what floats outside the
-repository: the runner image, `rust-toolchain@stable`, `node-version: "22"`,
+repository: the runner image, `toolchain: stable`, `node-version: "22"`,
 the newest uv. So the stamp carries a fingerprint of those, and a run is reused
 only when the fingerprint still matches and the run is recent (see MAX_AGE:
 unpinned pip, npm and apt installs cannot be fingerprinted).
@@ -147,7 +147,7 @@ def _latest_release(repo: str) -> str:
 # Name -> how to resolve what the floating spec means today. A workflow lists
 # the ones its jobs use with `--float`.
 FLOATS: dict[str, Callable[[], str]] = {
-    "rust-stable": _rust_stable,  # dtolnay/rust-toolchain@stable
+    "rust-stable": _rust_stable,  # dtolnay/rust-toolchain with `toolchain: stable`
     "node-22": _node_22,  # actions/setup-node with node-version "22"
     "python-3.12": _python_312,  # actions/setup-python with python-version "3.12"
     "uv": lambda: _latest_release("astral-sh/uv"),  # astral-sh/setup-uv (latest)

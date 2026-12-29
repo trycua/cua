@@ -13,7 +13,7 @@
 use crate::{
     computer::{self, Computer, MAX_LENGTH, split_keys},
     trajectory,
-    util::{self, internal},
+    util::{self, boxed, internal},
 };
 use clap::{Args, Subcommand};
 use cua_sdk::{Cua, CuaError, SandboxCreateOptions};
@@ -886,17 +886,19 @@ impl Run<'_> {
     }
 
     async fn act(&mut self, action: DoAction, out: &mut dyn Write) -> Result<Option<String>, Exit> {
-        let c = self.computer().await.map_err(|e| self.unreachable(e))?;
+        let c = boxed(|| self.computer())
+            .await
+            .map_err(|e| self.unreachable(e))?;
         if action.needs_desktop() {
             // Input sent before the desktop session is up reports success
             // while reaching nothing: wait for it (one `Health` call when
             // it is already up).
-            c.ensure_desktop(DESKTOP_WAIT).await?;
+            boxed(|| c.ensure_desktop(DESKTOP_WAIT)).await?;
         }
         use serde_json::json;
         Ok(Some(match action {
             DoAction::Zoom { window_name } => {
-                let found = c.windows(&window_name).await;
+                let found = boxed(|| c.windows(&window_name)).await;
                 let (id, title) = match found {
                     Ok(ws) if ws.is_empty() => {
                         return Err(Exit(
@@ -929,7 +931,7 @@ impl Run<'_> {
                 format!("Zoomed to '{title}'{suffix}")
             }
             DoAction::Screenshot { save } => {
-                let s = self.shot(&c, true).await?;
+                let s = boxed(|| self.shot(&c, true)).await?;
                 // Without --save: a bounded ~/.cua/screenshots (the newest
                 // 20 are kept), not the temp directory.
                 let path = match save {
@@ -943,15 +945,14 @@ impl Run<'_> {
                     .map_err(internal)?,
                 };
                 std::fs::write(&path, &s.png).map_err(internal)?;
-                self.record(None, "screenshot", json!({}), Some(s.png))
-                    .await;
+                boxed(|| self.record(None, "screenshot", json!({}), Some(s.png))).await;
                 format!("screenshot saved to {}", path.display())
             }
             DoAction::Snapshot {
                 instructions,
                 model,
             } => {
-                let s = self.shot(&c, true).await?;
+                let s = boxed(|| self.shot(&c, true)).await?;
                 let path = cua_disk::scratch::new_file(
                     &cua_disk::Layout::default(),
                     "cua_snapshot_",
@@ -960,7 +961,8 @@ impl Run<'_> {
                 )
                 .map_err(internal)?;
                 std::fs::write(&path, &s.png).map_err(internal)?;
-                let text = snapshot_summary(&s.png, &instructions.join(" "), model)
+                let instructions = instructions.join(" ");
+                let text = boxed(|| snapshot_summary(&s.png, &instructions, model))
                     .await
                     .map_err(|e| Exit(1, e.to_string()))?;
                 util::line(out, format!("✅ snapshot — {}", path.display()));
@@ -970,81 +972,83 @@ impl Run<'_> {
                 return Ok(None);
             }
             DoAction::Click { x, y, button } => {
-                self.focus_zoom(&c).await;
+                boxed(|| self.focus_zoom(&c)).await;
                 let (sx, sy) = self.state.to_screen(x, y);
-                c.click(sx, sy, &button, 1).await?;
-                self.record(
-                    Some(&c),
-                    "click",
-                    json!({"x": x, "y": y, "button": button}),
-                    None,
-                )
+                boxed(|| c.click(sx, sy, &button, 1)).await?;
+                boxed(|| {
+                    self.record(
+                        Some(&c),
+                        "click",
+                        json!({"x": x, "y": y, "button": button}),
+                        None,
+                    )
+                })
                 .await;
                 format!("clicked ({x}, {y}) [{button}]")
             }
             DoAction::Dclick { x, y } => {
-                self.focus_zoom(&c).await;
+                boxed(|| self.focus_zoom(&c)).await;
                 let (sx, sy) = self.state.to_screen(x, y);
-                c.click(sx, sy, "left", 2).await?;
-                self.record(Some(&c), "double_click", json!({"x": x, "y": y}), None)
+                boxed(|| c.click(sx, sy, "left", 2)).await?;
+                boxed(|| self.record(Some(&c), "double_click", json!({"x": x, "y": y}), None))
                     .await;
                 format!("double-clicked ({x}, {y})")
             }
             DoAction::Move { x, y } => {
-                self.focus_zoom(&c).await;
+                boxed(|| self.focus_zoom(&c)).await;
                 let (sx, sy) = self.state.to_screen(x, y);
-                c.move_to(sx, sy).await?;
-                self.record(None, "move", json!({"x": x, "y": y}), None)
-                    .await;
+                boxed(|| c.move_to(sx, sy)).await?;
+                boxed(|| self.record(None, "move", json!({"x": x, "y": y}), None)).await;
                 format!("cursor moved to ({x}, {y})")
             }
             DoAction::Type { text } => {
-                self.focus_zoom(&c).await;
-                c.type_text(&text).await?;
-                self.record(Some(&c), "type", json!({"text": text}), None)
-                    .await;
+                boxed(|| self.focus_zoom(&c)).await;
+                boxed(|| c.type_text(&text)).await?;
+                boxed(|| self.record(Some(&c), "type", json!({"text": text}), None)).await;
                 let preview: String = text.chars().take(40).collect();
                 let more = if text.chars().count() > 40 { "…" } else { "" };
                 format!("typed: {:?}", format!("{preview}{more}"))
             }
             DoAction::Key { key } => {
-                self.focus_zoom(&c).await;
-                c.press(&key).await?;
-                self.record(Some(&c), "keypress", json!({"keys": [key]}), None)
-                    .await;
+                boxed(|| self.focus_zoom(&c)).await;
+                boxed(|| c.press(&key)).await?;
+                boxed(|| self.record(Some(&c), "keypress", json!({"keys": [key]}), None)).await;
                 format!("pressed key: {key}")
             }
             DoAction::Hotkey { keys } => {
-                self.focus_zoom(&c).await;
+                boxed(|| self.focus_zoom(&c)).await;
                 let keys = split_keys(&keys);
-                c.hotkey(&keys).await?;
-                self.record(Some(&c), "hotkey", json!({"keys": keys}), None)
-                    .await;
+                boxed(|| c.hotkey(&keys)).await?;
+                boxed(|| self.record(Some(&c), "hotkey", json!({"keys": keys}), None)).await;
                 format!("hotkey: {}", keys.join("+"))
             }
             DoAction::Scroll { direction, amount } => {
-                self.focus_zoom(&c).await;
-                c.scroll(&direction, amount, None).await?;
-                self.record(
-                    Some(&c),
-                    "scroll",
-                    json!({"scroll_direction": direction, "scroll_amount": amount}),
-                    None,
-                )
+                boxed(|| self.focus_zoom(&c)).await;
+                boxed(|| c.scroll(&direction, amount, None)).await?;
+                boxed(|| {
+                    self.record(
+                        Some(&c),
+                        "scroll",
+                        json!({"scroll_direction": direction, "scroll_amount": amount}),
+                        None,
+                    )
+                })
                 .await;
                 format!("scrolled {direction} {amount}x")
             }
             DoAction::Drag { x1, y1, x2, y2 } => {
-                self.focus_zoom(&c).await;
+                boxed(|| self.focus_zoom(&c)).await;
                 let from = self.state.to_screen(x1, y1);
                 let to = self.state.to_screen(x2, y2);
-                c.drag(from, to).await?;
-                self.record(
-                    Some(&c),
-                    "drag",
-                    json!({"start_x": x1, "start_y": y1, "end_x": x2, "end_y": y2}),
-                    None,
-                )
+                boxed(|| c.drag(from, to)).await?;
+                boxed(|| {
+                    self.record(
+                        Some(&c),
+                        "drag",
+                        json!({"start_x": x1, "start_y": y1, "end_x": x2, "end_y": y2}),
+                        None,
+                    )
+                })
                 .await;
                 format!("dragged ({x1},{y1}) → ({x2},{y2})")
             }
@@ -1058,20 +1062,27 @@ impl Run<'_> {
                     if !util::interactive() {
                         return Err(Exit(1, "No command provided".into()));
                     }
-                    let env = crate::sandbox::env_of(self.cua, &self.state.name).await?;
-                    let code = crate::shell::interactive(&env, None, cols, rows).await?;
+                    let env = boxed(|| crate::sandbox::env_of(self.cua, &self.state.name)).await?;
+                    let code = boxed(|| crate::shell::interactive(&env, None, cols, rows)).await?;
                     return Err(Exit(code, String::new()));
                 }
-                let o = c.shell(&line, Some(120_000)).await?;
+                let o = boxed(|| c.shell(&line, Some(120_000))).await?;
                 let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                let code = o.exit.code.unwrap_or(if o.exit.success { 0 } else { 1 });
+                let failure = crate::shell::failure(&o.exit);
+                let code = failure
+                    .as_ref()
+                    .map_or_else(|| crate::shell::exit_code(&o), |(code, _)| *code);
                 if code != 0 {
                     let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                    let detail = if stderr.is_empty() { stdout } else { stderr };
+                    let output = if stderr.is_empty() { stdout } else { stderr };
+                    let detail = match failure {
+                        Some((_, why)) if output.is_empty() => why,
+                        Some((_, why)) => format!("{why}\n{output}"),
+                        None => output,
+                    };
                     return Err(Exit(1, format!("exit {code}: {detail}")));
                 }
-                self.record(None, "shell", json!({"command": line}), None)
-                    .await;
+                boxed(|| self.record(None, "shell", json!({"command": line}), None)).await;
                 if stdout.is_empty() {
                     "done".into()
                 } else {
@@ -1079,13 +1090,14 @@ impl Run<'_> {
                 }
             }
             DoAction::Open { path } => {
-                c.open(&path).await?;
-                self.record(None, "open", json!({"path": path}), None).await;
+                boxed(|| c.open(&path)).await?;
+                boxed(|| self.record(None, "open", json!({"path": path}), None)).await;
                 format!("opened: {path}")
             }
             DoAction::Launch { app, args } => {
-                let (pid, window) = c.launch_and_focus(&app, args, LAUNCH_FOCUS_WAIT).await?;
-                self.record(None, "launch", json!({"app": app}), None).await;
+                let (pid, window) =
+                    boxed(|| c.launch_and_focus(&app, args, LAUNCH_FOCUS_WAIT)).await?;
+                boxed(|| self.record(None, "launch", json!({"app": app}), None)).await;
                 match window {
                     Some(w) => format!(
                         "launched {app} (pid {pid}); focused window {} {:?}",
@@ -1099,23 +1111,23 @@ impl Run<'_> {
                 }
             }
             DoAction::Cursor => {
-                let (x, y) = c.cursor().await?;
+                let (x, y) = boxed(|| c.cursor()).await?;
                 format!("cursor at ({x}, {y})")
             }
             DoAction::Clipboard(ClipboardAction::Get) => {
-                let t = c.clipboard().await?.unwrap_or_default();
+                let t = boxed(|| c.clipboard()).await?.unwrap_or_default();
                 util::line(out, t);
                 return Ok(None);
             }
             DoAction::Clipboard(ClipboardAction::Set { text }) => {
-                c.set_clipboard(&text).await?;
+                boxed(|| c.set_clipboard(&text)).await?;
                 "clipboard set".into()
             }
-            DoAction::Window(w) => return self.window(&c, w, out).await,
+            DoAction::Window(w) => return boxed(|| self.window(&c, w, out)).await,
             DoAction::A11y(a) => {
                 let v = match a {
                     A11yAction::Tree { window, depth } => {
-                        let t = c.a11y_tree(window.as_deref(), depth).await?;
+                        let t = boxed(|| c.a11y_tree(window.as_deref(), depth)).await?;
                         json!({
                             "snapshot_id": t.snapshot_id,
                             "truncated": t.truncated,
@@ -1123,7 +1135,7 @@ impl Run<'_> {
                         })
                     }
                     A11yAction::Find { name, role, window } => {
-                        let f = c.a11y_find(window.as_deref(), &name, &role).await?;
+                        let f = boxed(|| c.a11y_find(window.as_deref(), &name, &role)).await?;
                         json!({
                             "snapshot_id": f.snapshot_id,
                             "nodes": f.nodes.iter().map(computer::node_json).collect::<Vec<_>>(),
@@ -1135,7 +1147,7 @@ impl Run<'_> {
                         value,
                         snapshot,
                     } => {
-                        c.a11y_act(&snapshot, &element, &action, &value).await?;
+                        boxed(|| c.a11y_act(&snapshot, &element, &action, &value)).await?;
                         return Ok(Some(format!("{action} {element}")));
                     }
                 };

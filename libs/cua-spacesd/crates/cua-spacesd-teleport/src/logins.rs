@@ -27,7 +27,8 @@ use cua_teleport_bundle::Platform;
 
 use crate::cookies::chrome_now_utc;
 use crate::host::HostEffects;
-use crate::ledger::ImportRecord;
+use crate::ledger::{ImportRecord, ItemRef, LoginRowRef};
+use crate::rows::Merger;
 use crate::{Result, TeleportError};
 
 /// The columns this module fills when the table has them.
@@ -86,6 +87,7 @@ pub fn install_logins_with(
         return Ok(0);
     }
     let db = profile_dir.join("Login Data");
+    record.guard(&db)?;
     if !db.is_file() {
         // Not a failure of the whole import (the cookies and files still
         // land): the passwords wait for a browser that has run once.
@@ -98,7 +100,11 @@ pub fn install_logins_with(
     }
     let key =
         crate::cookies::destination_cipher(host, local_state, service, platform, dpapi, record)?;
-    let conn = rusqlite::Connection::open(&db)
+    let mut conn = rusqlite::Connection::open(&db)
+        .map_err(|e| TeleportError::Provider(format!("opening Login Data failed: {e}")))?;
+    // All rows or none: a failure must not leave logins that nothing names.
+    let conn = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| TeleportError::Provider(format!("opening Login Data failed: {e}")))?;
     let present = columns(&conn)
         .map_err(|e| TeleportError::Provider(format!("reading Login Data schema failed: {e}")))?;
@@ -120,17 +126,10 @@ pub fn install_logins_with(
         .copied()
         .filter(|c| present.contains(*c))
         .collect();
-    let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
-    let sql = format!(
-        "INSERT OR REPLACE INTO logins ({}) VALUES ({})",
-        cols.join(", "),
-        placeholders.join(", ")
-    );
-    let mut stmt = conn
-        .prepare(&sql)
+    let mut merger = Merger::new(&conn, "logins", cols.clone(), &LoginRowRef::COLUMNS)
         .map_err(|e| TeleportError::Provider(format!("preparing login insert failed: {e}")))?;
     let now = chrome_now_utc();
-    let mut written = 0;
+    let mut rows = Vec::with_capacity(items.len());
     for item in items {
         let encrypted = key.encrypt(&item.password);
         let args: Vec<rusqlite::types::Value> = cols
@@ -151,12 +150,24 @@ pub fn install_logins_with(
                 other => unreachable!("column {other} was filtered out of KNOWN_COLUMNS above"),
             })
             .collect();
-        stmt.execute(rusqlite::params_from_iter(args))
+        let merged = merger
+            .merge(args)
             .map_err(|e| TeleportError::Provider(format!("writing a saved login failed: {e}")))?;
-        record.login_row_written(&db, &item.origin, &item.username, &item.signon_realm);
-        written += 1;
+        let Some(merged) = merged else { continue };
+        rows.push(ItemRef::Login(LoginRowRef {
+            db: db.clone(),
+            origin_url: item.origin.clone(),
+            username_value: item.username.clone(),
+            signon_realm: item.signon_realm.clone(),
+            key: merged.key,
+            prior: merged.prior,
+        }));
     }
-    Ok(written)
+    drop(merger);
+    record.merging(rows)?;
+    conn.commit()
+        .map_err(|e| TeleportError::Provider(format!("saving the logins failed: {e}")))?;
+    Ok(items.len())
 }
 
 fn columns(conn: &rusqlite::Connection) -> rusqlite::Result<std::collections::HashSet<String>> {
@@ -338,7 +349,7 @@ mod tests {
             b"gh-pw-1234"
         );
         assert!(
-            record.files.contains(&local_state),
+            record.wrote(&local_state),
             "a Local State we made is ledgered"
         );
     }

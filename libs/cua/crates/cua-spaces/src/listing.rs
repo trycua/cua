@@ -276,6 +276,17 @@ mod tests {
         watch::Sender<bool>,
         Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        slow_json(serde_json::json!({ "machines": machines })).await
+    }
+
+    /// A server that answers every request with `body`, once `open` is sent.
+    async fn slow_json(
+        body: serde_json::Value,
+    ) -> (
+        String,
+        watch::Sender<bool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (open, gate) = watch::channel(false);
@@ -287,7 +298,7 @@ mod tests {
                     return;
                 };
                 let mut gate = gate.clone();
-                let body = serde_json::json!({ "machines": machines }).to_string();
+                let body = body.to_string();
                 let counted = counted.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
@@ -547,5 +558,69 @@ mod tests {
             .expect("listed");
         assert_eq!(all.iter().filter(|s| s.id == stored.id).count(), 1);
         assert!(stored.sharing.is_some(), "{stored:?}");
+    }
+
+    /// The Spaces API's answers (`/v1/me` and a team's machines in one): the
+    /// computer `aaaaaaaaaaaaaaaa` is the team QA's.
+    fn team_qa() -> serde_json::Value {
+        serde_json::json!({
+            "orgs": [{"id": "org-qa", "alias": "qa", "name": "QA", "features": ["team_machines"]}],
+            "machines": [{"machine_id": "aaaaaaaaaaaaaaaa", "role": "viewer"}],
+        })
+    }
+
+    /// A signed-in account whose relay answers, with the Spaces API at `api`.
+    async fn account_with_api(api: &str) -> RelayAccount {
+        let (url, open, _) = slow_relay(serde_json::json!([
+            {"id": "aaaaaaaaaaaaaaaa", "name": "Studio", "online": true, "role": "owner"},
+        ]))
+        .await;
+        open.send(true).unwrap();
+        RelayAccount::new(&url, Arc::new(StaticToken("t".into()))).with_spaces_api(api)
+    }
+
+    fn teams_of(all: &[SpaceInfo]) -> Vec<String> {
+        all.iter()
+            .find(|s| s.id == "relay:aaaaaaaaaaaaaaaa")
+            .and_then(|s| s.sharing.as_ref())
+            .expect("listed with its sharing")
+            .teams
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
+    /// A Spaces API that does not answer never holds up the list: it comes
+    /// without the team names, which the same read adds once it is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_spaces_api_never_holds_up_the_list() {
+        let home = tempfile::tempdir().unwrap();
+        let (api, open, reads) = slow_json(team_qa()).await;
+        let spaces = spaces_in(home.path());
+        spaces.set_relay(Some(account_with_api(&api).await));
+
+        // Listed while the API is still silent.
+        assert!(teams_of(&spaces.list_all().await.unwrap()).is_empty());
+        let mut read = spaces.team_facts_read().expect("the read goes on");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        open.send(true).unwrap();
+        assert!(read.changed().await.is_err(), "nothing is ever sent");
+        assert_eq!(teams_of(&spaces.list_all().await.unwrap()), ["QA"]);
+    }
+
+    /// What the Spaces API answers for one account is not the next one's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn team_facts_of_an_earlier_account_are_dropped() {
+        let home = tempfile::tempdir().unwrap();
+        let (api, open, _) = slow_json(team_qa()).await;
+        let spaces = spaces_in(home.path());
+        spaces.set_relay(Some(account_with_api(&api).await));
+        let mut read = spaces.team_facts_read().expect("a read starts");
+
+        spaces.set_relay(None);
+        open.send(true).unwrap();
+        assert!(read.changed().await.is_err(), "nothing is ever sent");
+        assert_eq!(spaces.team_facts().name("org-qa"), "org-qa");
     }
 }

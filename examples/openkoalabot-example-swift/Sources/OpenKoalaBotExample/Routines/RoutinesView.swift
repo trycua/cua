@@ -28,6 +28,8 @@ struct RoutinesPanel: View {
 
     @State private var editing: Routine? = nil
     @State private var isCreating = false
+    /// Why the last change was not saved.
+    @State private var saveError: String? = nil
 
     private var rows: [Routine] { store.routines(for: botID) }
     private var text: Color { dark ? DS.onDark : DS.onSurface }
@@ -40,6 +42,13 @@ struct RoutinesPanel: View {
                 Text("Routines").font(f(12, .semibold)).foregroundStyle(text)
                 Spacer(minLength: 0)
                 if !rows.isEmpty { createButton }
+            }
+
+            if let saveError {
+                Text(saveError)
+                    .font(f(10))
+                    .foregroundStyle(text)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if rows.isEmpty {
@@ -58,16 +67,27 @@ struct RoutinesPanel: View {
         .padding(.vertical, 12 * scale)
         .sheet(isPresented: $isCreating) {
             RoutineEditor(botID: botID, botName: botName, existing: nil, scale: scale) { draft in
-                store.create(botID: draft.botID, title: draft.title, prompt: draft.prompt,
-                             schedule: draft.schedule, enabled: draft.isEnabled)
+                change {
+                    try store.create(botID: draft.botID, title: draft.title, prompt: draft.prompt,
+                                     schedule: draft.schedule, enabled: draft.isEnabled)
+                }
                 isCreating = false
             } onCancel: { isCreating = false }
         }
         .sheet(item: $editing) { r in
             RoutineEditor(botID: botID, botName: botName, existing: r, scale: scale) { draft in
-                store.update(draft)
+                change { try store.update(draft) }
                 editing = nil
             } onCancel: { editing = nil }
+        }
+    }
+
+    private func change(_ edit: () throws -> Void) {
+        do {
+            try edit()
+            saveError = nil
+        } catch {
+            saveError = error.localizedDescription
         }
     }
 
@@ -117,7 +137,7 @@ struct RoutinesPanel: View {
                 Spacer(minLength: 0)
                 Toggle("", isOn: Binding(
                     get: { r.isEnabled },
-                    set: { store.setEnabled($0, for: r.id) }))
+                    set: { on in change { try store.setEnabled(on, for: r.id) } }))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .scaleEffect(0.7 * scale, anchor: .trailing)
@@ -136,7 +156,7 @@ struct RoutinesPanel: View {
             HStack(spacing: 12 * scale) {
                 smallAction("Edit") { editing = r }
                 smallAction("Run now") { Task { await store.fire(r) } }
-                smallAction("Delete") { store.delete(r.id) }
+                smallAction("Delete") { change { try store.delete(r.id) } }
             }
             .padding(.top, 2 * scale)
         }

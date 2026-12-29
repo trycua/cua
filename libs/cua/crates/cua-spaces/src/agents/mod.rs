@@ -41,17 +41,30 @@ impl Space {
     /// The agent runner for this Space. Runs get the Space's own MCP (the
     /// spacesd's `/mcp`, cua-driver tools) unless they opt out.
     pub async fn agents(&self) -> Result<Agents> {
-        if self.is_windows() {
-            return Err(Error::Agent(
-                "agent runs need a POSIX shell in the Space; Windows guests are not wired".into(),
-            ));
-        }
+        self.need_posix_for_agents()?;
         let guest = self.spacesd()?.clone();
         let agents = Agents::new(guest).await?;
         Ok(match self.env_token() {
             Some(t) => agents.with_guest_mcp(Some(t.to_string())).await,
             None => agents,
         })
+    }
+
+    /// The agent runs in this Space, newest first, without opening an
+    /// [`Agents`]: reading the list starts nothing in the Space, so an app
+    /// that refreshes it does not count as someone connected.
+    pub async fn agent_runs(&self) -> Result<Vec<RunInfo>> {
+        self.need_posix_for_agents()?;
+        Ok(Agents::list_on(self.spacesd()?).await?)
+    }
+
+    fn need_posix_for_agents(&self) -> Result<()> {
+        if self.is_windows() {
+            return Err(Error::Agent(
+                "agent runs need a POSIX shell in the Space; Windows guests are not wired".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -431,13 +444,25 @@ fn oauth_token_as_api_key(harness: &str, env: &mut BTreeMap<String, String>) {
 /// What the person's connections add to a run beyond its env: an endpoint for
 /// an app that has no variable of its own for the connected provider, and the
 /// config Hermes starts from.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ConnectionPlan {
     /// Variables to add (the endpoint's key under the name the app reads it as).
     pub env: BTreeMap<String, String>,
     pub endpoint: Option<Endpoint>,
     /// Hermes's generated `config.yaml`.
     pub hermes_config: Option<String>,
+}
+
+/// Hand-written so that the key in `env` never reaches a log or an error
+/// text: only the variables' names show.
+impl std::fmt::Debug for ConnectionPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionPlan")
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("endpoint", &self.endpoint)
+            .field("hermes_config", &self.hermes_config)
+            .finish()
+    }
 }
 
 /// The [`ConnectionPlan`] for a run of `harness` whose env is `env` (after
@@ -1406,5 +1431,21 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod plan_debug_tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_plans_debug_text_names_its_variables_and_not_their_values() {
+        let plan = ConnectionPlan {
+            env: [("OPENAI_API_KEY".to_string(), "sk-secret".to_string())].into(),
+            ..Default::default()
+        };
+        let text = format!("{plan:?}");
+        assert!(text.contains("OPENAI_API_KEY"), "{text}");
+        assert!(!text.contains("sk-secret"), "{text}");
     }
 }

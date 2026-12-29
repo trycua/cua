@@ -4,12 +4,14 @@ processes."""
 from __future__ import annotations
 
 import asyncio
+import copy
 import itertools
 import json
 import types
 from typing import Any, Dict, List, Optional
 
 from e2b._backend import FileStat, FsEvent, MachineInfo, ProcEvent
+from e2b.exceptions import InvalidArgumentException
 
 
 class CuaError(Exception):
@@ -498,6 +500,7 @@ class FakeBackend:
         self.permissive = False
         self.volume_mounted = False
         self.templates: Dict[str, dict] = {}
+        self.checkpoints: set = set()  # templates that are forked, not booted
         self.free_mb = 50_000  # what `df` reports as free on / in new machines
         self.volume = FakeVolume()
         self.features: frozenset = frozenset()  # what new machines' agents advertise
@@ -517,12 +520,20 @@ class FakeBackend:
     def template(self, name):
         return self.templates.get(name)
 
+    def edit_templates(self, change):
+        templates = copy.deepcopy(self.templates)  # nothing is kept when `change` raises
+        result = change(templates)
+        self.templates = templates
+        return result
+
     async def delete_template(self, name):
         return self.templates.pop(name, None) is not None
 
     async def create(self, template, *, network=None, egress=None):
         if self.fail_create:
             raise self.fail_create
+        if template in self.checkpoints and (network or egress):  # like the real backend
+            raise InvalidArgumentException("cua-e2b: cannot be enforced on a fork")
         m = FakeMachine(f"e2b-{len(self.machines)}", template)
         m.network = network
         m.egress = None

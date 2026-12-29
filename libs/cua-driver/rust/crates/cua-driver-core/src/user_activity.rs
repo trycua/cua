@@ -20,13 +20,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::json;
-
-use crate::protocol::ToolResult;
-
-/// The code of the result returned when the user stayed busy for the whole
-/// wait. It is retryable: nothing was sent and nothing changed.
-pub const USER_BUSY_CODE: &str = "user_busy";
+use crate::os::{Refusal, RefusalCode};
 
 /// How long the user must have been without a button, key, modifier or
 /// scroll event before a flash may happen. Three seconds, not one: the repo's
@@ -163,24 +157,17 @@ pub fn wait_until_idle(policy: &Policy, mut probe: impl FnMut() -> Activity) -> 
     }
 }
 
-/// The retryable result for a user who stayed busy. `doing` names the action
+/// The retryable refusal for a user who stayed busy. `doing` names the action
 /// ("pressing [2] AXMenuButton \"Create\"").
-pub fn busy_result(doing: &str, waited: Duration, policy: &Policy) -> ToolResult {
-    let suggestion = "Retry the same action; if the user is still busy, do other work first.";
-    ToolResult::error(format!(
-        "Not done: the user was still using the mouse or keyboard after {:.1} s, and {doing} would \
-         flash a window over theirs, so nothing was sent. This is temporary. {suggestion}",
-        waited.as_secs_f64()
-    ))
-    .with_structured(json!({
-        "code": USER_BUSY_CODE,
-        "effect": "refused",
-        "retryable": true,
-        "waited_ms": waited.as_millis() as u64,
-        "idle_threshold_ms": policy.idle_threshold.as_millis() as u64,
-        "pointer_threshold_ms": policy.pointer_threshold.as_millis() as u64,
-        "suggestion": suggestion,
-    }))
+pub fn busy_refusal(doing: &str, waited: Duration, policy: &Policy) -> Refusal {
+    Refusal::new(
+        RefusalCode::UserBusy,
+        format!(
+            "the user kept using the mouse or keyboard for {} ms, so {doing} was put off \
+             ({policy:?})",
+            waited.as_millis()
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -323,15 +310,10 @@ mod tests {
 
     #[test]
     fn the_busy_result_is_the_distinct_retryable_code() {
-        let result = busy_result("pressing it", Duration::from_millis(8012), &P);
-        assert_eq!(result.is_error, Some(true));
-        let data = result.structured_content.expect("structured");
+        let result = busy_refusal("pressing it", Duration::from_millis(8012), &P);
+        let data = result.fields();
         assert_eq!(data["code"], "user_busy");
-        assert_eq!(data["retryable"], true);
         assert_eq!(data["effect"], "refused");
-        assert_eq!(data["waited_ms"], 8012);
-        assert_eq!(data["idle_threshold_ms"], 3000);
-        assert_ne!(data["code"], "background_unavailable");
-        assert_ne!(data["code"], "input_busy");
+        assert!(result.to_string().contains("Retry when the user is idle"));
     }
 }

@@ -1052,8 +1052,8 @@ pub struct ApproveSheetState {
     pub busy: bool,
     /// The last failure.
     pub error: Option<String>,
-    /// The last code the relay saw expired: offers approving the waiting
-    /// device of this name by id instead (see [`code_expired_fallback`]).
+    /// The last code the relay saw expired: offers approving this
+    /// waiting device by id instead (see [`code_expired_fallback`]).
     /// Typing a new code clears it.
     pub code_expired: bool,
 }
@@ -1165,10 +1165,11 @@ fn looks_like_expired_code(error: &str) -> bool {
     error.contains("codes expire after 10 minutes")
 }
 
-/// The one still-pending device named like `state`'s, when its code
-/// expired and exactly one such device is waiting: approving it by id
+/// The device `state` was opened for, when its code expired, it is still
+/// pending and no other waiting device has its name: approving it by id
 /// instead of the code means trusting that name, so this only offers it
-/// without ambiguity. `None` while the code has not expired, or expired
+/// without ambiguity, and never another device that carries the same name
+/// (a device picks its own). `None` while the code has not expired, or expired
 /// re-verification is already by id and needs no fallback.
 fn code_expired_fallback<'a>(
     state: &ApproveSheetState,
@@ -1180,12 +1181,8 @@ fn code_expired_fallback<'a>(
     let mut matches = devices
         .iter()
         .filter(|d| d.state == "pending" && !d.name.is_empty() && d.name == state.name);
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        None
-    } else {
-        Some(first)
-    }
+    let only = matches.next()?;
+    (matches.next().is_none() && only.id == state.device_id).then_some(only)
 }
 
 /// Advances the approval sheet. `devices` is the account's current devices
@@ -1873,5 +1870,35 @@ mod tests {
             assert!(!n.text.contains('\u{2014}'), "{}", n.text);
             assert!(n.text.len() < 100, "one short line: {}", n.text);
         }
+    }
+
+    /// The expired-code fallback approves by id, so it must be the id of the
+    /// device the sheet was opened for: another waiting device can carry the
+    /// same name (the device picks its own).
+    #[test]
+    fn an_expired_code_never_approves_another_device_of_the_same_name() {
+        let prompt = ApprovalPrompt {
+            device_id: "dev_b".into(),
+            text: String::new(),
+            requires_presence: true,
+            name: "Phone".into(),
+            expired: false,
+            notify_title: String::new(),
+            notify_body: String::new(),
+        };
+        // `dev_b` is gone; an unrelated device named "Phone" waits.
+        let other = [device("dev_x", "Phone", "pending", None, false)];
+        let s = approve_reduce(
+            &approve_open(&prompt),
+            &ApproveSheetAction::Failed {
+                error: "codes expire after 10 minutes".into(),
+            },
+            &other,
+        );
+        assert!(s.code_expired);
+        let v = approve_view(&s, &other);
+        assert!(!v.can_approve);
+        assert_eq!(v.request, None);
+        assert!(!approve_reduce(&s, &ApproveSheetAction::Submit, &other).busy);
     }
 }

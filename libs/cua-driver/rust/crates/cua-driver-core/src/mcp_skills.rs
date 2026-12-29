@@ -65,8 +65,8 @@ const FILES: &[(&str, &str)] = &[
 ];
 
 /// The compiled-in skill files as `(file name, text)`. The same bytes back
-/// the MCP resources, the `get_guide` tool and the offline skill installer, so
-/// all three always match this binary.
+/// the MCP resources and the offline skill installer, so both always match this
+/// binary.
 pub fn embedded_files() -> &'static [(&'static str, &'static str)] {
     FILES
 }
@@ -388,6 +388,28 @@ mod tests {
             invalid(method, Some(json!({})));
             invalid(method, Some(json!({"uri": 7})));
         }
+    }
+
+    #[test]
+    fn packed_browser_guide_slices_cleanly_at_cli_marker() {
+        let packed = resource_text("BROWSER.md", true).expect("packed BROWSER.md");
+        assert!(packed.contains("Page.navigate"));
+        assert!(packed.contains("V8"));
+        for forbidden in [
+            "browser_",
+            "get_browser_state",
+            "sleep_ms",
+            "QuickJS",
+            "\"script\"",
+        ] {
+            assert!(
+                !packed.contains(forbidden),
+                "packed BROWSER.md leaked {forbidden:?}"
+            );
+        }
+        let full = resource_text("BROWSER.md", false).expect("full BROWSER.md");
+        assert!(full.contains("browser_cdp"));
+        assert!(full.contains("browser_prepare"));
     }
 
     #[test]

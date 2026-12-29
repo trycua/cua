@@ -11,8 +11,11 @@
 //!   and accepted by the side-channel sockets (`/tunnel`, `/hotspot`,
 //!   `/media`) in the `ticket` query parameter or as a WebSocket subprotocol
 //!   `cua.ticket.<ticket>`. They never reveal the root token.
-//! - **Signed file URLs** (`/files`) use their own HMAC over method, path and
-//!   expiry (see `http::files`).
+//! - **Signed file URLs** (`/files`) use their own HMAC over method, path,
+//!   expiry and the account they were signed for (see `http::files`). Their
+//!   key changes every [`LINK_KEY_PERIOD`], and one signed for an account
+//!   works only while that account may still use the computer
+//!   ([`Auth::link_grant_live`]).
 //!
 //! Every HMAC key is derived from the root token (or, with no token, from a
 //! random per-boot secret), so rotating the token revokes every outstanding
@@ -20,7 +23,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +34,7 @@ use http::{Request, Response};
 use prost::Message as _;
 use sha2::Sha256;
 use tower::{Layer, Service};
+use zeroize::Zeroizing;
 
 use crate::util::{constant_time_eq, random_id};
 
@@ -38,6 +42,10 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Longest ticket lifetime the server mints.
 pub const MAX_TICKET_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long one signed-URL key signs. The key before it still verifies, so a
+/// URL lives its whole lifetime (at most this long) across a change of key.
+pub const LINK_KEY_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// WebSocket subprotocol prefix carrying a ticket: `cua.ticket.<ticket>`.
 pub const TICKET_SUBPROTOCOL_PREFIX: &str = "cua.ticket.";
@@ -222,12 +230,19 @@ pub struct ExternalGrant {
 pub struct RelayCaller {
     /// Account id (the assertion's `acct`).
     pub account: String,
+    /// User id (the assertion's `sub`), which the relay revokes by. Empty
+    /// when no relay is behind the call.
+    pub user: String,
     /// Verified email, when the relay shares it.
     pub email: Option<String>,
     /// Display name.
     pub name: Option<String>,
     /// `owner` or `shared` (an editor).
     pub role: String,
+    /// The role the relay gave the account (the assertion's `role`), which
+    /// the host policy is checked with again. Empty when no relay is behind
+    /// the call.
+    pub relay_role: String,
     /// The relay assertion's `iat` (seconds, relay clock). Tickets minted
     /// for the call carry it, so the relay can refuse one that predates a
     /// revoke of this account.
@@ -407,6 +422,13 @@ pub trait ExternalAuthenticator: Send + Sync {
         Ok(None)
     }
 
+    /// Whether `caller`, which signed a file link earlier, may still use this
+    /// computer's files: `Ok(false)` ends its links for good, `Err(why)`
+    /// refuses this use (it cannot be told now). The default refuses.
+    fn link_still_allowed(&self, _caller: &RelayCaller) -> Result<bool, String> {
+        Err("this computer cannot check who signed the link".into())
+    }
+
     /// A phone made a call it may never make (logged, rate limited).
     fn phone_refused(&self, _caller: &RelayCaller, _path: &str) {}
 
@@ -422,6 +444,16 @@ pub trait ExternalAuthenticator: Send + Sync {
     }
 }
 
+/// An account that signed file links: they work while this is in
+/// [`Auth::link_grants`].
+struct LinkGrant {
+    /// Random, and part of every link signed under it.
+    id: String,
+    caller: RelayCaller,
+    /// When the last link signed under it ends.
+    until: SystemTime,
+}
+
 /// Holds the root token and derives every HMAC key.
 pub struct Auth {
     token: RwLock<Option<Arc<str>>>,
@@ -429,8 +461,11 @@ pub struct Auth {
     /// replaced by [`Auth::renew_boot_secret`] when the guest becomes a new
     /// machine (a memory snapshot would otherwise share it with every
     /// clone).
-    boot_secret: RwLock<[u8; 32]>,
+    boot_secret: RwLock<Zeroizing<[u8; 32]>>,
     external: RwLock<Option<Arc<dyn ExternalAuthenticator>>>,
+    /// Who signed the links accounts hold. In memory only: a restart ends
+    /// those links, while links of the root token go on.
+    link_grants: Mutex<Vec<LinkGrant>>,
     access_log: RwLock<Option<Arc<crate::access_log::AccessLog>>>,
 }
 
@@ -439,8 +474,12 @@ impl Auth {
     pub fn new(token: Option<String>) -> Self {
         Self {
             token: RwLock::new(token.filter(|t| !t.is_empty()).map(Arc::from)),
-            boot_secret: RwLock::new(crate::identity::fresh_secret(b"boot-secret", &[])),
+            boot_secret: RwLock::new(Zeroizing::new(crate::identity::fresh_secret(
+                b"boot-secret",
+                &[],
+            ))),
             external: RwLock::new(None),
+            link_grants: Mutex::new(Vec::new()),
             access_log: RwLock::new(None),
         }
     }
@@ -449,7 +488,7 @@ impl Auth {
     /// machine). Tickets minted without a token stop validating.
     pub fn renew_boot_secret(&self, extra: &[u8]) {
         *self.boot_secret.write().expect("boot secret lock") =
-            crate::identity::fresh_secret(b"boot-secret", extra);
+            Zeroizing::new(crate::identity::fresh_secret(b"boot-secret", extra));
     }
 
     /// Records every authorized remote access in `log` from now on.
@@ -515,14 +554,78 @@ impl Auth {
         }
     }
 
-    /// Installs an external authenticator consulted before the token.
+    /// Installs an external authenticator consulted before the token. File
+    /// links signed for accounts of an earlier one end.
     pub fn set_external(&self, external: Arc<dyn ExternalAuthenticator>) {
-        *self.external.write().expect("external lock") = Some(external);
+        self.replace_external(Some(external));
     }
 
-    /// Removes the external authenticator (a relay was detached).
+    /// Removes the external authenticator (a relay was detached), and with
+    /// it every file link signed for its accounts.
     pub fn clear_external(&self) {
-        *self.external.write().expect("external lock") = None;
+        self.replace_external(None);
+    }
+
+    fn replace_external(&self, external: Option<Arc<dyn ExternalAuthenticator>>) {
+        *self.external.write().expect("external lock") = external;
+        self.link_grants.lock().expect("link grants lock").clear();
+    }
+
+    /// The grant to sign a file link of `caller` under, kept until at least
+    /// `until`. One account and device shares one.
+    pub fn link_grant(&self, caller: &RelayCaller, until: SystemTime) -> String {
+        // What decides access, without what differs from call to call.
+        let caller = RelayCaller {
+            name: None,
+            issued_at: 0,
+            teams: Vec::new(),
+            ..caller.clone()
+        };
+        let now = SystemTime::now();
+        let mut grants = self.link_grants.lock().expect("link grants lock");
+        grants.retain(|g| g.until > now);
+        if let Some(g) = grants.iter_mut().find(|g| g.caller == caller) {
+            g.until = g.until.max(until);
+            return g.id.clone();
+        }
+        let id = random_id(12);
+        grants.push(LinkGrant {
+            id: id.clone(),
+            caller,
+            until,
+        });
+        id
+    }
+
+    /// Whether links signed under grant `id` still work: the account behind
+    /// it may still use this computer's files. An account that may not loses
+    /// the grant, so allowing it again does not bring its old links back.
+    pub fn link_grant_live(&self, id: &str) -> bool {
+        let caller = self
+            .link_grants
+            .lock()
+            .expect("link grants lock")
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.caller.clone());
+        let Some(caller) = caller else {
+            return false;
+        };
+        let external = self.external.read().expect("external lock").clone();
+        match external.map(|e| e.link_still_allowed(&caller)) {
+            Some(Ok(true)) => true,
+            Some(Err(why)) => {
+                tracing::debug!(%why, "refused a signed file link");
+                false
+            }
+            Some(Ok(false)) | None => {
+                self.link_grants
+                    .lock()
+                    .expect("link grants lock")
+                    .retain(|g| g.id != id);
+                false
+            }
+        }
     }
 
     /// The share gateway socket the external authenticator's host policy
@@ -631,20 +734,20 @@ impl Auth {
     }
 
     /// Derives a purpose-specific HMAC key from the token (or boot secret).
-    pub fn derive_key(&self, purpose: &str) -> [u8; 32] {
+    pub fn derive_key(&self, purpose: &str) -> Zeroizing<[u8; 32]> {
         let token = self.token();
         let boot_secret;
         let base: &[u8] = match &token {
             Some(token) => token.as_bytes(),
             None => {
-                boot_secret = *self.boot_secret.read().expect("boot secret lock");
-                &boot_secret
+                boot_secret = self.boot_secret.read().expect("boot secret lock").clone();
+                boot_secret.as_slice()
             }
         };
         let mut mac = HmacSha256::new_from_slice(base).expect("hmac accepts any key");
         mac.update(b"cua-spacesd/");
         mac.update(purpose.as_bytes());
-        mac.finalize().into_bytes().into()
+        Zeroizing::new(mac.finalize().into_bytes().into())
     }
 
     /// Mints a ticket. `ttl` is clamped to [`MAX_TICKET_TTL`].
@@ -705,7 +808,7 @@ impl Auth {
 
     fn sign_ticket(&self, body: &str) -> [u8; 32] {
         let key = self.derive_key("ticket-v1");
-        let mut mac = HmacSha256::new_from_slice(&key).expect("hmac key");
+        let mut mac = HmacSha256::new_from_slice(key.as_slice()).expect("hmac key");
         mac.update(body.as_bytes());
         mac.finalize().into_bytes().into()
     }
@@ -955,6 +1058,9 @@ pub const BACKGROUND_GRPC_METHODS: &[&str] = &[
     "/cua.env.v1.TunnelService/GetHotspotStatus",
     "/cua.env.v1.VolumeService/GetVolumeStatus",
     "/cua.env.v1.DriverService/ListTools",
+    // Reads run records only. `ProcessService` never belongs here: starting
+    // a process is someone using the machine.
+    "/cua.env.v1.AgentRunsService/ListAgentRuns",
 ];
 
 /// The suffix of a background call's `what` in the access log.
@@ -1773,6 +1879,7 @@ mod tests {
             "ComputerService/SetClipboard",
             "ComputerService/GetClipboard",
             "DriverService/CallTool",
+            "DriverService/CallSealedTool",
             "HostSpacesService/CreateHostSpace",
             "HostJobsService/RunHostJobs",
             "SystemService/AttachRelay",

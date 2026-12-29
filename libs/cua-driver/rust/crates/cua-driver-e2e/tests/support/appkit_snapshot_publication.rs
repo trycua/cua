@@ -263,27 +263,32 @@ fn harness_appkit_pending_snapshot_cannot_retarget_token() {
         assert_eq!(ready["pid"].as_u64(), Some(harness.pid as u64));
         driver.start_behavior_recording();
         let initial_png = directory.path().join("initial.png");
-        let first = driver.call(
-            "get_window_state",
-            serde_json::json!({
-                "pid": harness.pid, "window_id": window, "include_screenshot": true,
-                "screenshot_out_file": initial_png
-            }),
-        );
-        std::fs::write(
-            output.join("snapshot-initial-response.json"),
-            serde_json::to_vec_pretty(&first.raw).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            !first.is_error(),
-            "initial native snapshot: {}",
-            first.text()
-        );
-        assert!(
-            std::fs::metadata(&initial_png).unwrap().len() > 256 * 1024,
-            "initial fixture PNG must exceed FIFO capacity comfortably"
-        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first = loop {
+            let snapshot = driver.call(
+                "get_window_state",
+                serde_json::json!({
+                    "pid": harness.pid, "window_id": window, "include_screenshot": true,
+                    "screenshot_out_file": initial_png
+                }),
+            );
+            let png_size = std::fs::metadata(&initial_png).ok().map(|file| file.len());
+            let ready = !snapshot.is_error() && png_size.is_some_and(|size| size > 256 * 1024);
+            if ready || Instant::now() >= deadline {
+                std::fs::write(
+                    output.join("snapshot-initial-response.json"),
+                    serde_json::to_vec_pretty(&snapshot.raw).unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    ready,
+                    "initial snapshot must exceed FIFO capacity (PNG bytes: {png_size:?}): {}",
+                    snapshot.text()
+                );
+                break snapshot;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
         let original_index = element_index_by_id(first.tree_text(), "snapshot-original").unwrap();
         let old_token = element_token_by_id(&first, "snapshot-original");
         std::fs::write(directory.path().join("command"), "replace").unwrap();
@@ -315,45 +320,61 @@ fn harness_appkit_pending_snapshot_cannot_retarget_token() {
             serde_json::to_vec_pretty(&after_old).unwrap(),
         )
         .unwrap();
-        let (second, _publication_driver) = capture.finish(&output.join("snapshot-pending.png"));
-        assert!(
-            !second.is_error(),
-            "replacement native snapshot: {}",
-            second.text()
-        );
-        assert_ne!(first.snapshot_id(), second.snapshot_id());
-        assert_eq!(
-            element_index_by_id(second.tree_text(), "snapshot-replacement"),
-            Some(original_index),
-            "fixture must replace the exact index addressed by the old token"
-        );
-        let fresh = element_token_by_id(&second, "snapshot-replacement");
-        let recovered = driver.call(
-            "click",
-            serde_json::json!({
-                "pid": harness.pid, "window_id": window, "element_token": fresh,
-                "delivery_mode": "foreground"
-            }),
-        );
-        assert!(
-            !recovered.is_error(),
-            "fresh token recovery: {}",
-            recovered.text()
-        );
+        let (second, mut publication_driver) = capture.finish(&output.join("snapshot-pending.png"));
         let before_count = after_old["replacement_clicks"].as_u64().unwrap();
-        let after_fresh = fixture_state(directory.path(), |state| {
-            state["replacement_clicks"].as_u64() == Some(before_count + 1)
-        });
-        std::fs::write(
-            output.join("snapshot-after-fresh.json"),
-            serde_json::to_vec_pretty(&after_fresh).unwrap(),
-        )
-        .unwrap();
         assert_eq!(
             before_count,
             0,
             "old token activated replacement control during built-in capture; old response: {}",
             attempted.text()
+        );
+        let recover =
+            |session: &mut McpDriver, snapshot: &ToolResponse, expected_clicks: u64, file: &str| {
+                assert!(
+                    !snapshot.is_error(),
+                    "replacement native snapshot: {}",
+                    snapshot.text()
+                );
+                assert_ne!(first.snapshot_id(), snapshot.snapshot_id());
+                assert_eq!(
+                    element_index_by_id(snapshot.tree_text(), "snapshot-replacement"),
+                    Some(original_index),
+                    "fixture must replace the exact index addressed by the old token"
+                );
+                let fresh = element_token_by_id(snapshot, "snapshot-replacement");
+                let recovered = session.call(
+                    "click",
+                    serde_json::json!({
+                        "pid": harness.pid, "window_id": window, "element_token": fresh,
+                        "delivery_mode": "foreground"
+                    }),
+                );
+                assert!(
+                    !recovered.is_error(),
+                    "fresh token recovery: {}",
+                    recovered.text()
+                );
+                let after = fixture_state(directory.path(), |state| {
+                    state["replacement_clicks"].as_u64() == Some(expected_clicks)
+                });
+                std::fs::write(
+                    output.join(file),
+                    serde_json::to_vec_pretty(&after).unwrap(),
+                )
+                .unwrap();
+            };
+        recover(
+            &mut publication_driver,
+            &second,
+            before_count + 1,
+            "snapshot-after-fresh.json",
+        );
+        let refreshed = snapshot_elements(&mut driver, harness.pid, window);
+        recover(
+            &mut driver,
+            &refreshed,
+            before_count + 2,
+            "snapshot-after-refresh.json",
         );
         Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
     });
@@ -476,10 +497,8 @@ fn harness_appkit_cached_click_cannot_press_behind_sheet() {
                 "clicked behind sheet: {}",
                 refused.text()
             );
-            assert_eq!(
-                refused.structured()["refusal"]["code"],
-                "stale_element_token"
-            );
+            assert_eq!(refused.structured()["refusal"]["code"], "target_occluded");
+            assert_eq!(refused.structured()["reason"], "behind_sheet");
         }
         std::fs::write(directory.path().join("command"), "checkpoint").unwrap();
         let after = fixture_state(directory.path(), |s| s["checkpoint"] == true);

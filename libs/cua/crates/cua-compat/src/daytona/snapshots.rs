@@ -19,7 +19,7 @@ use super::api::{self, FollowQuery, authed, logs_url, owned, rfc3339, stream_log
 use super::{Daytona, SnapshotBuild, SnapshotEntry, backend_error, error, ok_json};
 use crate::backend::CreateExtras;
 use crate::e2b::TemplateTarget;
-use crate::state::now_ms;
+use crate::state::{Claim, now_ms};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -165,7 +165,7 @@ async fn list(
     }
     let items: Vec<Value> = all
         .iter()
-        .skip((page - 1) * limit)
+        .skip((page - 1).saturating_mul(limit))
         .take(limit)
         .map(dto)
         .collect();
@@ -328,7 +328,7 @@ async fn prepare(d: Arc<Daytona>, key: crate::auth::KeyEntry, e: SnapshotEntry) 
         if let Some(b) = &e.build {
             update(&d, &e.id, |s| s.state = "building".into()).await;
             log.line(&format!("Building snapshot {}", e.name)).await;
-            let built = super::build::resolve(&d, &b.dockerfile, &b.context_hashes)
+            let built = super::build::resolve(&d, &key.id(), &b.dockerfile, &b.context_hashes)
                 .await
                 .map_err(|m| (m, "build_failed"))?;
             log.line(&format!("Base image {}", built.from)).await;
@@ -352,6 +352,7 @@ async fn prepare(d: Arc<Daytona>, key: crate::auth::KeyEntry, e: SnapshotEntry) 
                 };
                 let extras = CreateExtras {
                     build: built.build.clone(),
+                    build_files: built.stage.clone(),
                     command: built.command.clone(),
                     ..Default::default()
                 };
@@ -418,6 +419,9 @@ async fn remove(
             .await
     {
         return backend_error(e);
+    }
+    if let TemplateTarget::Checkpoint(cp) = &s.target {
+        d.store.forget_snapshot(cp).await;
     }
     d.snapshots.lock().await.retain(|x| x.id != s.id);
     d.save_snapshots().await;
@@ -579,6 +583,14 @@ pub(super) async fn sandbox_snapshot(
             ),
         );
     }
+    // The checkpoint has the snapshot's name, one for every key of this
+    // machine: saving to it again would replace the other's.
+    let Some(claim) = d.store.claim_snapshot(name, &kid).await else {
+        return error(
+            StatusCode::CONFLICT,
+            format!("Snapshot name {name} is taken"),
+        );
+    };
     let old = api::state_of(&r);
     d.store
         .update(&r.id, |r| {
@@ -597,6 +609,9 @@ pub(super) async fn sandbox_snapshot(
     let cur = d.store.get(&r.id).await.unwrap_or(r.clone());
     d.announce(&cur, "snapshotting").await;
     if let Err(e) = res {
+        if claim == Claim::New {
+            d.store.forget_snapshot(name).await;
+        }
         return backend_error(e);
     }
     let now = now_ms();

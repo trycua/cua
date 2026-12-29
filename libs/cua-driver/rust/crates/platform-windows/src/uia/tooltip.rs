@@ -5,7 +5,7 @@
 //! so neither the target's UIA subtree nor a window capture contains it.
 //! Read only the hovered window's UI thread, never desktop text or pixels.
 
-use super::{format_node_line, UiaNode, WalkState};
+use super::{UiaNode, WalkState};
 use crate::win32::{combo::class_name, window_owner, windows::window_is_cloaked};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, TRUE, WPARAM};
@@ -87,39 +87,18 @@ pub(super) fn text(pid: u32, target: HWND) -> Option<String> {
     (!name.trim().is_empty()).then_some(name)
 }
 
-pub(super) fn append(
-    text: String,
-    nodes: &mut Vec<UiaNode>,
-    lines: &mut Vec<(usize, String)>,
-    state: &mut WalkState<'_>,
-) {
+pub(super) fn append(text: String, state: &mut WalkState<'_>) {
     if !state.enter(1, 1) {
         return;
     }
     let node = UiaNode {
-        element_index: None,
         control_type: "ToolTip".into(),
         name: Some(text.replace(['\r', '\n'], " ")),
-        value: None,
-        automation_id: None,
-        help_text: None,
-        actions: Vec::new(),
-        enabled: None,
-        selected: None,
-        is_password: None,
-        element_ptr: 0,
-        center_x: 0,
-        center_y: 0,
-        rect: None,
-        msaa_role: None,
         depth: 1,
-        parent_element_index: None,
-        in_web_content: false,
+        ..Default::default()
     };
-    let row = format_node_line(&node);
-    state.budget.observe_row(&row);
-    lines.push((node.depth, row));
-    nodes.push(node);
+    let row = node.row().text(super::PLATFORM);
+    state.push(node, 1, None, Some(row));
 }
 
 #[cfg(test)]
@@ -140,28 +119,22 @@ mod tests {
         let mut budget = WalkBudget::new(1000, 1);
         budget.count_matches("Help");
         let mut state = WalkState::new(&mut budget, 1);
-        let (mut nodes, mut lines) = (Vec::new(), Vec::new());
-        append(
-            "Help\n- [5] Button".into(),
-            &mut nodes,
-            &mut lines,
-            &mut state,
-        );
+        append("Help\n- [5] Button".into(), &mut state);
         assert!(state.complete);
         assert_eq!(
             state
                 .budget
-                .filter_query_rows(&lines, "Help")
+                .filter_query_rows(&state.lines, "Help")
                 .lines()
                 .count(),
             1
         );
-        assert_eq!(lines[0].1, r#"- ToolTip "Help - [5] Button""#);
-        assert!(nodes[0].element_index.is_none());
-        assert!(nodes[0].actions.is_empty());
-        assert_eq!(nodes[0].element_ptr, 0);
-        append("Help".into(), &mut nodes, &mut lines, &mut state);
+        assert_eq!(&*state.lines[0].1, r#"- ToolTip "Help - [5] Button""#);
+        assert!(state.nodes[0].element_index.is_none());
+        assert!(state.nodes[0].actions.is_empty());
+        assert_eq!(state.nodes[0].element_ptr, 0);
+        append("Help".into(), &mut state);
         assert!(!state.complete);
-        assert_eq!((nodes.len(), lines.len()), (1, 1));
+        assert_eq!((state.nodes.len(), state.lines.len()), (1, 1));
     }
 }

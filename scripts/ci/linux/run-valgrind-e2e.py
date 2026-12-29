@@ -430,7 +430,7 @@ def run_e2e(driver: Path, artifact_dir: Path, smoke_dir: Path, env: dict[str, st
                 str(socket_path),
             ],
             build_list_apps_command(driver, socket_path),
-            [str(driver), "mcp", "--socket", str(socket_path)],
+            [str(driver), "mcp", "--legacy-mcp", "--socket", str(socket_path)],
             stop_command,
         ]
         for command in recorded_commands:
@@ -489,7 +489,7 @@ def run_e2e(driver: Path, artifact_dir: Path, smoke_dir: Path, env: dict[str, st
             encoding="utf-8",
         )
         run_client(
-            [str(driver), "mcp", "--socket", str(socket_path)],
+            [str(driver), "mcp", "--legacy-mcp", "--socket", str(socket_path)],
             env=env,
             timeout=30,
             stdin=requests,

@@ -265,17 +265,21 @@ pub fn stop(dir: &Path) {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());
     let _ = std::fs::remove_file(&file);
-    let Some(pid) = pid.filter(|p| is_helper(*p)) else {
+    // Its identity first, so what is recognized is what is signalled.
+    let Some(helper) = pid
+        .and_then(crate::process::ProcId::of)
+        .filter(|p| is_helper(p.pid))
+    else {
         return;
     };
-    crate::host::signal(pid, "TERM");
+    helper.signal(crate::process::Signal::Term);
     for _ in 0..100 {
-        if !is_helper(pid) {
+        if !helper.running() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    crate::host::signal(pid, "KILL");
+    helper.signal(crate::process::Signal::Kill);
 }
 
 /// No helper off Unix: callers compile everywhere and forward with pasta

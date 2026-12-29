@@ -8,6 +8,7 @@ pub mod launch_helper;
 mod names;
 pub mod nsworkspace;
 
+use crate::{event_cache::EventCache, input::skylight::front_process_pid};
 use anyhow::Context;
 use core_foundation::{
     base::{CFType, TCFType},
@@ -23,9 +24,30 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::c_void,
     process::Command,
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        mpsc::{self, SyncSender},
+        Mutex, Once, OnceLock,
+    },
     time::Duration,
 };
+
+/// `Ok` while `pid` names a process. An app LaunchServices reports as already
+/// exited has pid -1, which names none.
+pub(crate) fn process_exists(pid: i32) -> std::io::Result<()> {
+    if pid <= 0 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // A process this one may not signal still exists.
+    match error.raw_os_error() {
+        Some(libc::EPERM) => Ok(()),
+        _ => Err(error),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppInfo {
@@ -111,7 +133,7 @@ fn all_pids() -> Vec<i32> {
 
 /// The executable path of one live pid, via `proc_pidpath`. `None` when the
 /// process has already exited or its path is not readable.
-fn path_of_pid(pid: i32) -> Option<String> {
+pub(crate) fn path_of_pid(pid: i32) -> Option<String> {
     extern "C" {
         fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
     }
@@ -143,12 +165,16 @@ fn bundle_root_of_executable(path: &str) -> Option<&str> {
     Some(&path[..at + ".app".len()])
 }
 
-/// Frameworks that put a Chromium web view inside an app bundle. New
-/// Microsoft Teams ships WebView2 instead of Electron (#9352).
-const CHROMIUM_RUNTIME_FRAMEWORKS: [&str; 2] =
-    ["Electron Framework.framework", "MSWebView2.framework"];
+/// Frameworks that put a Chromium web view inside an app bundle: Chromium
+/// Embedded Framework (CEF), Electron, and Microsoft's WebView2 (shipped by
+/// new Microsoft Teams instead of Electron, #9352).
+const CHROMIUM_RUNTIME_FRAMEWORKS: [&str; 3] = [
+    "Chromium Embedded Framework.framework",
+    "Electron Framework.framework",
+    "MSWebView2.framework",
+];
 
-/// Whether `pid` runs from an app bundle that carries Electron or
+/// Whether `pid` runs from an app bundle that carries CEF, Electron or
 /// Microsoft's WebView2.
 pub fn bundles_chromium_runtime(pid: i32) -> bool {
     path_of_pid(pid).is_some_and(|path| executable_bundles_chromium_runtime(&path))
@@ -199,13 +225,15 @@ fn list_running_apps_from_process_table() -> Vec<AppInfo> {
     // (`list_space_windows` over rcdp reported reality while `list_apps` did
     // not). Only owner pids are read here, so skip the per-window Space queries.
     let front = frontmost_pid().filter(|p| live.contains(p)).or_else(|| {
-        crate::windows::visible_windows_without_spaces()
-            .into_iter()
+        crate::windows::on_screen_descriptions()
+            .iter()
+            .filter(|w| w.layer == 0)
             .map(|w| w.pid)
             .find(|p| live.contains(p))
     });
-    let windowed: std::collections::HashSet<i32> = crate::windows::all_windows_without_spaces()
+    let windowed: std::collections::HashSet<i32> = crate::windows::all_descriptions()
         .into_iter()
+        .filter(|w| w.layer == 0)
         .map(|w| w.pid)
         .collect();
     let mut app_roots: Vec<String> = APP_DIRECTORY_PREFIXES
@@ -389,132 +417,61 @@ fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
     (standalone, states)
 }
 
-/// Launch an app by bundle ID via NSWorkspace, background only (no focus
-/// steal). Returns the pid on success.
+/// What to open an app with.
+pub(crate) struct OpenRequest {
+    pub(crate) urls: Vec<String>,
+    pub(crate) arguments: Vec<String>,
+    pub(crate) env: std::collections::HashMap<String, String>,
+    pub(crate) new_instance: bool,
+}
+
+impl OpenRequest {
+    /// It asks for nothing but the app.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.urls.is_empty() && !self.configures()
+    }
+
+    fn configures(&self) -> bool {
+        !self.arguments.is_empty() || !self.env.is_empty() || self.new_instance
+    }
+
+    /// Finder shows a folder through a selector of its own, which has to
+    /// activate it.
+    pub(crate) fn opens_folders_in_finder(&self, bundle_id: &str) -> bool {
+        !self.configures()
+            && bundle_id == "com.apple.finder"
+            && !self.urls.is_empty()
+            && (self.urls.iter()).all(|url| std::path::Path::new(url).is_dir())
+    }
+}
+
+/// Launch `app` through NSWorkspace, in the background, and return its pid.
 ///
-/// Replaces a prior `open -g -b` shell-out. The NSWorkspace path:
-///   * honors `activates = false` so LaunchServices doesn't bring the
-///     target frontmost,
-///   * attaches an `aevt/oapp` descriptor for a cold launch or an
-///     `aevt/rapp` descriptor when the target is already running, so the
-///     app's window-creation handler is invoked reliably without relying on
-///     activation,
-///   * returns the actual `NSRunningApplication.processIdentifier`
-///     without needing a separate `list_running_apps` lookup, so we
-///     can't race a same-bundle-id helper that happens to be running.
-pub fn launch_app(bundle_id: &str) -> anyhow::Result<i32> {
-    // Pass the bundle id straight through — `nsworkspace::resolve_application_url`
-    // calls `URLForApplicationWithBundleIdentifier` and uses the resulting
-    // NSURL verbatim. Going via a `path` string and back loses the
-    // alias/cryptex metadata Safari (and other Cryptex-installed apps)
-    // need to relaunch from `/System/Cryptexes/App/...`.
-    let cfg = background_launch_config(Some(bundle_id.to_owned()));
-    nsworkspace::open_application(bundle_id, &cfg)
-        .with_context(|| format!("Failed to launch {bundle_id}"))
-}
-
-/// Launch the app a name resolved to via NSWorkspace. Background-only.
-/// Returns the pid on success.
-pub(crate) fn launch_located(located: AppLocator) -> anyhow::Result<i32> {
-    let (app_ref, bid) = located.app_ref_and_bundle_id();
-    let cfg = background_launch_config(bid);
-    nsworkspace::open_application(&app_ref, &cfg)
-        .with_context(|| format!("Failed to launch '{app_ref}'"))
-}
-
-fn background_launch_config(apple_event_bundle_id: Option<String>) -> nsworkspace::OpenConfig {
-    nsworkspace::OpenConfig {
-        apple_event_bundle_id,
-        ..Default::default()
+/// NSWorkspace names the process it started, so a helper with the same bundle
+/// id cannot be taken for it. An app without URLs gets an `aevt/oapp` event, or
+/// `aevt/rapp` when it already runs, so it opens a window without being
+/// activated. With URLs the hand-off sends its own `aevt/odoc`, and `oapp` on
+/// top of it makes
+/// `openURLs:withApplicationAtURL:` fail for apps in a Cryptex (Safari).
+pub(crate) fn open(app: AppLocator, request: &OpenRequest) -> anyhow::Result<i32> {
+    // A bundle id is passed on as it is: a path would lose the Cryptex
+    // metadata that Safari needs to start.
+    let (app, bundle_id) = app.app_ref_and_bundle_id();
+    let finder = bundle_id.as_deref();
+    if finder.is_some_and(|id| request.opens_folders_in_finder(id)) {
+        return open_finder_folders(&request.urls);
     }
-}
-
-/// Launch a bundle with URL handoff. Mirrors Swift's
-/// `NSWorkspace.open(urls:withApplicationAt:configuration:)` flow.
-///
-/// `additional_args` and `env` are merged into the `OpenConfig`.
-/// `creates_new_instance` corresponds to AppKit's
-/// `createsNewApplicationInstance = true`.
-pub fn launch_with_urls_by_bundle(
-    bundle_id: &str,
-    urls: &[String],
-    additional_args: &[String],
-    env: &std::collections::HashMap<String, String>,
-    creates_new_instance: bool,
-) -> anyhow::Result<i32> {
-    if additional_args.is_empty()
-        && env.is_empty()
-        && !creates_new_instance
-        && finder_folder_handoff(bundle_id, urls)
-    {
-        return open_finder_folders(urls);
-    }
-
-    // Pass the bundle id directly — see `launch_app` rationale above
-    // (Cryptex-installed apps).
-    //
-    // Only attach the `oapp` AppleEvent on the no-URL path. With URLs
-    // present, the URL-handoff path delivers its own `aevt/odoc` to
-    // the target and attaching `oapp` on top causes
-    // openURLs:withApplicationAtURL: to bail with "application not
-    // found" for Cryptex-installed apps (Safari). Verified empirically.
-    let cfg = nsworkspace::OpenConfig {
-        arguments: additional_args.to_vec(),
-        environment: env.clone(),
-        creates_new_instance,
-        apple_event_bundle_id: if urls.is_empty() {
-            Some(bundle_id.to_owned())
-        } else {
-            None
-        },
+    let config = nsworkspace::OpenConfig {
+        arguments: request.arguments.clone(),
+        environment: request.env.clone(),
+        creates_new_instance: request.new_instance,
+        apple_event_bundle_id: bundle_id.filter(|_| request.urls.is_empty()),
     };
-    let launched = if urls.is_empty() {
-        nsworkspace::open_application(bundle_id, &cfg)
-    } else {
-        nsworkspace::open_urls_with_application(urls, bundle_id, &cfg)
+    let launched = match request.urls.as_slice() {
+        [] => nsworkspace::open_application(&app, &config),
+        urls => nsworkspace::open_urls_with_application(urls, &app, &config),
     };
-    launched.with_context(|| format!("Failed to launch {bundle_id}"))
-}
-
-/// Launch the app a name resolved to, with URL handoff. Same contract as
-/// `launch_with_urls_by_bundle`.
-pub(crate) fn launch_with_urls_located(
-    located: AppLocator,
-    urls: &[String],
-    additional_args: &[String],
-    env: &std::collections::HashMap<String, String>,
-    creates_new_instance: bool,
-) -> anyhow::Result<i32> {
-    let (app_ref, bid) = located.app_ref_and_bundle_id();
-    if additional_args.is_empty()
-        && env.is_empty()
-        && !creates_new_instance
-        && bid
-            .as_deref()
-            .is_some_and(|bundle_id| finder_folder_handoff(bundle_id, urls))
-    {
-        return open_finder_folders(urls);
-    }
-    // See `launch_with_urls_by_bundle` — skip `oapp` AppleEvent on
-    // the URL-handoff path.
-    let cfg = nsworkspace::OpenConfig {
-        arguments: additional_args.to_vec(),
-        environment: env.clone(),
-        creates_new_instance,
-        apple_event_bundle_id: if urls.is_empty() { bid } else { None },
-    };
-    let launched = if urls.is_empty() {
-        nsworkspace::open_application(&app_ref, &cfg)
-    } else {
-        nsworkspace::open_urls_with_application(urls, &app_ref, &cfg)
-    };
-    launched.with_context(|| format!("Failed to launch '{app_ref}'"))
-}
-
-pub(crate) fn finder_folder_handoff(bundle_id: &str, urls: &[String]) -> bool {
-    bundle_id == "com.apple.finder"
-        && !urls.is_empty()
-        && urls.iter().all(|url| std::path::Path::new(url).is_dir())
+    launched.with_context(|| format!("Failed to launch '{app}'"))
 }
 
 fn open_finder_folders(urls: &[String]) -> anyhow::Result<i32> {
@@ -707,20 +664,6 @@ fn locate_in(
     }
     names::find(name, roots, &names::preferred_languages())
         .map(|path| AppLocator::Path(path.to_string_lossy().into_owned()))
-}
-
-/// The refusal text for a name [`locate_by_name`] could not resolve.
-pub(crate) fn name_miss_message(name: &str, miss: &NameMiss) -> String {
-    let listed = miss.suggestions.join(", ");
-    if miss.ambiguous {
-        format!(
-            "The name '{name}' matches several installed macOS apps: {listed}. Pass one of these names or a bundle_id."
-        )
-    } else if listed.is_empty() {
-        format!("No installed macOS app found for name '{name}'.")
-    } else {
-        format!("No installed macOS app found for name '{name}'. Closest names: {listed}.")
-    }
 }
 
 /// Read `CFBundleIdentifier` from an `.app` bundle's `Info.plist`.
@@ -966,11 +909,39 @@ fn fs_last_used(path: &std::path::Path) -> Option<String> {
     cua_driver_core::timestamp::unix_secs_to_rfc3339(duration.as_secs() as i64)
 }
 
+#[derive(Debug)]
+enum BundlePlistRead {
+    Parsed(CFDictionary),
+    /// The file does not exist (`NotFound`) or is not a valid plist dictionary.
+    AbsentOrInvalid,
+    /// Reading the file failed with a non-`NotFound` I/O error (for example
+    /// `EMFILE` under file-descriptor exhaustion).
+    IoError,
+}
+
+fn read_bundle_plist_status(path: &std::path::Path) -> BundlePlistRead {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return BundlePlistRead::AbsentOrInvalid;
+        }
+        Err(_) => return BundlePlistRead::IoError,
+    };
+    let Ok((plist, _)) = create_with_data(CFData::from_buffer(&bytes), kCFPropertyListImmutable)
+    else {
+        return BundlePlistRead::AbsentOrInvalid;
+    };
+    match unsafe { CFType::wrap_under_create_rule(plist) }.downcast_into::<CFDictionary>() {
+        Some(dict) => BundlePlistRead::Parsed(dict),
+        None => BundlePlistRead::AbsentOrInvalid,
+    }
+}
+
 fn read_bundle_plist(path: &std::path::Path) -> Option<CFDictionary> {
-    let bytes = std::fs::read(path).ok()?;
-    let (plist, _) =
-        create_with_data(CFData::from_buffer(&bytes), kCFPropertyListImmutable).ok()?;
-    unsafe { CFType::wrap_under_create_rule(plist) }.downcast_into::<CFDictionary>()
+    match read_bundle_plist_status(path) {
+        BundlePlistRead::Parsed(dict) => Some(dict),
+        BundlePlistRead::AbsentOrInvalid | BundlePlistRead::IoError => None,
+    }
 }
 
 fn plist_value(plist: &CFDictionary, key: &str) -> Option<CFType> {
@@ -1034,19 +1005,123 @@ fn read_app_plist(plist_path: &std::path::Path) -> Option<AppInfo> {
     })
 }
 
+/// Safety TTL for the cached frontmost process pid while `NSWorkspace`
+/// activation, deactivation, hide, terminate, and session-switch observers are
+/// registered.
+const FRONTMOST_PID_CACHE_TTL: Duration = Duration::from_secs(10);
+
+const FRONTMOST_PID_INVALIDATION_NOTIFICATIONS: &[&str] = &[
+    "NSWorkspaceDidActivateApplicationNotification",
+    "NSWorkspaceDidDeactivateApplicationNotification",
+    "NSWorkspaceDidHideApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
+    "NSWorkspaceSessionDidBecomeActiveNotification",
+    "NSWorkspaceSessionDidResignActiveNotification",
+];
+
+const WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS: &[&str] = &[
+    "NSWorkspaceDidHideApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
+    "NSWorkspaceSessionDidBecomeActiveNotification",
+    "NSWorkspaceSessionDidResignActiveNotification",
+];
+
+static FRONTMOST_PID: EventCache<i32> = EventCache::new();
+
+/// Immediately invalidate the cached frontmost process pid (called on
+/// `NSWorkspace` activation/deactivation/hide/terminate/session notifications,
+/// AX activation events, driver-initiated focus or activation changes, and
+/// mutating input dispatch).
+pub(crate) fn invalidate_frontmost_pid_cache() {
+    FRONTMOST_PID.invalidate();
+}
+
+/// Monotonic counter bumped whenever the cached frontmost process pid is
+/// invalidated (workspace activation/deactivation/hide/terminate/session
+/// notifications, AX activation events, explicit invalidation, or observer
+/// installation).
+pub(crate) fn frontmost_pid_cache_generation() -> u64 {
+    FRONTMOST_PID.generation()
+}
+
+pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
+    invalidate_frontmost_pid_cache();
+    crate::windows::clear_on_screen_cache();
+    crate::input::skylight::invalidate_primed_key_windows();
+    if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {
+        crate::windows::invalidate_window_description_cache();
+        crate::capture::invalidate_window_parent_cache();
+        crate::capture::invalidate_visible_frame_cache();
+    }
+}
+
+/// Register the process-wide `NSWorkspace` activation, deactivation, hide,
+/// terminate, and session-switch observers once graphic access is available.
+///
+/// Returns `true` once the observers are installed. Subsequent calls return
+/// after a single atomic `Once::is_completed` check with no IPC.
+pub(crate) fn ensure_frontmost_pid_observer() -> bool {
+    static INSTALL: Once = Once::new();
+    if INSTALL.is_completed() {
+        return true;
+    }
+    if !crate::session::has_graphic_access() {
+        return false;
+    }
+    INSTALL.call_once(|| {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
+        use std::ptr::NonNull;
+
+        let queue = unsafe { NSOperationQueue::new() };
+        unsafe { queue.setMaxConcurrentOperationCount(1) };
+        let workspace_center = unsafe { NSWorkspace::sharedWorkspace().notificationCenter() };
+        for &name in FRONTMOST_PID_INVALIDATION_NOTIFICATIONS {
+            let ns_name = NSString::from_str(name);
+            let block = block2::RcBlock::new(move |_note: NonNull<NSNotification>| {
+                handle_workspace_invalidation_notification(name);
+            });
+            std::mem::forget(unsafe {
+                workspace_center.addObserverForName_object_queue_usingBlock(
+                    Some(&ns_name),
+                    None,
+                    Some(&queue),
+                    &block,
+                )
+            });
+        }
+        // Mark installed only after every observer is registered so no
+        // transition is missed between installation and the first cached read.
+        FRONTMOST_PID.observe();
+        crate::input::skylight::invalidate_primed_key_windows();
+    });
+    true
+}
+
 /// Return the pid of the process WindowServer has frontmost now. `None` if
 /// there isn't one (rare — e.g. screensaver).
 ///
-/// Not `NSWorkspace.frontmostApplication`: AppKit updates that value only when
-/// this process's main run loop delivers activation notices. A daemon without
-/// the cursor overlay (`serve --no-overlay`, `mcp --direct`) runs no such loop,
-/// so it kept the app that was in front at its first read (#5045).
+/// Backed by `_SLPSGetFrontProcess` rather than
+/// `NSWorkspace.frontmostApplication` (which updates only on the main run loop,
+/// #5045), served through a generation-guarded, event-invalidated cache (10 s
+/// safety TTL) while `NSWorkspace` activation, deactivation, hide, terminate,
+/// and session observers are registered on a private serial `NSOperationQueue`. Callers
+/// polling or restoring focus immediately after an activation call
+/// [`frontmost_pid_fresh`].
 pub fn frontmost_pid() -> Option<i32> {
-    crate::input::skylight::front_process_pid()
+    ensure_frontmost_pid_observer();
+    FRONTMOST_PID.get(FRONTMOST_PID_CACHE_TTL, front_process_pid)
+}
+
+/// Uncached read of WindowServer's frontmost process pid via
+/// `_SLPSGetFrontProcess`, refreshing the cache if the observer is installed
+/// and no invalidation occurred while the read was in flight.
+pub(crate) fn frontmost_pid_fresh() -> Option<i32> {
+    FRONTMOST_PID.refresh(front_process_pid)
 }
 
 /// Activate the app with `pid` at the driver's request (see
-/// [`crate::focus_guard::note_intentional`]). Returns `true` if the app was
+/// `BackgroundMachine::note_activation`). Returns `true` if the app was
 /// found and activate was attempted.
 pub fn activate_pid(pid: i32) -> bool {
     cua_driver_core::desktop_state::desktop().note_activation();
@@ -1059,16 +1134,146 @@ pub fn activate_pid(pid: i32) -> bool {
 /// background process.
 pub fn reactivate_app(pid: i32) -> bool {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-    unsafe {
+    crate::input::skylight::invalidate_primed_key_windows();
+    let activated = unsafe {
         match NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
             Some(app) => app.activateWithOptions(NSApplicationActivationOptions(0)),
             None => false,
         }
+    };
+    invalidate_frontmost_pid_cache();
+    crate::input::skylight::invalidate_primed_key_windows();
+    activated
+}
+
+/// Default capacity for per-process `(pid, start_stamp)` metadata LRU caches,
+/// matching `ToolkitCache`.
+const PROCESS_METADATA_CACHE_CAPACITY: usize = 128;
+
+pub(crate) type ProcessStartStamp = (u64, u64);
+
+struct CachedProcessMetadata<T> {
+    stamp: ProcessStartStamp,
+    value: T,
+    last_used: u64,
+}
+
+/// Bounded LRU cache for per-process metadata keyed by `pid` and validated
+/// against the kernel start stamp so PID reuse cannot inherit a stale entry.
+pub(crate) struct ProcessMetadataCache<T> {
+    capacity: usize,
+    clock: u64,
+    entries: std::collections::HashMap<i32, CachedProcessMetadata<T>>,
+}
+
+impl<T: Clone> ProcessMetadataCache<T> {
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(PROCESS_METADATA_CACHE_CAPACITY)
     }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            clock: 0,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn lookup(&mut self, pid: i32, stamp: ProcessStartStamp) -> Option<T> {
+        let entry = self.entries.get_mut(&pid)?;
+        if entry.stamp != stamp {
+            self.entries.remove(&pid);
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.value.clone())
+    }
+
+    fn remember(&mut self, pid: i32, stamp: ProcessStartStamp, value: T) {
+        if self.capacity == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&pid) && self.entries.len() >= self.capacity {
+            if let Some((&oldest_pid, _)) =
+                self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+            {
+                self.entries.remove(&oldest_pid);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            pid,
+            CachedProcessMetadata {
+                stamp,
+                value,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    /// Look up `pid` by `(pid, read_stamp(pid))`, probing outside `cache` on a
+    /// miss and storing the value only when `probe` yields `Some(_)` and the
+    /// start stamp matches again afterward. When `read_stamp(pid)` returns
+    /// `None`, bypasses the cache without storing (fail closed).
+    pub(crate) fn get_or_probe(
+        cache: &Mutex<Self>,
+        pid: i32,
+        read_stamp: impl Fn(i32) -> Option<ProcessStartStamp>,
+        probe: impl FnOnce(i32) -> Option<T>,
+    ) -> Option<T> {
+        let Some(stamp) = read_stamp(pid) else {
+            return probe(pid);
+        };
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(pid, stamp)
+        {
+            return Some(hit);
+        }
+        let value = probe(pid)?;
+        if read_stamp(pid) == Some(stamp) {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remember(pid, stamp, value.clone());
+        }
+        Some(value)
+    }
+}
+
+fn bundle_id_cache() -> &'static Mutex<ProcessMetadataCache<String>> {
+    static CACHE: OnceLock<Mutex<ProcessMetadataCache<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ProcessMetadataCache::new()))
+}
+
+fn bundle_id_for_pid_live(pid: i32) -> Option<String> {
+    use objc2_app_kit::NSRunningApplication;
+    unsafe {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        let ns = app.bundleIdentifier()?;
+        Some(ns.to_string())
+    }
+}
+
+fn bundle_id_for_pid_cached_with(
+    cache: &Mutex<ProcessMetadataCache<String>>,
+    pid: i32,
+    read_stamp: impl Fn(i32) -> Option<ProcessStartStamp>,
+    probe: impl FnOnce(i32) -> Option<String>,
+) -> Option<String> {
+    ProcessMetadataCache::get_or_probe(cache, pid, read_stamp, probe)
 }
 
 /// Return the bundle identifier of the running process for `pid`, via
 /// `NSRunningApplication.runningApplicationWithProcessIdentifier(pid)?.bundleIdentifier`.
+///
+/// Positive bundle identifiers are cached in a bounded LRU map keyed by
+/// `(pid, process_start_stamp)`. `None` results are never cached so a process
+/// queried before LaunchServices check-in (or during a transient lookup miss)
+/// is re-checked on the next call, and calls whose start stamp cannot be read
+/// or changes mid-probe bypass the cache.
 ///
 /// Returns `None` when:
 /// - the pid is unknown to NSWorkspace (non-AppKit processes, e.g. raw
@@ -1079,12 +1284,12 @@ pub fn reactivate_app(pid: i32) -> bool {
 /// Used by [`crate::terminal::is_terminal_pid`] to route `type_text` past
 /// the AX path when the target window belongs to a terminal emulator.
 pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
-    use objc2_app_kit::NSRunningApplication;
-    unsafe {
-        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
-        let ns = app.bundleIdentifier()?;
-        Some(ns.to_string())
-    }
+    bundle_id_for_pid_cached_with(
+        bundle_id_cache(),
+        pid,
+        crate::ax::enablement::process_start_stamp,
+        bundle_id_for_pid_live,
+    )
 }
 
 /// The `.app` bundle path of the running process `pid`, if it has one.
@@ -1145,32 +1350,119 @@ pub(crate) fn bundle_name_for_pid(pid: i32) -> Option<String> {
     read_app_plist(std::path::Path::new(&plist)).map(|info| info.name)
 }
 
+/// Maximum entries retained in the `(pid, start_stamp)` bundle-names LRU cache.
+const BUNDLE_NAMES_CACHE_CAPACITY: usize = 2048;
+
+fn bundle_names_cache() -> &'static Mutex<ProcessMetadataCache<Vec<String>>> {
+    static CACHE: OnceLock<Mutex<ProcessMetadataCache<Vec<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ProcessMetadataCache::with_capacity(
+            BUNDLE_NAMES_CACHE_CAPACITY,
+        ))
+    })
+}
+
+/// Outcome of probing [`bundle_names_for_pid`] on a cache miss.
+enum BundleNamesProbe {
+    /// Complete positive lookup eligible for caching.
+    Cacheable(Vec<String>),
+    /// Partial lookup (such as the `.app` stem after a transient `Info.plist`
+    /// I/O error): return to the caller without storing in the cache.
+    Uncacheable(Vec<String>),
+    /// Unbundled or missing process: return empty without storing.
+    Missing,
+}
+
+fn bundle_names_for_pid_live(pid: i32) -> BundleNamesProbe {
+    let Some(path) = path_of_pid(pid) else {
+        return BundleNamesProbe::Missing;
+    };
+    let Some(app_path) = bundle_root_of_executable(&path) else {
+        return BundleNamesProbe::Missing;
+    };
+    let (names, cacheable) = bundle_names_with_plist_status(app_path, read_bundle_plist_status);
+    if names.is_empty() {
+        BundleNamesProbe::Missing
+    } else if cacheable {
+        BundleNamesProbe::Cacheable(names)
+    } else {
+        BundleNamesProbe::Uncacheable(names)
+    }
+}
+
+fn bundle_names_for_pid_cached_with(
+    cache: &Mutex<ProcessMetadataCache<Vec<String>>>,
+    pid: i32,
+    read_stamp: impl Fn(i32) -> Option<ProcessStartStamp>,
+    probe: impl FnOnce(i32) -> BundleNamesProbe,
+) -> Vec<String> {
+    if pid <= 0 {
+        return Vec::new();
+    }
+    let mut uncacheable: Option<Vec<String>> = None;
+    let cached =
+        ProcessMetadataCache::get_or_probe(cache, pid, read_stamp, |pid| match probe(pid) {
+            BundleNamesProbe::Cacheable(names) if !names.is_empty() => Some(names),
+            BundleNamesProbe::Cacheable(_) | BundleNamesProbe::Missing => None,
+            BundleNamesProbe::Uncacheable(names) => {
+                uncacheable = Some(names);
+                None
+            }
+        });
+    cached.or(uncacheable).unwrap_or_default()
+}
+
 /// The names `pid`'s bundle has before localization: its `.app` file name and
 /// the display, bundle and executable names in its Info.plist. WindowServer
 /// names a window's owner in the system language (`计算器` on a Chinese Mac),
 /// while these stay the names `list_apps` and `launch_app` report
 /// (`Calculator`). Empty when the process is not in an app bundle.
+///
+/// Complete positive bundle-name lists are cached in a bounded LRU map
+/// ([`BUNDLE_NAMES_CACHE_CAPACITY`]) keyed by `(pid, process_start_stamp)` so
+/// repeated `list_windows(app=...)` calls do not reparse `Info.plist` from
+/// disk while PID reuse cannot return stale names. Missing/unbundled results
+/// and partial results returned after a transient `Info.plist` I/O error are
+/// never cached (so transient failures or pre-`exec` wrappers like `xpcproxy`
+/// are re-checked), and calls whose start stamp cannot be read or changes
+/// mid-probe bypass the cache.
 pub(crate) fn bundle_names_for_pid(pid: i32) -> Vec<String> {
-    path_of_pid(pid)
-        .and_then(|path| bundle_root_of_executable(&path).map(bundle_names_at))
-        .unwrap_or_default()
+    bundle_names_for_pid_cached_with(
+        bundle_names_cache(),
+        pid,
+        crate::ax::enablement::process_start_stamp,
+        bundle_names_for_pid_live,
+    )
 }
 
-fn bundle_names_at(app_path: &str) -> Vec<String> {
+fn bundle_names_with_plist_status(
+    app_path: &str,
+    read_plist: impl FnOnce(&std::path::Path) -> BundlePlistRead,
+) -> (Vec<String>, bool) {
     let app_path = std::path::Path::new(app_path);
     let mut names: Vec<String> = app_path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .into_iter()
         .collect();
-    if let Some(info) = read_bundle_plist(&app_path.join("Contents/Info.plist")) {
-        for key in ["CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"] {
-            names.extend(plist_string(&info, key));
+    let cacheable = match read_plist(&app_path.join("Contents/Info.plist")) {
+        BundlePlistRead::Parsed(info) => {
+            for key in ["CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"] {
+                names.extend(plist_string(&info, key));
+            }
+            true
         }
-    }
+        BundlePlistRead::AbsentOrInvalid => true,
+        BundlePlistRead::IoError => false,
+    };
     let mut seen = std::collections::HashSet::new();
     names.retain(|name| seen.insert(name.clone()));
-    names
+    (names, cacheable)
+}
+
+#[cfg(test)]
+fn bundle_names_at(app_path: &str) -> Vec<String> {
+    bundle_names_with_plist_status(app_path, read_bundle_plist_status).0
 }
 
 /// `argv[0]` of `pid` from `KERN_PROCARGS2`, or `None` when the kernel does
@@ -1433,8 +1725,8 @@ mod tests {
     }
     use super::{
         all_pids, bundle_root_of_executable, bundles_chromium_runtime,
-        executable_bundles_chromium_runtime, finder_folder_handoff, merge_app_lists, path_of_pid,
-        running_apps_from_processes, AppInfo,
+        executable_bundles_chromium_runtime, merge_app_lists, path_of_pid,
+        running_apps_from_processes, AppInfo, OpenRequest,
     };
     use std::collections::HashSet;
 
@@ -1494,9 +1786,13 @@ mod tests {
         assert!(!bundles_chromium_runtime(std::process::id() as i32));
         let root =
             std::env::temp_dir().join(format!("cua-chromium-runtime-shape-{}", std::process::id()));
-        for (i, framework) in ["Electron Framework.framework", "MSWebView2.framework"]
-            .into_iter()
-            .enumerate()
+        for (i, framework) in [
+            "Chromium Embedded Framework.framework",
+            "Electron Framework.framework",
+            "MSWebView2.framework",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let app = root.join(format!("Fake{i}.app"));
             let exe = app.join("Contents/MacOS/Fake");
@@ -1508,6 +1804,13 @@ mod tests {
                 "{framework}"
             );
         }
+        let native_app = root.join("Native.app");
+        let native_exe = native_app.join("Contents/MacOS/Native");
+        std::fs::create_dir_all(native_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(native_app.join("Contents/Frameworks/Sparkle.framework")).unwrap();
+        assert!(!executable_bundles_chromium_runtime(
+            native_exe.to_str().unwrap()
+        ));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1662,18 +1965,24 @@ mod tests {
     }
 
     #[test]
-    fn finder_folder_handoff_is_narrowly_selected() {
+    fn only_folders_alone_are_opened_by_finder_itself() {
         let folder = std::env::temp_dir().to_string_lossy().into_owned();
-
-        assert!(finder_folder_handoff(
-            "com.apple.finder",
-            std::slice::from_ref(&folder)
-        ));
-        assert!(!finder_folder_handoff("com.apple.TextEdit", &[folder]));
-        assert!(!finder_folder_handoff(
-            "com.apple.finder",
-            &["https://example.com".to_owned()]
-        ));
+        let request = |urls: &[&str], new_instance| OpenRequest {
+            urls: urls.iter().map(|url| url.to_string()).collect(),
+            arguments: Vec::new(),
+            env: Default::default(),
+            new_instance,
+        };
+        let folders = request(&[&folder], false);
+        assert!(folders.opens_folders_in_finder("com.apple.finder"));
+        assert!(!folders.opens_folders_in_finder("com.apple.TextEdit"));
+        for other in [
+            request(&[&folder, "https://example.com"], false),
+            request(&[], false),
+            request(&[&folder], true),
+        ] {
+            assert!(!other.opens_folders_in_finder("com.apple.finder"));
+        }
     }
 
     /// Write a minimal `.app` bundle under `root` and return its executable
@@ -1877,5 +2186,426 @@ mod tests {
             1,
             "cold cache scanned more than once"
         );
+    }
+
+    #[test]
+    fn bundle_id_cache_hits_evicts_lru_and_handles_pid_reuse_and_missing_stamp() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        let cache = Mutex::new(super::ProcessMetadataCache::<String>::with_capacity(2));
+        let stamps = RefCell::new(HashMap::from([
+            (10, (100u64, 1u64)),
+            (20, (100u64, 2u64)),
+            (30, (100u64, 3u64)),
+        ]));
+        let read_stamp = |pid| stamps.borrow().get(&pid).copied();
+        let probes = Cell::new(0usize);
+
+        // Missing start stamp fails closed: probes live and never stores.
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 99, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.nostamp".to_owned())
+            }),
+            Some("com.example.nostamp".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 99, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.nostamp".to_owned())
+            }),
+            Some("com.example.nostamp".to_owned())
+        );
+        assert_eq!(probes.get(), 2);
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // `None` is not cached, so a subsequent check-in is observed and cached.
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.ten".to_owned())
+            }),
+            Some("com.example.ten".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("bundle_id cache must hit for matching (pid, stamp)")
+            }),
+            Some("com.example.ten".to_owned())
+        );
+        assert_eq!(probes.get(), 4);
+
+        // Fill capacity (2), touch pid 10 so pid 20 is LRU, then insert pid 30.
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.twenty".to_owned())
+            }),
+            Some("com.example.twenty".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("pid 10 should still be cached")
+            }),
+            Some("com.example.ten".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 30, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.thirty".to_owned())
+            }),
+            Some("com.example.thirty".to_owned())
+        );
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+        // pid 10 stayed warm; pid 20 was evicted.
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("recently used pid 10 must not be evicted")
+            }),
+            Some("com.example.ten".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.twenty".to_owned())
+            }),
+            Some("com.example.twenty".to_owned())
+        );
+        assert_eq!(probes.get(), 7);
+
+        // PID reuse (new start stamp) misses and replaces without evicting pid 20.
+        stamps.borrow_mut().insert(10, (200, 9));
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.reused".to_owned())
+            }),
+            Some("com.example.reused".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                panic!("replacing reused pid 10 must not evict pid 20")
+            }),
+            Some("com.example.twenty".to_owned())
+        );
+        assert_eq!(probes.get(), 8);
+
+        // Mid-probe stamp change (PID exited/reused while probing) is not stored.
+        stamps.borrow_mut().insert(10, (300, 1));
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                stamps.borrow_mut().insert(10, (301, 2));
+                Some("com.example.stale".to_owned())
+            }),
+            Some("com.example.stale".to_owned())
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&10));
+        assert_eq!(probes.get(), 9);
+
+        // Dropping the start stamp for a cached pid bypasses its stale entry.
+        stamps.borrow_mut().remove(&20);
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                None
+            }),
+            None
+        );
+        assert_eq!(probes.get(), 10);
+
+        // Default cache stays bounded at PROCESS_METADATA_CACHE_CAPACITY.
+        let bounded = Mutex::new(super::ProcessMetadataCache::<String>::new());
+        for pid in 1..=(super::PROCESS_METADATA_CACHE_CAPACITY as i32 + 16) {
+            let _ = super::bundle_id_for_pid_cached_with(
+                &bounded,
+                pid,
+                |p| Some((1, p as u64)),
+                |p| Some(format!("com.example.p{p}")),
+            );
+        }
+        assert_eq!(
+            bounded.lock().unwrap().entries.len(),
+            super::PROCESS_METADATA_CACHE_CAPACITY
+        );
+    }
+
+    #[test]
+    fn bundle_names_cache_hits_invalidates_on_pid_reuse_and_caps_at_2048() {
+        use super::{BundleNamesProbe, BundlePlistRead};
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        let cache = Mutex::new(super::ProcessMetadataCache::<Vec<String>>::with_capacity(2));
+        let stamps = RefCell::new(HashMap::from([
+            (10, (100u64, 1u64)),
+            (20, (100u64, 2u64)),
+            (30, (100u64, 3u64)),
+        ]));
+        let read_stamp = |pid| {
+            assert!(cache.try_lock().is_ok(), "cache mutex held in read_stamp");
+            stamps.borrow().get(&pid).copied()
+        };
+        let probes = Cell::new(0usize);
+        let run_probe = |result: BundleNamesProbe| {
+            assert!(cache.try_lock().is_ok(), "cache mutex held in probe");
+            probes.set(probes.get() + 1);
+            result
+        };
+
+        // Non-positive PIDs return empty without probing or storing.
+        for bad_pid in [0, -1, -42] {
+            assert!(super::bundle_names_for_pid_cached_with(
+                &cache,
+                bad_pid,
+                read_stamp,
+                |_| panic!("non-positive pid must not be probed"),
+            )
+            .is_empty());
+        }
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // Missing start stamp fails closed: probes live and never stores.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 99, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["NoStamp".to_owned()]))
+            }),
+            vec!["NoStamp".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 99, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["NoStamp".to_owned()]))
+            }),
+            vec!["NoStamp".to_owned()]
+        );
+        assert_eq!(probes.get(), 2);
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // Missing and empty results (unbundled / pre-exec wrapper) are not cached.
+        assert!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Missing)
+            })
+            .is_empty()
+        );
+        assert!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(Vec::new()))
+            })
+            .is_empty()
+        );
+        // Transient Info.plist I/O failure returns the stem without caching it.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Uncacheable(vec!["Calculator".to_owned()]))
+            }),
+            vec!["Calculator".to_owned()]
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&10));
+        // Once the transient failure clears, the full list is returned and cached.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec![
+                    "Calculator".to_owned(),
+                    "Calc".to_owned(),
+                ]))
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        // Matching (pid, stamp) hits without re-probing.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("bundle_names cache must hit for matching (pid, stamp)")
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        assert_eq!(probes.get(), 6);
+
+        // Fill capacity (2), touch pid 10 so pid 20 is LRU, then insert pid 30.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["Safari".to_owned()]))
+            }),
+            vec!["Safari".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("pid 10 should remain cached")
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 30, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["Finder".to_owned()]))
+            }),
+            vec!["Finder".to_owned()]
+        );
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("recently used pid 10 must not be evicted")
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["Safari".to_owned()]))
+            }),
+            vec!["Safari".to_owned()]
+        );
+        assert_eq!(probes.get(), 9);
+
+        // PID reuse (new start stamp) misses and replaces without evicting pid 20.
+        stamps.borrow_mut().insert(10, (200, 9));
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["Notes".to_owned()]))
+            }),
+            vec!["Notes".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                panic!("replacing reused pid 10 must not evict pid 20")
+            }),
+            vec!["Safari".to_owned()]
+        );
+        assert_eq!(probes.get(), 10);
+
+        // PID reuse by an unbundled process evicts the stale entry and returns empty.
+        stamps.borrow_mut().insert(10, (250, 1));
+        assert!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Missing)
+            })
+            .is_empty()
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&10));
+        assert_eq!(probes.get(), 11);
+
+        // Mid-probe stamp change (PID exited/reused while probing) is not stored.
+        stamps.borrow_mut().insert(10, (300, 1));
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                assert!(cache.try_lock().is_ok(), "cache mutex held in probe");
+                probes.set(probes.get() + 1);
+                stamps.borrow_mut().insert(10, (301, 2));
+                BundleNamesProbe::Cacheable(vec!["Stale".to_owned()])
+            }),
+            vec!["Stale".to_owned()]
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&10));
+        assert_eq!(probes.get(), 12);
+
+        // `bundle_names_with_plist_status` distinguishes non-NotFound I/O errors
+        // (uncacheable stem-only result) from absent or invalid Info.plist files.
+        let temp = tempfile::tempdir().unwrap();
+        let valid_app = temp.path().join("Fixture.app");
+        std::fs::create_dir_all(valid_app.join("Contents")).unwrap();
+        std::fs::write(
+            valid_app.join("Contents/Info.plist"),
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#,
+                r#"<plist version="1.0"><dict><key>CFBundleDisplayName</key><string>Calc</string></dict></plist>"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::bundle_names_with_plist_status(
+                valid_app.to_str().unwrap(),
+                super::read_bundle_plist_status,
+            ),
+            (vec!["Fixture".to_owned(), "Calc".to_owned()], true)
+        );
+        let missing_app = temp.path().join("Missing.app");
+        assert_eq!(
+            super::bundle_names_with_plist_status(
+                missing_app.to_str().unwrap(),
+                super::read_bundle_plist_status,
+            ),
+            (vec!["Missing".to_owned()], true)
+        );
+        let invalid_app = temp.path().join("Invalid.app");
+        std::fs::create_dir_all(invalid_app.join("Contents")).unwrap();
+        std::fs::write(invalid_app.join("Contents/Info.plist"), b"not-a-plist").unwrap();
+        assert_eq!(
+            super::bundle_names_with_plist_status(
+                invalid_app.to_str().unwrap(),
+                super::read_bundle_plist_status,
+            ),
+            (vec!["Invalid".to_owned()], true)
+        );
+        let dir_plist_app = temp.path().join("IoErr.app");
+        std::fs::create_dir_all(dir_plist_app.join("Contents/Info.plist")).unwrap();
+        assert!(matches!(
+            super::read_bundle_plist_status(&dir_plist_app.join("Contents/Info.plist")),
+            BundlePlistRead::IoError
+        ));
+        assert_eq!(
+            super::bundle_names_with_plist_status(
+                dir_plist_app.to_str().unwrap(),
+                super::read_bundle_plist_status,
+            ),
+            (vec!["IoErr".to_owned()], false)
+        );
+        assert_eq!(
+            super::bundle_names_with_plist_status("/Applications/Transient.app", |_| {
+                BundlePlistRead::IoError
+            }),
+            (vec!["Transient".to_owned()], false)
+        );
+
+        // Production cache capacity stays bounded at BUNDLE_NAMES_CACHE_CAPACITY (2048).
+        assert_eq!(super::BUNDLE_NAMES_CACHE_CAPACITY, 2048);
+        let bounded = Mutex::new(super::ProcessMetadataCache::<Vec<String>>::with_capacity(
+            super::BUNDLE_NAMES_CACHE_CAPACITY,
+        ));
+        let overflow = 32;
+        let total = super::BUNDLE_NAMES_CACHE_CAPACITY as i32 + overflow;
+        for pid in 1..=total {
+            let names = super::bundle_names_for_pid_cached_with(
+                &bounded,
+                pid,
+                |p| {
+                    assert!(bounded.try_lock().is_ok());
+                    Some((1, p as u64))
+                },
+                |p| {
+                    assert!(bounded.try_lock().is_ok());
+                    BundleNamesProbe::Cacheable(vec![format!("App{p}")])
+                },
+            );
+            assert_eq!(names, vec![format!("App{pid}")]);
+        }
+        assert_eq!(
+            bounded.lock().unwrap().entries.len(),
+            super::BUNDLE_NAMES_CACHE_CAPACITY
+        );
+        // The oldest `overflow` entries were evicted; the newest 2048 stay warm.
+        assert!(!bounded.lock().unwrap().entries.contains_key(&1));
+        assert!(!bounded.lock().unwrap().entries.contains_key(&overflow));
+        for pid in (overflow + 1)..=total {
+            let names = super::bundle_names_for_pid_cached_with(
+                &bounded,
+                pid,
+                |p| {
+                    assert!(bounded.try_lock().is_ok());
+                    Some((1, p as u64))
+                },
+                |_| panic!("newest pid {pid} should stay cached within capacity"),
+            );
+            assert_eq!(names, vec![format!("App{pid}")]);
+        }
     }
 }

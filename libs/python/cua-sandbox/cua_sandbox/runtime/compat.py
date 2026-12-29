@@ -30,9 +30,12 @@ In pytest, use the bundled helper::
 
 from __future__ import annotations
 
+import inspect
+import os
 import platform
+import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from cua_sandbox.image import Image
@@ -118,18 +121,93 @@ def _has_docker() -> bool:
 
 
 def _has_kvm() -> bool:
-    from pathlib import Path
+    """Return True when this user can open ``/dev/kvm`` (QEMU needs read and write)."""
+    return _host_os() == "linux" and os.access("/dev/kvm", os.R_OK | os.W_OK)
 
-    return _host_os() == "linux" and Path("/dev/kvm").exists()
+
+_X86_ONLY_LINUX_DISTROS = frozenset({"omarchy"})
+_X86_ONLY_AGENT_TYPES = frozenset({"osworld"})
+_X86_ARCH_RE = re.compile(
+    r"(?:^|[^a-z0-9])(amd64|x86_64|x86-64|x64|x86)(?:$|[^a-z0-9])", re.IGNORECASE
+)
+_ARM64_ARCH_RE = re.compile(r"(?:^|[^a-z0-9])(arm64|aarch64)(?:$|[^a-z0-9])", re.IGNORECASE)
+
+
+def _arch_hint_from_text(text: str) -> Optional[str]:
+    """Return a canonical QEMU arch when *text* unambiguously names one."""
+    has_x86 = bool(_X86_ARCH_RE.search(text))
+    has_arm64 = bool(_ARM64_ARCH_RE.search(text))
+    if has_x86 and not has_arm64:
+        return "x86_64"
+    if has_arm64 and not has_x86:
+        return "aarch64"
+    return None
+
+
+def default_qemu_arch(image: "Image", *, host_arch: Optional[str] = None) -> str:
+    """Return the canonical QEMU architecture (such as ``aarch64``) for *image*.
+
+    Precedence:
+      1. Explicit ``image.arch`` if present.
+      2. Non-Linux OSes keep the historical ``x86_64`` default.
+      3. Resolved image architecture (``image._resolved.arch``) from the registry.
+      4. Known x86_64-only Linux images (``osworld``, ``omarchy``) or unambiguous
+         architecture hints in the disk filename / registry repository name and tag.
+      5. Host-matching architecture (``aarch64`` on arm64/aarch64, else ``x86_64``).
+    """
+    from cua_sandbox.runtime.qemu_installer import (
+        normalize_qemu_arch,
+        optional_qemu_arch,
+    )
+
+    explicit = optional_qemu_arch(getattr(image, "arch", None))
+    if explicit:
+        return explicit
+
+    if getattr(image, "os_type", None) != "linux":
+        return "x86_64"
+
+    resolved_arch = optional_qemu_arch(getattr(getattr(image, "_resolved", None), "arch", None))
+    if resolved_arch:
+        return resolved_arch
+
+    agent_type = (getattr(image, "_agent_type", None) or "").strip().lower()
+    if agent_type in _X86_ONLY_AGENT_TYPES:
+        return "x86_64"
+
+    distro = (getattr(image, "distro", None) or "").strip().lower()
+    if distro in _X86_ONLY_LINUX_DISTROS:
+        return "x86_64"
+
+    disk_path = getattr(image, "_disk_path", None)
+    if disk_path:
+        basename = str(disk_path).replace("\\", "/").rsplit("/", 1)[-1]
+        hint = _arch_hint_from_text(basename)
+        if hint is not None:
+            return hint
+
+    registry = (getattr(image, "_registry", None) or "").strip()
+    if registry:
+        # Only the repository name and tag: a host or namespace such as
+        # "x86-labs" says nothing about the image.
+        name_and_tag = registry.split("@", 1)[0].rsplit("/", 1)[-1]
+        if name_and_tag.split(":", 1)[0].lower() in _X86_ONLY_LINUX_DISTROS:
+            return "x86_64"
+        hint = _arch_hint_from_text(name_and_tag)
+        if hint is not None:
+            return hint
+
+    resolved_host = host_arch if host_arch is not None else _host_arch()
+    return "aarch64" if normalize_qemu_arch(resolved_host) == "aarch64" else "x86_64"
 
 
 def _has_hvf_for_arm64_guest() -> bool:
-    """HVF for ARM64 guests (macOS VMs, ARM Android) — Apple Silicon only."""
+    """HVF for ARM64 guests (macOS VMs, ARM Linux VMs, ARM Android), Apple Silicon only."""
     return _host_os() == "darwin" and _host_arch() == "arm64"
 
 
 def _has_hvf_for_x86_guest() -> bool:
-    """HVF for x86_64 guests (Windows, Linux VMs) — Intel Macs only.
+    """HVF for x86_64 guests (Windows, x86_64 Linux VMs), Intel Macs only.
 
     On Apple Silicon, QEMU must use TCG software emulation for x86_64 guests
     because HVF does not support cross-architecture virtualisation.
@@ -138,15 +216,36 @@ def _has_hvf_for_x86_guest() -> bool:
     return _host_os() == "darwin" and _host_arch() == "x86_64"
 
 
+def _arm64_guest_hw_accel() -> tuple[bool, str]:
+    """Return (hw_accel, reason) for an aarch64 guest on the current host."""
+    os_ = _host_os()
+    arch = _host_arch()
+    if _has_hvf_for_arm64_guest():
+        return True, "Apple Hypervisor.framework (HVF) via QEMU -accel hvf on Apple Silicon."
+    if os_ == "linux" and arch == "arm64" and _has_kvm():
+        return True, "KVM hardware acceleration."
+    if os_ == "windows" and arch == "arm64" and _has_hyperv():
+        return True, "Hyper-V hardware acceleration."
+    if os_ == "darwin" and arch == "x86_64":
+        return False, (
+            "QEMU cannot use HVF for aarch64 guests on Intel Mac: TCG software emulation only. "
+            "Expect slow performance."
+        )
+    return False, (
+        f"No hardware acceleration for aarch64 guest on {os_}/{arch}. "
+        "Enable KVM (Linux arm64) or Hyper-V (Windows arm64) for acceleration."
+    )
+
+
 def _x86_guest_hw_accel() -> tuple[bool, str]:
     """Return (hw_accel, reason) for an x86_64 guest on the current host."""
     os_ = _host_os()
     arch = _host_arch()
-    if os_ == "linux" and _has_kvm():
+    if os_ == "linux" and arch == "x86_64" and _has_kvm():
         return True, "KVM hardware acceleration."
     if os_ == "darwin" and arch == "x86_64":
         return True, "Apple Hypervisor.framework (HVF) via QEMU -accel hvf on Intel Mac."
-    if os_ == "windows" and _has_hyperv():
+    if os_ == "windows" and arch == "x86_64" and _has_hyperv():
         return True, "Hyper-V hardware acceleration."
     if os_ == "darwin" and arch == "arm64":
         return False, (
@@ -201,27 +300,38 @@ def _has_hyperv() -> bool:
     return _hyperv_check()
 
 
-def _has_qemu() -> bool:
+def _has_qemu(arch: Optional[str] = None) -> bool:
     """Return True if a QEMU binary is available.
+
+    With *arch*, only ``qemu-system-{arch}`` counts. Without it, a QEMU for
+    either common architecture does.
 
     Delegates to qemu_installer.qemu_bin() which checks PATH, Homebrew,
     MacPorts, and the cached portable install — the same resolution the
     runtime uses at boot time.
     """
-    arch = _host_arch()
-    from cua_sandbox.runtime.qemu_installer import qemu_bin
+    from cua_sandbox.runtime.qemu_installer import normalize_qemu_arch, qemu_bin
 
-    try:
-        qemu_bin(arch)
-        return True
-    except RuntimeError:
-        # Also try the other arch — a cross-arch QEMU is still useful
-        other = "x86_64" if arch == "arm64" else "arm64"
+    if arch is not None:
+        candidates = [normalize_qemu_arch(arch)]
+    elif _host_arch() == "arm64":
+        candidates = ["aarch64", "x86_64"]
+    else:
+        candidates = ["x86_64", "aarch64"]
+    for candidate in candidates:
         try:
-            qemu_bin(other)
+            qemu_bin(candidate)
             return True
         except RuntimeError:
-            return False
+            continue
+    return False
+
+
+def _has_qemu_for(arch: str) -> bool:
+    """``_has_qemu(arch)``, tolerating a zero-argument replacement of ``_has_qemu``."""
+    if inspect.signature(_has_qemu).parameters:
+        return _has_qemu(arch)
+    return _has_qemu()
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +351,9 @@ def check_local_support(image: "Image") -> RuntimeSupport:
     os_ = _host_os()
     arch = _host_arch()
     guest = image.os_type
-    kind = image.kind or "vm"
+    kind = image.kind or (
+        "container" if guest == "linux" and not getattr(image, "_disk_path", None) else "vm"
+    )
 
     # ── Linux container ────────────────────────────────────────────────────
     if guest == "linux" and kind == "container":
@@ -264,24 +376,25 @@ def check_local_support(image: "Image") -> RuntimeSupport:
 
     # ── Linux VM ──────────────────────────────────────────────────────────
     if guest == "linux" and kind == "vm":
-        docker_ok = _has_docker()
-        qemu_ok = _has_qemu()
-        installed = docker_ok or qemu_ok
-        hw, hw_reason = _x86_guest_hw_accel()
-        runtime = "docker+qemu" if docker_ok else ("qemu" if qemu_ok else "qemu")
-        if not installed:
-            reason = (
-                "No runtime for Linux VMs found. "
-                "Install Docker (preferred) or qemu-system-x86_64."
-            )
+        # Linux VMs boot directly under bare-metal QEMU (never Docker-wrapped QEMU).
+        guest_arch = default_qemu_arch(image, host_arch=arch)
+        qemu_ok = _has_qemu_for(guest_arch)
+        if guest_arch == "aarch64":
+            hw, hw_reason = _arm64_guest_hw_accel()
+        elif guest_arch == "x86_64":
+            hw, hw_reason = _x86_guest_hw_accel()
         else:
-            reason = f"Linux VM via QEMU. {hw_reason}"
+            hw, hw_reason = False, f"{guest_arch} guests run under TCG software emulation."
+        if not qemu_ok:
+            reason = f"No runtime for Linux VMs found. Install QEMU (qemu-system-{guest_arch})."
+        else:
+            reason = f"Linux VM ({guest_arch}) via QEMU. {hw_reason}"
         return RuntimeSupport(
-            supported=installed,
+            supported=qemu_ok,
             hw_accel=hw,
-            runtime_installed=installed,
+            runtime_installed=qemu_ok,
             auto_installable=False,
-            runtime_name=runtime,
+            runtime_name="qemu",
             host_os=os_,
             host_arch=arch,
             guest_os=guest,
@@ -354,7 +467,7 @@ def check_local_support(image: "Image") -> RuntimeSupport:
                 reason="Windows VM with Hyper-V hardware acceleration.",
             )
         docker_ok = _has_docker()
-        qemu_ok = _has_qemu()
+        qemu_ok = _has_qemu_for("x86_64")
         installed = docker_ok or qemu_ok
         hw, hw_reason = _x86_guest_hw_accel()
         runtime = "docker+qemu" if docker_ok else ("qemu" if qemu_ok else "qemu")

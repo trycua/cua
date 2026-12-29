@@ -19,13 +19,12 @@
 //! `usage.jsonl.1` (replacing the previous one).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
 
 use cua_sandbox_core::byoc::{CloudCostReport, CloudCostRow, cost_by};
 use serde::{Deserialize, Serialize};
 
+use crate::files::LineLog;
 use crate::model::{self, Resource};
 
 /// The log rotates when it is larger than this.
@@ -70,11 +69,7 @@ impl Usage {
         {
             return None;
         }
-        let usd_per_hour: f64 = r
-            .extra
-            .get("usd_per_hour")
-            .and_then(|v| v.parse().ok())
-            .filter(|v: &f64| v.is_finite() && *v > 0.0)?;
+        let usd_per_hour = crate::limits::usd_per_hour(r)?;
         let end = if r.expires > 0 {
             now.min(r.expires)
         } else {
@@ -113,72 +108,36 @@ fn space_of(r: &Resource) -> String {
 }
 
 /// The usage log of one cua home.
-pub struct UsageLog {
-    path: PathBuf,
-    rotate_at: u64,
-    lock: Mutex<()>,
-}
+pub struct UsageLog(LineLog);
 
 impl UsageLog {
     /// The log under `home` (`<home>/cloud/usage.jsonl`).
     pub fn new(home: &Path) -> Self {
-        UsageLog {
-            path: home.join("cloud").join("usage.jsonl"),
-            rotate_at: ROTATE_BYTES,
-            lock: Mutex::new(()),
-        }
+        UsageLog(LineLog::new(
+            home.join("cloud").join("usage.jsonl"),
+            ROTATE_BYTES,
+        ))
     }
 
     /// Rotates at `bytes` instead of [`ROTATE_BYTES`] (tests).
     pub fn rotating_at(mut self, bytes: u64) -> Self {
-        self.rotate_at = bytes;
+        self.0.rotate_at = bytes;
         self
     }
 
     /// Where it lives.
     pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn rotated(&self) -> PathBuf {
-        let mut p = self.path.clone().into_os_string();
-        p.push(".1");
-        PathBuf::from(p)
+        self.0.path()
     }
 
     /// Appends `u`.
     pub fn append(&self, u: &Usage) -> std::io::Result<()> {
-        let mut line = serde_json::to_vec(u).expect("a usage line serializes");
-        line.push(b'\n');
-        let _g = self.lock.lock().expect("cloud usage lock");
-        std::fs::create_dir_all(self.path.parent().expect("usage dir"))?;
-        if std::fs::metadata(&self.path).is_ok_and(|m| m.len() > self.rotate_at) {
-            std::fs::rename(&self.path, self.rotated())?;
-        }
-        let mut o = std::fs::OpenOptions::new();
-        o.append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            o.mode(0o600);
-        }
-        // One write per line keeps lines whole across processes.
-        o.open(&self.path)?.write_all(&line)
+        self.0.append(u)
     }
 
-    /// Every run kept (the rotated file first). Lines that do not parse
-    /// are skipped.
+    /// Every run kept (the rotated file first).
     pub fn read(&self) -> std::io::Result<Vec<Usage>> {
-        let _g = self.lock.lock().expect("cloud usage lock");
-        let mut all = Vec::new();
-        for p in [self.rotated(), self.path.clone()] {
-            match std::fs::read_to_string(&p) {
-                Ok(t) => all.extend(t.lines().filter_map(|l| serde_json::from_str(l).ok())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(all)
+        self.0.read()
     }
 }
 

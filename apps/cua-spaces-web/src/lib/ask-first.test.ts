@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { Space } from "@/bridge";
+import type { HostWindow } from "@/bridge/detect";
 
+import { accountKey, setStorageAccount } from "./account-storage";
 import {
   withoutStaleTasks,
   addAskTask,
+  addImportedTask,
   askTasks,
   currentWhere,
   defaultWhere,
@@ -29,13 +32,19 @@ import {
   taskTarget,
   taskTitle,
   updateAskTask,
+  whereOs,
   type AskTask,
   type NewKind,
 } from "./ask-first";
 
 beforeEach(() => {
   localStorage.clear();
+  setStorageAccount("ada@example.com");
   resetAskTasks();
+});
+
+afterEach(() => {
+  delete (window as HostWindow).cuaDesktop;
 });
 
 describe("Ask-first tasks", () => {
@@ -109,6 +118,18 @@ describe("where a task runs", () => {
     expect(taskTarget({ kind: "space", space: thisMac })).toEqual({ kind: "host" });
   });
 
+  it.each([
+    ["darwin", "macos"],
+    ["win32", "windows"],
+    ["linux", "linux"],
+  ] as const)("uses the detected host OS for local-host tasks on %s", (platform, expectedOs) => {
+    (window as HostWindow).cuaDesktop = { invoke: async () => null, platform };
+    expect(whereOs({ kind: "this-mac" })).toBe(expectedOs);
+    expect(addImportedTask({ agent: "claude-code", id: `s-${platform}`, title: "Chat", cwd: null, lastActiveMs: 1 }).os).toBe(expectedOs);
+    expect(whereOs({ kind: "new", os: "linux" })).toBe("linux");
+    expect(whereOs({ kind: "space", space: row("relay:x", { os: "windows" }) })).toBe("windows");
+  });
+
   it("finds this Mac's own Space id from its host service", () => {
     expect(hostSpaceId(shared)).toBe("relay:m-ada-mbp");
     expect(hostSpaceId({ ...shared, mode: "direct", machineId: null, directUrl: "http://10.0.0.5:3211" })).toBe("direct:10.0.0.5:3211");
@@ -152,7 +173,7 @@ describe("where a task runs", () => {
     expect(thisMacConfirmed()).toBe(false);
     setThisMacConfirmed(true);
     expect(thisMacConfirmed()).toBe(true);
-    expect(localStorage.getItem("cua.askFirst.thisMacOk")).toBe("1");
+    expect(localStorage.getItem(accountKey("cua.askFirst.thisMacOk", "ada@example.com"))).toBe("true");
     setThisMacConfirmed(false);
     expect(thisMacConfirmed()).toBe(false);
   });

@@ -195,7 +195,7 @@ runs:
     - name: Install sccache
       if: inputs.preload != 'true'
       continue-on-error: true
-      uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
     - name: Restore the sccache directory
       id: restore
       if: steps.plan.outputs.save != 'true' || inputs.save-always == 'true'

@@ -74,6 +74,11 @@ describe.skipIf(process.platform === "win32")("running cua ci app", () => {
     expect(readFileSync(argv, "utf8")).not.toContain("SECRET");
     expect(JSON.parse(readFileSync(stdin, "utf8"))).toEqual({ org: "acme", token: "github_pat_SECRET" });
   });
+  it("reads the answer to its end, also what comes after cua exited, and keeps split characters whole", async () => {
+    // The pipe still has the rest of the answer when the process is gone.
+    const late = script("late", `printf '{"ok":true,"result":'; (sleep 0.2; printf '"caf\\303'; sleep 0.1; printf '\\251"}\\n') &`);
+    expect(ciAnswer(await runCiApp(late, "overview", {}, {}))).toBe("caf\u00e9");
+  });
   it("stops a run that takes too long and reports a cua that cannot start", async () => {
     expect(await runCiApp(script("slow", "sleep 5"), "overview", {}, {}, 100)).toMatchObject({ ok: false, status: "timed out" });
     expect((await runCiApp(path.join(dir, "missing"), "overview", {}, {})).ok).toBe(false);

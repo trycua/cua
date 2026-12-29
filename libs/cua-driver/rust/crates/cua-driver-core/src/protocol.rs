@@ -388,25 +388,14 @@ fn agent_instructions() -> String {
         ""
     };
 
-    // Only point at run_script when this driver offers it.
-    #[cfg(feature = "script")]
-    let script_enabled = crate::script_tool::enabled();
-    #[cfg(not(feature = "script"))]
-    let script_enabled = false;
-    let script_line = if script_enabled {
-        " Loops, branches or retries: one `run_script` call."
-    } else {
-        ""
-    };
-
     format!(
         r#"cua-driver: background GUI automation. No shell: for non-GUI outcomes use an app API/SDK, CLI or filesystem and read the result back there.
 
 1. `list_windows({{app:"Name"}})` or `launch_app` for `pid` and `window_id`.
 2. Read narrowly: `get_window_state` with `query:"Save"`. Re-read with `since:"latest"`.
 3. Act by `element_token` ({tree_kind}): row `[N]` is `<snapshot_id>:N`. Pixels only for surfaces missing from the tree.
-4. Act through `run_steps({{steps:[{{tool,args}}],observe:{{}}}})`, even for one step, batching actions: stops at the first failure, returns what changed.{script_line}
-5. Verify at checkpoints, not after every action: `verify_state(pid, window_id, expect)`. `unknown` and `effect:"unverifiable"` are not success. After a dialog interrupts an action, check it happened; redo if not.
+4. Act through `run_steps({{steps:[{{tool,args}}],observe:{{}}}})`, even for one step, batching actions: stops at the first failure, returns what changed.
+5. Verify at checkpoints, not after every action: read the result back through `observe` or `get_window_state` with `query`. `effect:"unverifiable"` is not success. After a dialog interrupts an action, check it happened; redo if not.
 
 Use `set_window_frame` and `list_windows` for geometry. Stay in the background unless refused or unverifiable.
 
@@ -414,7 +403,7 @@ Chrome/Edge/Brave: `get_browser_state({{pid, window_id}})`. Follow `detail.next_
 
 `start_session` is optional; repeat a short `session` label on every call that accepts it.{permission_line}
 
-Guides: `get_guide({{topic}})` (drag, browser, permissions, batching, menus), `skill://cua-driver/SKILL.md`{platform_skill_pointer}."#
+Full guide: `skill://cua-driver/SKILL.md`{platform_skill_pointer}."#
     )
 }
 
@@ -503,18 +492,8 @@ mod agent_instruction_tests {
     use super::agent_instructions;
 
     #[test]
-    fn instructions_point_at_get_guide_and_keep_the_skill_resource() {
+    fn instructions_stay_short_and_point_at_the_skill_resource() {
         let instructions = agent_instructions();
-        assert!(instructions.contains("`get_guide({topic})`"));
-        for topic in crate::guide::topic_names()
-            .into_iter()
-            .filter(|topic| *topic != "overview")
-        {
-            assert!(
-                instructions.contains(topic),
-                "instructions should name the {topic} topic"
-            );
-        }
         assert!(instructions.contains("`skill://cua-driver/SKILL.md`"));
         assert!(instructions.split_whitespace().count() <= 200);
     }

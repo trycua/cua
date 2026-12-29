@@ -232,7 +232,9 @@ async fn pull_fails_typed_before_writing_when_the_disk_is_nearly_full() {
         let leftovers: Vec<_> = std::fs::read_dir(d.unwrap().path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
-            .filter(|n| n != ".lock" && n != ".last-used" && n != "disk.qcow2")
+            .filter(|n| {
+                n != ".lock" && n != ".last-used" && n != "disk.qcow2" && n != "admission.json"
+            })
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }

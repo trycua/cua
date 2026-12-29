@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -366,12 +367,9 @@ pub(crate) fn open(config: &RelayConfig, storage: &Arc<Storage>) -> std::io::Res
 /// Needs the internal token; the ingress must not route `/internal/`.
 async fn membership_changed(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    _auth: InternalAuth,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(r) = require_internal(&relay, &headers) {
-        return r;
-    }
     #[derive(serde::Deserialize)]
     struct Change {
         org: String,
@@ -395,6 +393,17 @@ async fn membership_changed(
         relay.reauthorize(Some(&machines));
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+pub(crate) struct InternalAuth;
+
+impl FromRequestParts<Relay> for InternalAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        require_internal(state, &parts.headers)?;
+        Ok(Self)
+    }
 }
 
 /// Checks the internal token the Spaces API presents on `/internal/v1/*`
@@ -430,12 +439,9 @@ pub(crate) fn require_internal(relay: &Relay, headers: &HeaderMap) -> Result<(),
 /// `record_not_found`. Needs the internal token.
 async fn internal_record(
     State(relay): State<Relay>,
+    _auth: InternalAuth,
     axum::extract::Path(id): axum::extract::Path<String>,
-    headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = require_internal(&relay, &headers) {
-        return r;
-    }
     let Some(record) = relay.directory.get(&id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -458,12 +464,9 @@ async fn internal_record(
 /// machines are not listed here. Needs the internal token.
 async fn internal_shared(
     State(relay): State<Relay>,
+    _auth: InternalAuth,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
-    headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = require_internal(&relay, &headers) {
-        return r;
-    }
     let sub = q.get("sub").map(|s| s.trim()).unwrap_or_default();
     if sub.is_empty() {
         return text(StatusCode::BAD_REQUEST, "sub is required");
@@ -488,6 +491,7 @@ pub(crate) fn shared_with(
         email: email.filter(|_| verified).map(str::to_owned),
         name: None,
         auth_time: None,
+        issued_at: None,
         mfa: false,
         orgs: Vec::new(),
         azp: None,

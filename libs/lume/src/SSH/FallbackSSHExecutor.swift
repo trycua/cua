@@ -16,6 +16,7 @@ final class FallbackSSHExecutor: Sendable {
         _ user: String,
         _ password: String,
         _ command: String,
+        _ standardInput: Data?,
         _ timeout: TimeInterval
     ) async throws -> SSHResult
 
@@ -41,15 +42,16 @@ final class FallbackSSHExecutor: Sendable {
         user: String,
         password: String,
         command: String,
+        standardInput: Data? = nil,
         timeout: TimeInterval,
         fallbackOnTimeout: Bool = false
     ) async throws -> SSHResult {
         if usesSystemSSH {
-            return try await executeSystem(host, port, user, password, command, timeout)
+            return try await executeSystem(host, port, user, password, command, standardInput, timeout)
         }
 
         do {
-            return try await executeNIO(host, port, user, password, command, timeout)
+            return try await executeNIO(host, port, user, password, command, standardInput, timeout)
         } catch let error as SSHError where Self.shouldFallback(for: error, fallbackOnTimeout: fallbackOnTimeout) {
             Logger.debug(
                 "NIO SSH failed, falling back to system SSH",
@@ -58,7 +60,7 @@ final class FallbackSSHExecutor: Sendable {
                     "reason": error.localizedDescription
                 ]
             )
-            let result = try await executeSystem(host, port, user, password, command, timeout)
+            let result = try await executeSystem(host, port, user, password, command, standardInput, timeout)
             if result.exitCode == 0 {
                 preferSystemSSH.withLockedValue { $0 = true }
             }
@@ -83,6 +85,7 @@ final class FallbackSSHExecutor: Sendable {
         user: String,
         password: String,
         command: String,
+        standardInput: Data?,
         timeout: TimeInterval
     ) async throws -> SSHResult {
         let connectTimeout = timeout > 0 && timeout.isFinite ? min(30, timeout) : 30
@@ -93,7 +96,8 @@ final class FallbackSSHExecutor: Sendable {
             password: password,
             connectTimeout: connectTimeout
         )
-        return try await client.execute(command: command, timeout: timeout)
+        return try await client.execute(
+            command: command, standardInput: standardInput, timeout: timeout)
     }
 
     static func defaultExecuteSystem(
@@ -102,6 +106,7 @@ final class FallbackSSHExecutor: Sendable {
         user: String,
         password: String,
         command: String,
+        standardInput: Data?,
         timeout: TimeInterval
     ) async throws -> SSHResult {
         let client = SystemSSHClient(
@@ -110,6 +115,7 @@ final class FallbackSSHExecutor: Sendable {
             user: user,
             password: password
         )
-        return try await client.executeAsync(command: command, timeout: timeout)
+        return try await client.executeAsync(
+            command: command, standardInput: standardInput, timeout: timeout)
     }
 }

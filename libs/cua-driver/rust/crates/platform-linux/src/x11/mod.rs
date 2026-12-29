@@ -95,7 +95,11 @@ pub struct ClientListWatch(std::sync::atomic::AtomicU64);
 
 impl ClientListWatch {
     pub fn open() -> Option<Self> {
-        crate::input::focus_guard::events::start().ok()?;
+        if cua_driver_core::desktop_state::DesktopMode::foreground()
+            || !crate::input::focus_guard::events::start()
+        {
+            return None;
+        }
         Some(Self(
             cua_driver_core::desktop_state::desktop()
                 .snapshot()
@@ -259,9 +263,10 @@ impl WindowSource {
 /// message dialogs (a LibreOffice or GIMP confirmation) are untitled, and one
 /// is often the modal window holding the focus. Without a window manager the
 /// title is the only hint that a mapped root child is an application window
-/// rather than a popup or tooltip.
+/// rather than a popup or tooltip. An agent cursor is a root child too.
 fn window_is_listable(source: WindowSource, title: &str) -> bool {
-    source != WindowSource::RootChildren || !title.trim().is_empty()
+    source != WindowSource::RootChildren
+        || !title.trim().is_empty() && !crate::overlay::is_overlay_title(title)
 }
 
 pub(crate) fn get_window_list(
@@ -352,6 +357,7 @@ pub(crate) fn get_window_list(
     let windows = tree
         .children
         .into_iter()
+        .filter(|window| !crate::overlay::is_x11_overlay_window(*window))
         .filter(|window| {
             conn.get_window_attributes(*window)
                 .ok()
@@ -409,17 +415,14 @@ pub(crate) fn get_atom(conn: &RustConnection, name: &str) -> Result<Atom> {
     Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
 }
 
-/// Ask the X11 window manager to set one exact top-level window frame, then
-/// read the window geometry back in the same desktop coordinate space exposed
-/// by `list_windows`. Uses EWMH rather than configuring a client directly.
-pub fn set_window_frame(
+/// Ask the X11 window manager to set one exact top-level window frame. Uses
+/// EWMH rather than configuring a client directly. `Some` says why the request
+/// may not have reached it.
+pub fn request_window_frame(
     xid: u64,
     pid: u32,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-) -> Result<(Option<WindowInfo>, bool, Option<String>)> {
+    [x, y, width, height]: [i32; 4],
+) -> Result<Option<String>> {
     let xid = u32::try_from(xid).map_err(|_| anyhow::anyhow!("window_id is out of X11 range"))?;
     let (conn, screen_num) = RustConnection::connect(None)?;
     let root = conn.setup().roots[screen_num].root;
@@ -440,11 +443,11 @@ pub fn set_window_frame(
             fields | source_indication,
             x as u32,
             y as u32,
-            width,
-            height,
+            width as u32,
+            height as u32,
         ]),
     );
-    let mutation_error = conn
+    Ok(conn
         .send_event(
             false,
             root,
@@ -453,33 +456,7 @@ pub fn set_window_frame(
         )
         .and_then(|_| conn.flush())
         .err()
-        .map(|error| format!("_NET_MOVERESIZE_WINDOW request failed: {error}"));
-
-    let requested = (x, y, width, height);
-    let mut observed = None;
-    let deadline = crate::interaction::operation_deadline(std::time::Duration::from_millis(320));
-    for _ in 0..8 {
-        observed = list_windows(Some(pid))
-            .into_iter()
-            .find(|window| window.xid == u64::from(xid));
-        if observed
-            .as_ref()
-            .is_some_and(|window| (window.x, window.y, window.width, window.height) == requested)
-        {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(
-            std::time::Duration::from_millis(40)
-                .min(deadline.saturating_duration_since(std::time::Instant::now())),
-        );
-    }
-    let confirmed = observed
-        .as_ref()
-        .is_some_and(|window| (window.x, window.y, window.width, window.height) == requested);
-    Ok((observed, confirmed, mutation_error))
+        .map(|error| format!("_NET_MOVERESIZE_WINDOW request failed: {error}")))
 }
 
 /// EWMH §4.2 requires an explicit StaticGravity when a pager-style client
@@ -1135,6 +1112,13 @@ mod tests {
             "Save Changes"
         ));
         assert!(!window_is_listable(WindowSource::RootChildren, " "));
+    }
+
+    #[test]
+    fn an_agent_cursor_is_never_an_app_window() {
+        for title in ["Cua.AgentCursorOverlay", "Cua.AgentCursorOverlay.default"] {
+            assert!(!window_is_listable(WindowSource::RootChildren, title));
+        }
     }
 
     fn win(xid: u64, pid: Option<u32>, title: &str) -> WindowInfo {

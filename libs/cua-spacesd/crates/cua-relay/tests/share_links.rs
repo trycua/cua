@@ -25,26 +25,14 @@ use tokio_util::sync::CancellationToken;
 const DOMAIN: &str = "relay.test";
 const SID: &str = "0123456789abcdef";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef01234567";
+/// A TCP share whose computer answers with one message of 1 MiB.
+const FLOOD_TOKEN: &str = "f100df100df100df100df100df100df100df100d";
 
-/// A free TCP port for a share listener the relay binds itself. The tests in
-/// this file run in parallel in one process, and a port that was only probed
-/// and released can be handed to a second test before the first test's relay
-/// binds it. The second test's share then listens nowhere, and its dials land
-/// in the first test's share instead. Never hand the same port out twice.
-fn free_port() -> u16 {
-    static HANDED_OUT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    loop {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut taken = HANDED_OUT.lock().unwrap();
-        if !taken.contains(&port) {
-            taken.push(port);
-            return port;
-        }
-    }
+/// Reads the non-zero port assigned by `POST /v1/machines/{id}/tcp-shares`.
+fn allocated_port(v: &Value) -> u16 {
+    let port = u16::try_from(v["port"].as_u64().expect("port integer")).expect("port u16");
+    assert_ne!(port, 0, "expected a bound port: {v}");
+    port
 }
 
 /// A mock identity provider: discovery, a token endpoint that checks PKCE,
@@ -149,10 +137,16 @@ async fn app() -> std::net::SocketAddr {
     }
     // A public TCP share's machine side (the daemon's gateway): a WebSocket
     // that echoes binary messages, as the Space port would answer.
-    async fn tcp_echo(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
-        ws.on_upgrade(|mut socket| async move {
+    async fn tcp_echo(
+        axum::extract::Path(token): axum::extract::Path<String>,
+        ws: axum::extract::ws::WebSocketUpgrade,
+    ) -> impl IntoResponse {
+        ws.on_upgrade(move |mut socket| async move {
             while let Some(Ok(msg)) = socket.recv().await {
-                if let axum::extract::ws::Message::Binary(b) = msg {
+                if let axum::extract::ws::Message::Binary(mut b) = msg {
+                    if token == FLOOD_TOKEN {
+                        b = vec![1; 1 << 20].into();
+                    }
                     if socket
                         .send(axum::extract::ws::Message::Binary(b))
                         .await
@@ -183,10 +177,14 @@ struct Opts {
     limits: ShareLimits,
     trusted_proxies: &'static str,
     keep_path_mode: bool,
-    /// A one-port pool of public TCP shares.
-    tcp_port: Option<u16>,
+    /// The relay's public URL (default: where it listens).
+    public_url: Option<&'static str>,
+    /// Port pool for public TCP shares (`Some((0, 0))` uses OS-assigned ports).
+    tcp_ports: Option<(u16, u16)>,
     /// Per-share connection cap and byte rate of TCP shares (defaults when unset).
     tcp_caps: Option<(u32, u64)>,
+    /// The token claim that names the account (default: `sub`).
+    account_claim: Option<&'static str>,
 }
 
 impl Default for Opts {
@@ -197,15 +195,19 @@ impl Default for Opts {
             limits: ShareLimits::default(),
             trusted_proxies: "",
             keep_path_mode: false,
-            tcp_port: None,
+            public_url: None,
+            tcp_ports: None,
             tcp_caps: None,
+            account_claim: None,
         }
     }
 }
 
 struct Env {
     relay: Relay,
+    /// Where the relay listens, and its public URL.
     base: String,
+    public: String,
     idp: Arc<Idp>,
     http: reqwest::Client,
     machine: String,
@@ -225,25 +227,29 @@ impl Env {
         let state = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let public = o.public_url.map_or_else(|| base.clone(), str::to_owned);
+        let mut oidc = OidcConfig::new(idp.base.clone());
+        if let Some(claim) = o.account_claim {
+            oidc.account_claim = claim.into();
+        }
         let relay = Relay::new(RelayConfig {
-            oidc: Some(Arc::new(OidcValidator::with_jwks(
-                OidcConfig::new(idp.base.clone()),
-                idp.issuer.jwks(),
-            ))),
+            oidc: Some(Arc::new(OidcValidator::with_jwks(oidc, idp.issuer.jwks()))),
             device_enrollment: false,
             state_file: Some(state.path().join("machines.json")),
             host_domain: o.host_mode.then(|| DOMAIN.to_owned()),
             keep_path_mode: o.keep_path_mode,
-            tcp_shares: o.tcp_port.map(|p| cua_relay::tcp_shares::TcpShareConfig {
-                ports: (p, p),
-                listen: std::net::IpAddr::from([127, 0, 0, 1]),
-                public_host: "tcp.relay.test".into(),
-                srv_domain: Some(DOMAIN.into()),
-                max_conns_per_share: o.tcp_caps.map(|c| c.0).unwrap_or(64),
-                bytes_per_sec: o.tcp_caps.map(|c| c.1).unwrap_or(4 << 20),
-                ..cua_relay::tcp_shares::TcpShareConfig::default()
-            }),
-            public_url: Some(base.clone()),
+            tcp_shares: o
+                .tcp_ports
+                .map(|ports| cua_relay::tcp_shares::TcpShareConfig {
+                    ports,
+                    listen: std::net::IpAddr::from([127, 0, 0, 1]),
+                    public_host: "tcp.relay.test".into(),
+                    srv_domain: Some(DOMAIN.into()),
+                    max_conns_per_share: o.tcp_caps.map(|c| c.0).unwrap_or(64),
+                    bytes_per_sec: o.tcp_caps.map(|c| c.1).unwrap_or(4 << 20),
+                    ..cua_relay::tcp_shares::TcpShareConfig::default()
+                }),
+            public_url: Some(public.clone()),
             share_web: o.web.then(|| ShareWebConfig {
                 client_id: "share-web".into(),
                 client_secret: None,
@@ -294,6 +300,7 @@ impl Env {
         Self {
             relay,
             base,
+            public,
             idp,
             http,
             machine,
@@ -309,7 +316,7 @@ impl Env {
     }
 
     fn private_host(&self, sid: &str) -> String {
-        format!("s{sid}-{}.{DOMAIN}", &self.machine[..12])
+        format!("s{sid}-{}.{DOMAIN}", &self.machine[..16])
     }
 
     fn public_host(&self, token: &str) -> String {
@@ -325,24 +332,34 @@ impl Env {
     /// Signs a browser in on the private share origin `host`; returns the
     /// `cua_share_session=…` cookie pair.
     async fn sign_in(&self, host: &str, user: &str) -> String {
-        let code = self.login_code(host, user, "/start?x=1").await;
-        let r = self
-            .get(host, &format!("/_cua/session?{code}"))
-            .send()
-            .await
-            .unwrap();
+        let handoff = self.login_code(host, user, "/start?x=1").await;
+        let r = self.redeem(host, &handoff).await;
         assert_eq!(r.status(), StatusCode::FOUND, "{:?}", r.text().await);
-        let set = r.headers()[header::SET_COOKIE].to_str().unwrap().to_owned();
+        let set = set_cookies(&r);
+        assert_eq!(set.len(), 2, "{set:?}");
         for flag in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=43200"] {
-            assert!(set.contains(flag), "{flag} in {set}");
+            assert!(set[0].contains(flag), "{flag} in {}", set[0]);
         }
-        assert!(!set.contains("Domain"), "host-only cookie: {set}");
-        set.split(';').next().unwrap().to_owned()
+        assert!(!set[0].contains("Domain"), "host-only cookie: {}", set[0]);
+        // The start cookie has done its job.
+        let start = handoff.cookie.split('=').next().unwrap();
+        assert!(set[1].starts_with(&format!("{start}=;")), "{}", set[1]);
+        assert!(set[1].ends_with("Max-Age=0"), "{}", set[1]);
+        pair(&set[0])
     }
 
-    /// Walks the browser sign-in up to the one-time code; returns the
-    /// query string of `/_cua/session` (`code=…&to=…`).
-    async fn login_code(&self, host: &str, user: &str, path: &str) -> String {
+    /// `GET /_cua/session` on `host` with the code and the start cookie.
+    async fn redeem(&self, host: &str, handoff: &Handoff) -> reqwest::Response {
+        self.get(host, &format!("/_cua/session?{}", handoff.query))
+            .header(header::COOKIE, &handoff.cookie)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// Opens the share page without a credential: the sign-in URL it
+    /// redirects to and the start cookie it sets.
+    async fn open(&self, host: &str, path: &str) -> (url::Url, String) {
         let r = self
             .get(host, path)
             .header(header::ACCEPT, "text/html")
@@ -350,14 +367,38 @@ impl Env {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::FOUND);
-        let login = r.headers()[header::LOCATION].to_str().unwrap().to_owned();
+        let login = location(&r);
         assert!(
-            login.starts_with(&format!("{}/v1/web/login?", self.base)),
+            login
+                .as_str()
+                .starts_with(&format!("{}/v1/web/login?", self.public)),
             "{login}"
         );
-        let r = self.http.get(&login).send().await.unwrap();
+        let set = set_cookies(&r);
+        assert_eq!(set.len(), 1, "{set:?}");
+        assert!(set[0].contains("cua_share_start_"), "{}", set[0]);
+        for flag in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=600"] {
+            assert!(set[0].contains(flag), "{flag} in {}", set[0]);
+        }
+        (login, pair(&set[0]))
+    }
+
+    /// `url` of the relay's public origin, asked where the relay listens.
+    fn on_relay(&self, url: &url::Url) -> reqwest::RequestBuilder {
+        self.http.get(format!(
+            "{}{}?{}",
+            self.base,
+            url.path(),
+            url.query().unwrap_or("")
+        ))
+    }
+
+    /// Starts the sign-in at `login`: what the identity provider is asked,
+    /// and the login cookie.
+    async fn start_login(&self, login: &url::Url) -> (HashMap<String, String>, String) {
+        let r = self.on_relay(login).send().await.unwrap();
         assert_eq!(r.status(), StatusCode::FOUND);
-        let auth = url::Url::parse(r.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        let auth = location(&r);
         assert!(auth
             .as_str()
             .starts_with(&format!("{}/auth", self.idp.base)));
@@ -365,21 +406,76 @@ impl Env {
         assert_eq!(q["response_type"], "code");
         assert_eq!(q["code_challenge_method"], "S256");
         assert_eq!(q["client_id"], "share-web");
-        assert_eq!(q["redirect_uri"], format!("{}/v1/web/callback", self.base));
-        let code = self.idp.grant(user, &q["code_challenge"]);
-        let r = self
-            .http
-            .get(&q["redirect_uri"])
-            .query(&[("code", code.as_str()), ("state", q["state"].as_str())])
+        assert_eq!(
+            q["redirect_uri"],
+            format!("{}/v1/web/callback", self.public)
+        );
+        let set = set_cookies(&r);
+        assert_eq!(set.len(), 1, "{set:?}");
+        assert!(set[0].contains("cua_share_login_"), "{}", set[0]);
+        for flag in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=600"] {
+            assert!(set[0].contains(flag), "{flag} in {}", set[0]);
+        }
+        (q, pair(&set[0]))
+    }
+
+    /// The identity provider sends the browser with `cookie` back.
+    async fn callback(&self, code: &str, state: &str, cookie: &str) -> reqwest::Response {
+        self.http
+            .get(format!("{}/v1/web/callback", self.base))
+            .query(&[("code", code), ("state", state)])
+            .header(header::COOKIE, cookie)
             .send()
             .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::FOUND, "{:?}", r.text().await);
-        let back = url::Url::parse(r.headers()[header::LOCATION].to_str().unwrap()).unwrap();
-        assert_eq!(back.host_str(), Some(host));
-        assert_eq!(back.path(), "/_cua/session");
-        back.query().unwrap().to_owned()
+            .unwrap()
     }
+
+    /// Walks the browser sign-in up to the one-time code.
+    async fn login_code(&self, host: &str, user: &str, path: &str) -> Handoff {
+        let (login, start) = self.open(host, path).await;
+        let (q, cookie) = self.start_login(&login).await;
+        let code = self.idp.grant(user, &q["code_challenge"]);
+        let r = self.callback(&code, &q["state"], &cookie).await;
+        assert_eq!(r.status(), StatusCode::FOUND, "{:?}", r.text().await);
+        let cleared = set_cookies(&r);
+        let name = cookie.split('=').next().unwrap();
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert!(cleared[0].starts_with(&format!("{name}=;")), "{cleared:?}");
+        assert!(cleared[0].ends_with("Max-Age=0"), "{cleared:?}");
+        let back = location(&r);
+        assert_eq!(back.scheme(), self.public.split(':').next().unwrap());
+        assert_eq!(back.host_str(), Some(host));
+        assert_eq!(back.port(), None);
+        assert_eq!(back.path(), "/_cua/session");
+        Handoff {
+            query: back.query().unwrap().to_owned(),
+            cookie: start,
+        }
+    }
+}
+
+/// The end of a browser's sign-in: the query of `/_cua/session`
+/// (`code=...&to=...`) and the start cookie of that browser.
+struct Handoff {
+    query: String,
+    cookie: String,
+}
+
+fn location(r: &reqwest::Response) -> url::Url {
+    url::Url::parse(r.headers()[header::LOCATION].to_str().unwrap()).unwrap()
+}
+
+fn set_cookies(r: &reqwest::Response) -> Vec<String> {
+    r.headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `name=value` of a `Set-Cookie`.
+fn pair(set: &str) -> String {
+    set.split(';').next().unwrap().to_owned()
 }
 
 fn claims_of(assertion: &str) -> Value {
@@ -437,6 +533,7 @@ async fn a_browser_signs_in_once_and_reaches_the_app_on_its_own_origin() {
         .starts_with("text/html"));
     assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(r.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
     assert_eq!(r.headers()["x-robots-tag"], "noindex, nofollow");
     assert_eq!(
         r.headers()[header::CONTENT_SECURITY_POLICY],
@@ -449,6 +546,64 @@ async fn a_browser_signs_in_once_and_reaches_the_app_on_its_own_origin() {
         .map(|v| v.to_str().unwrap().to_owned())
         .collect();
     assert_eq!(cookies, ["a=1; Path=/"]);
+}
+
+#[tokio::test]
+async fn isolated_share_over_h2c_keeps_sameorigin_frame_options() {
+    let env = Env::start(Opts::default()).await;
+    let host = env.private_host(SID);
+    let cookie = env.sign_in(&host, "ada").await;
+
+    let addr = env.base.strip_prefix("http://").unwrap();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(format!("http://{host}/html"))
+        .version(axum::http::Version::HTTP_2)
+        .header(header::HOST, &host)
+        .header(header::COOKIE, &cookie)
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.version(), axum::http::Version::HTTP_2);
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert_eq!(
+        resp.headers()[header::CONTENT_SECURITY_POLICY],
+        "frame-ancestors 'self'"
+    );
+
+    // Relay-generated responses on isolated share origins still get DENY over h2c.
+    let other = env.private_host("fedcba9876543210");
+    let req = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(format!("http://{other}/html"))
+        .version(axum::http::Version::HTTP_2)
+        .header(header::HOST, &other)
+        .header(header::COOKIE, &cookie)
+        .header(header::ACCEPT, "text/html")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.version(), axum::http::Version::HTTP_2);
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+
+    drop(sender);
+    conn_task.abort();
 }
 
 #[tokio::test]
@@ -467,6 +622,8 @@ async fn the_cookie_is_good_for_one_share_origin_and_nothing_else() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::FOUND, "sent to sign in again");
+    assert_eq!(r.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
     let r = env
         .get(&other, "/x")
         .header(header::COOKIE, cookie.clone())
@@ -523,37 +680,20 @@ async fn the_cookie_is_good_for_one_share_origin_and_nothing_else() {
 async fn login_codes_are_one_time_and_bound_to_their_share_origin() {
     let env = Env::start(Opts::default()).await;
     let host = env.private_host(SID);
-    let code = env.login_code(&host, "ada", "/").await;
-    let ok = env
-        .get(&host, &format!("/_cua/session?{code}"))
-        .send()
-        .await
-        .unwrap();
+    let handoff = env.login_code(&host, "ada", "/").await;
+    let ok = env.redeem(&host, &handoff).await;
     assert_eq!(ok.status(), StatusCode::FOUND);
-    let again = env
-        .get(&host, &format!("/_cua/session?{code}"))
-        .send()
-        .await
-        .unwrap();
+    let again = env.redeem(&host, &handoff).await;
     assert_eq!(again.status(), StatusCode::FORBIDDEN, "one time only");
 
     // A code for one share does not open another, nor the machine's origin.
-    let code = env.login_code(&host, "ada", "/").await;
+    let handoff = env.login_code(&host, "ada", "/").await;
     let other = env.private_host("fedcba9876543210");
-    let r = env
-        .get(&other, &format!("/_cua/session?{code}"))
-        .send()
-        .await
-        .unwrap();
+    let r = env.redeem(&other, &handoff).await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
     let r = env
-        .get(
-            &format!("{}.{DOMAIN}", env.machine),
-            &format!("/_cua/session?{code}"),
-        )
-        .send()
-        .await
-        .unwrap();
+        .redeem(&format!("{}.{DOMAIN}", env.machine), &handoff)
+        .await;
     assert!(!r.headers().contains_key(header::SET_COOKIE));
     // A relay session token is not a code, and vice versa.
     let wrong = env
@@ -567,13 +707,10 @@ async fn login_codes_are_one_time_and_bound_to_their_share_origin() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
     // `to` cannot leave the origin.
-    let code = env.login_code(&host, "ada", "/").await;
-    let code = code.split('&').next().unwrap().to_owned();
-    let r = env
-        .get(&host, &format!("/_cua/session?{code}&to=//evil.example/"))
-        .send()
-        .await
-        .unwrap();
+    let mut handoff = env.login_code(&host, "ada", "/").await;
+    let code = handoff.query.split('&').next().unwrap().to_owned();
+    handoff.query = format!("{code}&to=//evil.example/");
+    let r = env.redeem(&host, &handoff).await;
     assert_eq!(r.headers()[header::LOCATION], "/");
 }
 
@@ -589,6 +726,10 @@ async fn the_sign_in_only_returns_to_share_origins_of_this_relay() {
         ),
         format!("http://evil@{}/", env.private_host(SID)),
         "javascript:alert(1)".to_owned(),
+        format!("http://:pw@{}/", env.private_host(SID)),
+        // A port or scheme that is not the relay's.
+        format!("http://{}:25565/", env.private_host(SID)),
+        format!("https://{}/", env.private_host(SID)),
         // Right shape, no such machine.
         format!("http://s{SID}-aaaaaaaaaaaa.{DOMAIN}/"),
     ] {
@@ -609,6 +750,233 @@ async fn the_sign_in_only_returns_to_share_origins_of_this_relay() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Public TCP shares hand out ports on the same names as share links, so a
+/// share host on another port, or without TLS, can be somebody else.
+#[tokio::test]
+async fn on_https_a_sign_in_never_returns_to_another_port_or_to_plain_http() {
+    let env = Env::start(Opts {
+        public_url: Some("https://relay.test"),
+        ..Opts::default()
+    })
+    .await;
+    let host = env.private_host(SID);
+    let bind = "0".repeat(64);
+    let login = |ret: String| {
+        env.http
+            .get(format!("{}/v1/web/login", env.base))
+            .query(&[("return", ret.as_str()), ("bind", bind.as_str())])
+            .send()
+    };
+    for ret in [
+        format!("https://{host}:25565/"),
+        format!("https://{host}:80/"),
+        format!("https://{host}:8443/"),
+        format!("http://{host}/"),
+        format!("http://{host}:443/"),
+        format!("http://{host}:25565/"),
+    ] {
+        let r = login(ret.clone()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{ret}");
+        assert!(set_cookies(&r).is_empty(), "{ret}");
+    }
+    for ret in [format!("https://{host}/a"), format!("https://{host}:443/a")] {
+        let r = login(ret.clone()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FOUND, "{ret}");
+    }
+
+    // The whole sign-in, with cookies that no sibling host can set.
+    let (url, start) = env.open(&host, "/page").await;
+    assert!(start.starts_with("__Host-cua_share_start_"), "{start}");
+    let (_, cookie) = env.start_login(&url).await;
+    assert!(cookie.starts_with("__Host-cua_share_login_"), "{cookie}");
+    let handoff = env.login_code(&host, "ada", "/page").await;
+    // The code is no good under a share host on another port.
+    let r = env.redeem(&format!("{host}:25565"), &handoff).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert!(set_cookies(&r).is_empty());
+    let r = env.redeem(&host, &handoff).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    let set = set_cookies(&r);
+    assert!(set[0].starts_with("__Host-cua_share_session="), "{set:?}");
+    assert!(set.iter().all(|c| c.contains("; Secure")), "{set:?}");
+    let session = pair(&set[0]);
+    for (host, cookie, status) in [
+        (host.clone(), session.clone(), StatusCode::OK),
+        (format!("{host}:443"), session.clone(), StatusCode::OK),
+        (
+            format!("{host}:25565"),
+            session.clone(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        // Without the prefix a sibling share could have planted it.
+        (
+            host.clone(),
+            session.trim_start_matches("__Host-").to_owned(),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let r = env
+            .get(&host, "/x")
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status, "{host} {cookie}");
+    }
+}
+
+/// Nobody can sign another person's browser in as themselves, at either end
+/// of the sign-in, nor use a code that leaked from it.
+#[tokio::test]
+async fn only_the_browser_that_started_a_sign_in_finishes_it() {
+    let env = Env::start(Opts::default()).await;
+    let host = env.private_host(SID);
+    let (login, _) = env.open(&host, "/").await;
+    let (eve, eve_cookie) = env.start_login(&login).await;
+    let (login, _) = env.open(&host, "/").await;
+    let (ada, ada_cookie) = env.start_login(&login).await;
+
+    // Eve's finished sign-in, opened by a browser without her cookie, with
+    // the cookie of its own sign-in, or with that under Eve's cookie name.
+    let code = env.idp.grant("eve", &eve["code_challenge"]);
+    let renamed = format!(
+        "{}={}",
+        eve_cookie.split_once('=').unwrap().0,
+        ada_cookie.split_once('=').unwrap().1
+    );
+    for cookie in ["a=1", ada_cookie.as_str(), renamed.as_str()] {
+        let r = env.callback(&code, &eve["state"], cookie).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{cookie}");
+        assert!(!r.headers().contains_key(header::LOCATION));
+    }
+    // Eve's code under Ada's state: PKCE ties it to Eve's sign-in.
+    let stolen = env.idp.grant("eve", &eve["code_challenge"]);
+    let r = env.callback(&stolen, &ada["state"], &ada_cookie).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // Refusing them spent nothing: Eve's own browser still finishes.
+    let r = env.callback(&code, &eve["state"], &eve_cookie).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+
+    // The one-time code works only next to the start cookie of its browser,
+    // and a refused try does not use it up.
+    let handoff = env.login_code(&host, "ada", "/").await;
+    let (_, other_start) = env.open(&host, "/").await;
+    let forged = format!("{}=guess", handoff.cookie.split_once('=').unwrap().0);
+    for cookie in ["a=1".to_owned(), other_start, forged] {
+        let r = env
+            .redeem(
+                &host,
+                &Handoff {
+                    query: handoff.query.clone(),
+                    cookie: cookie.clone(),
+                },
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{cookie}");
+        assert!(set_cookies(&r).is_empty());
+    }
+    let r = env.redeem(&host, &handoff).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+}
+
+#[tokio::test]
+async fn a_sign_in_starts_on_the_share_origin_and_keeps_its_page() {
+    let env = Env::start(Opts::default()).await;
+    let host = env.private_host(SID);
+    // Without the start cookie's hash the browser goes to the share first.
+    for bind in ["", "&bind=", "&bind=nothex"] {
+        let r = env
+            .http
+            .get(format!(
+                "{}/v1/web/login?return=http%3A%2F%2F{host}%2Fa%3Fb%3D1{bind}",
+                env.base
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FOUND);
+        assert_eq!(location(&r).as_str(), format!("http://{host}/a?b=1"));
+        assert!(set_cookies(&r).is_empty());
+    }
+    // It returns to the page it was opened for, or to the share's root when
+    // that would not fit in a cookie.
+    for (path, to) in [
+        ("/a?b=1&c=%2F".to_owned(), "/a?b=1&c=%2F"),
+        (format!("/a?b={}", "x".repeat(4000)), "/"),
+    ] {
+        let handoff = env.login_code(&host, "ada", &path).await;
+        let r = env.redeem(&host, &handoff).await;
+        assert_eq!(r.headers()[header::LOCATION], to);
+    }
+}
+
+/// Anyone can start a sign-in, so starting them must not use the relay up:
+/// it keeps nothing, and one started before thousands of others finishes.
+#[tokio::test]
+async fn abandoned_sign_ins_do_not_block_anyone() {
+    use futures_util::StreamExt as _;
+    let env = Env::start(Opts::default()).await;
+    let host = env.private_host(SID);
+    let (login, start) = env.open(&host, "/").await;
+    let (first, cookie) = env.start_login(&login).await;
+    let refused = futures_util::stream::iter(0..4_200)
+        .map(|_| env.on_relay(&login).send())
+        .buffer_unordered(32)
+        .filter(|r| std::future::ready(r.as_ref().unwrap().status() != StatusCode::FOUND))
+        .count()
+        .await;
+    assert_eq!(refused, 0);
+    let code = env.idp.grant("ada", &first["code_challenge"]);
+    let r = env.callback(&code, &first["state"], &cookie).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    let handoff = Handoff {
+        query: location(&r).query().unwrap().to_owned(),
+        cookie: start,
+    };
+    let r = env.redeem(&host, &handoff).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    env.sign_in(&host, "ada").await;
+}
+
+#[tokio::test]
+async fn one_browser_signs_in_from_several_tabs_and_holds_few_cookies() {
+    let env = Env::start(Opts::default()).await;
+    let host = env.private_host(SID);
+    let (login, _) = env.open(&host, "/").await;
+    let mut jar: Vec<String> = Vec::new();
+    let mut states = Vec::new();
+    for _ in 0..6 {
+        let r = env
+            .on_relay(&login)
+            .header(header::COOKIE, format!("a=1; {}", jar.join("; ")))
+            .send()
+            .await
+            .unwrap();
+        let q: HashMap<_, _> = location(&r).query_pairs().into_owned().collect();
+        states.push((q["state"].clone(), q["code_challenge"].clone()));
+        for set in set_cookies(&r) {
+            let name = set.split('=').next().unwrap().to_owned();
+            jar.retain(|c| c.split('=').next() != Some(&name));
+            if !set.ends_with("Max-Age=0") {
+                jar.push(pair(&set));
+            }
+        }
+        assert!(jar.len() <= 4, "{}", jar.len());
+    }
+    let jar = jar.join("; ");
+    for (i, (state, challenge)) in states.iter().enumerate() {
+        let code = env.idp.grant("ada", challenge);
+        let status = env.callback(&code, state, &jar).await.status();
+        // The oldest two gave way.
+        let expected = if i < 2 {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::FOUND
+        };
+        assert_eq!(status, expected, "tab {i}");
+    }
 }
 
 #[tokio::test]
@@ -782,6 +1150,41 @@ async fn public_links_are_rate_limited_per_address_and_per_machine() {
 }
 
 #[tokio::test]
+async fn an_ipv6_client_cannot_pick_a_new_bucket_within_its_64() {
+    let env = Env::start(Opts {
+        limits: ShareLimits {
+            per_ip_rps: 0.01,
+            per_ip_burst: 2.0,
+            per_machine_rps: 100.0,
+            per_machine_burst: 100.0,
+        },
+        trusted_proxies: "127.0.0.1/32",
+        ..Opts::default()
+    })
+    .await;
+    let host = env.public_host(TOKEN);
+    for (from, status) in [
+        ("2001:db8:1:2::1", StatusCode::OK),
+        ("2001:db8:1:2::2", StatusCode::OK),
+        ("2001:db8:1:2:a:b:c:d", StatusCode::TOO_MANY_REQUESTS),
+        ("2001:db8:1:3::1", StatusCode::OK),
+        // IPv4 stays per address, however it is written.
+        ("203.0.113.7", StatusCode::OK),
+        ("::ffff:203.0.113.7", StatusCode::OK),
+        ("203.0.113.7", StatusCode::TOO_MANY_REQUESTS),
+        ("::ffff:203.0.113.8", StatusCode::OK),
+    ] {
+        let r = env
+            .get(&host, "/x")
+            .header("x-forwarded-for", from)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status, "{from}");
+    }
+}
+
+#[tokio::test]
 async fn path_mode_serves_shares_but_never_renders_their_html() {
     let env = Env::start(Opts {
         host_mode: false,
@@ -925,14 +1328,17 @@ async fn share_origins_belong_to_the_app_and_resolve_one_machine() {
     assert_eq!(r.status(), StatusCode::OK);
     let seen: Value = r.json().await.unwrap();
     assert_eq!(seen["uri"], format!("/share/{SID}/healthz"));
-    // An unknown machine prefix is not a share.
-    let r = env
-        .get(&format!("s{SID}-ffffffffffff.{DOMAIN}"), "/")
-        .bearer_auth(env.token("ada"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    // Only the machine's exact label resolves: not another one, a shorter
+    // prefix of the id, or the whole id.
+    for label in ["ffffffffffffffff", &env.machine[..12], &env.machine] {
+        let r = env
+            .get(&format!("s{SID}-{label}.{DOMAIN}"), "/")
+            .bearer_auth(env.token("ada"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{label}");
+    }
     // The machine's own origin keeps HTML blocked and cookies stripped.
     let r = env
         .get(
@@ -947,31 +1353,68 @@ async fn share_origins_belong_to_the_app_and_resolve_one_machine() {
         "application/octet-stream"
     );
     assert!(!r.headers().contains_key(header::SET_COOKIE));
-    // A machine id prefix that two machines share resolves to neither.
-    let two = format!("{}0000", &env.machine[..28]);
-    let reg = env
+}
+
+#[tokio::test]
+async fn a_similar_machine_id_leaves_existing_share_links_alone() {
+    let env = Env::start(Opts::default()).await;
+    let register = |user: &str, id: &str| {
+        env.http
+            .post(format!("{}/v1/machines", env.base))
+            .bearer_auth(env.token(user))
+            .json(&json!({"id": id, "name": "other"}))
+            .send()
+    };
+    let label = &env.machine[..16];
+    // Neither another account nor the same one can register an id that
+    // would get the same share label.
+    for (user, id) in [
+        ("bob", format!("{label}extra")),
+        ("bob", label.to_owned()),
+        ("ada", format!("{}0000", &env.machine[..28])),
+    ] {
+        let r = register(user, &id).await.unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{user} {id}");
+    }
+    // An id of another form gets a label of its own, returned to the client.
+    let r = register("bob", &format!("space-{label}")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let reg: Value = r.json().await.unwrap();
+    let issued = reg["machine"]["share_label"].as_str().unwrap().to_owned();
+    assert_eq!(issued.len(), 16);
+    assert_ne!(issued, label);
+    // The machine's private and public links serve as before.
+    let r = env
+        .get(&env.private_host(SID), "/x")
+        .bearer_auth(env.token("ada"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let seen: Value = r.json().await.unwrap();
+    assert_eq!(seen["uri"], format!("/share/{SID}/x"));
+    let r = env.get(&env.public_host(TOKEN), "/x").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    // The other machine's label leads to the other machine only.
+    let r = env
+        .get(&format!("s{SID}-{issued}.{DOMAIN}"), "/x")
+        .bearer_auth(env.token("ada"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // The directory lists the label.
+    let r: Value = env
         .http
-        .post(format!("{}/v1/machines", env.base))
-        .bearer_auth(env.token("ada"))
-        .json(&json!({"id": two, "name": "twin"}))
-        .send()
-        .await
-        .unwrap();
-    assert!(reg.status().is_success(), "{}", reg.status());
-    let r = env
-        .get(&env.private_host(SID), "/")
+        .get(format!("{}/v1/machines/{}", env.base, env.machine))
         .bearer_auth(env.token("ada"))
         .send()
         .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::NOT_FOUND, "ambiguous prefix");
-    let r = env
-        .get(&format!("s{SID}-{}.{DOMAIN}", env.machine), "/")
-        .bearer_auth(env.token("ada"))
-        .send()
+        .unwrap()
+        .json()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::OK, "the full id names one machine");
+    assert_eq!(r["share_label"], label);
 }
 
 #[tokio::test]
@@ -1006,10 +1449,9 @@ async fn forwarded_for_is_ignored_without_trusted_proxies() {
 #[tokio::test]
 async fn a_tcp_share_carries_raw_bytes_to_its_share_and_closes() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let port = free_port();
     let env = Env::start(Opts {
         web: false,
-        tcp_port: Some(port),
+        tcp_ports: Some((0, 0)),
         ..Opts::default()
     })
     .await;
@@ -1044,7 +1486,7 @@ async fn a_tcp_share_carries_raw_bytes_to_its_share_and_closes() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
     let v: Value = r.json().await.unwrap();
-    assert_eq!(v["port"], port);
+    let port = allocated_port(&v);
     assert_eq!(v["address"], format!("tcp.relay.test:{port}"));
     assert!(v["srv_name"].as_str().unwrap().starts_with("mc-"), "{v}");
     // Bytes go through the relay, the computer's tunnel and back.
@@ -1097,10 +1539,9 @@ async fn a_tcp_share_carries_raw_bytes_to_its_share_and_closes() {
 #[tokio::test]
 async fn a_tcp_share_holds_its_connection_cap_and_byte_rate() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let port = free_port();
     let env = Env::start(Opts {
         web: false,
-        tcp_port: Some(port),
+        tcp_ports: Some((0, 0)),
         tcp_caps: Some((2, 64 * 1024)),
         ..Opts::default()
     })
@@ -1117,6 +1558,7 @@ async fn a_tcp_share_holds_its_connection_cap_and_byte_rate() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
+    let port = allocated_port(&r.json().await.unwrap());
     let echo = |mut s: tokio::net::TcpStream| async move {
         s.write_all(b"ping").await.unwrap();
         let mut got = [0u8; 4];
@@ -1186,11 +1628,10 @@ async fn a_tcp_share_holds_its_connection_cap_and_byte_rate() {
 async fn an_edge_carries_tcp_shares_for_its_token_only_and_checks_hosts_and_allowlists() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     const EDGE_TOKEN: &str = "edge-token-0123456789abcdef0123456789abcdef";
-    let port = free_port();
     let relay = Relay::new(RelayConfig {
         tokens: vec![EDGE_TOKEN.into()],
         tcp_shares: Some(cua_relay::tcp_shares::TcpShareConfig {
-            ports: (port, port),
+            ports: (0, 0),
             listen: std::net::IpAddr::from([127, 0, 0, 1]),
             public_host: "edge.example".into(),
             edge: true,
@@ -1241,7 +1682,10 @@ async fn an_edge_carries_tcp_shares_for_its_token_only_and_checks_hosts_and_allo
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::CREATED, "{:?}", r.text().await);
+    let status = r.status();
+    let body = r.text().await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let port = allocated_port(&serde_json::from_str(&body).unwrap());
 
     // A connection that does not dial the share's host is dropped.
     let mut wrong = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -1275,10 +1719,9 @@ async fn an_edge_carries_tcp_shares_for_its_token_only_and_checks_hosts_and_allo
 #[tokio::test]
 async fn a_tcp_share_refuses_addresses_outside_its_allowlist() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let port = free_port();
     let env = Env::start(Opts {
         web: false,
-        tcp_port: Some(port),
+        tcp_ports: Some((0, 0)),
         ..Opts::default()
     })
     .await;
@@ -1294,6 +1737,7 @@ async fn a_tcp_share_refuses_addresses_outside_its_allowlist() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
+    let port = allocated_port(&r.json().await.unwrap());
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -1309,10 +1753,9 @@ async fn a_tcp_share_refuses_addresses_outside_its_allowlist() {
 #[tokio::test]
 async fn a_tcp_share_ends_its_connections_at_its_data_cap() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let port = free_port();
     let env = Env::start(Opts {
         web: false,
-        tcp_port: Some(port),
+        tcp_ports: Some((0, 0)),
         ..Opts::default()
     })
     .await;
@@ -1328,6 +1771,7 @@ async fn a_tcp_share_ends_its_connections_at_its_data_cap() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
+    let port = allocated_port(&r.json().await.unwrap());
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -1374,6 +1818,80 @@ async fn a_tcp_share_ends_its_connections_at_its_data_cap() {
     assert!(v["bytes"].as_u64().unwrap() >= 8192, "{v}");
 }
 
+/// A computer cannot make the relay hold a message as large as it likes.
+#[tokio::test]
+async fn a_tcp_share_ends_a_connection_whose_computer_sends_an_oversized_message() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = Env::start(Opts {
+        web: false,
+        tcp_ports: Some((0, 0)),
+        ..Opts::default()
+    })
+    .await;
+    let r = env
+        .http
+        .post(format!(
+            "{}/v1/machines/{}/tcp-shares",
+            env.base, env.machine
+        ))
+        .bearer_auth(env.token("ada"))
+        .json(&json!({"token": FLOOD_TOKEN, "target_port": 7777}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let port = allocated_port(&r.json().await.unwrap());
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    s.write_all(b"hello").await.unwrap();
+    let mut b = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut b))
+        .await
+        .expect("ended in time")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "nothing of the message was carried");
+}
+
+#[tokio::test]
+async fn a_tcp_share_rejects_allocation_when_its_only_port_is_occupied() {
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let busy = occupied.local_addr().unwrap().port();
+    let env = Env::start(Opts {
+        web: false,
+        tcp_ports: Some((busy, busy)),
+        ..Opts::default()
+    })
+    .await;
+    let url = format!("{}/v1/machines/{}/tcp-shares", env.base, env.machine);
+    let r = env
+        .http
+        .post(&url)
+        .bearer_auth(env.token("ada"))
+        .json(&json!({"token": TOKEN, "target_port": 7777}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let l: Value = env
+        .http
+        .get(&url)
+        .bearer_auth(env.token("ada"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(l["shares"], json!([]));
+    assert!(!env
+        .relay
+        .audit_kinds("ada")
+        .iter()
+        .any(|k| k == "tcp_share_opened"));
+    drop(occupied);
+}
+
 /// A Minecraft Java handshake for `host`.
 fn handshake(host: &str, port: u16) -> Vec<u8> {
     fn vi(mut v: u32, out: &mut Vec<u8>) {
@@ -1400,4 +1918,29 @@ fn handshake(host: &str, port: u16) -> Vec<u8> {
     vi(body.len() as u32, &mut out);
     out.extend(body);
     out
+}
+
+/// The owner of a computer is an account, which need not be the token's
+/// `sub` (`CUA_RELAY_ACCOUNT_CLAIM`).
+#[tokio::test]
+async fn an_owner_named_by_another_claim_opens_a_tcp_share() {
+    let env = Env::start(Opts {
+        web: false,
+        tcp_ports: Some((0, 0)),
+        account_claim: Some("email"),
+        ..Opts::default()
+    })
+    .await;
+    let url = format!("{}/v1/machines/{}/tcp-shares", env.base, env.machine);
+    for (user, status) in [("bob", StatusCode::FORBIDDEN), ("ada", StatusCode::CREATED)] {
+        let r = env
+            .http
+            .post(&url)
+            .bearer_auth(env.token(user))
+            .json(&json!({"token": TOKEN, "target_port": 25565}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status, "{user}");
+    }
 }

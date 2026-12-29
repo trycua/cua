@@ -249,7 +249,7 @@ dependencies = [
  "memchr",
  "proc-macro2",
  "quote",
- "rustc-hash",
+ "rustc-hash 2.1.3",
  "serde",
  "serde_derive",
  "syn 2.0.119",
@@ -458,15 +458,6 @@ checksum = "b6d7b9decdf35d8908a7e3ef02f64c5e9b1695e230154c0e8de3969142d9b94c"
 dependencies = [
  "futures",
  "rustc_version",
-]
-
-[[package]]
-name = "atomic-polyfill"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
-dependencies = [
- "critical-section",
 ]
 
 [[package]]
@@ -1561,16 +1552,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chrono-tz"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
-dependencies = [
- "chrono",
- "phf",
-]
-
-[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1673,15 +1654,6 @@ name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
-
-[[package]]
-name = "cobs"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
-dependencies = [
- "thiserror 2.0.20",
-]
 
 [[package]]
 name = "colorchoice"
@@ -1843,6 +1815,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "countme"
+version = "3.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7704b5fdd17b18ae31c4c1da5a2e0305a2bf17b5249300a9ee9ed7b72114c636"
+
+[[package]]
 name = "cpubits"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1873,7 +1851,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e75b2483e97a5a7da73ac68a05b629f9c53cff58d8ed1c77866079e18b00dba5"
 dependencies = [
  "digest 0.10.7",
- "spin 0.10.1",
+ "spin",
 ]
 
 [[package]]
@@ -2003,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agent-setup"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2021,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agent-threads"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -2032,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agents"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "base64 0.22.1",
  "cua-agent-setup",
@@ -2045,15 +2023,17 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha2 0.10.9",
  "tar",
  "thiserror 2.0.20",
  "tokio",
+ "yaml-edit",
 ]
 
 [[package]]
 name = "cua-auth"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2077,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "cua-byoc"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2107,12 +2087,16 @@ dependencies = [
 
 [[package]]
 name = "cua-chromium-storage"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "base64 0.22.1",
+ "crc32c",
+ "cua-home",
  "cua-teleport-bundle",
+ "libc",
  "rusty-leveldb",
  "serde_json",
+ "snap",
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
@@ -2122,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "cua-cluster"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2153,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "cua-connections"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -2162,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "cua-contrib"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2180,21 +2164,14 @@ dependencies = [
 
 [[package]]
 name = "cua-create-failure"
-version = "0.34.10"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "cua-cursor-motion"
-version = "0.85.1"
+version = "0.36.8"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "cua-daemon"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -2238,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "cua-daemon-core"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2278,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "cua-disk"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "bollard",
@@ -2292,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-contract"
-version = "0.85.1"
+version = "0.88.0"
 dependencies = [
  "schemars",
  "serde",
@@ -2302,23 +2279,19 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-core"
-version = "0.85.1"
+version = "0.88.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
  "cua-driver-contract",
- "fs2",
  "futures-util",
  "icu_normalizer",
  "image",
- "indexmap",
  "jsonschema",
  "libc",
  "memmap2",
  "regex",
- "regorus",
- "rquickjs",
  "rustix",
  "serde",
  "serde_json",
@@ -2338,11 +2311,10 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-sdk"
-version = "0.85.1"
+version = "0.88.0"
 dependencies = [
  "async-trait",
  "core-foundation 0.10.1",
- "cua-cursor-motion",
  "cua-driver-contract",
  "cua-driver-core",
  "cursor-overlay",
@@ -2360,7 +2332,7 @@ dependencies = [
 
 [[package]]
 name = "cua-home"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -2368,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "cua-host"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -2395,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "cua-hotspot"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "futures-util",
  "tokio",
@@ -2403,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "cua-icon-cache"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "cua-home",
  "hex",
@@ -2415,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "cua-image"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2441,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "cua-keyvault"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2468,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "cua-machine-seal"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "cua-home",
@@ -2482,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "cua-media-client"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "cua-media-protocol",
  "cua-media-transport",
@@ -2490,7 +2462,7 @@ dependencies = [
 
 [[package]]
 name = "cua-media-protocol"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -2498,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "cua-media-transport"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "cua-media-protocol",
  "quinn",
@@ -2511,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "cua-mesh"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "base64 0.22.1",
  "boringtun",
@@ -2542,7 +2514,7 @@ dependencies = [
 
 [[package]]
 name = "cua-microvm-init"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -2552,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "cua-proto"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "pbjson",
  "pbjson-build",
@@ -2568,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "cua-push"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2584,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "cua-relay"
-version = "0.23.0"
+version = "0.27.8"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2607,6 +2579,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "socket2",
  "subtle",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
@@ -2623,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "cua-repo-cache"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "cua-home",
  "cua-telemetry",
@@ -2632,6 +2605,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tracing",
  "url",
@@ -2639,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "cua-sandbox-core"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2657,6 +2631,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "rand 0.9.5",
+ "reqwest 0.13.5",
  "rmcp",
  "serde",
  "serde_json",
@@ -2670,7 +2645,7 @@ dependencies = [
 
 [[package]]
 name = "cua-sdk"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2712,9 +2687,10 @@ dependencies = [
 
 [[package]]
 name = "cua-share"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "bytes",
+ "cua-home",
  "cua-sandbox-core",
  "futures-util",
  "hex",
@@ -2724,6 +2700,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "libc",
  "percent-encoding",
  "rand 0.9.5",
  "serde",
@@ -2739,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "cua-snapshot-sync"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2764,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spaces"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -2816,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spaces-contract"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "schemars",
  "serde",
@@ -2857,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spaces-ext"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2871,6 +2848,7 @@ dependencies = [
  "cua-home",
  "cua-host",
  "cua-keyvault",
+ "cua-machine-seal",
  "cua-media-client",
  "cua-media-protocol",
  "cua-media-transport",
@@ -2887,6 +2865,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "pbjson-types",
  "quinn",
  "rand 0.9.5",
  "reqwest 0.12.28",
@@ -2899,11 +2878,12 @@ dependencies = [
  "tokio-tungstenite 0.29.0",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]
 name = "cua-spacesd-client"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2940,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-html5"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "axum",
  "http",
@@ -2948,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-server"
-version = "0.23.0"
+version = "0.27.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3001,11 +2981,12 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
 name = "cua-spacesd-socks"
-version = "0.23.0"
+version = "0.27.8"
 dependencies = [
  "cua-hotspot",
  "futures-util",
@@ -3015,23 +2996,25 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-teleport"
-version = "0.23.0"
+version = "0.27.8"
 dependencies = [
  "cua-chromium-storage",
  "cua-teleport-bundle",
  "hex",
  "ignore",
+ "libc",
  "rand 0.8.8",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "xattr",
  "zeroize",
 ]
 
 [[package]]
 name = "cua-telemetry"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -3044,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "cua-teleport"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "aes 0.8.4",
  "block2 0.6.2",
@@ -3083,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "cua-teleport-bundle"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -3102,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "cua-vmm"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "backhand",
@@ -3121,10 +3104,13 @@ dependencies = [
  "hyper-util",
  "libc",
  "pbjson-types",
+ "plist",
  "png",
+ "rand 0.9.5",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -3134,11 +3120,12 @@ dependencies = [
  "tracing",
  "vnc-rs",
  "windows-sys 0.61.2",
+ "x509-parser",
 ]
 
 [[package]]
 name = "cua-volume"
-version = "0.34.10"
+version = "0.36.8"
 dependencies = [
  "async-trait",
  "cua-home",
@@ -3150,6 +3137,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -3157,21 +3145,15 @@ dependencies = [
 
 [[package]]
 name = "cursor-overlay"
-version = "0.85.1"
+version = "0.88.0"
 dependencies = [
- "anyhow",
- "cua-cursor-motion",
  "cua-driver-contract",
  "cua-driver-core",
  "fontdue",
- "indexmap",
- "postcard",
- "serde",
  "serde_json",
- "sha2 0.10.9",
  "tiny-skia",
+ "tokio",
  "tracing",
- "zstd",
 ]
 
 [[package]]
@@ -3538,18 +3520,6 @@ checksum = "e079f19b08ca6239f47f8ba8509c11cf3ea30095831f7fed61441475edd8c449"
 dependencies = [
  "serde",
 ]
-
-[[package]]
-name = "embedded-io"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
-
-[[package]]
-name = "embedded-io"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "endi"
@@ -4171,13 +4141,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "hash32"
-version = "0.2.1"
+name = "hashbrown"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
-dependencies = [
- "byteorder",
-]
+checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
 
 [[package]]
 name = "hashbrown"
@@ -4208,20 +4175,6 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
-]
-
-[[package]]
-name = "heapless"
-version = "0.7.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
-dependencies = [
- "atomic-polyfill",
- "hash32",
- "rustc_version",
- "serde",
- "spin 0.9.9",
- "stable_deref_trait",
 ]
 
 [[package]]
@@ -5319,15 +5272,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "msvc_spectre_libs"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29e871a9861f3664f18b7e04e9301d4edd55090c2dadb4b1c602e26ab32b1f5b"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6228,24 +6172,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "phf"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "913273894cec178f401a31ec4b656318d95473527be05c0752cc41cdc32be8b7"
-dependencies = [
- "phf_shared",
-]
-
-[[package]]
-name = "phf_shared"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06005508882fb681fd97892ecff4b7fd0fee13ef1aa569f8695dae7ab9099981"
-dependencies = [
- "siphasher",
-]
-
-[[package]]
 name = "pin-project"
 version = "1.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6312,7 +6238,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-linux"
-version = "0.85.1"
+version = "0.88.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -6339,7 +6265,6 @@ dependencies = [
  "sha2 0.10.9",
  "socket2",
  "thiserror 1.0.69",
- "tiny-skia",
  "tokio",
  "tracing",
  "url",
@@ -6357,7 +6282,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.85.1"
+version = "0.88.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6383,7 +6308,6 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "time",
- "tiny-skia",
  "tokio",
  "tracing",
  "uuid",
@@ -6391,7 +6315,7 @@ dependencies = [
 
 [[package]]
 name = "platform-windows"
-version = "0.85.1"
+version = "0.88.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6404,7 +6328,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
- "tiny-skia",
  "tokio",
  "tracing",
  "windows 0.61.3",
@@ -6517,19 +6440,6 @@ dependencies = [
  "shell-words",
  "winapi",
  "winreg",
-]
-
-[[package]]
-name = "postcard"
-version = "1.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6764c3b5dd454e283a30e6dfe78e9b31096d9e32036b5d1eaac7a6119ccb9a24"
-dependencies = [
- "cobs",
- "embedded-io 0.4.0",
- "embedded-io 0.6.1",
- "heapless",
- "serde",
 ]
 
 [[package]]
@@ -6746,7 +6656,7 @@ dependencies = [
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
- "rustc-hash",
+ "rustc-hash 2.1.3",
  "rustls",
  "socket2",
  "thiserror 2.0.20",
@@ -6768,7 +6678,7 @@ dependencies = [
  "rand 0.10.3",
  "rand_pcg",
  "ring",
- "rustc-hash",
+ "rustc-hash 2.1.3",
  "rustls",
  "rustls-pki-types",
  "slab",
@@ -7037,48 +6947,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
-name = "regorus"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "419a0413adeece71e4d4a64fb75adc359cb807496f0dfd10f429517be908b807"
-dependencies = [
- "anyhow",
- "chrono",
- "chrono-tz",
- "data-encoding",
- "globset",
- "indexmap",
- "ipnet",
- "jsonschema",
- "lazy_static",
- "lru",
- "msvc_spectre_libs",
- "num-bigint",
- "num-traits",
- "parking_lot",
- "postcard",
- "rand 0.10.3",
- "regex",
- "semver",
- "serde",
- "serde_json",
- "serde_yaml",
- "spin 0.10.1",
- "thiserror 2.0.20",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "relative-path"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2a073568cd8b9c4825429d3e9fc5f52851b4f97cc1348800689408921e6b8f8"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "reqwest"
 version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7219,32 +7087,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "rquickjs"
-version = "0.14.0"
+name = "rowan"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
+checksum = "417a3a9f582e349834051b8a10c8d71ca88da4211e4093528e36b9845f6b5f21"
 dependencies = [
- "rquickjs-core",
-]
-
-[[package]]
-name = "rquickjs-core"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24"
-dependencies = [
- "hashbrown 0.17.1",
- "relative-path",
- "rquickjs-sys",
-]
-
-[[package]]
-name = "rquickjs-sys"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
-dependencies = [
- "cc",
+ "countme",
+ "hashbrown 0.14.5",
+ "rustc-hash 1.1.0",
+ "text-size",
 ]
 
 [[package]]
@@ -7259,6 +7110,12 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
 ]
+
+[[package]]
+name = "rustc-hash"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
@@ -7657,19 +7514,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
-dependencies = [
- "indexmap",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
-]
-
-[[package]]
 name = "serde_yaml_ng"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7880,15 +7724,6 @@ checksum = "8b8a731ed60e89177c8a7ab05fe0f1511cedd3e70e773f288f9de33a9cfdc21e"
 
 [[package]]
 name = "spin"
-version = "0.9.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-dependencies = [
- "lock_api",
-]
-
-[[package]]
-name = "spin"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
@@ -8078,6 +7913,12 @@ dependencies = [
  "rustix",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "text-size"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f18aa187839b2bdb1ad2fa35ead8c4c2976b64e4363c386d45ac0f7ee85c9233"
 
 [[package]]
 name = "textwrap"
@@ -9032,7 +8873,6 @@ checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
- "rand 0.10.3",
  "serde_core",
  "wasm-bindgen",
 ]
@@ -10052,6 +9892,16 @@ name = "xxhash-rust"
 version = "0.8.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "550a2b930b62486a393c52d5c3b84bff264b28aa437ed64694d31e93b1757af7"
+
+[[package]]
+name = "yaml-edit"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5df55a38673279c691015377f55503186026bc41d448892b01886cb7475cd121"
+dependencies = [
+ "base64 0.22.1",
+ "rowan",
+]
 
 [[package]]
 name = "yamux"

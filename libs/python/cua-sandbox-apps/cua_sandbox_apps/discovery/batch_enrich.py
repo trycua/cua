@@ -173,8 +173,12 @@ async def _brave_search(
             "X-Subscription-Token": api_key,
         }
         params = {"q": query, "count": max_results}
+        # A redirect to another host would take the API key along.
         async with session.get(
-            "https://api.search.brave.com/res/v1/web/search", headers=headers, params=params
+            "https://api.search.brave.com/res/v1/web/search",
+            headers=headers,
+            params=params,
+            allow_redirects=False,
         ) as resp:
             if resp.status == 429:
                 logger.warning("Brave API rate limit hit for %r", query)
@@ -466,6 +470,30 @@ def get_batch_status(job_arn: str, region: str = "us-east-1") -> dict:
 # ---------------------------------------------------------------------------
 
 
+# Every status after which a job does not change any more.
+_FINAL_STATUSES = ("Completed", "PartiallyCompleted", "Failed", "Stopped", "Expired")
+# Bedrock names the output of records.jsonl records.jsonl.out, next to a manifest.json.out.
+_OUTPUT_SUFFIXES = (".jsonl", ".jsonl.gz", ".jsonl.out")
+
+
+def _parse_batch_line(line: str) -> dict:
+    """The app entry in one line of batch output; ``ValueError`` when it has none."""
+    record = json.loads(line)
+    output = record.get("modelOutput") if isinstance(record, dict) else None
+    content = output.get("content") if isinstance(output, dict) else None
+    text = ""
+    for block in content if isinstance(content, list) else []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text = str(block.get("text") or "").strip()
+            break
+    if text.startswith("```"):
+        text = text.split("```")[1].removeprefix("json")
+    entry = json.loads(text)
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+        raise ValueError("the model did not return an app object with a name")
+    return entry
+
+
 def fetch_results(
     job_arn: str,
     output_path: Path,
@@ -489,14 +517,16 @@ def fetch_results(
             resp = bedrock.get_model_invocation_job(jobIdentifier=job_arn)
             status = resp.get("status")
             logger.info("Job status: %s", status)
-            if status in ("Completed", "Failed", "Stopped", "Expired"):
+            if status in _FINAL_STATUSES:
                 break
             time.sleep(poll_interval)
     else:
         resp = bedrock.get_model_invocation_job(jobIdentifier=job_arn)
 
     status = resp.get("status")
-    if status != "Completed":
+    if status == "PartiallyCompleted":
+        logger.warning("Not every record was processed in time; fetching the finished ones")
+    elif status != "Completed":
         logger.error("Job ended with status: %s", status)
         return 0
 
@@ -522,7 +552,7 @@ def fetch_results(
         for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
             for obj in page.get("Contents", []):
                 key = obj["Key"]
-                if not key.endswith(".jsonl") and not key.endswith(".jsonl.gz"):
+                if not key.endswith(_OUTPUT_SUFFIXES):
                     continue
 
                 logger.debug("Fetching %s", key)
@@ -537,30 +567,14 @@ def fetch_results(
                     if not line:
                         continue
                     try:
-                        record = json.loads(line)
-                        # Bedrock batch output format
-                        model_output = record.get("modelOutput", {})
-                        content = model_output.get("content", [])
-                        text = ""
-                        for block in content:
-                            if block.get("type") == "text":
-                                text = block.get("text", "")
-                                break
-
-                        # Parse the JSON the model returned
-                        text = text.strip()
-                        if text.startswith("```"):
-                            text = text.split("```")[1]
-                            if text.startswith("json"):
-                                text = text[4:]
-                        entry = json.loads(text)
-                        name_key = entry.get("name", "").lower().strip()
+                        entry = _parse_batch_line(line)
+                        name_key = entry["name"].lower().strip()
                         if name_key in already_done:
                             continue
                         already_done.add(name_key)
                         out_f.write(json.dumps(entry, default=str) + "\n")
                         count += 1
-                    except (json.JSONDecodeError, KeyError) as e:
+                    except ValueError as e:
                         logger.debug("Parse error on record: %s", e)
                         errors += 1
 

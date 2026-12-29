@@ -136,3 +136,24 @@ async fn a_guest_that_does_not_come_up_in_the_budget_still_fails() {
         "bounded by the budget"
     );
 }
+
+/// "No limit" as the largest duration is a very long wait, not a crash.
+#[tokio::test]
+async fn a_budget_longer_than_the_clock_is_a_long_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let sbx = Sandboxes::builder()
+        .local(SlowPull::new(Duration::ZERO, Duration::ZERO))
+        .state_dir(dir.path())
+        .build();
+    let sb = sbx.create(options(Duration::MAX)).await.unwrap();
+    sb.wait_ready(&[Probe::Tcp(PORT)], Duration::MAX)
+        .await
+        .unwrap();
+    // Nothing listens there: it waits instead of failing.
+    let spacesd = sb.wait_spacesd(Duration::MAX);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), spacesd)
+            .await
+            .is_err()
+    );
+}

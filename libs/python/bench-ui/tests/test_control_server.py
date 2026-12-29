@@ -1,0 +1,331 @@
+"""The control server only obeys callers that have the window's token."""
+
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import types
+from http.client import HTTPConnection
+
+import pytest
+from bench_ui import _session, api
+
+TOKEN = "t0ken"
+
+
+@pytest.fixture
+def child(monkeypatch):
+    # bench_ui.child imports pywebview at module level; a stub is enough here.
+    stub = types.ModuleType("webview")
+    stub.Window = object
+    monkeypatch.setitem(sys.modules, "webview", stub)
+    monkeypatch.delitem(sys.modules, "bench_ui.child", raising=False)
+    from bench_ui import child as mod
+
+    return mod
+
+
+@pytest.fixture(autouse=True)
+def cua_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("CUA_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(api, "_sessions", {})
+    return tmp_path / "home"
+
+
+@pytest.fixture
+def control(child):
+    """The port of a control server, and the JavaScript it ran."""
+    ran = []
+    window = types.SimpleNamespace(evaluate_js=lambda js: ran.append(js) or 42)
+    ready = threading.Event()
+    ready.set()
+    sock = child._listen()
+    child._serve(child._control_app(window, ready, TOKEN), sock)
+    return sock.getsockname()[1], ran
+
+
+def _request(port, path="/eval", method="POST", token=TOKEN, host=None, **headers):
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    body = json.dumps({"javascript": "1", "selector": "#x"})
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        connection.request(method, path, body, {"Host": host or f"127.0.0.1:{port}", **headers})
+        response = connection.getresponse()
+        return response.status, response.read().decode()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("path", ["/eval", "/rect"])
+def test_token_is_accepted(control, path):
+    port, ran = control
+    assert _request(port, path)[0] == 200
+    assert len(ran) == 1
+
+
+@pytest.mark.parametrize("path", ["/eval", "/rect", "/other"])
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Authorization": ""},
+        {"Authorization": "Bearer "},
+        {"Authorization": "Bearer wrong"},
+        {"Authorization": TOKEN},
+        {"Authorization": f"Basic {TOKEN}"},
+        {"Authorization": f"Bearer {TOKEN}x"},
+        {"Authorization": "Bearer \u00e9"},
+    ],
+)
+def test_requests_without_the_token_are_refused(control, path, headers):
+    port, ran = control
+    assert _request(port, path, token=None, **headers)[0] == 401
+    assert not ran
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "LOCALHOST", "[::1]"])
+@pytest.mark.parametrize("suffix", ["", ":80"])
+def test_loopback_hosts_are_accepted(control, host, suffix):
+    assert _request(control[0], host=host + suffix)[0] == 200
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["evil.example", "127.0.0.1.evil.example", "localhost:80:80", "localhost:", "10.0.2.2", "::1"],
+)
+def test_other_hosts_are_refused(control, host):
+    port, ran = control
+    assert _request(port, host=host)[0] == 403
+    assert not ran
+
+
+def test_a_request_without_a_host_is_refused(control):
+    port, ran = control
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(
+            f"POST /eval HTTP/1.0\r\nAuthorization: Bearer {TOKEN}\r\n\r\n".encode("ascii")
+        )
+        assert b" 403 " in sock.recv(4096).split(b"\r\n")[0]
+    assert not ran
+
+
+def test_origins(control):
+    port, ran = control
+    for origin in ("null", "https://evil.example", f"http://127.0.0.1:{port + 1}", ""):
+        assert _request(port, Origin=origin)[0] == 403
+    assert not ran
+    assert _request(port, Origin=f"http://127.0.0.1:{port}")[0] == 200
+
+
+def test_a_control_server_needs_a_token(child):
+    with pytest.raises(ValueError):
+        child._control_app(None, threading.Event(), "")
+
+
+def test_content_is_served_without_control_endpoints(child, tmp_path):
+    (tmp_path / "index.html").write_text("folder", encoding="utf-8")
+    for app, path, text in (
+        (child._content_app(html_content="inline"), "/", "inline"),
+        (child._content_app(folder_path=str(tmp_path)), "/index.html", "folder"),
+    ):
+        sock = child._listen()
+        child._serve(app, sock)
+        port = sock.getsockname()[1]
+        assert _request(port, path, "GET", token=None) == (200, text)
+        assert _request(port, path, "GET", token=None, host="evil.example")[0] == 403
+        for endpoint in ("/eval", "/rect"):
+            assert _request(port, endpoint)[0] in (404, 405)
+
+
+def test_client_from_another_process_finds_the_token(control, monkeypatch):
+    port, ran = control
+    # A proxy from the environment must not see the token.
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    _session.save(os.getpid(), _session.Session(port, TOKEN))
+    code = f"import bench_ui; print(bench_ui.execute_javascript({os.getpid()}, 'js'))"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.stdout.strip() == "42", result.stderr
+    assert ran == ["js"]
+
+
+def test_launch_window_gives_each_child_its_own_token(monkeypatch, cua_home):
+    configs = []
+
+    def popen(argv, **kwargs):
+        if os.name == "posix":
+            assert stat.S_IMODE(os.stat(argv[-1]).st_mode) == 0o600
+        with open(argv[-1], encoding="utf-8") as file:
+            configs.append(json.load(file))
+        assert configs[-1]["token"] not in " ".join(argv)
+        line = json.dumps({"pid": os.getpid(), "port": 1234})
+        return types.SimpleNamespace(stdout=types.SimpleNamespace(readline=lambda: line))
+
+    monkeypatch.setattr(api.subprocess, "Popen", popen)
+    for _ in range(2):
+        pid = api.launch_window(html="x")
+        assert _session.load(pid) == (1234, configs[-1]["token"])
+    first, second = (config["token"] for config in configs)
+    assert first != second
+    assert len(first) >= 43
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+def test_records_are_private(cua_home):
+    _session.save(os.getpid(), _session.Session(1, TOKEN))
+    directory = cua_home / "bench-ui"
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    (record,) = directory.iterdir()
+    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+
+    directory.chmod(0o755)
+    with pytest.raises(RuntimeError, match="not a private directory"):
+        _session.load(os.getpid())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks")
+def test_a_symlinked_record_directory_is_refused(cua_home, tmp_path):
+    (tmp_path / "elsewhere").mkdir(mode=0o700)
+    cua_home.mkdir()
+    (cua_home / "bench-ui").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(RuntimeError, match="not a private directory"):
+        _session.save(os.getpid(), _session.Session(1, TOKEN))
+
+
+def test_a_record_of_an_earlier_process_is_not_used(monkeypatch):
+    _session.save(os.getpid(), _session.Session(1, TOKEN))
+    started = _session._start_time(os.getpid())
+    monkeypatch.setattr(_session, "_start_time", lambda pid: started + 60)
+    with pytest.raises(RuntimeError, match="No bench-ui window"):
+        _session.load(os.getpid())
+
+
+def test_start_time_on_linux_is_the_starttime_field(monkeypatch):
+    # proc(5): starttime is field 22; the name (field 2) can hold spaces and ")".
+    line = "7 (a) b) " + " ".join(["S", *map(str, range(4, 53))])
+    monkeypatch.setattr(_session.sys, "platform", "linux")
+    monkeypatch.setattr(_session.Path, "read_text", lambda *args, **kwargs: line)
+    assert _session._start_time(7) == 22.0
+
+
+def test_records_of_closed_windows_are_dropped(cua_home):
+    closed = subprocess.Popen([sys.executable, "-c", ""])
+    closed.wait()
+    _session.save(closed.pid, _session.Session(1, TOKEN))
+    _session.save(os.getpid(), _session.Session(2, TOKEN))
+    assert [path.name for path in (cua_home / "bench-ui").iterdir()] == [f"{os.getpid()}.json"]
+
+
+def _launch(monkeypatch, code):
+    """``launch_window`` with ``code`` as its child process; returns it and the child."""
+    children = []
+    real_popen = subprocess.Popen
+
+    def popen(argv, **kwargs):
+        children.append(real_popen([sys.executable, "-u", "-c", code], **kwargs))
+        return children[-1]
+
+    monkeypatch.setattr(api.subprocess, "Popen", popen)
+    try:
+        return api.launch_window(html="x"), children[0]
+    except Exception as error:
+        return error, children[0]
+
+
+def test_launch_window_skips_warnings_before_the_startup_line(monkeypatch):
+    code = (
+        "import json, os, sys, time\n"
+        "print('Gtk-WARNING: no theme', file=sys.stderr)\n"
+        "print(json.dumps({'pid': os.getpid(), 'port': 1234}))\n"
+        "time.sleep(60)"
+    )
+    pid, child = _launch(monkeypatch, code)
+    try:
+        assert pid == child.pid
+        assert _session.load(pid).port == 1234
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.parametrize(
+    "code, message",
+    [
+        ("raise SystemExit('no display')", "it ended.*no display"),
+        ("import time; print('[1]'); time.sleep(20)", "not ready after 2 s"),
+        ("import time; print('{\"port\": null}'); time.sleep(20)", ""),
+    ],
+    ids=["ended", "stuck", "bad-port"],
+)
+def test_a_failed_launch_leaves_no_window_behind(monkeypatch, code, message):
+    monkeypatch.setattr(api, "_LAUNCH_TIMEOUT", 2.0, raising=False)
+    error, child = _launch(monkeypatch, code)
+    running = child.poll() is None
+    if running:
+        child.kill()
+        child.wait()
+    assert not running
+    if message:
+        assert isinstance(error, RuntimeError)
+        assert re.search(message, str(error), re.DOTALL)
+
+
+def test_failing_javascript_runs_once(child, monkeypatch):
+    ran = []
+
+    def evaluate_js(js):
+        ran.append(js)
+        raise RuntimeError("ReferenceError: nope")
+
+    ready = threading.Event()
+    ready.set()
+    sock = child._listen()
+    window = types.SimpleNamespace(evaluate_js=evaluate_js)
+    child._serve(child._control_app(window, ready, TOKEN), sock)
+    monkeypatch.setattr(api, "_sessions", {1: _session.Session(sock.getsockname()[1], TOKEN)})
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: None)
+
+    with pytest.raises(RuntimeError, match="ReferenceError: nope"):
+        api.execute_javascript(1, "submitOrder(); nope()")
+    assert ran == ["submitOrder(); nope()"]
+
+
+def test_javascript_is_sent_again_until_the_window_is_ready(monkeypatch):
+    answers = [{"error": "window_not_ready"}, {"error": "window_not_ready"}, {"result": None}]
+    monkeypatch.setattr(api, "_sessions", {1: _session.Session(1, TOKEN)})
+    monkeypatch.setattr(api, "_post_json", lambda *args: answers.pop(0))
+    assert api.execute_javascript(1, "js") is None
+    assert not answers
+
+
+def test_a_page_that_never_answers_does_not_block_other_calls(child):
+    release = threading.Event()
+    started = threading.Event()
+
+    def evaluate_js(js):
+        if js == "1":  # from /eval
+            started.set()
+            release.wait(10)
+        return 42
+
+    ready = threading.Event()
+    ready.set()
+    sock = child._listen()
+    window = types.SimpleNamespace(evaluate_js=evaluate_js)
+    child._serve(child._control_app(window, ready, TOKEN), sock)
+    port = sock.getsockname()[1]
+    stuck = threading.Thread(target=_request, args=(port, "/eval"), daemon=True)
+    stuck.start()
+    try:
+        assert started.wait(5)
+        begin = time.monotonic()
+        assert _request(port, "/rect")[0] == 200
+        assert time.monotonic() - begin < 3
+    finally:
+        release.set()
+        stuck.join(5)

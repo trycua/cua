@@ -6,7 +6,7 @@ use cua_spacesd_client::{
     Command, ConnectOptions, Error, FileAccess, Keepalive, ProcessEvent, ProcessRef, Replay,
     RetryPolicy, RunAsMode, SpacesdClient, StaticBearer, Transport, TransportPreference,
     UploadOptions, pb,
-    testing::{CutProxy, MockAuth, MockGateway, MockServer},
+    testing::{AgentRunsPage, CutProxy, MockAuth, MockGateway, MockServer},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -396,6 +396,39 @@ async fn small_upload_download_and_typed_errors(t: Transport) {
         .unwrap();
     assert_eq!(r.sha256, sha(&body[..1000]));
     assert_eq!(std::fs::read(&out).unwrap(), body[..1000].to_vec());
+
+    // A name as long as the filesystem allows still downloads.
+    let long = dir.path().join("n".repeat(255));
+    env.download_to_file("/tmp/b.bin", &long, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&long).unwrap(), body[..1000].to_vec());
+
+    // A new file is private, a replaced one keeps its mode, and a replaced
+    // link does not pass on its target's.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &std::path::Path| {
+            let meta = std::fs::symlink_metadata(p).unwrap();
+            assert!(meta.is_file());
+            meta.permissions().mode() & 0o7777
+        };
+        assert_eq!(mode(&out), 0o600);
+        for old in [0o600, 0o640, 0o755] {
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(old)).unwrap();
+            env.download_to_file("/tmp/b.bin", &out, Default::default())
+                .await
+                .unwrap();
+            assert_eq!(mode(&out), old);
+        }
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&out, &link).unwrap();
+        env.download_to_file("/tmp/b.bin", &link, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(mode(&link), 0o600);
+    }
 
     // A failed download leaves an existing local file intact and no temp
     // file behind.
@@ -863,6 +896,9 @@ async fn desktop_readiness_follows_the_health_component() {
         .await
         .unwrap();
     assert!(r.ready && r.reported, "{r:?}");
+    // "No limit" is no overflow.
+    let r = env.wait_desktop_ready(Duration::MAX).await.unwrap();
+    assert!(r.ready, "{r:?}");
 }
 
 /// An agent that predates `run_as` and file metadata would ignore both
@@ -1033,4 +1069,138 @@ async fn sudo_is_the_fallback_for_older_and_sudo_agents_only() {
             1
         );
     }
+}
+
+/// A page of `count` runs after `after`, always with another to follow.
+fn endless_page(after: &str, count: u64) -> pb::ListAgentRunsResponse {
+    let first = after
+        .strip_prefix("run-")
+        .map_or(0, |n| n.parse::<u64>().unwrap() + 1);
+    let runs: Vec<_> = (first..first + count)
+        .map(|n| pb::AgentRunRecord {
+            run_id: format!("run-{n:08}"),
+            ..Default::default()
+        })
+        .collect();
+    let next_run_id = runs.last().unwrap().run_id.clone();
+    pb::ListAgentRunsResponse { runs, next_run_id }
+}
+
+#[tokio::test]
+async fn a_list_of_runs_that_never_ends_is_an_error() {
+    let cases: [(AgentRunsPage, u64, &str); 2] = [
+        // The cursor always goes up.
+        (|after| endless_page(after, 1), 100, "100 pages"),
+        // Full pages reach the limit of runs before that of pages.
+        (|after| endless_page(after, 1000), 51, "50000 agent runs"),
+    ];
+    for (page, calls, why) in cases {
+        let srv = server().await;
+        *srv.state.agent_runs_page.lock().unwrap() = Some(page);
+        let env = connect_to(&srv.url(), Transport::Native).await;
+        let requests = || srv.state.observed.grpc_requests.load(Ordering::Relaxed);
+        let before = requests();
+        let error = env.agent_run_records().await.unwrap_err();
+        assert!(
+            matches!(&error, Error::Protocol(m) if m.contains(why)),
+            "{error:?}"
+        );
+        assert_eq!(requests() - before, calls);
+    }
+}
+
+#[tokio::test]
+async fn a_list_of_runs_may_take_every_page_allowed() {
+    let srv = server().await;
+    // The mock serves one run a page.
+    let runs = endless_page("", 100).runs;
+    *srv.state.agent_runs.lock().unwrap() = Some(runs.clone());
+    let env = connect_to(&srv.url(), Transport::Native).await;
+    assert_eq!(env.agent_run_records().await.unwrap(), Some(runs));
+}
+
+#[tokio::test]
+async fn download_under_never_leaves_the_folder_or_replaces_a_file() {
+    let srv = MockServer::start(MockAuth::default()).await;
+    srv.state.put_file("/f", b"guest".to_vec());
+    let env = connect_to(&srv.url(), Transport::Native).await;
+    let host = tempfile::tempdir().unwrap();
+    let root = host.path().join("root");
+    let outside = host.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let kind = |e: Error| match e {
+        Error::Io(e) => e.kind(),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let r = env
+        .download_under("/f", &root, "a/b.txt", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(r.sha256, sha(b"guest"));
+    let landed = root.join("a").join("b.txt");
+    assert_eq!(std::fs::read(&landed).unwrap(), b"guest");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&landed).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // A file already there stays as it is.
+    std::fs::write(&landed, b"mine").unwrap();
+    let e = env
+        .download_under("/f", &root, "a/b.txt", Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(kind(e), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&landed).unwrap(), b"mine");
+
+    for bad in [
+        r"..\..\Startup\x.bat",
+        "../outside/x",
+        "/outside/x",
+        r"C:\evil.txt",
+        "C:evil.txt",
+        r"\\server\share\x",
+        "CON",
+        "a/NUL.txt",
+        "COM1",
+        "nul\0byte",
+        "",
+    ] {
+        let e = env
+            .download_under("/f", &root, bad, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(kind(e), std::io::ErrorKind::InvalidInput, "{bad:?}");
+    }
+
+    // Neither a linked folder nor a linked file (dangling or not) is
+    // written through.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        std::fs::write(outside.join("kept"), b"mine").unwrap();
+        symlink(&outside, root.join("dir")).unwrap();
+        symlink(outside.join("kept"), root.join("file")).unwrap();
+        symlink(outside.join("new"), root.join("dangling")).unwrap();
+        for rel in ["dir/x", "file", "dangling"] {
+            let e = env
+                .download_under("/f", &root, rel, Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(kind(e), std::io::ErrorKind::AlreadyExists, "{rel}");
+        }
+        assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"mine");
+    }
+    let left = std::fs::read_dir(&outside).unwrap().count();
+    assert_eq!(left, usize::from(cfg!(unix)));
+
+    // A failed download leaves nothing behind.
+    env.download_under("/nope", &root, "a/c.txt", Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(std::fs::read_dir(root.join("a")).unwrap().count(), 1);
 }

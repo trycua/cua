@@ -1169,6 +1169,18 @@ fn run_pointer_action(
     if let Some(code) = background_refusal_code(&response, delivery) {
         return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
     }
+    if delivery == "foreground" && addressing == "ax" && kwin_gates_element_gesture(action) {
+        assert!(
+            response.is_error()
+                && response.structured()["code"] == "foreground_unavailable"
+                && response.structured()["effect"] == "refused",
+            "{}: {action} by element did not refuse exactly: {}",
+            fixture.name,
+            response.raw
+        );
+        let code = RefusalCode::ForegroundUnavailable;
+        return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
+    }
     assert!(
         !response.is_error(),
         "{}: {action} {addressing}/{delivery} failed: {}",
@@ -1186,6 +1198,13 @@ fn run_pointer_action(
         );
     }
     delivered_observation()
+}
+
+/// Whether KWin leaves this gesture on an element without a route. AT-SPI has no
+/// such action, and KWin's input gate takes only a point the caller verified,
+/// not one the driver derives from the element's frame.
+fn kwin_gates_element_gesture(action: &str) -> bool {
+    matches!(action, "right_click" | "double_click") && cua_driver_testkit::e2e::kwin_session()
 }
 
 fn delivered_observation() -> Observation {
@@ -1288,8 +1307,14 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
             .expect("canonical macOS harness must specify its authorized daemon socket");
         CuaDriver::connect(Some(socket)).expect("connect SDK to authorized macOS daemon")
     };
+    // KWin grants its interfaces to the registered driver only, and a window
+    // handle there belongs to the process that listed the window, so the SDK
+    // talks to the daemon that listed the fixture's.
     #[cfg(not(target_os = "macos"))]
-    let sdk = {
+    let sdk = if cua_driver_testkit::e2e::kwin_session() {
+        CuaDriver::connect(Some(fixture.driver.socket().to_owned()))
+            .expect("connect SDK to the fixture's KWin daemon")
+    } else {
         use cua_driver_sdk::{
             ConfiguredDriverOptions, RuntimeAuthorizationOptions, SessionPermissionMode,
         };
@@ -1388,7 +1413,7 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
         assert!(
             matches!(mismatch, DriverError::Tool { ref tool, ref error_code, .. }
             if tool == "click" && matches!(error_code.as_str(),
-                "conflicting_element_target" | "window_target_not_found" | "window_target_mismatch")),
+                "conflicting_element_target" | "window_not_found" | "window_pid_mismatch")),
             "expected typed window-identity refusal, got {mismatch:?}"
         );
         thread::sleep(Duration::from_millis(150));
@@ -1967,17 +1992,17 @@ fn shared_case_with_native_hyprland(
         Vec::new()
     } else if cfg!(target_os = "windows") && delivery_kind == Delivery::Background {
         match (spec.name, action, targeting) {
-            ("electron", "right_click" | "double_click" | "drag", _) => {
-                vec![RefusalCode::BackgroundOccluded]
+            // A posted wheel needs a visible page, and the sentinel covers this
+            // one. An indexed scroll container goes through UIA's ScrollPattern
+            // instead, with the host shielded from self-activation, so it is
+            // delivered (and the focus sentinel proves nothing moved).
+            ("electron", "right_click" | "double_click" | "drag", _)
+            | ("electron", "scroll", Targeting::Px) => {
+                vec![RefusalCode::TargetOccluded]
             }
-            // An indexed scroll container is scrolled through UIA's ScrollPattern
-            // with the host shielded from self-activation, so it is delivered
-            // (and the focus sentinel proves nothing moved). A pixel-addressed
-            // scroll has no such route and stays refused.
-            ("electron", "scroll", Targeting::Ax) => Vec::new(),
             (
                 "electron",
-                "type_text" | "type_submit" | "press_key" | "hotkey" | "scroll" | "editor_save",
+                "type_text" | "type_submit" | "press_key" | "hotkey" | "editor_save",
                 _,
             ) => {
                 vec![RefusalCode::BackgroundUnavailable]
@@ -1988,7 +2013,7 @@ fn shared_case_with_native_hyprland(
             ("tauri", "type_text" | "type_submit" | "editor_save", Targeting::Ax) => {
                 vec![RefusalCode::BackgroundUnavailable]
             }
-            ("tauri", "drag", Targeting::Px) => vec![RefusalCode::BackgroundOccluded],
+            ("tauri", "drag", Targeting::Px) => vec![RefusalCode::TargetOccluded],
             _ => Vec::new(),
         }
     } else if cfg!(target_os = "macos") && delivery_kind == Delivery::Background {
@@ -1996,8 +2021,8 @@ fn shared_case_with_native_hyprland(
             ("electron", "type_text" | "type_submit" | "editor_save", Targeting::Ax) => {
                 vec![RefusalCode::BackgroundUnavailable]
             }
-            // Electron scroll is delivered in the background through
-            // accessibility (reveal scroll), including inner scrollers.
+            // Electron drops background wheel events, so scroll refuses.
+            ("electron", "scroll", _) => vec![RefusalCode::BackgroundUnavailable],
             // The shared drag cell is a pointer-event drag, which the
             // background window-routed drag delivers (CUA-1207). Electron
             // takes it from the app's main process, which holds the button
@@ -2051,10 +2076,15 @@ fn shared_case_with_native_hyprland(
             }
             _ => Vec::new(),
         }
+    } else if delivery_kind == Delivery::Foreground
+        && targeting == Targeting::Ax
+        && kwin_gates_element_gesture(action)
+    {
+        vec![RefusalCode::ForegroundUnavailable]
     } else {
         Vec::new()
     };
-    let expected_background_refusal = !expected_refusals.is_empty();
+    let expected_refusal = !expected_refusals.is_empty();
     let mut oracles = vec![OracleKind::FixtureState];
     if delivery_kind == Delivery::Background {
         oracles.extend([
@@ -2067,7 +2097,7 @@ fn shared_case_with_native_hyprland(
         {
             oracles.push(OracleKind::Cursor);
         }
-        if !expected_background_refusal
+        if !expected_refusal
             && cfg!(target_os = "windows")
             && (matches!(action, "press_key" | "hotkey" | "type_submit")
                 || (action == "type_text" && targeting == Targeting::Px))
@@ -2119,7 +2149,7 @@ fn shared_case_with_native_hyprland(
         route,
         oracles,
     );
-    if expected_background_refusal {
+    if expected_refusal {
         case.expecting_refusal(expected_refusals)
     } else {
         case
@@ -2506,7 +2536,7 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
                     response.raw
                 );
                 assert!(
-                    response.text().contains("key equivalent of Edit > Paste"),
+                    response.text().contains("the menu command Edit > Paste"),
                     "{}: background Cmd+V ({addressing}) did not run Edit > Paste: {}",
                     fixture.name,
                     response.raw
@@ -2529,6 +2559,65 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
         return;
     }
     assert!(selected > 0, "no WebKit paste cells were selected");
+    resume_first_failure(failure);
+}
+
+/// set_value with a numeric-looking value on a web text input puts that exact
+/// text in the page. Chromium takes a CFNumber AXValue write on a text input
+/// as success and empties the field.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn web_set_value_keeps_numeric_text_exact() {
+    const VALUE: &str = "007";
+    let mut failure = None;
+    let mut selected = 0usize;
+    for spec in host_specs() {
+        let case = CaseSpec::delivered(
+            format!("macos-{}-set-value-numeric-text-ax-background", spec.name),
+            spec.name,
+            "platform-webview",
+            "set_value_numeric_text",
+            Targeting::Ax,
+            Delivery::Background,
+            Scope::Window,
+            cua_driver_testkit::e2e::DriverRoute::MacosAxValue,
+            vec![OracleKind::FixtureState],
+        );
+        if !cell_selected(&case) {
+            continue;
+        }
+        selected += 1;
+        let result = run_host_case_with_outcome(case, &spec, |fixture| {
+            let state = snapshot(fixture);
+            let mut args =
+                action_target_args(fixture, &state, "keyboard-input", "ax", "background");
+            args.as_object_mut()
+                .expect("action arguments object")
+                .remove("delivery_mode");
+            args["value"] = serde_json::json!(VALUE);
+            let response = fixture.driver.call("set_value", args);
+            assert!(
+                !response.is_error(),
+                "{}: set_value failed: {}",
+                fixture.name,
+                response.raw
+            );
+            assert_fixture_value(fixture, "keyboard-input", VALUE);
+            delivered_observation()
+        });
+        if failure.is_none() {
+            failure = result;
+        }
+    }
+    let filtered = ["CUA_E2E_HARNESS_FILTER", "CUA_E2E_CELL_FILTER"]
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|filter| !filter.trim().is_empty()));
+    if selected == 0 && filtered {
+        eprintln!("no web set_value rows matched CUA_E2E_HARNESS_FILTER or CUA_E2E_CELL_FILTER");
+        return;
+    }
+    assert!(selected > 0, "no web set_value cells were selected");
     resume_first_failure(failure);
 }
 

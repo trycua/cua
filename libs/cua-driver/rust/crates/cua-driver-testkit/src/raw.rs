@@ -95,7 +95,7 @@ impl RawDriver {
         };
         let mut command = Command::new(&bin);
         command
-            .args(["mcp", "--socket", &daemon.socket])
+            .args(["mcp", "--legacy-mcp", "--socket", &daemon.socket])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

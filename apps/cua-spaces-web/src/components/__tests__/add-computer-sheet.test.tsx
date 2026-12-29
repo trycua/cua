@@ -49,7 +49,15 @@ const neverUsed = (base: DataAdapter): Override => ({
     ((await base.call("devices.pairingCodes", {})) as PairingCode[]).map((c) => ({ ...c, state: c.state === "used" ? "active" : c.state, machine: null })),
 });
 
-function Harness(props: { team?: string | null; initialView?: AddView; initialCode?: string; pollMs?: number; settleMs?: number }) {
+function Harness(props: {
+  team?: string | null;
+  initialView?: AddView;
+  initialCode?: string;
+  initialRelay?: string | null;
+  open?: boolean;
+  pollMs?: number;
+  settleMs?: number;
+}) {
   const { data: machines = [] } = useMachines();
   return (
     <>
@@ -84,6 +92,11 @@ const method = (v: string) => {
 };
 const status = () => document.querySelector("[data-add-status]")?.textContent ?? "";
 const prompt = () => document.querySelector<HTMLTextAreaElement>("#add-agent-prompt")!;
+const consent = () => screen.getByRole("checkbox");
+const agreed = () => consent().getAttribute("aria-checked") === "true";
+const submitButton = () => document.querySelector<HTMLButtonElement>("[data-join-submit]")!;
+const typeCode = (value: string) => fireEvent.change(screen.getByLabelText("Code"), { target: { value } });
+const relayShown = () => document.querySelector("[data-join-relay] dd")?.textContent;
 const back = () => fireEvent.click(document.querySelector("[data-add-back]")!);
 
 describe("Add a machine: the methods", () => {
@@ -478,26 +491,139 @@ describe("Have a code? Enter it (this machine joins)", () => {
     fireEvent.change(screen.getByLabelText("Code"), { target: { value: "k7qm 4xpb" } });
     expect(submit.disabled).toBe(true);
     fireEvent.change(screen.getByLabelText("Code"), { target: { value: "https://cua.ai/add/k7qm-4xpb-2rhd?relay=https://relay.example.com" } });
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(consent());
     expect(submit.disabled).toBe(false);
     fireEvent.click(submit);
     await waitFor(() => expect(document.querySelector("[data-join-joined]")?.textContent).toBe("Added this computer"));
     expect(joined[0]).toMatchObject({ code: "K7QM4XPB2RHD", relay: "https://relay.example.com" });
   });
 
-  it("a cua://add link opens it with the code filled in, and nothing joins until Add", async () => {
+  it("a cua://add link opens it with the code filled in, and nothing joins until the person agrees and presses Add", async () => {
     const joined: unknown[] = [];
     const { adapter } = host({}, { "host.joinWithCode": (args) => (joined.push(args), Promise.resolve({})) });
     await mount(adapter, { initialView: "enter", initialCode: "K7QM4XPB2RHD" });
     expect(view()).toBe("enter");
     expect((screen.getByLabelText("Code") as HTMLInputElement).value).toBe("K7QM-4XPB-2RHD");
+    expect(agreed()).toBe(false);
+    expect(submitButton().disabled).toBe(true);
+    // Enter in the field submits the form without the button.
+    fireEvent.submit(document.querySelector("[data-join-with-code]")!);
     await act(() => new Promise((r) => setTimeout(r, 50)));
     expect(joined).toEqual([]);
+    fireEvent.click(consent());
+    expect(submitButton().disabled).toBe(false);
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(document.querySelector("[data-join-joined]")).toBeTruthy());
+    expect(joined).toEqual([{ code: "K7QM4XPB2RHD", relay: null }]);
+  });
+
+  it("says where the code came from, its relay, that the account is not verified, and what joining allows", async () => {
+    const { adapter } = host();
+    await mount(adapter, { initialView: "enter", initialCode: "K7QM4XPB2RHD", initialRelay: "https://relay.example.com" });
+    const terms = document.querySelector("[data-join-terms]")!;
+    expect(terms.textContent).toContain("A link you opened filled in this code.");
+    expect(relayShown()).toBe("https://relay.example.com");
+    expect(terms.textContent).toContain("This isn't Cua's own relay.");
+    expect(document.querySelector("[data-join-account]")?.textContent).toContain("Not verified.");
+    expect(document.querySelector("[data-join-access]")?.textContent).toBe(
+      "Joining adds this computer to the account or team the code was made for. They can connect to this computer and create and run Spaces on it until you stop sharing it.",
+    );
+    expect(consent().closest("label")?.textContent).toBe(
+      "I trust this code and relay, and I allow the code's account or team to connect to this computer and run Spaces on it.",
+    );
+    expect(consent().getAttribute("aria-describedby")).toBe(terms.id);
+  });
+
+  it("a typed code names Cua's own relay, and can be agreed to only once it is whole", async () => {
+    const { adapter } = host();
+    await mount(adapter, { initialView: "enter" });
+    expect(relayShown()).toBe("https://relay.cua.ai");
+    expect(document.querySelector("[data-join-relay-other]")).toBeNull();
+    fireEvent.click(consent());
+    expect(agreed()).toBe(false);
+    typeCode("K7QM-4XPB-2RHD");
+    expect(document.querySelector("[data-join-from-link]")).toBeNull();
+    expect(submitButton().disabled).toBe(true);
+    fireEvent.click(consent());
+    expect(submitButton().disabled).toBe(false);
+    fireEvent.click(consent());
+    expect(submitButton().disabled).toBe(true);
+  });
+
+  it("another code or relay has to be agreed to again, also when the first one comes back", async () => {
+    const { adapter } = host();
+    await mount(adapter, { initialView: "enter", initialCode: "K7QM4XPB2RHD" });
+    for (const next of [
+      "K7QM-4XPB-9TCW",
+      "K7QM-4XPB-2RHD",
+      "https://cua.ai/add/K7QM-4XPB-2RHD?relay=https://relay.example.com",
+      "https://cua.ai/add/K7QM-4XPB-2RHD?relay=https://other.example.com",
+    ]) {
+      fireEvent.click(consent());
+      expect(agreed()).toBe(true);
+      typeCode(next);
+      expect(agreed()).toBe(false);
+      expect(submitButton().disabled).toBe(true);
+    }
+    expect(relayShown()).toBe("https://other.example.com");
+  });
+
+  it("a new link, a new relay or opening the sheet again starts without consent", async () => {
+    const { adapter } = host();
+    const page = (props: Parameters<typeof Harness>[0]) => (
+      <BridgeProvider adapter={adapter} core={unavailableCore("test: no core")}>
+        <Harness initialView="enter" {...props} />
+      </BridgeProvider>
+    );
+    const first = { initialCode: "K7QM4XPB2RHD", initialRelay: "https://relay.example.com" };
+    const { rerender } = render(page(first));
+    await waitFor(() => expect(submitButton()).toBeTruthy());
+    const agree = () => {
+      fireEvent.click(consent());
+      expect(submitButton().disabled).toBe(false);
+    };
+    agree();
+    rerender(page({ ...first, initialRelay: "https://other.example.com" }));
+    expect(relayShown()).toBe("https://other.example.com");
+    expect(submitButton().disabled).toBe(true);
+    agree();
+    rerender(page({ ...first, initialCode: "K7QM4XPB9TCW" }));
+    expect(submitButton().disabled).toBe(true);
+    agree();
+    rerender(page({ ...first, initialCode: "K7QM4XPB9TCW", open: false }));
+    await waitFor(() => expect(sheet()).toBeNull());
+    rerender(page({ ...first, initialCode: "K7QM4XPB9TCW" }));
+    await waitFor(() => expect(submitButton()).toBeTruthy());
+    expect(agreed()).toBe(false);
+    expect(submitButton().disabled).toBe(true);
+  });
+
+  it("the link's relay does not follow a different code", async () => {
+    const joined: unknown[] = [];
+    const { adapter } = host({}, { "host.joinWithCode": (args) => (joined.push(args), Promise.resolve({})) });
+    await mount(adapter, { initialView: "enter", initialCode: "K7QM4XPB2RHD", initialRelay: "https://relay.example.com" });
+    typeCode("K7QM-4XPB-9TCW");
+    expect(relayShown()).toBe("https://relay.cua.ai");
+    fireEvent.click(consent());
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(joined).toEqual([{ code: "K7QM4XPB9TCW", relay: null }]));
+  });
+
+  it("a relay address that can't be used is said so and can't be joined", async () => {
+    const { adapter } = host();
+    await mount(adapter, { initialView: "enter", initialCode: "K7QM4XPB2RHD", initialRelay: "https://relay.cua.ai@relay.example.com" });
+    expect(document.querySelector("[data-join-relay-invalid]")).toBeTruthy();
+    fireEvent.click(consent());
+    expect(agreed()).toBe(false);
+    expect(submitButton().disabled).toBe(true);
   });
 
   it("a code that fails says why, in words", async () => {
     const { adapter } = host({}, { "host.joinWithCode": () => Promise.reject(new Error("pairing code expired")) });
     await mount(adapter, { initialView: "enter", initialCode: "K7QM4XPB2RHD" });
-    fireEvent.click(document.querySelector("[data-join-submit]")!);
+    fireEvent.click(consent());
+    fireEvent.click(submitButton());
     await waitFor(() => expect(document.querySelector("[data-join-error]")).toBeTruthy());
   });
 });

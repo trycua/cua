@@ -185,16 +185,6 @@ select:hover {
   margin: 0 0 10px;
 }
 
-.tabs {
-  display: flex;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-
-.tabs [aria-selected='true'] {
-  border-color: var(--blue);
-}
-
 pre {
   margin: 0 0 10px;
   padding: 14px 16px;

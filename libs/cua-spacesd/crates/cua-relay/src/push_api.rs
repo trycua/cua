@@ -32,7 +32,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -181,7 +182,7 @@ async fn account(relay: &Relay, headers: &HeaderMap) -> Result<Identity, Respons
             "missing account token",
         ));
     };
-    oidc.validate(token).await.map_err(|e| {
+    relay.account_for_token(oidc, token).await.map_err(|e| {
         auth_log::rejected(headers, Route::Devices, e.reason, Some(&e.facts));
         error(
             StatusCode::UNAUTHORIZED,
@@ -199,15 +200,31 @@ async fn phone(relay: &Relay, headers: &HeaderMap) -> Result<Identity, Response>
     Ok(who)
 }
 
-async fn status(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let cfg = match config(&relay) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let who = match phone(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
+struct PushAccount(PushConfig, Identity);
+
+impl FromRequestParts<Relay> for PushAccount {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let cfg = config(state)?.clone();
+        let who = account(state, &parts.headers).await?;
+        Ok(Self(cfg, who))
+    }
+}
+
+struct PushPhone(PushConfig, Identity);
+
+impl FromRequestParts<Relay> for PushPhone {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let cfg = config(state)?.clone();
+        let who = phone(state, &parts.headers).await?;
+        Ok(Self(cfg, who))
+    }
+}
+
+async fn status(PushPhone(cfg, who): PushPhone) -> Response {
     Json(serde_json::json!({
         "provider": cfg.hub.provider_name(),
         // Alerts are sent only when a provider is set up; phones may
@@ -263,18 +280,11 @@ fn own_device(
 
 async fn register(
     State(relay): State<Relay>,
+    PushAccount(cfg, who): PushAccount,
     headers: HeaderMap,
     Path(device_id): Path<String>,
     Json(body): Json<RegisterBody>,
 ) -> Response {
-    let cfg = match config(&relay) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     let bound = match own_device(&relay, &headers, &who, &device_id) {
         Ok(b) => b,
         Err(r) => return r,
@@ -324,17 +334,10 @@ async fn register(
 
 async fn unregister(
     State(relay): State<Relay>,
+    PushAccount(cfg, who): PushAccount,
     headers: HeaderMap,
     Path(device_id): Path<String>,
 ) -> Response {
-    let cfg = match config(&relay) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     if let Err(r) = own_device(&relay, &headers, &who, &device_id) {
         return r;
     }
@@ -344,31 +347,14 @@ async fn unregister(
     }
 }
 
-async fn preferences(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let cfg = match config(&relay) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let who = match phone(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
+async fn preferences(PushPhone(cfg, who): PushPhone) -> Response {
     Json(cfg.hub.registry.preferences(&who.account)).into_response()
 }
 
 async fn set_preferences(
-    State(relay): State<Relay>,
-    headers: HeaderMap,
+    PushPhone(cfg, who): PushPhone,
     Json(patch): Json<PreferencesPatch>,
 ) -> Response {
-    let cfg = match config(&relay) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let who = match phone(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     match cfg.hub.registry.set_preferences(&who.account, &patch) {
         Ok(p) => Json(p).into_response(),
         Err(e) => registry_error(e),
@@ -392,17 +378,10 @@ fn relay_owns(relay: &Relay, account: &str, id: &str) -> bool {
 
 async fn event(
     State(relay): State<Relay>,
+    PushAccount(cfg, who): PushAccount,
     headers: HeaderMap,
     Json(ev): Json<PushEvent>,
 ) -> Response {
-    let cfg = match config(&relay) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     // An event comes from a computer of the account (its daemon), proved by
     // that computer's device session: an account token alone cannot make the
     // account's phones ring, and a phone never reports. The alert can only

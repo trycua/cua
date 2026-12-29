@@ -25,5 +25,4 @@ python-pptx>=0.6.21
 rapidfuzz>=3.0.0
 beautifulsoup4>=4.12.0
 cssselect>=1.2.0
-aiohttp>=3.8.0
 odfpy>=1.4.1

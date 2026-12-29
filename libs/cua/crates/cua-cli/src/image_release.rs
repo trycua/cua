@@ -131,12 +131,16 @@ pub struct StepDef {
     /// dockerd smoke test); absent: every tier.
     #[serde(default)]
     pub tiers: Option<Vec<String>>,
-    /// Host capabilities the step needs (`kvm`, `runsc`, `docker`, `linux`,
-    /// `macos`, `windows`; `!cap` for its absence). Unmet: the step is skipped.
+    /// Host capabilities the step needs (`kvm`, `runsc`, `docker`, `crane`,
+    /// `linux`, `macos`, `windows`; `!cap` for its absence; `a|b` for any-of
+    /// alternatives). Unmet: skipped on a full run; fails closed when
+    /// explicitly requested via `--steps`.
     #[serde(default)]
     pub requires: Vec<String>,
-    /// Gates and verify steps: where the step must pass before anything is
-    /// pushed (gates) or promoted (verify steps).
+    /// Where the step is required (default `true`): for gates and verify steps,
+    /// it must pass before push or promote; for any step selected by a phase or
+    /// prefix `--steps` filter, an unmet capability fails when required and is
+    /// skipped when optional.
     #[serde(default)]
     pub required: Required,
     /// The command (templated argv).
@@ -240,7 +244,11 @@ pub struct Planned {
     pub unless_exists: Option<String>,
     /// `None`: runnable; `Some(reason)`: skipped (unmet capability).
     pub unavailable: Option<String>,
-    /// A gate that must pass before push.
+    /// Whether the step is required for this arch (from `StepDef::required`,
+    /// default `true`). Optional steps may be skipped under a phase or prefix
+    /// `--steps` filter when unavailable; naming the exact step id still fails.
+    pub required: bool,
+    /// A gate or verify step that must pass before push or promote.
     pub gate_required: bool,
     pub description: Option<String>,
 }
@@ -359,12 +367,17 @@ impl Caps {
         // (Docker Desktop stalls when the disk is full), so it gets a limit.
         if let Some(out) = stdout_within(
             Command::new("docker").args(["info", "--format", "{{json .Runtimes}}"]),
-            DOCKER_PROBE_LIMIT,
+            PROBE_LIMIT,
         ) {
             c.insert("docker".into());
             if out.contains("\"runsc\"") {
                 c.insert("runsc".into());
             }
+        }
+        // `crane version` is local and needs no daemon; `release-push.sh` uses
+        // `crane push` when present so push jobs do not depend on `docker.service`.
+        if stdout_within(Command::new("crane").arg("version"), PROBE_LIMIT).is_some() {
+            c.insert("crane".into());
         }
         Caps(c)
     }
@@ -382,13 +395,48 @@ impl Caps {
         }
     }
 
+    fn parse_term(term: &str) -> Option<(bool, &str)> {
+        let term = term.trim();
+        let (negated, name) = match term.strip_prefix('!') {
+            Some(off) => (true, off.trim()),
+            None => (false, term),
+        };
+        (!name.is_empty()).then_some((negated, name))
+    }
+
     /// `None` when every requirement holds, else the first unmet one.
+    ///
+    /// Each entry is a capability name (`docker`), a negation (`!kvm`), or
+    /// `|`-separated alternatives (`crane|docker`, satisfied when any holds).
     pub fn unmet(&self, requires: &[String]) -> Option<String> {
-        requires.iter().find_map(|r| match r.strip_prefix('!') {
-            Some(off) if self.0.contains(off) => Some(format!("host has {off}")),
-            Some(_) => None,
-            None if !self.0.contains(r) => Some(format!("needs {r}")),
-            None => None,
+        requires.iter().find_map(|r| {
+            let terms: Vec<(bool, &str)> = r.split('|').filter_map(Self::parse_term).collect();
+            if terms.is_empty() {
+                return Some("invalid empty requirement".into());
+            }
+            if terms
+                .iter()
+                .any(|&(neg, name)| self.0.contains(name) != neg)
+            {
+                return None;
+            }
+            match terms.as_slice() {
+                [(true, name)] => Some(format!("host has {name}")),
+                [(false, name)] => Some(format!("needs {name}")),
+                _ => {
+                    let labels: Vec<String> = terms
+                        .into_iter()
+                        .map(|(neg, name)| {
+                            if neg {
+                                format!("without {name}")
+                            } else {
+                                name.to_string()
+                            }
+                        })
+                        .collect();
+                    Some(format!("needs {}", labels.join(" or ")))
+                }
+            }
         })
     }
 }
@@ -438,8 +486,9 @@ impl Context {
     }
 }
 
-/// How long `docker info` may take before docker counts as unavailable.
-const DOCKER_PROBE_LIMIT: Duration = Duration::from_secs(10);
+/// How long a host capability probe (`docker info`, `crane version`) may take
+/// before the capability counts as unavailable.
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Run `cmd` with no stdin and return its stdout if it exits successfully
 /// within `limit`. A command that runs over is killed and counts as failed.
@@ -675,6 +724,7 @@ pub fn plan(rel: &ReleaseFile, ctx: &Context) -> Result<Vec<Planned>, CuaError> 
                 }
                 let r = |t: &String| render(t, &vars);
                 let id = r(&def.id)?;
+                let required = def.required.on(arch.as_deref());
                 steps.push(Planned {
                     id,
                     phase,
@@ -691,8 +741,8 @@ pub fn plan(rel: &ReleaseFile, ctx: &Context) -> Result<Vec<Planned>, CuaError> 
                     unavailable: ctx
                         .caps
                         .unmet(&def.requires.iter().map(r).collect::<Result<Vec<_>, _>>()?),
-                    gate_required: matches!(phase, Phase::Gate | Phase::Verify)
-                        && def.required.on(arch.as_deref()),
+                    required,
+                    gate_required: matches!(phase, Phase::Gate | Phase::Verify) && required,
                     description: def.description.clone(),
                 });
             }
@@ -720,15 +770,64 @@ pub enum Decision {
     Excluded,
 }
 
+fn selector_matches(step: &Planned, selector: &str) -> bool {
+    Phase::parse(selector).is_some_and(|p| p == step.phase)
+        || step.id == selector
+        || step.id.starts_with(&format!("{selector}/"))
+}
+
 fn selected(step: &Planned, filter: &Option<Vec<String>>) -> bool {
     match filter {
         None => true,
-        Some(f) => f.iter().any(|x| {
-            Phase::parse(x).is_some_and(|p| p == step.phase)
-                || step.id == *x
-                || step.id.starts_with(&format!("{x}/"))
-        }),
+        Some(f) => f.iter().any(|x| selector_matches(step, x)),
     }
+}
+
+/// Indices of `Decision::Unavailable` steps that must fail the run because
+/// `--steps` requested them.
+///
+/// When `--steps` is omitted, unavailable steps remain skipped so a default
+/// run executes the lanes the host supports. When `--steps` is given, an
+/// unavailable step fails closed if:
+/// - `--steps` names its exact id (even when `required` is false),
+/// - the step is `required` for this arch (default `true`), or
+/// - a selector matches only optional unavailable steps (leaving nothing to
+///   run or already done for that selector).
+pub fn unavailable_requested(
+    steps: &[Planned],
+    decisions: &[Decision],
+    filter: &Option<Vec<String>>,
+) -> BTreeSet<usize> {
+    let Some(filter) = filter else {
+        return BTreeSet::new();
+    };
+    let mut blocked = BTreeSet::new();
+    for (i, (s, d)) in steps.iter().zip(decisions).enumerate() {
+        if !matches!(d, Decision::Unavailable(_)) {
+            continue;
+        }
+        if s.required || filter.contains(&s.id) {
+            blocked.insert(i);
+        }
+    }
+    for sel in filter {
+        let matched: Vec<usize> = steps
+            .iter()
+            .zip(decisions)
+            .enumerate()
+            .filter(|(_, (s, d))| !matches!(d, Decision::Excluded) && selector_matches(s, sel))
+            .map(|(i, _)| i)
+            .collect();
+        if !matched.is_empty()
+            && matched
+                .iter()
+                .all(|&i| matches!(decisions[i], Decision::Unavailable(_)))
+            && matched.iter().all(|i| !blocked.contains(i))
+        {
+            blocked.extend(matched);
+        }
+    }
+    blocked
 }
 
 /// Index of the first step `--from` names.
@@ -763,10 +862,9 @@ pub fn decide(
             out.push(Decision::Excluded);
             continue;
         }
-        if let Some(reason) = &s.unavailable {
-            out.push(Decision::Unavailable(reason.clone()));
-            continue;
-        }
+        // Evaluate already-satisfied steps (`unless_exists`, `--resume`, and
+        // passed steps before `--from`) before capability availability so a
+        // host missing a tool does not fail closed on completed work.
         if let Some(p) = &s.unless_exists
             && exists(p)
         {
@@ -775,22 +873,26 @@ pub fn decide(
         }
         let fp = s.fingerprint(inputs);
         let outputs_present = s.produces.iter().all(|p| exists(p));
+        let passed = state.passed(&s.id, Some(&fp)) && outputs_present;
         let before_from = from.is_some_and(|f| i < f);
-        if before_from {
-            if state.passed(&s.id, Some(&fp)) && outputs_present {
-                out.push(Decision::Done("passed earlier (before --from)".into()));
-            } else {
-                return Err(bad(format!(
-                    "--from {}: step {} has not passed with these inputs; run it (or drop --from)",
-                    o.from.as_deref().unwrap_or(""),
-                    s.id
-                )));
-            }
+        if before_from && passed {
+            out.push(Decision::Done("passed earlier (before --from)".into()));
             continue;
         }
-        if o.resume && from.is_none() && state.passed(&s.id, Some(&fp)) && outputs_present {
+        if o.resume && from.is_none() && passed {
             out.push(Decision::Done("passed earlier (--resume)".into()));
             continue;
+        }
+        if let Some(reason) = &s.unavailable {
+            out.push(Decision::Unavailable(reason.clone()));
+            continue;
+        }
+        if before_from {
+            return Err(bad(format!(
+                "--from {}: step {} has not passed with these inputs; run it (or drop --from)",
+                o.from.as_deref().unwrap_or(""),
+                s.id
+            )));
         }
         out.push(Decision::Run);
     }
@@ -966,6 +1068,7 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
     let mut state = State::load_merged(&evidence);
     let exists = |p: &str| Path::new(p).exists();
     let decisions = decide(&steps, o, &state, &inputs, &exists)?;
+    let blocked = unavailable_requested(&steps, &decisions, &o.steps);
     let header = format!(
         "{} {}{} ({}): {}",
         ctx.vars["name"],
@@ -982,17 +1085,19 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
         let plan: Vec<Value> = steps
             .iter()
             .zip(&decisions)
-            .map(|(s, d)| json!({"id": s.id, "phase": s.phase, "arch": s.arch, "decision": d, "run": show(&s.argv), "gate_required": s.gate_required}))
+            .enumerate()
+            .map(|(i, (s, d))| json!({"id": s.id, "phase": s.phase, "arch": s.arch, "decision": d, "blocked": blocked.contains(&i), "run": show(&s.argv), "gate_required": s.gate_required}))
             .collect();
         eprintln!(
             "{header}\nwork: {}\nhost: {}",
             ctx.work.display(),
             ctx.caps.0.iter().cloned().collect::<Vec<_>>().join(", ")
         );
-        for (s, d) in steps.iter().zip(&decisions) {
+        for (i, (s, d)) in steps.iter().zip(&decisions).enumerate() {
             let what = match d {
                 Decision::Run => "run".to_string(),
                 Decision::Done(r) => format!("done: {r}"),
+                Decision::Unavailable(r) if blocked.contains(&i) => format!("fail: {r}"),
                 Decision::Unavailable(r) => format!("skip: {r}"),
                 Decision::Excluded => continue,
             };
@@ -1023,9 +1128,23 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
         .and_then(|t| serde_json::from_str::<State>(&t).ok())
         .unwrap_or_default();
     let mut rows = Vec::new();
-    let mut failure: Option<CuaError> = None;
+    let mut failure: Option<CuaError> = if blocked.is_empty() {
+        None
+    } else {
+        let details: Vec<String> = blocked
+            .iter()
+            .filter_map(|&i| match &decisions[i] {
+                Decision::Unavailable(r) => Some(format!("{} ({r})", steps[i].id)),
+                _ => None,
+            })
+            .collect();
+        Some(failed(format!(
+            "requested step(s) unavailable: {}",
+            details.join("; ")
+        )))
+    };
     let mut failure_phase: Option<Phase> = None;
-    for (s, d) in steps.iter().zip(&decisions) {
+    for (i, (s, d)) in steps.iter().zip(&decisions).enumerate() {
         match d {
             Decision::Excluded => continue,
             Decision::Done(r) => {
@@ -1040,20 +1159,29 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
                 continue;
             }
             Decision::Unavailable(r) => {
-                let st = StepState {
-                    status: "skipped".into(),
-                    reason: Some(r.clone()),
-                    fingerprint: s.fingerprint(&inputs),
-                    seconds: 0.0,
-                    log: None,
-                    finished_at: Some(chrono::Utc::now().to_rfc3339()),
+                let (status, detail) = if blocked.contains(&i) {
+                    ("failed", format!("unavailable: {r}"))
+                } else {
+                    ("skipped", r.clone())
                 };
-                own.steps.insert(s.id.clone(), st);
+                // Preserve any existing `"passed"` entry: a capability
+                // preflight never executed the step.
+                if !own.passed(&s.id, None) {
+                    let st = StepState {
+                        status: status.into(),
+                        reason: Some(detail.clone()),
+                        fingerprint: s.fingerprint(&inputs),
+                        seconds: 0.0,
+                        log: None,
+                        finished_at: Some(chrono::Utc::now().to_rfc3339()),
+                    };
+                    own.steps.insert(s.id.clone(), st);
+                }
                 rows.push(Row {
                     id: s.id.clone(),
                     phase: s.phase,
-                    status: "skipped".into(),
-                    detail: r.clone(),
+                    status: status.into(),
+                    detail,
                     seconds: 0.0,
                     log: None,
                 });
@@ -1069,7 +1197,12 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
                 id: s.id.clone(),
                 phase: s.phase,
                 status: "not run".into(),
-                detail: "an earlier step failed".into(),
+                detail: if blocked.is_empty() {
+                    "an earlier step failed"
+                } else {
+                    "a requested step is unavailable"
+                }
+                .into(),
                 seconds: 0.0,
                 log: None,
             });
@@ -1666,6 +1799,553 @@ mod tests {
         );
         let c = ctx_for(&r, &ReleaseOpts::default(), &[]);
         assert!(plan(&r, &c).is_err());
+    }
+
+    #[test]
+    fn caps_alternatives_and_crane_or_docker() {
+        let none = Caps::default();
+        assert_eq!(
+            none.unmet(&["crane|docker".into()]).as_deref(),
+            Some("needs crane or docker")
+        );
+        let crane_only = Caps(["crane".to_string()].into_iter().collect());
+        assert_eq!(crane_only.unmet(&["crane|docker".into()]), None);
+        let docker_only = Caps(["docker".to_string()].into_iter().collect());
+        assert_eq!(docker_only.unmet(&["crane|docker".into()]), None);
+        // Negated alternatives work alongside positive ones.
+        let kvm_only = Caps(["kvm".to_string()].into_iter().collect());
+        assert_eq!(none.unmet(&["!kvm|nested".into()]), None);
+        assert_eq!(
+            kvm_only.unmet(&["!kvm|nested".into()]).as_deref(),
+            Some("needs without kvm or nested")
+        );
+        // Whitespace around terms is trimmed.
+        assert_eq!(
+            none.unmet(&["crane | docker".into()]).as_deref(),
+            Some("needs crane or docker")
+        );
+        assert_eq!(crane_only.unmet(&["crane | docker".into()]), None);
+        assert_eq!(docker_only.unmet(&["crane | docker".into()]), None);
+        assert_eq!(
+            none.unmet(&[" docker ".into()]).as_deref(),
+            Some("needs docker")
+        );
+        assert_eq!(docker_only.unmet(&[" docker ".into()]), None);
+        assert_eq!(
+            kvm_only.unmet(&[" !kvm ".into()]).as_deref(),
+            Some("host has kvm")
+        );
+        assert_eq!(none.unmet(&[" !kvm ".into()]), None);
+        // Empty alternatives never satisfy a requirement, and entries with no
+        // valid terms are rejected consistently across single and `|` forms.
+        assert_eq!(
+            none.unmet(&["crane|".into()]).as_deref(),
+            Some("needs crane")
+        );
+        assert_eq!(
+            none.unmet(&["crane|!|docker".into()]).as_deref(),
+            Some("needs crane or docker")
+        );
+        for empty in ["", "   ", "|", "!", " ! ", "!|", " | ! | "] {
+            assert_eq!(
+                none.unmet(&[empty.into()]).as_deref(),
+                Some("invalid empty requirement"),
+                "input {empty:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_steps_fail_closed_when_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::write(
+            dir.path().join("release.json"),
+            r#"{"schema_version":1,"repo":"r","arches":["arm64"],"series":"1","steps":[
+              {"id":"push/{arch}","phase":"push","per_arch":true,"requires":["crane|docker"],"run":["touch","{work}/pushed-{arch}"]},
+              {"id":"attest","phase":"push","run":["touch","{work}/attested"]},
+              {"id":"opt/only","phase":"gate","requires":["kvm"],"required":false,"run":["touch","{work}/opt"]}]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let base = ReleaseOpts {
+            dir: dir.path().into(),
+            arches: Some(vec!["arm64".into()]),
+            work: Some(work.clone()),
+            stamp: Some("20260926-abcdef1".into()),
+            publish: true,
+            ..Default::default()
+        };
+
+        // Neither crane nor docker: exact step fails closed and records failure.
+        let err = release(&ReleaseOpts {
+            steps: Some(vec!["push/arm64".into()]),
+            scope: Some("push-arm64".into()),
+            caps: Some(Caps::default()),
+            ..base.clone()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("push/arm64") && err.contains("needs crane or docker"),
+            "unexpected error: {err}"
+        );
+        assert!(!work.join("pushed-arm64").exists());
+        let st = State::load_merged(&work.join("evidence"));
+        assert_eq!(st.steps["push/arm64"].status, "failed");
+
+        // Dry run still returns the plan so callers can inspect unavailable
+        // steps, marking blocked ones to match stderr's `fail:` vs `skip:`.
+        let dry = release(&ReleaseOpts {
+            steps: Some(vec!["push/arm64".into()]),
+            dry_run: true,
+            caps: Some(Caps::default()),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(dry["dry_run"], true);
+        let dry_blocked: BTreeMap<&str, bool> = dry["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["id"].as_str().unwrap(), s["blocked"].as_bool().unwrap()))
+            .collect();
+        assert!(dry_blocked["push/arm64"]);
+        assert!(!dry_blocked["attest"]);
+        assert!(!dry_blocked["opt/only"]);
+        // Without --steps, unavailable steps are skipped (blocked: false).
+        let dry_default = release(&ReleaseOpts {
+            dry_run: true,
+            caps: Some(Caps::default()),
+            ..base.clone()
+        })
+        .unwrap();
+        assert!(
+            dry_default["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["blocked"] == false)
+        );
+
+        // Phase selector fails fast without running sibling runnable step `attest`.
+        let err = release(&ReleaseOpts {
+            steps: Some(vec!["push".into()]),
+            scope: Some("push-phase".into()),
+            caps: Some(Caps::default()),
+            ..base.clone()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("push/arm64"), "unexpected error: {err}");
+        assert!(!work.join("attested").exists());
+
+        // Exact id or prefix selecting only an optional unavailable step also fails.
+        for sel in ["opt/only", "opt"] {
+            let err = release(&ReleaseOpts {
+                steps: Some(vec![sel.into()]),
+                scope: Some(format!("sel-{}", sel.replace('/', "-"))),
+                caps: Some(Caps::default()),
+                ..base.clone()
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("opt/only") && err.contains("needs kvm"),
+                "selector {sel}: {err}"
+            );
+        }
+
+        // crane alone satisfies push/arm64 without docker.
+        release(&ReleaseOpts {
+            steps: Some(vec!["push/arm64".into()]),
+            scope: Some("push-crane".into()),
+            caps: Some(Caps(["crane".to_string()].into_iter().collect())),
+            ..base.clone()
+        })
+        .unwrap();
+        assert!(work.join("pushed-arm64").exists());
+
+        // docker alone satisfies push/arm64 without crane.
+        std::fs::remove_file(work.join("pushed-arm64")).unwrap();
+        release(&ReleaseOpts {
+            steps: Some(vec!["push/arm64".into()]),
+            scope: Some("push-docker".into()),
+            caps: Some(Caps(["docker".to_string()].into_iter().collect())),
+            ..base
+        })
+        .unwrap();
+        assert!(work.join("pushed-arm64").exists());
+    }
+
+    #[test]
+    fn default_run_and_optional_phase_steps_skip_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::write(
+            dir.path().join("release.json"),
+            r#"{"schema_version":1,"repo":"r","arches":["arm64"],"series":"1","steps":[
+              {"id":"gate/ok","phase":"gate","run":["touch","{work}/ok"]},
+              {"id":"gate/req","phase":"gate","requires":["runsc"],"run":["touch","{work}/req"]},
+              {"id":"gate/opt","phase":"gate","requires":["kvm"],"required":false,"run":["touch","{work}/opt"]}]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let base = ReleaseOpts {
+            dir: dir.path().into(),
+            arches: Some(vec!["arm64".into()]),
+            work: Some(work.clone()),
+            stamp: Some("20260926-abcdef1".into()),
+            ..Default::default()
+        };
+
+        // Without --steps, even required unavailable steps stay skipped (default plan).
+        release(&ReleaseOpts {
+            scope: Some("default".into()),
+            caps: Some(Caps::default()),
+            ..base.clone()
+        })
+        .unwrap();
+        assert!(work.join("ok").exists());
+        assert!(!work.join("req").exists());
+        assert!(!work.join("opt").exists());
+        let st: State = serde_json::from_str(
+            &std::fs::read_to_string(work.join("evidence/state-default.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st.steps["gate/req"].status, "skipped");
+        assert_eq!(st.steps["gate/opt"].status, "skipped");
+
+        // With --steps gate and runsc present (no kvm), optional gate/opt skips cleanly.
+        std::fs::remove_file(work.join("ok")).unwrap();
+        release(&ReleaseOpts {
+            steps: Some(vec!["gate".into()]),
+            scope: Some("gate".into()),
+            caps: Some(Caps(["runsc".to_string()].into_iter().collect())),
+            ..base.clone()
+        })
+        .unwrap();
+        assert!(work.join("ok").exists());
+        assert!(work.join("req").exists());
+        assert!(!work.join("opt").exists());
+
+        // With --steps gate and runsc missing, required gate/req fails closed.
+        let err = release(&ReleaseOpts {
+            steps: Some(vec!["gate".into()]),
+            scope: Some("gate-no-runsc".into()),
+            caps: Some(Caps::default()),
+            ..base
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("gate/req") && err.contains("needs runsc"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn unavailable_steps_respect_resume_unless_exists_and_preserve_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::write(
+            dir.path().join("release.json"),
+            r#"{"schema_version":1,"repo":"r","arches":["arm64"],"series":"1","steps":[
+              {"id":"bins","phase":"prepare","requires":["windows"],"unless_exists":"{work}/bin/cua-spacesd.exe","run":["false"]},
+              {"id":"push/{arch}","phase":"push","per_arch":true,"requires":["crane|docker"],"produces":["{work}/pushed-{arch}"],"run":["touch","{work}/pushed-{arch}"]}]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let base = ReleaseOpts {
+            dir: dir.path().into(),
+            arches: Some(vec!["arm64".into()]),
+            work: Some(work.clone()),
+            stamp: Some("20260926-abcdef1".into()),
+            publish: true,
+            ..Default::default()
+        };
+        let state_path = work.join("evidence/state-push-arm64.json");
+        let read_state = || -> State {
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap()
+        };
+
+        // Pass push/arm64 once with crane present.
+        release(&ReleaseOpts {
+            steps: Some(vec!["push/arm64".into()]),
+            scope: Some("push-arm64".into()),
+            caps: Some(Caps(["crane".to_string()].into_iter().collect())),
+            ..base.clone()
+        })
+        .unwrap();
+        let passed_entry = read_state().steps["push/arm64"].clone();
+        assert_eq!(passed_entry.status, "passed");
+        std::fs::write(work.join("pushed-arm64"), "kept").unwrap();
+
+        // (a) --resume with matching fingerprint and output resolves Done even
+        // when crane and docker are both missing, and keeps "passed".
+        let resumed = release(&ReleaseOpts {
+            steps: Some(vec!["push/arm64".into()]),
+            scope: Some("push-arm64".into()),
+            resume: true,
+            caps: Some(Caps::default()),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(resumed["steps"][0]["id"], "push/arm64");
+        assert_eq!(resumed["steps"][0]["status"], "done");
+        assert_eq!(
+            std::fs::read_to_string(work.join("pushed-arm64")).unwrap(),
+            "kept"
+        );
+        assert_eq!(read_state().steps["push/arm64"], passed_entry);
+
+        // (c) Re-running without --resume in the same scope when unavailable
+        // fails closed without clobbering the existing "passed" entry.
+        let err = release(&ReleaseOpts {
+            steps: Some(vec!["push/arm64".into()]),
+            scope: Some("push-arm64".into()),
+            caps: Some(Caps::default()),
+            ..base.clone()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("push/arm64") && err.contains("needs crane or docker"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(read_state().steps["push/arm64"], passed_entry);
+
+        // Default run (no --steps) skips the unavailable step without
+        // overwriting the existing "passed" entry with "skipped".
+        release(&ReleaseOpts {
+            scope: Some("push-arm64".into()),
+            caps: Some(Caps::default()),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(read_state().steps["push/arm64"], passed_entry);
+
+        // Missing produced output under --resume still fails closed when
+        // unavailable, and still preserves the prior "passed" entry.
+        std::fs::remove_file(work.join("pushed-arm64")).unwrap();
+        assert!(
+            release(&ReleaseOpts {
+                steps: Some(vec!["push/arm64".into()]),
+                scope: Some("push-arm64".into()),
+                resume: true,
+                caps: Some(Caps::default()),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert_eq!(read_state().steps["push/arm64"], passed_entry);
+
+        // (b) --steps prepare with unless_exists absent fails closed on a host
+        // missing `requires`, and succeeds as Done once unless_exists is present
+        // (matching windows-2022/release.json `bins` on Linux).
+        let linux = Caps(["linux".to_string()].into_iter().collect());
+        let err = release(&ReleaseOpts {
+            steps: Some(vec!["prepare".into()]),
+            scope: Some("prep-missing".into()),
+            caps: Some(linux.clone()),
+            ..base.clone()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("bins") && err.contains("needs windows"),
+            "unexpected error: {err}"
+        );
+
+        let bin = work.join("bin/cua-spacesd.exe");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "prebuilt").unwrap();
+        let prep = release(&ReleaseOpts {
+            steps: Some(vec!["prepare".into()]),
+            scope: Some("prep-ok".into()),
+            caps: Some(linux.clone()),
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(prep["steps"][0]["id"], "bins");
+        assert_eq!(prep["steps"][0]["status"], "done");
+
+        // Unpassed unavailable steps before --from stay Unavailable rather than
+        // returning a "has not passed" error; passed ones resolve Done.
+        let r = ReleaseFile::load(dir.path()).unwrap();
+        let from_opts = ReleaseOpts {
+            from: Some("push/arm64".into()),
+            ..base
+        };
+        let c = context(&r, &from_opts, linux).unwrap();
+        let p = plan(&r, &c).unwrap();
+        let d_unpassed = decide(&p, &from_opts, &State::default(), "i", &|_| false).unwrap();
+        assert!(matches!(d_unpassed[0], Decision::Unavailable(_)));
+        let st_bins = passed_state(&p, &["bins"], "i");
+        let d_passed = decide(&p, &from_opts, &st_bins, "i", &|_| false).unwrap();
+        assert!(matches!(d_passed[0], Decision::Done(_)));
+    }
+
+    #[test]
+    fn repo_release_files_match_ci_step_selections() {
+        let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../images");
+        let caps = |xs: &[&str]| Caps(xs.iter().map(|s| s.to_string()).collect());
+        let blocked_ids = |sub: &str, o: ReleaseOpts, c: Caps| -> Vec<String> {
+            let dir = images.join(sub);
+            let r = ReleaseFile::load(&dir).unwrap();
+            let o = ReleaseOpts {
+                dir,
+                stamp: Some("20260926-abcdef1".into()),
+                work: Some("/w".into()),
+                ..o
+            };
+            let ctx = context(&r, &o, c).unwrap();
+            let steps = plan(&r, &ctx).unwrap();
+            let decisions = decide(&steps, &o, &State::default(), "i", &|_| false).unwrap();
+            unavailable_requested(&steps, &decisions, &o.steps)
+                .into_iter()
+                .map(|i| steps[i].id.clone())
+                .collect()
+        };
+
+        // Linux arm64 runner (no KVM) skips optional qemu-claim-secrets cleanly.
+        assert!(
+            blocked_ids(
+                "linux",
+                ReleaseOpts {
+                    tier: Some("full".into()),
+                    arches: Some(vec!["arm64".into()]),
+                    steps: Some(
+                        ["prepare", "build", "gate", "stage"]
+                            .map(str::to_string)
+                            .to_vec()
+                    ),
+                    ..Default::default()
+                },
+                caps(&["linux", "native-arm64", "docker", "runsc", "crane"]),
+            )
+            .is_empty()
+        );
+
+        // Linux push job on amd64 runner pushes arm64 with crane alone (no docker).
+        let linux_dir = images.join("linux");
+        let linux_rel = ReleaseFile::load(&linux_dir).unwrap();
+        let push_opts = ReleaseOpts {
+            dir: linux_dir,
+            tier: Some("full".into()),
+            arches: Some(vec!["arm64".into()]),
+            stamp: Some("20260926-abcdef1".into()),
+            work: Some("/w".into()),
+            publish: true,
+            steps: Some(vec!["push/arm64".into()]),
+            ..Default::default()
+        };
+        let push_ctx = context(
+            &linux_rel,
+            &push_opts,
+            caps(&["linux", "native-amd64", "crane"]),
+        )
+        .unwrap();
+        let push_steps = plan(&linux_rel, &push_ctx).unwrap();
+        let push_decisions =
+            decide(&push_steps, &push_opts, &State::default(), "i", &|_| false).unwrap();
+        let push_idx = push_steps
+            .iter()
+            .position(|s| s.id == "push/arm64")
+            .unwrap();
+        assert_eq!(push_decisions[push_idx], Decision::Run);
+        assert!(unavailable_requested(&push_steps, &push_decisions, &push_opts.steps).is_empty());
+
+        // Linux push job with neither crane nor docker fails closed.
+        assert_eq!(
+            blocked_ids(
+                "linux",
+                ReleaseOpts {
+                    tier: Some("full".into()),
+                    arches: Some(vec!["arm64".into()]),
+                    publish: true,
+                    steps: Some(vec!["push/arm64".into()]),
+                    ..Default::default()
+                },
+                caps(&["linux", "native-amd64"]),
+            ),
+            vec!["push/arm64"]
+        );
+
+        // Bench web arm64 verify skips optional containerdisk (no KVM), fails without docker.
+        let web_verify = ReleaseOpts {
+            arches: Some(vec!["arm64".into()]),
+            publish: true,
+            steps: Some(vec!["verify/arm64".into()]),
+            ..Default::default()
+        };
+        assert!(
+            blocked_ids(
+                "bench/web",
+                web_verify.clone(),
+                caps(&["linux", "native-arm64", "docker", "runsc", "crane"]),
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            blocked_ids(
+                "bench/web",
+                web_verify,
+                caps(&["linux", "native-arm64", "crane"]),
+            ),
+            vec!["verify/arm64/rootfs"]
+        );
+
+        // Windows 2022 prepare step `bins` on Linux is blocked when its
+        // prebuilt binary is missing, and resolves Done when present.
+        let win_dir = images.join("windows-2022");
+        let win_rel = ReleaseFile::load(&win_dir).unwrap();
+        let win_opts = ReleaseOpts {
+            dir: win_dir,
+            stamp: Some("20260926-abcdef1".into()),
+            work: Some("/w".into()),
+            steps: Some(vec!["prepare".into()]),
+            ..Default::default()
+        };
+        let win_ctx = context(&win_rel, &win_opts, caps(&["linux"])).unwrap();
+        let win_steps = plan(&win_rel, &win_ctx).unwrap();
+        let bins_idx = win_steps.iter().position(|s| s.id == "bins").unwrap();
+        let win_absent = decide(&win_steps, &win_opts, &State::default(), "i", &|_| false).unwrap();
+        assert_eq!(
+            unavailable_requested(&win_steps, &win_absent, &win_opts.steps)
+                .into_iter()
+                .map(|i| win_steps[i].id.clone())
+                .collect::<Vec<_>>(),
+            vec!["bins"]
+        );
+        let win_present = decide(&win_steps, &win_opts, &State::default(), "i", &|p| {
+            p.ends_with("cua-spacesd.exe")
+        })
+        .unwrap();
+        assert!(matches!(win_present[bins_idx], Decision::Done(_)));
+        assert!(unavailable_requested(&win_steps, &win_present, &win_opts.steps).is_empty());
+
+        // Bench osworld without lowdisk skips optional reclaim steps under --steps.
+        assert!(
+            blocked_ids(
+                "bench/osworld",
+                ReleaseOpts {
+                    arches: Some(vec!["amd64".into()]),
+                    steps: Some(["prepare", "build", "gate"].map(str::to_string).to_vec()),
+                    ..Default::default()
+                },
+                caps(&[
+                    "linux",
+                    "native-amd64",
+                    "accel-amd64",
+                    "kvm",
+                    "docker",
+                    "runsc",
+                    "crane"
+                ]),
+            )
+            .is_empty()
+        );
     }
 
     /// Every release.json in the tree loads and plans.

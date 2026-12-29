@@ -494,7 +494,12 @@ async fn dispatch(
             };
             let mut plan = spaces.elastic_plan(std::slice::from_ref(&req)).await?;
             if let Some(cap) = a.max_usd_per_hour {
-                plan.pool.constraints.max_usd_per_hour = Some(cap);
+                if !(cap >= 0.0 && cap.is_finite()) {
+                    return Err(Error::invalid("max_usd_per_hour is 0 or more"));
+                }
+                // The budget's cap is the user's: a plan's own only lowers it.
+                let budget = spaces.elastic_policy().max_usd_per_hour;
+                plan.pool.constraints.max_usd_per_hour = Some(cap.min(budget));
                 plan.plan = cua_cluster::elastic::solve(
                     &plan.groups,
                     &plan.pool.hosts,
@@ -592,7 +597,23 @@ async fn dispatch(
             ))
         }
         "cloud_budget" => {
-            let a: i::CloudBudget = args(tool, a)?;
+            // It once set the caps too. A call that still asks for that is
+            // refused, never answered as if it had been a read.
+            if a.as_object()
+                .is_some_and(|o| o.values().any(|v| !v.is_null()))
+            {
+                return Err(Error::extension(
+                    "permission_denied",
+                    "cloud_budget only reads the budget: ask the user to change it with \
+                     `cua cloud budget` in their own terminal",
+                ));
+            }
+            let _: i::CloudBudget = args(tool, a)?;
+            budget_view(spaces).await
+        }
+        "cloud_budget_set" => {
+            refuse_budget_change_by_caller()?;
+            let a: i::CloudBudgetSet = args(tool, a)?;
             let mut p = spaces.elastic_policy();
             if let Some(v) = a.max_usd_per_hour {
                 if !(v >= 0.0 && v.is_finite()) {
@@ -621,13 +642,7 @@ async fn dispatch(
                 p.allow_metal = v;
             }
             spaces.set_elastic_policy(&p)?;
-            let view = spaces.elastic_view().await?;
-            Ok(ToolOutcome::json(&json!({
-                "policy": p,
-                "month_usd": view.month_usd,
-                "running_usd_per_hour": view.constraints.running_usd_per_hour,
-                "hosts": view.cloud.iter().filter(|h| h.state != "gone").count(),
-            })))
+            budget_view(spaces).await
         }
         "prewarm" => {
             let a: i::Prewarm = args(tool, a)?;
@@ -879,7 +894,7 @@ async fn dispatch(
         }
         // --- keyvault ---------------------------------------------------------
         "request_site_login" => {
-            let a: i::RequestSiteLogin = args(tool, a)?;
+            let a = crate::site_login::parse_args(a)?;
             space_for(spaces, tool, &a.space).await?;
             Ok(ToolOutcome::json(
                 &crate::site_login::request_site_login(spaces, a, None).await?,
@@ -954,6 +969,33 @@ async fn dispatch(
     }
 }
 
+/// The pool's caps and what the clouds cost (`cloud_budget`).
+async fn budget_view(spaces: &Spaces) -> Result<ToolOutcome> {
+    let view = spaces.elastic_view().await?;
+    Ok(ToolOutcome::json(&json!({
+        "policy": spaces.elastic_policy(),
+        "month_usd": view.month_usd,
+        "running_usd_per_hour": view.constraints.running_usd_per_hour,
+        "hosts": view.cloud.iter().filter(|h| h.state != "gone").count(),
+    })))
+}
+
+/// Only this computer's user changes the caps: not another account through
+/// the relay, not an agent through its bridge or member key, and not a Cua
+/// agent this process runs for. A coding agent's marker (`CLAUDECODE`) is
+/// read where the call starts (the SDK), not here: a daemon keeps the
+/// environment of whoever started it first.
+fn refuse_budget_change_by_caller() -> Result<()> {
+    use crate::extension::Caller;
+    let who = match Caller::current() {
+        Caller::Owner => cua_sandbox_core::byoc::cua_agent(),
+        Caller::Relay { account, .. } => Some(format!("account {account}")),
+        Caller::Agent { name, .. } => Some(format!("agent {name}")),
+        Caller::Member { handle, .. } => Some(format!("agent {handle}")),
+    };
+    crate::elastic::refuse_budget_change_by_agent(who.as_deref())
+}
+
 /// `phase`, and for a host added by its direct address or a Space on a
 /// host, `via`: `direct` (its Tailscale or LAN address, no relay) or
 /// `relay`.
@@ -996,25 +1038,12 @@ async fn hotspot_start(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutc
     space_for(spaces, tool, &a.space).await?;
     crate::hotspot::require_confirmed(a.confirm)?;
     let secure = cua_vmm::network::Mode::from_env() == cua_vmm::network::Mode::Secure;
-    // Under Secure Spaces, "this computer" is the exit for this run:
-    // the Space's own rules apply first (the internet only unless
-    // they allow more). Without the experiment it is as it was.
-    let dialer = if secure {
-        let rules = match spaces.network_info(&a.space).await {
-            Ok(info) => crate::exit::ExitPolicy::of(&info.settings)?,
-            Err(_) => crate::exit::ExitPolicy::default_internet(),
-        };
-        crate::exit::this_machine(std::sync::Arc::new(rules))
-    } else {
-        crate::hotspot::direct_dialer()
-    };
     let status = spaces
         .hotspot_start(
             &a.space,
             crate::hotspot::HotspotOptions {
                 set_system_proxy: a.set_system_proxy.unwrap_or(!secure),
                 bypass: a.bypass.unwrap_or_default(),
-                dialer,
                 ..Default::default()
             },
         )
@@ -1154,6 +1183,17 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
             }
             (None, Some(_)) => {}
         }
+    }
+    // Apps refresh the list on their own, so it opens no agent runner, which
+    // runs commands in the Space.
+    if tool == "agent_list" {
+        let _: i::SpaceOnly = args(tool, a)?;
+        let runs = s.agent_runs().await?;
+        runs.iter().for_each(ag::telemetry::observe);
+        let runs: Vec<Value> = runs.iter().map(list_row).collect();
+        return Ok(ToolOutcome::json(
+            &json!({"space": s.id().to_string(), "runs": runs}),
+        ));
     }
     let agents = match s.agents().await {
         Ok(agents) => agents,
@@ -1352,15 +1392,7 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
                 },
             })))
         }
-        _ => {
-            let _: i::SpaceOnly = args(tool, a)?;
-            let runs = agents.list().await?;
-            runs.iter().for_each(ag::telemetry::observe);
-            let runs: Vec<Value> = runs.iter().map(list_row).collect();
-            Ok(ToolOutcome::json(
-                &json!({"space": s.id().to_string(), "runs": runs}),
-            ))
-        }
+        _ => Err(Error::invalid(format!("{tool} is not an agent run tool"))),
     }
 }
 

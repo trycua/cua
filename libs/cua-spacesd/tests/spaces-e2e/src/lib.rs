@@ -45,8 +45,12 @@ pub struct FakeTools;
 
 #[async_trait]
 impl cua_driver_core::server::ToolProvider for FakeTools {
-    fn tools_list(&self) -> Value {
-        json!({
+    async fn tools_list(&self) -> Value {
+        self.admission_inventory().into_owned()
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Owned(json!({
             "tools": [{
                 "name": "get_desktop_state",
                 "description": "Fake screen size.\nSecond line.",
@@ -54,7 +58,7 @@ impl cua_driver_core::server::ToolProvider for FakeTools {
                 "annotations": {"readOnlyHint": true, "destructiveHint": false},
             }],
             "capability_version": "1",
-        })
+        }))
     }
 
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {

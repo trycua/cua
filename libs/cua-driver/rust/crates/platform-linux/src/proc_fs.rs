@@ -90,20 +90,17 @@ pub fn process_instance_id(pid: u32) -> Option<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProcessStat {
     pub state: char,
+    pub parent: u32,
     pub start_time: u64,
 }
 
-/// Parse state (field 3) and start time (field 22) from `/proc/<pid>/stat`.
+/// Parse state (field 3), parent (field 4) and start time (field 22) from
+/// `/proc/<pid>/stat`.
 pub(crate) fn process_stat_from_stat(stat: &str) -> Option<ProcessStat> {
-    let state = stat
-        .rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .next()?
-        .chars()
-        .next()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
     Some(ProcessStat {
-        state,
+        state: fields.next()?.chars().next()?,
+        parent: fields.next()?.parse().ok()?,
         start_time: process_start_time_from_stat(stat)?,
     })
 }
@@ -395,10 +392,10 @@ pub(crate) fn list_same_uid_process_candidates(
         let is_chromium_or_electron = has_type_flag
             && (exe_name
                 .as_deref()
-                .is_some_and(crate::walk_timeout::is_chromium)
-                || crate::walk_timeout::is_chromium(&comm)
+                .is_some_and(crate::chromium::is_chromium)
+                || crate::chromium::is_chromium(&comm)
                 || crate::at_point_policy::cmdline_is_chromium_helper(&cmdline)
-                || crate::walk_timeout::is_chromium_or_electron(
+                || crate::chromium::is_chromium_or_electron(
                     exe_link.as_deref(),
                     Some(&comm),
                     None,
@@ -409,7 +406,6 @@ pub(crate) fn list_same_uid_process_candidates(
             .and_then(|cgroup| parse_systemd_app_unit(&cgroup, expected_uid));
         out.push(ProcessCandidate {
             pid,
-            ppid: parsed.ppid,
             uid: parsed.uid,
             comm,
             exe_name,
@@ -938,6 +934,7 @@ pub(crate) mod tests {
     fn exit_observation_tells_the_same_live_instance_from_its_end() {
         let stat = |state| super::ProcessStat {
             state,
+            parent: 4,
             start_time: 7,
         };
         let parsed = super::process_stat_from_stat(&format!(
@@ -962,6 +959,7 @@ pub(crate) mod tests {
         );
         let reused = super::ProcessStat {
             state: 'S',
+            parent: 4,
             start_time: 8,
         };
         assert_eq!(

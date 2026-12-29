@@ -35,6 +35,8 @@ use serde_json::{Value, json};
 use crate::egress::{Rule, Rules};
 use crate::error::{Result, VmmError};
 use crate::host;
+#[cfg(unix)]
+use crate::process::{ProcId, Signal};
 
 /// The gateway's executable.
 pub const BIN: &str = if cfg!(windows) {
@@ -336,9 +338,7 @@ pub fn write_rules(dir: &Path, r: &Rules) -> Result<()> {
 /// [`write_rules`] with rules by name ([`rules_named`]).
 pub fn write_rules_named(dir: &Path, r: &Rules, domains: &crate::egress::Domains) -> Result<()> {
     let path = dir.join(RULES_FILE);
-    let tmp = dir.join(format!("{RULES_FILE}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&rules_named(r, domains))?)?;
-    std::fs::rename(&tmp, &path)
+    crate::host::write_atomic(&path, &serde_json::to_vec_pretty(&rules_named(r, domains))?)
         .map_err(|e| VmmError::other(format!("write the network rules {}: {e}", path.display())))?;
     // The gateway also looks for a change every quarter second; telling it
     // makes the new rules hold for the very next connection.
@@ -431,6 +431,14 @@ pub fn gateway_running(dir: &Path) -> bool {
     }
 }
 
+/// The running gateway of the VM in `dir`. Its identity is taken before it is
+/// recognized, so what is recognized is what is signalled.
+#[cfg(unix)]
+fn gateway(dir: &Path) -> Option<ProcId> {
+    let pid = gateway_pid(dir)?;
+    ProcId::of(u32::try_from(pid).ok()?).filter(|_| is_gateway_pid_for(pid, dir))
+}
+
 /// Stops the gateway of the VM in `dir`, if one runs, and waits (up to 2 s
 /// after SIGTERM, then SIGKILL) until it has exited before removing
 /// [`PID_FILE`]. Only the verified `cua-netgw` for `dir`'s [`CONFIG_FILE`]
@@ -438,39 +446,21 @@ pub fn gateway_running(dir: &Path) -> bool {
 pub async fn stop(dir: &Path) {
     #[cfg(unix)]
     {
-        let pid_file = dir.join(PID_FILE);
-        let Some(pid) = gateway_pid(dir) else {
-            let _ = std::fs::remove_file(&pid_file);
-            return;
-        };
-        if !is_gateway_pid_for(pid, dir) {
-            let _ = std::fs::remove_file(&pid_file);
-            return;
-        }
-        // SAFETY: kill(2) targets one verified positive pid (> 1) with SIGTERM.
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
-        for _ in 0..100 {
-            if !is_gateway_pid_for(pid, dir) {
-                let _ = std::fs::remove_file(&pid_file);
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        if is_gateway_pid_for(pid, dir) {
-            // SAFETY: kill(2) targets the same re-verified positive pid (> 1).
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-            for _ in 0..25 {
-                if !is_gateway_pid_for(pid, dir) {
+        if let Some(gw) = gateway(dir) {
+            for (signal, polls) in [(Signal::Term, 100), (Signal::Kill, 25)] {
+                gw.signal(signal);
+                for _ in 0..polls {
+                    if !gw.running() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                if !gw.running() {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         }
-        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_file(dir.join(PID_FILE));
     }
     #[cfg(not(unix))]
     {
@@ -482,11 +472,8 @@ pub async fn stop(dir: &Path) {
 /// effort: no gateway, or one already gone, is fine.
 fn reload(dir: &Path) {
     #[cfg(unix)]
-    if let Some(pid) = gateway_pid(dir).filter(|p| is_gateway_pid_for(*p, dir)) {
-        // SAFETY: kill(2) with a pid and SIGHUP touches no memory of ours.
-        unsafe {
-            libc::kill(pid, libc::SIGHUP);
-        }
+    if let Some(gw) = gateway(dir) {
+        gw.signal(Signal::Hup);
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -662,6 +649,25 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.path().join(RULES_FILE)).unwrap()).unwrap();
         assert_eq!(v["rules"][0]["net"], "192.168.0.0/16");
         assert!(!dir.path().join(format!("{RULES_FILE}.tmp")).exists());
+    }
+
+    /// The daemon and a command change one VM's rules at once: both writes
+    /// succeed, and the gateway never reads half a file.
+    #[test]
+    fn rules_written_at_once_do_not_break_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        write_rules(dir.path(), &Rules::default()).unwrap();
+                        let read = std::fs::read(dir.path().join(RULES_FILE)).unwrap();
+                        serde_json::from_slice::<Value>(&read).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

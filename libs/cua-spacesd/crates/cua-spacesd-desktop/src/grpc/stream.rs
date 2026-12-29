@@ -187,23 +187,24 @@ impl StreamService for Stream {
         let principal = caller_principal(&request);
         let request = request.into_inner();
         let state = self.0.clone();
-        let (displays, windows) = tokio::task::spawn_blocking(move || {
+        let (displays, windows, audio_sources) = tokio::task::spawn_blocking(move || {
             let displays = state.backend.displays();
             let windows = if request.include_windows {
                 state.backend.windows()
             } else {
                 Ok(Vec::new())
             };
-            (displays, windows)
+            let audio_sources: Vec<AudioSourceInfo> = state
+                .media
+                .providers()
+                .audio
+                .as_ref()
+                .map(|audio| audio.sources())
+                .unwrap_or_default();
+            (displays, windows, audio_sources)
         })
         .await
         .map_err(join_error)?;
-        let providers = self.0.media.providers();
-        let audio_sources: Vec<AudioSourceInfo> = providers
-            .audio
-            .as_ref()
-            .map(|audio| audio.sources())
-            .unwrap_or_default();
         let desktop_audio = audio_sources
             .iter()
             .find(|source| source.kind == SessionSourceKind::Desktop)
@@ -258,6 +259,7 @@ impl StreamService for Stream {
             });
         }
         let codecs = vec![MediaCodec::H264 as i32, MediaCodec::Bgra as i32];
+        let providers = self.0.media.providers();
         let audio_codecs = providers
             .audio
             .as_ref()
@@ -307,7 +309,7 @@ impl StreamService for Stream {
                 display_id: if id.is_empty() { "primary".into() } else { id },
             },
             Some(media_target::Target::Window(window)) => {
-                let record = self.0.window(&window)?;
+                let record = self.0.window(&window).await?;
                 MediaTargetSpec::Window {
                     handle: TargetHandle(record.handle.0),
                     epoch: TargetEpoch(record.epoch.0),
@@ -357,24 +359,24 @@ impl StreamService for Stream {
             (Some(audio), MediaTargetSpec::Window { handle, .. })
                 if audio.source_ids.is_empty() =>
             {
-                let pid = self.0.backend.windows().ok().and_then(|windows| {
-                    windows
-                        .into_iter()
-                        .find(|window| window.handle == *handle)
-                        .map(|window| window.pid)
-                });
-                self.0
-                    .media
-                    .providers()
-                    .audio
-                    .as_ref()
-                    .and_then(|provider| {
+                let (state, handle) = (self.0.clone(), handle.clone());
+                tokio::task::spawn_blocking(move || {
+                    let pid = state.backend.windows().ok().and_then(|windows| {
+                        windows
+                            .into_iter()
+                            .find(|window| window.handle == handle)
+                            .map(|window| window.pid)
+                    });
+                    state.media.providers().audio.as_ref().and_then(|provider| {
                         provider
                             .sources()
                             .into_iter()
                             .find(|source| source.pid.is_some() && source.pid == pid)
                             .map(|source| source.source_id)
                     })
+                })
+                .await
+                .map_err(join_error)?
             }
             _ => None,
         };

@@ -97,8 +97,8 @@ struct Args {
         default_value_t = cua_relay::mux::MAX_STREAMS as u32
     )]
     max_streams_per_machine: u32,
-    /// yamux's own per-computer-connection stream cap (S7); must satisfy
-    /// machine-window-bytes >= this * 256 KiB.
+    /// yamux's own per-computer-connection stream cap (S7), of which clients
+    /// get at most 15/16; must satisfy machine-window-bytes >= this * 256 KiB.
     #[arg(
         long,
         env = "CUA_RELAY_MACHINE_MAX_STREAMS",
@@ -315,8 +315,10 @@ struct Args {
         default_value_t = 600.0
     )]
     share_public_burst_per_machine: f64,
-    /// File holding the 32-byte key behind analytics ids and log tags;
-    /// created 0600 on first use. Default: `<state file>.analytics-key`.
+    /// File holding the 32-byte key behind analytics ids, log tags and the
+    /// names of static tokens in the mesh registry; created 0600 on first
+    /// use. Default: `<state file>.analytics-key`, else next to the devices
+    /// or mesh file.
     #[arg(long, env = "CUA_RELAY_ANALYTICS_KEY_FILE")]
     analytics_key_file: Option<std::path::PathBuf>,
     /// Days audit log entries are kept (0: only the per-account count limit).

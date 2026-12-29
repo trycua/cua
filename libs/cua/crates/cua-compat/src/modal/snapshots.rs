@@ -98,8 +98,18 @@ impl Modal {
         id
     }
 
-    /// `snapshot_filesystem`: the disk as an image.
-    pub async fn snapshot_filesystem(&self, rec: &SandboxRec) -> Result<String, TStatus> {
+    /// `snapshot_filesystem`: the disk as an image. A snapshot begun is
+    /// recorded, also when the caller goes away: nobody else knows the
+    /// checkpoint's name.
+    pub async fn snapshot_filesystem(
+        self: &Arc<Self>,
+        rec: &SandboxRec,
+    ) -> Result<String, TStatus> {
+        let (me, rec) = (self.clone(), rec.clone());
+        crate::detached(async move { me.snapshot_filesystem_now(&rec).await }).await
+    }
+
+    async fn snapshot_filesystem_now(&self, rec: &SandboxRec) -> Result<String, TStatus> {
         let cp = format!("modal-fs-{}", ids::new_id("s").to_ascii_lowercase());
         self.checkpoint_of(rec, &cp).await?;
         let mut built = self.inherited(rec);
@@ -274,10 +284,10 @@ impl Modal {
             &client,
             &driver,
             "root",
-            "m=$(grep -lsx -- \"$1\" /__modal/mounts/*.copy 2>/dev/null | head -1); \
+            "m=$(grep -lsxF -- \"$1\" /__modal/mounts/*.copy 2>/dev/null | head -1); \
              if [ -n \"$m\" ]; then chmod -R u+w -- \"$1\"; rm -rf -- \"$1\"; \
                [ -e \"$1.cua-under\" ] && mv -- \"$1.cua-under\" \"$1\"; rm -f -- \"$m\"; exit 0; fi; \
-             grep -qs \" $1 \" /proc/self/mountinfo || { echo \"not a mount point\" >&2; exit 22; }; \
+             grep -qsF -- \" $1 \" /proc/self/mountinfo || { echo \"not a mount point\" >&2; exit 22; }; \
              umount -- \"$1\"",
             &[path],
         )
@@ -297,6 +307,15 @@ impl Modal {
 
     /// `_experimental_snapshot`: the whole machine, to restore later.
     pub async fn snapshot_memory(
+        self: &Arc<Self>,
+        rec: &SandboxRec,
+        idempotency_key: &str,
+    ) -> Result<String, TStatus> {
+        let (me, rec, key) = (self.clone(), rec.clone(), idempotency_key.to_string());
+        crate::detached(async move { me.snapshot_memory_now(&rec, &key).await }).await
+    }
+
+    async fn snapshot_memory_now(
         &self,
         rec: &SandboxRec,
         idempotency_key: &str,
@@ -406,7 +425,7 @@ impl Modal {
 
     /// The exit snapshot of a finishing sandbox (see
     /// `experimental_options={"enable_exit_snapshot": True}`).
-    pub async fn take_exit_snapshot(&self, rec: &SandboxRec) {
+    pub async fn take_exit_snapshot(self: &Arc<Self>, rec: &SandboxRec) {
         let r = self.snapshot_filesystem(rec).await;
         self.update_sandbox(&rec.id, |s| match r {
             Ok(id) => s.exit_snapshot = Some(id),

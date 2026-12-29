@@ -98,10 +98,19 @@ export interface SessionOptions {
   clientInfo?: ClientInfo
 }
 
+/** One handshake, shared by every call that arrives while it runs. */
+interface Handshake {
+  result: Promise<ServerInfo | undefined>
+  settled: boolean
+  /** Calls waiting on it; the last one to give up cancels it. */
+  waiters: number
+  controller: AbortController
+}
+
 export class McpSession {
   readonly transport: Transport
   private nextId = 1
-  private handshake: Promise<ServerInfo | undefined> | undefined
+  private handshake: Handshake | undefined
   private readonly clientInfo: ClientInfo
 
   constructor(transport: Transport, options: SessionOptions = {}) {
@@ -133,21 +142,69 @@ export class McpSession {
    * round trip.
    *
    * The result is cached as a promise, not a value, so concurrent first calls
-   * share one handshake instead of racing two.
+   * share one handshake instead of racing two. It runs under its own signal:
+   * `options` bound this caller's wait, so one caller giving up never fails
+   * the others.
    */
   async initialize(options?: SendOptions): Promise<ServerInfo | undefined> {
-    if (!this.handshake) {
-      this.handshake = this.performHandshake(options).catch((error) => {
-        // A failed handshake must not poison the session forever; a later call
-        // should be free to try again against a restarted server.
-        this.handshake = undefined
-        throw error
-      })
-    }
-    return this.handshake
+    return (await this.ready(options)).result
   }
 
-  private async performHandshake(options?: SendOptions): Promise<ServerInfo | undefined> {
+  /** The current handshake, once it succeeded. */
+  private async ready(options: SendOptions = {}): Promise<Handshake> {
+    if (this.handshake?.settled) return this.handshake
+    if (options.signal?.aborted) throw new TransportError("initialize was aborted (AbortError)")
+    const handshake = (this.handshake ??= this.startHandshake())
+    let giveUp!: (error: TransportError) => void
+    const gaveUp = new Promise<never>((_resolve, reject) => (giveUp = reject))
+    const onAbort = () => giveUp(new TransportError("initialize was aborted (AbortError)"))
+    options.signal?.addEventListener("abort", onAbort, { once: true })
+    const timer =
+      options.timeoutSeconds === undefined
+        ? undefined
+        : setTimeout(
+            () => giveUp(new TransportError(`initialize timed out after ${options.timeoutSeconds} s (AbortError)`)),
+            options.timeoutSeconds * 1000,
+          )
+    handshake.waiters++
+    try {
+      await Promise.race([handshake.result, gaveUp])
+      return handshake
+    } finally {
+      clearTimeout(timer)
+      options.signal?.removeEventListener("abort", onAbort)
+      if (--handshake.waiters === 0 && !handshake.settled) this.abandon(handshake)
+    }
+  }
+
+  private startHandshake(): Handshake {
+    const controller = new AbortController()
+    const handshake: Handshake = {
+      result: this.performHandshake({ signal: controller.signal }),
+      settled: false,
+      waiters: 0,
+      controller,
+    }
+    handshake.result.then(
+      () => (handshake.settled = true),
+      // A failed handshake must not poison the session forever; a later call
+      // should be free to try again against a restarted server.
+      () => this.forget(handshake),
+    )
+    return handshake
+  }
+
+  /** Makes the next call initialize again, unless one already has. */
+  private forget(handshake: Handshake): void {
+    if (this.handshake === handshake) this.handshake = undefined
+  }
+
+  private abandon(handshake: Handshake): void {
+    this.forget(handshake)
+    handshake.controller.abort()
+  }
+
+  private async performHandshake(options: SendOptions): Promise<ServerInfo | undefined> {
     const result = this.unwrap(
       await this.transport.send(
         {
@@ -173,7 +230,7 @@ export class McpSession {
    * server says the session expired (HTTP 404 from a restarted daemon). */
   private async request(method: string, params: Json | undefined, options?: SendOptions): Promise<Json> {
     for (let attempt = 0; ; attempt++) {
-      await this.initialize(options)
+      const handshake = await this.ready(options)
       try {
         const message =
           params === undefined
@@ -182,7 +239,7 @@ export class McpSession {
         return this.unwrap(await this.transport.send(message, options), method)
       } catch (error) {
         if (attempt === 0 && error instanceof TransportError && error.code === 404) {
-          this.handshake = undefined
+          this.forget(handshake)
           continue
         }
         throw error
@@ -267,7 +324,7 @@ export class McpSession {
   }
 
   async close(): Promise<void> {
-    this.handshake = undefined
+    if (this.handshake) this.abandon(this.handshake)
     await this.transport.close()
   }
 }

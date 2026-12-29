@@ -690,3 +690,24 @@ async fn the_boot_log_is_the_serial_console() {
     gone.id = "cua-gcp-zzzz".into();
     assert_eq!(gcp.boot_log(&c, &gone).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn without_a_zone_nothing_is_reported_absent() {
+    let (gcp, _) = start().await;
+    let nowhere = Connection {
+        zone: String::new(),
+        region: "europe-west4".into(),
+        ..conn(&gcp)
+    };
+    // Compute's 404 for such a URL must not read as "no instances".
+    let e = gcp.list_owned(&nowhere, "owner1").await.unwrap_err();
+    assert!(e.to_string().contains("no zone"), "{e}");
+    let r = Resource {
+        provider: "gcp".into(),
+        id: "cua-1".into(),
+        resource_type: "instance".into(),
+        ..Default::default()
+    };
+    assert!(gcp.describe(&nowhere, &r).await.is_err());
+    assert!(gcp.delete(&nowhere, &r, "owner1").await.is_err());
+}

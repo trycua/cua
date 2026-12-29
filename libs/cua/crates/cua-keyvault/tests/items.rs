@@ -825,6 +825,10 @@ async fn a_big_file_is_stored_as_a_blob_and_delivered_whole() {
     struct Big;
     #[async_trait::async_trait]
     impl Backend for Big {
+        fn resolve_target(&self, name: &str) -> cua_keyvault::Result<String> {
+            Ok(format!("instance-of-{name}"))
+        }
+
         fn inventory(
             &self,
             _: &str,
@@ -840,7 +844,7 @@ async fn a_big_file_is_stored_as_a_blob_and_delivered_whole() {
         }
         async fn deliver(
             &self,
-            _: &str,
+            _: &cua_keyvault::broker::Target,
             _: &str,
             _: &str,
             entries: Vec<cua_keyvault::model::PayloadEntry>,
@@ -855,7 +859,12 @@ async fn a_big_file_is_stored_as_a_blob_and_delivered_whole() {
             assert!(got.iter().all(|b| *b == 9));
             Ok(Default::default())
         }
-        async fn wipe(&self, _: &str, _: &str) -> cua_keyvault::Result<Vec<String>> {
+        async fn wipe(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+        ) -> cua_keyvault::Result<Vec<String>> {
             Ok(vec![])
         }
     }
@@ -928,4 +937,48 @@ async fn site_icons_are_captured_locally_hidden_until_browse_and_pruned_with_the
     let items = all_items(&r).await;
     r.broker.delete_items(&r.cua, ids(&items)).await.unwrap();
     assert!(r.broker.list_favicons(&r.cua).await.unwrap().is_empty());
+}
+
+/// What one listing may take of a frame, with room for what wraps it.
+fn fits_a_frame(v: &impl serde::Serialize) -> bool {
+    serde_json::to_vec(v).unwrap().len() < cua_keyvault::ipc::MAX_FRAME - 1024
+}
+
+#[tokio::test]
+async fn items_with_long_names_are_listed_in_pages_that_fit_a_frame() {
+    let r = rig().await;
+    let paths: Vec<String> = (0..600)
+        .map(|i| format!("Default/{i:04}-{}", "n".repeat(3000)))
+        .collect();
+    let long = ImportSpec {
+        paths: Some(paths.clone()),
+        ..spec(&[], true)
+    };
+    r.broker.import(&r.cua, long).await.unwrap();
+    r.broker.browse(&r.cua).await.unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let page = r.broker.list_items(&r.cua, seen.len(), 1000).await.unwrap();
+        assert!(fits_a_frame(&page), "{} items", page.items.len());
+        assert!(!page.items.is_empty());
+        seen.extend(page.items.into_iter().map(|i| i.key));
+        if seen.len() >= page.total {
+            break;
+        }
+    }
+    assert_eq!(seen, paths, "every item once, in order");
+}
+
+#[tokio::test]
+async fn site_icons_are_listed_within_a_frame() {
+    let r = rig().await;
+    let sites: Vec<String> = (0..300).map(|i| format!("site-{i}.example")).collect();
+    let icons = sites.iter().map(|s| (s.clone(), vec![7u8; 6000]));
+    r.backend.icons.lock().unwrap().extend(icons);
+    let sites: Vec<&str> = sites.iter().map(String::as_str).collect();
+    import(&r, &sites, false).await;
+    r.broker.browse(&r.cua).await.unwrap();
+    let icons = r.broker.list_favicons(&r.cua).await.unwrap();
+    assert!(!icons.is_empty());
+    assert!(fits_a_frame(&icons), "{} icons", icons.len());
 }

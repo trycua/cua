@@ -17,33 +17,25 @@ manifest, SBOM, source ledger, model ledger, and built artifact rather than
 applying the Driver license to them. Distribution and remote service require the applicable notices, corresponding source/conversion
 material, and AGPL network source path.
 
-## Inspect before installing
+## Install only when asked
 
 Never install the extension merely because a parse returned `not_installed`.
-Use the signed catalog for this platform from a `cua-perception-v<version>`
-GitHub release, downloaded beside its archive, then inspect the exact artifact:
+Tell the user what it is (about 425 MB, with AGPL-3.0-only model files) and let
+them decide:
 
 ```bash
-cua-driver extension inspect cua-perception --catalog <catalog.json>
+cua-driver perception install
+cua-driver perception status
+cua-driver perception remove
 ```
 
-Review its version, target, capabilities, protocol range, worker and model
-sizes, hashes, destination, licenses, publisher, and provenance. Installation
-must be an explicit caller decision after that review:
+`install` downloads the published release for this platform, checks its
+publisher signature, size and SHA-256, and replaces any installed version.
+`install --local <archive-or-dir>` skips the signature: use it only for a bundle
+the user built.
 
-```bash
-cua-driver extension install cua-perception --catalog <catalog.json>
-cua-driver extension status cua-perception
-```
-
-Use `cua-driver extension update cua-perception --catalog <catalog.json>` only
-after inspecting the proposed replacement. Use
-`cua-driver extension remove cua-perception` to remove extension-owned artifacts
-when they are not in use.
-
-If `inspect` cannot present authenticated metadata for the exact artifact,
-stop. Do not invent an artifact URL, substitute an unsigned archive, or infer
-availability from the repository's Latest release.
+If `install` refuses an artifact, stop. Do not fetch an archive another way or
+unpack one by hand.
 
 Installation is never a side effect of Driver startup, capture, parsing, or
 update checks. Parsing does not download code or model weights. The extension

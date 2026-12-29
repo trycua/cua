@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::Result;
-use crate::backend::Backend;
+use crate::backend::{Backend, has_version_id};
 use crate::cache::{BLOCK, BlockCache};
 
 /// First read-ahead window after a sequential read is seen.
@@ -102,13 +102,17 @@ impl Streamer {
             return Ok(vec![]);
         }
         let out = match &self.cache {
-            None => self.backend.get_range(key, version, offset, len).await?,
-            Some(cache) => {
+            // Blocks are cached by version id. A store without versioning
+            // (Cloudflare R2, or an S3 bucket with versioning off) gives
+            // every content of a key the same empty or "null" id, so a
+            // cached block could be an earlier content: read the store.
+            Some(cache) if has_version_id(version) => {
                 self.plan_readahead(cache, key, version, size, offset, len);
                 cache
                     .read(self.backend.as_ref(), key, version, size, offset, len)
                     .await?
             }
+            _ => self.backend.get_range(key, version, offset, len).await?,
         };
         self.read_bytes
             .fetch_add(out.len() as u64, Ordering::Relaxed);

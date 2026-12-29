@@ -4,7 +4,7 @@
 //! Firefox's profile data as Keyvault items, from the profile's own files:
 //!
 //! * profile discovery: `profiles.ini` and `installs.ini`;
-//! * cookies: `cookies.sqlite` (`moz_cookies`, schema 16), plaintext values;
+//! * cookies: `cookies.sqlite` (`moz_cookies`), plaintext values;
 //! * localStorage: `storage/default/<origin>/ls/data.sqlite` (`data`, values
 //!   optionally UTF-16-to-UTF-8 converted and Snappy-compressed);
 //! * saved logins: `logins.json` decrypted with the `key4.db` master key
@@ -17,10 +17,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cua_teleport_bundle::cookies::{CookieExtra, CookieItem};
+use cua_teleport_bundle::firefox_nss::{self, LoginKey};
 use cua_teleport_bundle::local_storage::LocalStorageItem;
 use cua_teleport_bundle::logins::{LoginItem, signon_realm};
 
 use crate::TeleportError;
+use crate::plain_copy::PrivateCopy;
 
 const CHROME_EPOCH_OFFSET_MICROS: i64 = 11_644_473_600_000_000;
 
@@ -119,36 +121,9 @@ pub fn default_profile(app_data: &Path) -> Option<FirefoxProfile> {
         .or_else(|| (all.len() == 1).then(|| all[0].clone()))
 }
 
-// ---- a private copy of a SQLite file ----------------------------------------
-
-struct Copy {
-    _dir: tempfile::TempDir,
-    db: PathBuf,
-}
-
-fn private_copy(src: &Path) -> Result<Copy, TeleportError> {
-    let dir = tempfile::Builder::new()
-        .prefix("cua-ff-")
-        .tempdir()
-        .map_err(perr)?;
-    let name = src.file_name().ok_or_else(|| perr("a database path"))?;
-    let db = dir.path().join(name);
-    crate::plain_copy::copy_named("a Firefox database", src, &db)?;
-    for suffix in ["-wal", "-shm"] {
-        let mut side = src.as_os_str().to_owned();
-        side.push(suffix);
-        let side = PathBuf::from(side);
-        if side.is_file() {
-            let mut to = db.as_os_str().to_owned();
-            to.push(suffix);
-            let _ = crate::plain_copy::copy_data_only(&side, Path::new(&to));
-        }
-    }
-    Ok(Copy { _dir: dir, db })
-}
-
-fn open(c: &Copy) -> Result<rusqlite::Connection, TeleportError> {
-    rusqlite::Connection::open(&c.db).map_err(|e| perr(format!("opening {}: {e}", c.db.display())))
+fn open(c: &PrivateCopy) -> Result<rusqlite::Connection, TeleportError> {
+    rusqlite::Connection::open(c.path())
+        .map_err(|e| perr(format!("opening {}: {e}", c.path().display())))
 }
 
 // ---- cookies ----------------------------------------------------------------
@@ -175,8 +150,8 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Some(hex) = s.get(i + 1..i + 3)
+            && let Ok(v) = u8::from_str_radix(hex, 16)
         {
             out.push(v);
             i += 3;
@@ -188,7 +163,11 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Every cookie of `profile` as the bundle's cookie rows: `expiry` (ms) and the
+/// The first `cookies.sqlite` schema whose `expiry` is in milliseconds; older
+/// ones (Firefox 141 and before, ESR) hold seconds.
+const EXPIRY_IN_MS_SCHEMA: i64 = 16;
+
+/// Every cookie of `profile` as the bundle's cookie rows: `expiry` and the
 /// microsecond times become Chromium's microseconds since 1601; a partitioned
 /// cookie keeps its partition.
 pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
@@ -196,8 +175,16 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
     if !src.is_file() {
         return Ok(Vec::new());
     }
-    let copy = private_copy(&src)?;
+    let copy = PrivateCopy::of("a Firefox database", &src)?;
     let conn = open(&copy)?;
+    let schema: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(perr)?;
+    let expiry_micros = if schema < EXPIRY_IN_MS_SCHEMA {
+        1_000_000
+    } else {
+        1000
+    };
     let have: std::collections::HashSet<String> = {
         let mut st = conn
             .prepare("PRAGMA table_info(moz_cookies)")
@@ -224,11 +211,11 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
     let mut st = conn.prepare(&sql).map_err(perr)?;
     let rows = st
         .query_map([], |r| {
-            let expiry_ms: i64 = r.get(4)?;
+            let expiry: i64 = r.get(4)?;
             let last: i64 = r.get(5)?;
             let created: i64 = r.get(6)?;
             let attrs: String = r.get::<_, Option<String>>(10)?.unwrap_or_default();
-            let micros = |us: i64| (us > 0).then(|| us + CHROME_EPOCH_OFFSET_MICROS);
+            let micros = |us: i64| (us > 0).then(|| us.saturating_add(CHROME_EPOCH_OFFSET_MICROS));
             Ok(CookieItem {
                 host_key: r.get(2)?,
                 name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
@@ -237,9 +224,11 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
                     .unwrap_or_default()
                     .into_bytes(),
                 path: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                // 0 is a session cookie; Firefox's expiry is milliseconds.
-                expires_utc: if expiry_ms > 0 {
-                    expiry_ms * 1000 + CHROME_EPOCH_OFFSET_MICROS
+                // 0 is a session cookie.
+                expires_utc: if expiry > 0 {
+                    expiry
+                        .saturating_mul(expiry_micros)
+                        .saturating_add(CHROME_EPOCH_OFFSET_MICROS)
                 } else {
                     0
                 },
@@ -272,8 +261,21 @@ pub fn origin_of_dir(dir_name: &str) -> String {
     }
 }
 
+/// Largest localStorage value decoded. Firefox's own quota is 5 MiB of UTF-16
+/// per origin group, so a real value is far below it.
+const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
+
 fn decode_value(conversion: i64, compression: i64, blob: &[u8]) -> Result<String, TeleportError> {
     let bytes = if compression == 1 {
+        // The length is the block's own claim (up to 4 GiB) and is allocated
+        // before anything is decoded.
+        let claimed = snap::raw::decompress_len(blob)
+            .map_err(|e| perr(format!("a localStorage value is not valid Snappy: {e}")))?;
+        if claimed > MAX_VALUE_BYTES {
+            return Err(perr(format!(
+                "a localStorage value claims {claimed} bytes, at most {MAX_VALUE_BYTES} are read"
+            )));
+        }
         snap::raw::Decoder::new()
             .decompress_vec(blob)
             .map_err(|e| perr(format!("a localStorage value is not valid Snappy: {e}")))?
@@ -304,7 +306,7 @@ pub fn read_local_storage(profile: &Path) -> Result<Vec<LocalStorageItem>, Telep
             continue;
         }
         let name = d.file_name().to_string_lossy().into_owned();
-        let copy = private_copy(&db)?;
+        let copy = PrivateCopy::of("a Firefox database", &db)?;
         let conn = open(&copy)?;
         // The exact origin is in the database; the directory name is the
         // escaped form of it.
@@ -372,15 +374,15 @@ pub fn login_hosts(profile: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The master key from `key4.db` (empty master password), or why not.
-pub fn login_master_key(profile: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, TeleportError> {
+/// The keys in `key4.db` (empty master password), or why there are none.
+pub fn login_keys(profile: &Path) -> Result<Vec<LoginKey>, TeleportError> {
     let src = profile.join("key4.db");
     if !src.is_file() {
         return Err(perr(
             "this profile has no key4.db, so its logins cannot be decrypted",
         ));
     }
-    let copy = private_copy(&src)?;
+    let copy = PrivateCopy::of("a Firefox database", &src)?;
     let conn = open(&copy)?;
     let (salt, item2): (Vec<u8>, Vec<u8>) = conn
         .query_row(
@@ -389,14 +391,29 @@ pub fn login_master_key(profile: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, T
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| perr(format!("Firefox key4.db has no password entry: {e}")))?;
-    let a11: Vec<u8> = conn
-        .query_row(
-            "SELECT a11 FROM nssPrivate WHERE a11 IS NOT NULL LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| perr(format!("Firefox key4.db has no login key: {e}")))?;
-    cua_teleport_bundle::firefox_nss::master_key(&salt, &item2, &a11, b"")
+    let mut st = conn
+        .prepare("SELECT a102, a11 FROM nssPrivate WHERE a11 IS NOT NULL")
+        .map_err(perr)?;
+    let rows = st
+        .query_map([], |r| {
+            let id = r.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default();
+            Ok((id, r.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(perr)?;
+    let mut keys = Vec::new();
+    let mut failed = None;
+    for row in rows {
+        let (id, a11) = row.map_err(perr)?;
+        match firefox_nss::master_key(&salt, &item2, &a11, b"") {
+            Ok(key) => keys.push(LoginKey { id, key }),
+            // Another kind of key; a master password fails for all of them.
+            Err(e) => failed = Some(e),
+        }
+    }
+    if keys.is_empty() {
+        return Err(failed.unwrap_or_else(|| perr("Firefox key4.db has no login key")));
+    }
+    Ok(keys)
 }
 
 /// The saved logins of `profile`, decrypted with its (empty-password) master
@@ -412,7 +429,7 @@ pub fn read_logins(profile: &Path) -> Result<FirefoxLogins, TeleportError> {
     let Some(entries) = doc.get("logins").and_then(|l| l.as_array()) else {
         return Ok(FirefoxLogins::default());
     };
-    let key = login_master_key(profile)?;
+    let keys = login_keys(profile)?;
     let mut out = FirefoxLogins::default();
     for e in entries {
         let host = e.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
@@ -422,8 +439,8 @@ pub fn read_logins(profile: &Path) -> Result<FirefoxLogins, TeleportError> {
             continue;
         }
         let field = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("");
-        let user = cua_teleport_bundle::firefox_nss::decrypt_sdr(&key, field("encryptedUsername"));
-        let pass = cua_teleport_bundle::firefox_nss::decrypt_sdr(&key, field("encryptedPassword"));
+        let user = firefox_nss::decrypt_sdr_with(&keys, field("encryptedUsername"));
+        let pass = firefox_nss::decrypt_sdr_with(&keys, field("encryptedPassword"));
         match (user, pass) {
             (Ok(u), Ok(p)) => out.logins.push(LoginItem {
                 origin: host.to_string(),
@@ -637,6 +654,24 @@ mod tests {
     }
 
     #[test]
+    fn odd_escapes_and_extreme_times_never_panic() {
+        // A percent sign in front of a multi-byte character.
+        assert_eq!(percent_decode("%a\u{e9}%28"), "%a\u{e9}(");
+        assert_eq!(percent_decode("%28"), "(");
+        assert_eq!(percent_decode("%2"), "%2");
+        let p = tempfile::tempdir().unwrap();
+        write_cookies(p.path(), &[("a.test", "sid", "v", "/", i64::MAX, "")]);
+        assert_eq!(read_cookies(p.path()).unwrap()[0].expires_utc, i64::MAX);
+    }
+
+    #[test]
+    fn a_snappy_value_cannot_claim_gigabytes() {
+        // A five-byte block whose header claims 4 GiB - 1.
+        let e = decode_value(1, 1, &[0xff, 0xff, 0xff, 0xff, 0x0f]).unwrap_err();
+        assert!(e.to_string().contains("claims 4294967295 bytes"), "{e}");
+    }
+
+    #[test]
     fn local_storage_decodes_snappy_and_names_the_origin() {
         let p = tempfile::tempdir().unwrap();
         let long = "x".repeat(200);
@@ -696,5 +731,59 @@ mod tests {
         // No logins.json: nothing, not an error.
         let empty = tempfile::tempdir().unwrap();
         assert!(read_logins(empty.path()).unwrap().logins.is_empty());
+    }
+
+    /// Before schema 16 `expiry` was in seconds. Read as milliseconds, every
+    /// cookie would have expired in January 1970.
+    #[test]
+    fn an_older_cookie_database_holds_seconds() {
+        let p = tempfile::tempdir().unwrap();
+        write_cookies(p.path(), &[("a.test", "sid", "v", "/", 1_900_000_000, "")]);
+        rusqlite::Connection::open(p.path().join("cookies.sqlite"))
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 15")
+            .unwrap();
+        assert_eq!(
+            read_cookies(p.path()).unwrap()[0].expires_utc,
+            1_900_000_000 * 1_000_000 + CHROME_EPOCH_OFFSET_MICROS
+        );
+    }
+
+    /// Firefox adds an AES key beside the 3DES one, under the same key id: each
+    /// login is opened with its own, whichever row comes first.
+    #[test]
+    fn a_profile_with_two_login_keys_gives_every_login() {
+        use cua_teleport_bundle::firefox_nss::testing as nss;
+        let p = tempfile::tempdir().unwrap();
+        write_logins(
+            p.path(),
+            &[("https://old.test", "ada", "pw-old")],
+            true,
+            b"",
+        );
+        let aes = [7u8; 32];
+        let (_, _, a11) = nss::key4_blobs(&aes, b"", true);
+        rusqlite::Connection::open(p.path().join("key4.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO nssPrivate (id, a11, a102) VALUES (0, ?1, ?2)",
+                rusqlite::params![a11, vec![0xf8u8; 16]],
+            )
+            .unwrap();
+        let file = p.path().join("logins.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        doc["logins"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "hostname": "https://new.test",
+                "encryptedUsername": nss::sealed_field_aes(&aes, &[0xf8; 16], b"ada"),
+                "encryptedPassword": nss::sealed_field_aes(&aes, &[0xf8; 16], b"pw-new"),
+            }));
+        std::fs::write(&file, doc.to_string()).unwrap();
+        let r = read_logins(p.path()).unwrap();
+        let got: Vec<_> = r.logins.iter().map(|l| l.password.as_slice()).collect();
+        assert_eq!(got, [&b"pw-old"[..], b"pw-new"], "{:?}", r.unreadable);
     }
 }

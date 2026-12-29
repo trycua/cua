@@ -55,10 +55,12 @@ struct RunOwner: Codable, Equatable {
         return query.l_type != Int16(F_UNLCK)
     }
 
-    func verified(record: URL, config: URL, probe: any RunLockProbe) -> Bool {
+    /// Whether this process holds `lock`, the locked file that shows the run
+    /// (`VMDirectory.heldRunLock`).
+    func verified(record: URL, lock: URL, probe: any RunLockProbe) -> Bool {
         guard pid != getpid(), Self.load(record) == self, matches,
-            probe.recordedOwnerHasFile(pid: pid, path: config.path) == true,
-            Self.lockHeld(config) == true else { return false }
+            probe.recordedOwnerHasFile(pid: pid, path: lock.path) == true,
+            Self.lockHeld(lock) == true else { return false }
         return matches && Self.load(record) == self
     }
 }

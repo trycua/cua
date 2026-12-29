@@ -115,16 +115,20 @@ export function expiresInText(expiresAtSecs: number, nowMs: number): string {
  * The pairing code of an open "Add a computer". `enabled`: signed in, and this
  * device may make one (enrolled). A code that is still active stays across
  * closing and opening again; a used, revoked or expired one is replaced.
+ * `account`: who is signed in. A code adds a computer to the account that made
+ * it, so it is forgotten when that account signs out or another signs in.
  */
 export function usePairingCode({
   open,
   enabled,
+  account = null,
   team = null,
   pollMs = PAIRING_POLL_MS,
   onUsed,
 }: {
   open: boolean;
   enabled: boolean;
+  account?: string | null;
   team?: string | null;
   pollMs?: number;
   /** The code was used: the machine list can be read again. */
@@ -159,12 +163,19 @@ export function usePairingCode({
     );
   };
 
-  // Opening makes a code, unless the last one is still good.
+  // Opening makes a code, unless the last one is still good (and still this account's).
+  const madeFor = useRef<string | null>(null);
   useEffect(() => {
+    const other = madeFor.current !== account;
+    if (other) {
+      madeFor.current = account;
+      seq.current += 1;
+      setState(IDLE);
+    }
     if (!open || !enabled) return;
-    if (state.phase !== "minting" && state.phase !== "ready") mint();
+    if (other || (state.phase !== "minting" && state.phase !== "ready")) mint();
     // Only on opening (and on becoming able to): not on each change of phase.
-  }, [open, enabled, adapter]);
+  }, [open, enabled, adapter, account]);
 
   // While the sheet is open an expired code is replaced at once, so the
   // link, command, code and prompt it shows always work. A code the person
@@ -239,14 +250,16 @@ export function usePairingCode({
   // The machine that used the code becomes a machine of `team`.
   const addToTeam = async (machine: string) => {
     if (!adapter || !team) return;
-    setState((s) => ({ ...s, team: { phase: "adding", error: null } }));
+    const mine = seq.current;
+    const setTeam = (next: PairingState["team"]) => setState((s) => (mine === seq.current ? { ...s, team: next } : s));
+    setTeam({ phase: "adding", error: null });
     try {
       await adapter.call("sharing.share", { spaceId: `relay:${machine}`, who: `team:${team}`, role: "editor" });
-      setState((s) => ({ ...s, team: { phase: "added", error: null } }));
+      setTeam({ phase: "added", error: null });
     } catch (e: unknown) {
       const raw = e instanceof Error ? e.message : String(e);
       const { text, upgradeUrl } = planFailure(raw);
-      setState((s) => ({ ...s, team: { phase: "failed", error: text, upgradeUrl, kind: planFailureKind(raw) } }));
+      setTeam({ phase: "failed", error: text, upgradeUrl, kind: planFailureKind(raw) });
     }
   };
 

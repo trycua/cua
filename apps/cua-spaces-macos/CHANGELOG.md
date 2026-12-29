@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.37](https://github.com/trycua/cua/compare/cua-spaces-v0.46.36...cua-spaces-v0.46.37) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spaces:** recover failed updates, stale window state and late reads ([#11257](https://github.com/trycua/cua/issues/11257)) ([7579325](https://github.com/trycua/cua/commit/7579325a77ee5857fd26d123cfdb2d9e5b35cc30))
+
 ## [0.46.36](https://github.com/trycua/cua/compare/cua-spaces-v0.46.35...cua-spaces-v0.46.36) (2026-12-29)
 
 

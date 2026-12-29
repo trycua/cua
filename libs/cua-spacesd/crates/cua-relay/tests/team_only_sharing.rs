@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 const ISSUER: &str = "https://auth.test/realms/cua";
+const INTERNAL: &str = "internal-token-0123456789abcdef0123";
 /// Long enough that "inside the TTL" holds on a slow runner; the tests that
 /// need it to pass sleep past it with a margin.
 const TTL: Duration = Duration::from_secs(4);
@@ -190,6 +191,7 @@ async fn rig(team_only: bool) -> Rig {
             client_id: "cua-relay-svc".into(),
             ttl: Some(TTL),
             team_only_sharing: team_only,
+            internal_token: Some(INTERNAL.into()),
             ..Default::default()
         },
         ..RelayConfig::default()
@@ -406,6 +408,38 @@ async fn a_removed_outsider_is_refused_after_the_cache_expires() {
     let calls = rig.api.lock().unwrap().check_calls;
     assert_eq!(rig.open(&bob).await, StatusCode::FORBIDDEN);
     assert_eq!(rig.api.lock().unwrap().check_calls, calls);
+    rig.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_membership_push_ends_a_direct_share_at_once() {
+    let rig = rig(true).await;
+    rig.api.lock().unwrap().team.insert("bob@team.test".into());
+    let (s, _) = rig.patch(json!({"allow": ["bob@team.test"]})).await;
+    assert_eq!(s, StatusCode::OK);
+    let bob = rig.token("bob", "bob@team.test");
+    assert_eq!(rig.open(&bob).await, StatusCode::OK);
+
+    // Bob leaves the team and the Spaces API says so.
+    rig.api.lock().unwrap().team.clear();
+    let push = reqwest::Client::new()
+        .post(format!("{}/internal/v1/membership-changed", rig.base))
+        .bearer_auth(INTERNAL)
+        .json(&json!({"org": "org-1", "sub": "bob"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(push.status(), StatusCode::NO_CONTENT);
+    // Refused although the last answer was cached a moment ago.
+    assert_eq!(rig.open(&bob).await, StatusCode::FORBIDDEN);
+    // The clean-up that cuts what he has open runs now, not tomorrow.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !rig.lists().await.0.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the share is still there");
     rig.stop.cancel();
 }
 

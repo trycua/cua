@@ -217,6 +217,24 @@ pub struct MachinePatch {
     pub meta: Option<BTreeMap<String, String>>,
 }
 
+/// A record as the directory file holds it.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    #[serde(flatten)]
+    record: MachineRecord,
+    /// The account that owned the record's `host` when that computer was
+    /// removed ([`Records::kept_from`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_owner: Option<String>,
+}
+
+/// The removed computer a Space was kept from.
+#[derive(Debug)]
+struct RemovedHost {
+    id: String,
+    owner: String,
+}
+
 /// The machine records with their unique index of share labels. Reads go
 /// through the map; every write goes through the methods here, so a label
 /// never names two machines.
@@ -226,6 +244,11 @@ struct Records {
     /// Share label to machine id. A removed machine keeps its label until
     /// the removal is on disk, since a failed write brings the record back.
     labels: BTreeMap<String, String>,
+    /// Space id to the removed computer it was kept from. The Space comes
+    /// back when that computer registers again, so only the account that
+    /// owned the computer may register its id meanwhile. It means something
+    /// only while the Space still names that computer and it has no record.
+    kept_from: BTreeMap<String, RemovedHost>,
 }
 
 impl std::ops::Deref for Records {
@@ -246,11 +269,16 @@ impl Records {
     ///    ([`derived_label`]). If several machines derive the same one, the
     ///    earliest registered gets it.
     /// 3. The remaining machines get an issued label.
-    fn load(list: Vec<MachineRecord>) -> Self {
-        let mut records = Self {
-            by_id: list.into_iter().map(|r| (r.id.clone(), r)).collect(),
-            labels: BTreeMap::new(),
-        };
+    fn load(list: Vec<Stored>) -> Self {
+        let mut records = Self::default();
+        for Stored { record, host_owner } in list {
+            if let (Some(id), Some(owner)) = (record.host.clone(), host_owner) {
+                records
+                    .kept_from
+                    .insert(record.id.clone(), RemovedHost { id, owner });
+            }
+            records.by_id.insert(record.id.clone(), record);
+        }
         let mut order: Vec<(u64, String)> = records
             .values()
             .map(|r| (r.created_at, r.id.clone()))
@@ -280,6 +308,39 @@ impl Records {
             records.set_label(&id, label);
         }
         records
+    }
+
+    /// The account that owned the computer `space` was kept from.
+    fn host_owner(&self, space: &MachineRecord) -> Option<&str> {
+        self.kept_from
+            .get(&space.id)
+            .filter(|h| space.host.as_deref() == Some(h.id.as_str()))
+            .map(|h| h.owner.as_str())
+    }
+
+    /// Notes whose computer `host` is on every Space that names it, before
+    /// its record goes.
+    fn keep_spaces_of(&mut self, host: &MachineRecord) {
+        for space in self.by_id.values() {
+            if space.host.as_deref() == Some(host.id.as_str()) {
+                self.kept_from.insert(
+                    space.id.clone(),
+                    RemovedHost {
+                        id: host.id.clone(),
+                        owner: host.owner.id.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Whether `id` was a computer of an account other than `account` whose
+    /// Spaces were kept when it was removed.
+    fn kept_for_another(&self, id: &str, account: &str) -> bool {
+        self.by_id
+            .values()
+            .filter(|r| r.host.as_deref() == Some(id))
+            .any(|r| self.host_owner(r).is_some_and(|owner| owner != account))
     }
 
     /// Whether machine `id` may hold `label`.
@@ -337,6 +398,9 @@ impl Records {
             && self.labels.get(label).is_some_and(|holder| holder == id)
         {
             self.labels.remove(label);
+        }
+        if current.is_none() {
+            self.kept_from.remove(id);
         }
         if let Some(current) = current {
             let label = if self.label_free(&current, id) {
@@ -461,7 +525,7 @@ impl Directory {
         remove_stale_temps(&path)?;
         let records = match std::fs::read(&path) {
             Ok(raw) => {
-                let list: Vec<MachineRecord> = serde_json::from_slice(&raw)
+                let list: Vec<Stored> = serde_json::from_slice(&raw)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                 Records::load(list)
             }
@@ -485,11 +549,17 @@ impl Directory {
     /// Queues the directory file's new content: compact JSON, streamed by
     /// the writer thread to a temp file that replaces it. Never blocks on
     /// the disk (call it under the records lock).
-    fn persist(&self, records: &BTreeMap<String, MachineRecord>) -> Durable {
+    fn persist(&self, records: &Records) -> Durable {
         if !self.file.is_persisted() {
             return Durable::ready();
         }
-        let snapshot: Vec<MachineRecord> = records.values().cloned().collect();
+        let snapshot: Vec<Stored> = records
+            .values()
+            .map(|r| Stored {
+                record: r.clone(),
+                host_owner: records.host_owner(r).map(str::to_owned),
+            })
+            .collect();
         self.file.replace(move |out| {
             serde_json::to_writer(&mut *out, &snapshot).map_err(std::io::Error::other)
         })
@@ -613,6 +683,11 @@ impl Directory {
                         "an account may register at most {} computers",
                         self.max_per_account
                     )));
+                }
+                if records.kept_for_another(id, &who.account) {
+                    return Err(DirectoryError::Conflict(
+                        "computer id still holds the Spaces of another account; register with a new id".into(),
+                    ));
                 }
                 let Some(share_label) = records.label_for(id) else {
                     return Err(share_label_conflict());
@@ -949,10 +1024,30 @@ impl Directory {
         let (committed, out) = {
             let mut records = self.records.lock().expect("directory");
             let removed = records.get(id).cloned().ok_or(DirectoryError::NotFound)?;
+            records.keep_spaces_of(&removed);
             (self.commit(&mut records, id, None), removed)
         };
         self.settle(committed).await?;
         Ok(out)
+    }
+
+    /// Account deletion: forgets `account` where other accounts' records
+    /// still name it, as someone who left a team machine
+    /// ([`MachineRecord::hidden_for`]) and as the owner of a removed computer
+    /// their Spaces were kept from. The file is rewritten every call, so a
+    /// retry after a failed write finishes the job.
+    pub async fn forget_account(&self, account: &str) -> Result<(), DirectoryError> {
+        let durable = {
+            let mut records = self.records.lock().expect("directory");
+            for r in records.by_id.values_mut() {
+                r.hidden_for.retain(|a| a != account);
+            }
+            records.kept_from.retain(|_, h| h.owner != account);
+            self.persist(&records)
+        };
+        durable
+            .await
+            .map_err(|e| DirectoryError::Storage(e.to_string()))
     }
 }
 
@@ -1002,6 +1097,62 @@ mod tests {
             azp: None,
             orgs: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_removed_computers_id_waits_for_its_owner_while_its_spaces_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dir.json");
+        let d = Directory::open(path.clone(), 32).unwrap();
+        let (ada, bob) = (who("ada", None), who("bob", None));
+        d.register(&ada, "computer-0001", None, None, true)
+            .await
+            .unwrap();
+        d.register(&ada, "space-0001", None, None, true)
+            .await
+            .unwrap();
+        d.set_host("space-0001", Some("computer-0001"))
+            .await
+            .unwrap();
+        // Bob, an editor, has a Space on it too.
+        d.register(&bob, "space-0002", None, None, true)
+            .await
+            .unwrap();
+        d.set_host("space-0002", Some("computer-0001"))
+            .await
+            .unwrap();
+        d.remove("computer-0001").await.unwrap();
+
+        // Also after a restart.
+        for d in [d, Directory::open(path.clone(), 32).unwrap()] {
+            let taken = d.register(&bob, "computer-0001", None, None, true).await;
+            assert!(
+                matches!(&taken, Err(DirectoryError::Conflict(_))),
+                "{taken:?}"
+            );
+            assert!(d.is_detached(&d.get("space-0001").unwrap()));
+        }
+
+        // Its owner brings it back, with every Space on it.
+        let d = Directory::open(path.clone(), 32).unwrap();
+        d.register(&ada, "computer-0001", None, None, true)
+            .await
+            .unwrap();
+        assert!(!d.is_detached(&d.get("space-0001").unwrap()));
+        assert!(!d.is_detached(&d.get("space-0002").unwrap()));
+
+        // Nothing kept, or the owner's account deleted: the id is free.
+        d.remove("computer-0001").await.unwrap();
+        d.remove("space-0001").await.unwrap();
+        assert!(d
+            .register(&bob, "computer-0001", None, None, true)
+            .await
+            .is_err());
+        d.forget_account("ada").await.unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("ada"));
+        d.register(&bob, "computer-0001", None, None, true)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1474,7 +1625,7 @@ mod tests {
 
     #[test]
     fn stored_labels_are_kept_unique() {
-        let list = |v: Vec<serde_json::Value>| -> Vec<MachineRecord> {
+        let list = |v: Vec<serde_json::Value>| -> Vec<Stored> {
             serde_json::from_value(v.into()).unwrap()
         };
         let d = Directory {

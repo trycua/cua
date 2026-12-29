@@ -1319,17 +1319,23 @@ fn random_audit_key() -> [u8; 32] {
 /// The audit key next to `devices_path` (created 0600 on first use).
 fn load_or_create_audit_key(devices_path: &std::path::Path) -> std::io::Result<[u8; 32]> {
     let key_path = PathBuf::from(format!("{}.audit-key", devices_path.display()));
-    if let Ok(raw) = std::fs::read(&key_path) {
-        return raw.try_into().map_err(|raw: Vec<u8>| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "audit key {} is {} bytes, not 32",
-                    key_path.display(),
-                    raw.len()
-                ),
-            )
-        });
+    match std::fs::read(&key_path) {
+        Ok(raw) => {
+            return raw.try_into().map_err(|raw: Vec<u8>| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "audit key {} is {} bytes, not 32",
+                        key_path.display(),
+                        raw.len()
+                    ),
+                )
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Every recorded entry verifies under the key that is there: an
+        // unreadable one is never replaced.
+        Err(e) => return Err(e),
     }
     let key = random_audit_key();
     write_private(&key_path, &key)?;
@@ -2006,21 +2012,6 @@ impl DeviceStore {
                         "an account may register at most {MAX_DEVICES_PER_ACCOUNT} devices; revoke one first"
                     )));
                 }
-                let waiting = state
-                    .devices
-                    .values()
-                    .filter(|d| {
-                        d.account == account
-                            && d.revoked_at.is_none()
-                            && d.enrolled_at.is_none()
-                            && d.code_expires.is_some_and(|e| e > now)
-                    })
-                    .count();
-                if waiting >= MAX_WAITING_PER_ACCOUNT && !r.bootstrap {
-                    return Err(DeviceError::Forbidden(format!(
-                        "{MAX_WAITING_PER_ACCOUNT} phones and computers are already waiting for approval; approve or revoke one, or wait ten minutes"
-                    )));
-                }
             }
             // Registering again asks anew: an earlier denial is over.
             state.requests.remove(&id);
@@ -2179,6 +2170,25 @@ impl DeviceStore {
                     code: None,
                     superseded,
                 });
+            }
+            // The device ends up waiting, whatever it asked for: `bootstrap`
+            // that was not granted, and a key registered earlier whose code
+            // ran out, count like any other.
+            let waiting = state
+                .devices
+                .values()
+                .filter(|d| {
+                    d.account == account
+                        && d.id != id
+                        && d.revoked_at.is_none()
+                        && d.enrolled_at.is_none()
+                        && d.code_expires.is_some_and(|e| e > now)
+                })
+                .count();
+            if device.enrolled_at.is_none() && waiting >= MAX_WAITING_PER_ACCOUNT {
+                return Err(DeviceError::Forbidden(format!(
+                    "{MAX_WAITING_PER_ACCOUNT} phones and computers are already waiting for approval; approve or revoke one, or wait ten minutes"
+                )));
             }
             let code = new_code();
             device.code_sha256 = Some(sha256_hex(&code));
@@ -2864,6 +2874,67 @@ pub(crate) mod tests {
             grace_secs: 0,
             ..DevicePolicy::default()
         }
+    }
+
+    #[tokio::test]
+    async fn asking_to_bootstrap_does_not_lift_the_cap_on_waiting_devices() {
+        let store = DeviceStore::in_memory_at(enforcing(), 1_800_000_000);
+        // A refreshed token: its sign-in is long past the bootstrap window.
+        let stale = Some(store.now() - 86_400);
+        let mut keys = Vec::new();
+        for _ in 0..MAX_WAITING_PER_ACCOUNT {
+            let key = TestKey::new();
+            let r = register(&store, "acct", &key, true, stale).await.unwrap();
+            assert!(r.code.is_some(), "waits for an approval");
+            keys.push(key);
+        }
+        let refused = register(&store, "acct", &TestKey::new(), true, stale).await;
+        assert!(
+            matches!(&refused, Err(DeviceError::Forbidden(m)) if m.contains("already waiting")),
+            "{refused:?}"
+        );
+        // One that waits already may ask for a new code.
+        store.advance_now(1);
+        register(&store, "acct", &keys[0], true, stale)
+            .await
+            .unwrap();
+
+        // Keys whose codes ran out do not come back past the cap either.
+        store.advance_now(CODE_TTL_SECS + 1);
+        for _ in 0..MAX_WAITING_PER_ACCOUNT {
+            register(&store, "acct", &TestKey::new(), true, stale)
+                .await
+                .unwrap();
+        }
+        assert!(register(&store, "acct", &keys[0], true, stale)
+            .await
+            .is_err());
+
+        // The owner, signed in just now, still enrolls.
+        let r = register(&store, "acct", &TestKey::new(), true, Some(store.now()))
+            .await
+            .unwrap();
+        assert!(r.code.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_audit_key_is_an_error_and_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let key_path = dir.path().join("devices.json.audit-key");
+        drop(DeviceStore::open(path.clone(), enforcing()).unwrap());
+        let key = std::fs::read(&key_path).unwrap();
+        let mode = |m| std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        if std::fs::read(&key_path).is_ok() {
+            return; // Root reads any file.
+        }
+        let opened = DeviceStore::open(path, enforcing());
+        mode(0o600).unwrap();
+        assert!(opened.is_err(), "opened with another audit key");
+        assert_eq!(std::fs::read(&key_path).unwrap(), key);
     }
 
     /// A device enrolled as an iPhone before phones were a class carries no

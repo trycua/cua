@@ -143,6 +143,7 @@ pub(crate) struct MenuMatch {
     /// Titles from the menu bar item down to the item.
     pub path: Vec<String>,
     pub enabled: bool,
+    item: Ax,
 }
 
 /// Find the item with the key equivalent `combo`, an enabled one first. The Apple menu is the
@@ -200,7 +201,11 @@ unsafe fn search(
                 if found.is_none() || enabled {
                     let mut path = path.clone();
                     path.push(title);
-                    *found = Some(MenuMatch { path, enabled });
+                    *found = Some(MenuMatch {
+                        path,
+                        enabled,
+                        item,
+                    });
                 }
             }
         } else if depth < 2 && !title.is_empty() {
@@ -247,7 +252,7 @@ pub(crate) async fn web_ax_focus_point(
 #[derive(Clone)]
 pub(crate) struct Equivalent {
     path: Vec<String>,
-    combo: Combo,
+    shortcut: super::Shortcut,
     /// The focused sheet and the main window under it, which it blocks.
     blocked_by_sheet: Option<(u32, u32)>,
 }
@@ -272,10 +277,13 @@ pub(crate) async fn lookup(pid: i32, window_id: u32, combo: Combo) -> Option<Equ
             MenuWindowStatus::BlockedBySheet { focused, main } => Some((focused, main)),
             _ => None,
         };
-        let path = find(pid, &combo)?.path;
+        let found = find(pid, &combo)?;
         Some(Equivalent {
-            path,
-            combo,
+            path: found.path,
+            shortcut: super::Shortcut {
+                combo,
+                original: found.item,
+            },
             blocked_by_sheet,
         })
     })
@@ -314,7 +322,7 @@ pub(crate) async fn run(item: Equivalent, subject: Subject<'_>) -> Result<Ran, R
     // key first, confirmed, or refuse: never act on another window (CUA-1767).
     let key_scope = acquire_key_scope(pid, Some(wid), false, KeyScopeHints::default()).await?;
     let focused = focus_subject(&subject).await?;
-    let ran = run_in_background(pid, wid, item.path, Some(item.combo), false).await;
+    let ran = run_in_background(pid, wid, item.path, Some(item.shortcut), false).await;
     // LibreOffice's VCL (#5306) and a focused sheet (#10054) handle shortcuts themselves. The
     // status is read again, so that a sheet that closed meanwhile fails closed.
     if allows_key_fallback(&ran) {

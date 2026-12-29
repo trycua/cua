@@ -71,17 +71,9 @@ const VISIBLE_FRAME_CACHE_TTL: Duration = Duration::from_secs(5);
 /// `NSApp` event loop is running without a stalled main queue (matching the
 /// active-display, Space, and window-parent caches).
 const VISIBLE_FRAME_CACHE_OBSERVER_TTL: Duration = Duration::from_secs(300);
-/// Upper bound on a single opportunistic `shared_display` crop attempt so a
-/// slow WindowServer IPC (such as an on-screen window scan) cannot starve
-/// native capture fallback.
-const SHARED_DISPLAY_MAX_BUDGET: Duration = Duration::from_millis(2_500);
-/// Share denominator (`1 / 2` = 50%) of the remaining capture budget allotted
-/// to `shared_display`, leaving at least 50% (2.5 s of the default 5 s capture
-/// budget) for native ScreenCaptureKit / SkyLight fallback while preserving
-/// `1.0–2.5 s` cold-burst crops without stampeding native capture.
-const SHARED_DISPLAY_BUDGET_DIVISOR: u32 = 2;
 /// Maximum wait when reading the main screen's `visibleFrame` on thread 0 on a
-/// cache miss (always clamped to the caller's remaining sub-deadline).
+/// cache miss (always clamped to the caller's remaining capture deadline),
+/// leaving budget for native capture fallback if thread 0 is genuinely blocked.
 const VISIBLE_FRAME_MAX_WAIT: Duration = Duration::from_secs(2);
 /// Coordinate tolerance (points) when matching the full-display Dock backing
 /// window or `NSScreen.frame` against `CGDisplayBounds`.
@@ -174,50 +166,32 @@ fn check_deadline(now: Instant, deadline: Instant) -> Result<(), SkipReason> {
     }
 }
 
-/// Compute the opportunistic sub-deadline for a single `shared_display`
-/// attempt: at most `1 / SHARED_DISPLAY_BUDGET_DIVISOR` (50%) of the remaining
-/// capture budget and at most [`SHARED_DISPLAY_MAX_BUDGET`] (2.5 s), leaving at
-/// least 50% (2.5 s of the default 5 s budget) for native capture fallback.
-fn attempt_deadline(now: Instant, deadline: Instant) -> Instant {
-    let Some(left) = deadline.checked_duration_since(now) else {
-        return now;
-    };
-    if left.is_zero() {
-        return now;
-    }
-    let share = (left / SHARED_DISPLAY_BUDGET_DIVISOR)
-        .max(Duration::from_millis(1))
-        .min(left)
-        .min(SHARED_DISPLAY_MAX_BUDGET);
-    now + share
-}
-
 fn shared_display_gate() -> &'static Arc<SingleFlight> {
     static GATE: LazyLock<Arc<SingleFlight>> =
         LazyLock::new(|| Arc::new(SingleFlight::new(Duration::ZERO)));
     &GATE
 }
 
-/// Run `work` on a single-flight worker thread bounded by `sub_deadline`.
+/// Run `work` on a single-flight worker thread bounded by `deadline`.
 ///
 /// The underlying window-list, display, parent, and panel lookups run inline
 /// on their single-flight leader when no matching flight is active, so running
 /// `try_crop_window` behind `gate` guarantees a stalled WindowServer leader
-/// cannot block the caller past `sub_deadline` and caps stranded workers to
-/// one at a time.
+/// cannot block the caller past `deadline` and caps stranded workers to one at
+/// a time.
 fn run_bounded_crop<T, F>(
     gate: &Arc<SingleFlight>,
-    sub_deadline: Instant,
+    deadline: Instant,
     work: F,
 ) -> Result<T, SkipReason>
 where
     T: Send + 'static,
     F: FnOnce(&AtomicBool) -> Result<T, SkipReason> + Send + 'static,
 {
-    if Instant::now() >= sub_deadline {
+    if Instant::now() >= deadline {
         return Err(SkipReason::TimedOut);
     }
-    match gate.run_next("cua-shared-display", sub_deadline, move |gave_up| {
+    match gate.run_next("cua-shared-display", deadline, move |gave_up| {
         if gave_up.load(Ordering::Acquire) {
             return Err(SkipReason::TimedOut);
         }
@@ -232,14 +206,33 @@ where
     }
 }
 
+/// Validate `deadline` and candidate eligibility before forwarding the full
+/// remaining capture `deadline` onto the bounded single-flight crop worker.
+fn run_try_crop_window<T, F>(
+    gate: &Arc<SingleFlight>,
+    seen: &WindowDescription,
+    off_space: bool,
+    deadline: Instant,
+    run: F,
+) -> Result<T, SkipReason>
+where
+    T: Send + 'static,
+    F: FnOnce(WindowDescription, Instant, &AtomicBool) -> Result<T, SkipReason> + Send + 'static,
+{
+    check_deadline(Instant::now(), deadline)?;
+    check_crop_candidate(seen, off_space)?;
+    let seen = seen.clone();
+    run_bounded_crop(gate, deadline, move |gave_up| run(seen, deadline, gave_up))
+}
+
 /// Attempt to satisfy a window capture by cropping `seen` out of a verified
-/// pre-captured main-display PNG at `path` under `root`, bounded by an
-/// opportunistic sub-deadline derived from `deadline` (via [`attempt_deadline`])
-/// so native capture fallback retains at least half of the budget.
+/// pre-captured main-display PNG at `path` under `root`, bounded by the full
+/// remaining capture `deadline`.
 ///
 /// Returns `Err(SkipReason)` whenever the deadline expires, a prior worker is
 /// stalled, the window is not strictly eligible, or the file cannot be
-/// verified, so callers record the skip and fall back to native capture.
+/// verified, so callers record the skip and fall back to native capture only
+/// on non-timeout skips.
 pub(super) fn try_crop_window(
     seen: &WindowDescription,
     off_space: bool,
@@ -247,36 +240,36 @@ pub(super) fn try_crop_window(
     path: &Path,
     deadline: Instant,
 ) -> Result<(RawCapture, WindowDescription), SkipReason> {
-    let now = Instant::now();
-    check_deadline(now, deadline)?;
-    check_crop_candidate(seen, off_space)?;
-    let sub_deadline = attempt_deadline(now, deadline);
-    check_deadline(now, sub_deadline)?;
-    let seen = seen.clone();
     let root = root.to_path_buf();
     let path = path.to_path_buf();
-    run_bounded_crop(shared_display_gate(), sub_deadline, move |gave_up| {
-        let effective_now = || {
-            if gave_up.load(Ordering::Acquire) {
-                sub_deadline
-            } else {
-                Instant::now()
-            }
-        };
-        try_crop_window_with(
-            &seen,
-            off_space,
-            sub_deadline,
-            effective_now,
-            |d| displays::active_within(Some(d)),
-            |window, d| parent::query_window_parent_cached_within(window, Some(d)),
-            is_open_save_panel,
-            |d| on_screen_descriptions_shared_within(Some(d)),
-            check_unoccluded,
-            || read_verified_png(&root, &path, REQUIRED_OWNER_UID),
-            confirm_window_unchanged_within,
-        )
-    })
+    run_try_crop_window(
+        shared_display_gate(),
+        seen,
+        off_space,
+        deadline,
+        move |seen, deadline, gave_up| {
+            let effective_now = || {
+                if gave_up.load(Ordering::Acquire) {
+                    deadline
+                } else {
+                    Instant::now()
+                }
+            };
+            try_crop_window_with(
+                &seen,
+                off_space,
+                deadline,
+                effective_now,
+                |d| displays::active_within(Some(d)),
+                |window, d| parent::query_window_parent_cached_within(window, Some(d)),
+                is_open_save_panel,
+                |d| on_screen_descriptions_shared_within(Some(d)),
+                check_unoccluded,
+                || read_verified_png(&root, &path, REQUIRED_OWNER_UID),
+                confirm_window_unchanged_within,
+            )
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3168,48 +3161,105 @@ mod tests {
     }
 
     #[test]
-    fn attempt_deadline_caps_share_and_preserves_native_fallback_budget() {
-        let t0 = Instant::now();
-        assert_eq!(attempt_deadline(t0, t0 - Duration::from_millis(10)), t0);
-        assert_eq!(attempt_deadline(t0, t0), t0);
+    fn try_crop_window_receives_full_remaining_deadline_without_sub_budget_cap() {
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let main_display = displays::Display {
+            id: 1,
+            main: true,
+            frame: bounds(0.0, 0.0, 100.0, 80.0),
+            scale: Some(1.0),
+            mirrored: false,
+        };
+        let png = encode_rgba_png(100, 80, |_, _| [10, 20, 30, 255]);
+
+        // Expired deadline and ineligible candidates fail before spawning work.
+        let now = Instant::now();
         assert_eq!(
-            attempt_deadline(t0, t0 + Duration::from_millis(1)),
-            t0 + Duration::from_millis(1)
+            run_try_crop_window::<u32, _>(
+                &gate,
+                &target,
+                false,
+                now - Duration::from_millis(10),
+                |_, _, _| panic!("expired deadline must not invoke worker"),
+            )
+            .err(),
+            Some(SkipReason::TimedOut)
         );
         assert_eq!(
-            attempt_deadline(t0, t0 + Duration::from_millis(50)),
-            t0 + Duration::from_millis(25)
+            run_try_crop_window::<u32, _>(&gate, &target, false, now, |_, _, _| {
+                panic!("zero remaining deadline must not invoke worker");
+            })
+            .err(),
+            Some(SkipReason::TimedOut)
         );
         assert_eq!(
-            attempt_deadline(t0, t0 + Duration::from_secs(2)),
-            t0 + Duration::from_secs(1)
+            run_try_crop_window::<u32, _>(
+                &gate,
+                &target,
+                true,
+                now + Duration::from_secs(5),
+                |_, _, _| panic!("off-space candidate must not invoke worker"),
+            )
+            .err(),
+            Some(SkipReason::OffSpace)
         );
-        // Default 5 s capture budget allocates 2.5 s and preserves 2.5 s for native fallback.
-        let five_s = t0 + Duration::from_secs(5);
-        let sub_five_s = attempt_deadline(t0, five_s);
-        assert_eq!(sub_five_s, t0 + Duration::from_millis(2_500));
-        assert_eq!(
-            five_s.duration_since(sub_five_s),
-            Duration::from_millis(2_500)
-        );
-        // Long capture budgets stay capped at 2.5 s.
-        assert_eq!(
-            attempt_deadline(t0, t0 + Duration::from_secs(10)),
-            t0 + SHARED_DISPLAY_MAX_BUDGET
-        );
-        assert_eq!(
-            attempt_deadline(t0, t0 + Duration::from_secs(30)),
-            t0 + SHARED_DISPLAY_MAX_BUDGET
-        );
-        assert_eq!(VISIBLE_FRAME_MAX_WAIT, Duration::from_secs(2));
-        // Monotonic non-decreasing across increasing remaining budgets.
-        let mut prev = Duration::ZERO;
-        for ms in (0..=10_000).step_by(250) {
-            let share = attempt_deadline(t0, t0 + Duration::from_millis(ms)).duration_since(t0);
-            assert!(share >= prev, "non-monotonic at {ms} ms");
-            assert!(share <= SHARED_DISPLAY_MAX_BUDGET);
-            prev = share;
+
+        // Full remaining deadline is forwarded verbatim to the worker and every
+        // crop stage (never halved or capped at 2.5 s).
+        for secs in [2, 5, 10, 30] {
+            let t0 = Instant::now();
+            let expected = t0 + Duration::from_secs(secs);
+            let observed = run_try_crop_window(&gate, &target, false, expected, |_, d, _| Ok(d))
+                .expect("worker runs");
+            assert_eq!(observed, expected, "deadline truncated for {secs} s budget");
         }
+
+        // A 5 s capture whose simulated clock reaches 4.4 s still completes
+        // cleanly and forwards the exact 5 s deadline to every stage.
+        let t0 = Instant::now();
+        let five_s = t0 + Duration::from_secs(5);
+        let stage_deadlines = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&stage_deadlines);
+        let display_for_worker = main_display.clone();
+        let png_for_worker = png.clone();
+        let (_, confirmed) =
+            run_try_crop_window(&gate, &target, false, five_s, move |seen, deadline, _| {
+                let clock = std::cell::Cell::new(t0 + Duration::from_millis(3_500));
+                try_crop_window_with(
+                    &seen,
+                    false,
+                    deadline,
+                    || clock.get(),
+                    |d| {
+                        recorded.lock().unwrap().push(d);
+                        Bounded::Ready(vec![display_for_worker.clone()])
+                    },
+                    |_, d| {
+                        recorded.lock().unwrap().push(d);
+                        Bounded::Ready(Some(None))
+                    },
+                    |_| false,
+                    |d| {
+                        recorded.lock().unwrap().push(d);
+                        clock.set(t0 + Duration::from_millis(4_400));
+                        Bounded::Ready(Arc::from([seen.clone()]))
+                    },
+                    |_, _, _, d| {
+                        recorded.lock().unwrap().push(d);
+                        Ok(())
+                    },
+                    || Some(png_for_worker.clone()),
+                    |_, d| {
+                        recorded.lock().unwrap().push(d);
+                        Bounded::Ready(Some(seen.clone()))
+                    },
+                )
+            })
+            .expect("crop finishing at 4.4 s within 5 s deadline must succeed");
+        assert_eq!(confirmed, target);
+        assert_eq!(*stage_deadlines.lock().unwrap(), vec![five_s; 5]);
+        assert_eq!(VISIBLE_FRAME_MAX_WAIT, Duration::from_secs(2));
     }
 
     #[test]
@@ -3218,16 +3268,16 @@ mod tests {
 
         let gate = Arc::new(SingleFlight::new(Duration::ZERO));
 
-        // Already-expired sub-deadline returns TimedOut without spawning work.
+        // Already-expired deadline returns TimedOut without spawning work.
         assert_eq!(
             run_bounded_crop::<u32, _>(&gate, Instant::now() - Duration::from_millis(1), |_| {
-                panic!("expired sub-deadline must not invoke work");
+                panic!("expired deadline must not invoke work");
             })
             .err(),
             Some(SkipReason::TimedOut)
         );
 
-        // Stalled leader returns TimedOut at sub_deadline and sets `gave_up`.
+        // Stalled leader returns TimedOut at deadline and sets `gave_up`.
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let saw_gave_up = Arc::new(AtomicBool::new(false));
@@ -3242,12 +3292,12 @@ mod tests {
         assert_eq!(first, Err(SkipReason::TimedOut));
         assert!(
             started.elapsed() < Duration::from_secs(1),
-            "stalled leader must not hold caller past sub-deadline"
+            "stalled leader must not hold caller past deadline"
         );
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         // A concurrent caller arriving while the first worker is stalled gets
-        // WorkerStalled immediately instead of burning its own sub-deadline.
+        // WorkerStalled immediately instead of burning its own deadline.
         let second_started = Instant::now();
         let second =
             run_bounded_crop::<u32, _>(&gate, second_started + Duration::from_secs(5), |_| {

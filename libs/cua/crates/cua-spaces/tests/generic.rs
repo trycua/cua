@@ -645,6 +645,12 @@ async fn creation_time_and_lifetime_are_listed() {
         .set_lifetime(&info.id, Duration::from_secs(90), None)
         .unwrap();
     let at = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    // One too long to record is refused before it reaches the sandbox, which
+    // keeps the lifetime it has.
+    assert!(matches!(
+        spaces.set_lifetime(&info.id, Duration::MAX, None),
+        Err(cua_spaces::Error::InvalidArgument(_))
+    ));
     // One store, one view: the sandbox reports the very same expiry (what
     // `Sandbox.expires_at_unix` reads), and no second copy is in the file.
     let sandbox_name = info.id.strip_prefix("local:").unwrap();

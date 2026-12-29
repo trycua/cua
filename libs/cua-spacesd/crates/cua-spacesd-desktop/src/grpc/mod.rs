@@ -57,7 +57,10 @@ pub const SERVICES: &[&str] = &[
 #[derive(Clone)]
 pub(crate) struct ScreenshotRecord {
     pub id: String,
+    /// What the image shows.
     pub logical_bounds: (f64, f64, f64, f64),
+    /// Where its whole source was (the image may be a region of it).
+    pub source_bounds: (f64, f64, f64, f64),
     pub image_size: (u32, u32),
     pub source: ScreenshotSource,
 }

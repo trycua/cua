@@ -3702,3 +3702,83 @@ fn the_origin_is_the_one_a_browser_would_open() {
         Some("https://github.com")
     );
 }
+
+// ----------------------------------------------------------------------
+// Delivery options over the wire
+// ----------------------------------------------------------------------
+
+/// Sends a request the way a client does: as JSON.
+async fn wire(
+    r: &Rig,
+    caller: &CallerIdentity,
+    v: serde_json::Value,
+) -> cua_keyvault::ipc::Response {
+    let req = serde_json::from_value(v).unwrap();
+    cua_keyvault::ipc::dispatch(&r.broker, caller, req).await
+}
+
+const RELAY_NOTE: &str = "the Cua relay could read it";
+
+#[tokio::test]
+async fn an_accepted_unsealed_relay_delivery_is_named_to_the_user_and_logged() {
+    let r = rig().await;
+    let import = |options: serde_json::Value| {
+        serde_json::json!({
+            "op": "import_and_teleport",
+            "spec": {"app": "chrome", "sites": [{"site": "github.com"}]},
+            "target": "dev-1",
+            "save": true,
+            "options": options,
+        })
+    };
+    let out = wire(&r, &r.cua, import(serde_json::json!({}))).await;
+    assert!(out.ok, "{out:?}");
+    assert!(!last_prompt(&r).contains(RELAY_NOTE));
+
+    let ack = serde_json::json!({"relay_plaintext_ack": true});
+    let out = wire(&r, &r.cua, import(ack.clone())).await;
+    assert!(out.ok, "{out:?}");
+    assert!(last_prompt(&r).contains(RELAY_NOTE), "{}", last_prompt(&r));
+
+    let id = &r.broker.list_items(&r.cua, 0, 1).await.unwrap().items[0].id;
+    let asked = r.presence.asked.lock().unwrap().len();
+    let saved = serde_json::json!({
+        "op": "teleport", "items": [id], "target": "dev-1", "options": ack,
+    });
+    let out = wire(&r, &r.cua, saved).await;
+    assert!(out.ok, "{out:?}");
+    assert_eq!(r.presence.asked.lock().unwrap().len(), asked + 1);
+    assert!(last_prompt(&r).contains(RELAY_NOTE), "{}", last_prompt(&r));
+
+    let log = r.broker.audit_tail(&r.cua, 1000).await.unwrap();
+    let accepted = log
+        .iter()
+        .filter(|e| e.event.kind == "teleport.authorize" && e.event.detail.contains("RELAY"))
+        .count();
+    assert_eq!(accepted, 2);
+}
+
+/// An approved app holds a grant for the item, not the user's answer about
+/// the relay: it cannot give that answer itself.
+#[tokio::test]
+async fn an_app_with_a_grant_cannot_accept_an_unsealed_relay_delivery() {
+    let r = rig().await;
+    let (token, items) = grant(&r, &r.koala, "github.com", "dev-1").await;
+    let send = |options: serde_json::Value| {
+        serde_json::json!({
+            "op": "teleport", "token": token, "items": items, "target": "dev-1",
+            "options": options,
+        })
+    };
+    let out = wire(
+        &r,
+        &r.koala,
+        send(serde_json::json!({"relay_plaintext_ack": true})),
+    )
+    .await;
+    assert_eq!(out.error.expect("refused").code, "forbidden");
+    assert!(r.backend.delivered.lock().unwrap().is_empty());
+    // The grant itself still works, without the claim.
+    let out = wire(&r, &r.koala, send(serde_json::json!({}))).await;
+    assert!(out.ok, "{out:?}");
+}

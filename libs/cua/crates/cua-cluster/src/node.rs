@@ -466,6 +466,9 @@ struct Inner {
     vm_warming: std::collections::VecDeque<(std::time::Instant, u64)>,
 }
 
+/// How long the runner waits for a job Space it removes itself.
+const REMOVE_WITHIN: Duration = Duration::from_secs(300);
+
 /// Job Spaces a restarted runner removes at once.
 const RECOVER_PARALLEL: usize = 32;
 
@@ -622,7 +625,7 @@ impl NodeJobs {
             }
             publish_changed.send_replace(last);
         });
-        let writer = Writer::start(&cfg.dir, loaded.last_seq, publish)?;
+        let writer = Writer::start(&cfg.dir, loaded.last_seq, cfg.retention, publish)?;
         let me = Arc::new(Self {
             cfg,
             exec,
@@ -887,42 +890,52 @@ impl NodeJobs {
     async fn recover(self: Arc<Self>, crashed: Vec<JobRecord>) {
         use futures_util::StreamExt as _;
         // Many at once: a busy host restarts with hundreds of job Spaces,
-        // and each delete takes seconds under load.
-        let removed: Vec<JobRecord> = futures_util::stream::iter(crashed)
-            .map(|r| {
+        // and each delete takes seconds under load. Each job ends as its own
+        // Space is gone: one slow delete does not hold back the others.
+        futures_util::stream::iter(crashed)
+            .for_each_concurrent(RECOVER_PARALLEL, |mut r| {
                 let me = self.clone();
                 async move {
                     if !r.space.is_empty() {
-                        me.exec.remove_space(&r.space).await;
+                        me.remove_space(&r.space).await;
                     }
                     me.recovering
                         .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    r
+                    r.state = StateWord(HostJobState::Error);
+                    r.error = "the host's job runner restarted during the job".into();
+                    r.finished_at_ms = now_ms();
+                    {
+                        let mut g = me.inner.lock().expect("jobs");
+                        match g.jobs.get_mut(&r.job_id) {
+                            Some(live)
+                                if live.attempt == r.attempt
+                                    && live.state() == HostJobState::Running =>
+                            {
+                                *live = r.clone();
+                            }
+                            _ => return,
+                        }
+                    }
+                    let _ = me.writer.append(vec![r], false).await;
                 }
             })
-            .buffer_unordered(RECOVER_PARALLEL)
-            .collect()
             .await;
-        let mut ended = Vec::new();
-        for mut r in removed {
-            r.state = StateWord(HostJobState::Error);
-            r.error = "the host's job runner restarted during the job".into();
-            r.finished_at_ms = now_ms();
-            {
-                let mut g = self.inner.lock().expect("jobs");
-                if let Some(live) = g.jobs.get_mut(&r.job_id)
-                    && live.attempt == r.attempt
-                    && live.state() == HostJobState::Running
-                {
-                    *live = r.clone();
-                } else {
-                    continue;
-                }
-            }
-            ended.push(r);
-        }
-        if !ended.is_empty() {
-            let _ = self.writer.append(ended, false).await;
+    }
+
+    /// [`JobExecutor::remove_space`], waited for at most [`REMOVE_WITHIN`]: a
+    /// runtime that hangs keeps its Space, not the whole host. The removal
+    /// itself goes on.
+    async fn remove_space(&self, space: &str) {
+        let (exec, name) = (self.exec.clone(), space.to_string());
+        let removal = tokio::spawn(async move { exec.remove_space(&name).await });
+        match tokio::time::timeout(REMOVE_WITHIN, removal).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(space, "removing a job's Space failed: {e}"),
+            Err(_) => tracing::warn!(
+                space,
+                "removing a job's Space takes over {} s; not waiting for it any longer",
+                REMOVE_WITHIN.as_secs()
+            ),
         }
     }
 
@@ -1443,7 +1456,20 @@ impl NodeJobs {
         let outcome = if token.is_cancelled() {
             ExecOutcome::ended(ExecEnd::Canceled)
         } else {
-            self.exec.run(&spec, &space, token).await
+            // In a task of its own: an executor that panics ends this job,
+            // and what the job holds here is given back.
+            let (exec, job, name) = (self.exec.clone(), spec.clone(), space.clone());
+            let run = tokio::spawn(async move { exec.run(&job, &name, token).await });
+            match run.await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    tracing::error!(job = %spec.job_id, "running the job failed: {e}");
+                    self.remove_space(&space).await;
+                    ExecOutcome::ended(ExecEnd::Error(
+                        "the host's job runner failed while running the job".into(),
+                    ))
+                }
+            }
         };
         tracing::debug!(job = %spec.job_id, attempt = spec.attempt, ms = started.elapsed().as_millis() as u64, end = ?outcome.end, "job ended");
         let max = spec.max_output_bytes as usize;

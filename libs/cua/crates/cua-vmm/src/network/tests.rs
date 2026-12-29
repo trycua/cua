@@ -845,6 +845,33 @@ fn names_go_to_the_gateway_and_are_refused_by_the_host_firewall() {
     );
 }
 
+/// A name under a wildcard is part of it, whichever side has the wildcard.
+#[test]
+fn an_intersection_reads_wildcard_names() {
+    use NetworkPreset::{Internet, None};
+    let allowed = |child: &NetworkSettings, parent: &NetworkSettings| {
+        let both = child.intersect(parent);
+        assert!(both.validate().is_ok(), "{both:?}");
+        both.custom.split_domains().1.allow
+    };
+    let wide = custom(None, &["*.example.com"], &[]);
+    let one = custom(None, &["API.example.com."], &[]);
+    assert_eq!(allowed(&one, &wide), ["api.example.com"]);
+    assert_eq!(allowed(&wide, &one), ["api.example.com"]);
+    let under = custom(None, &["*.eu.example.com"], &[]);
+    assert_eq!(allowed(&under, &wide), ["*.eu.example.com"]);
+    // Neither the domain itself nor one that only ends alike.
+    for name in ["example.com", "badexample.com", "example.com.test.org"] {
+        let child = custom(None, &[name], &[]);
+        assert!(allowed(&child, &wide).is_empty(), "{name}");
+    }
+    // A name the parent blocks with a wildcard is not kept as allowed.
+    let blocks = custom(Internet, &[], &["*.example.com"]);
+    assert!(allowed(&one, &blocks).is_empty());
+    let other = custom(None, &["example.org"], &[]);
+    assert_eq!(allowed(&other, &blocks), ["example.org"]);
+}
+
 /// A tree on its own network: the parent at .2, two siblings at .3 and .4.
 fn tree_ctx() -> NetworkContext {
     NetworkContext {

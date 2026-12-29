@@ -119,6 +119,27 @@ class TestServerGrader:
         worker_server._release_env("all")
         await asyncio.sleep(0)
 
+    def test_a_released_env_id_never_reaches_a_later_env(self, monkeypatch, tmp_path, server_token):
+        """A client that lost its env must not act on, grade or close another one."""
+        monkeypatch.setenv("OSGYM_TASK_ROOTS", str(tmp_path))
+        (tmp_path / "main.py").touch()
+        envs = [FakeEnv(1.0), FakeEnv(1.0)]
+        made = iter(envs)
+        monkeypatch.setattr(worker_server, "make", lambda path, split: next(made))
+        with make_client() as client:
+            stale, current = (
+                client.post("/reset", json={"env_path": str(tmp_path)}).json()["env_id"]
+                for _ in range(2)
+            )
+            body = {"env_id": stale, "action": {"type": "DoneAction"}}
+            assert client.post("/step", json=body).status_code == 404
+            assert client.get("/screenshot", params={"env_id": stale}).status_code == 404
+            client.post("/shutdown", json={"env_id": stale})
+            assert client.get("/health").json()["active_envs"] == 1
+            assert not envs[1].closed
+            answer = client.post("/step", json={**body, "env_id": current}).json()
+            assert answer["reward"] == 1.0
+
 
 def answer(status=200, **body):
     response = requests.Response()

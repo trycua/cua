@@ -84,7 +84,7 @@ def test_snapshot_requires_a_unique_fresh_element_token():
         elements_complete=True,
         raw={},
     )
-    assert snapshot.token_for(planned) == "snapshot-token"
+    assert snapshot.token_for(planned, snapshot) == "snapshot-token"
 
     duplicate = WindowSnapshot(
         target=target,
@@ -98,7 +98,7 @@ def test_snapshot_requires_a_unique_fresh_element_token():
         raw={},
     )
     with pytest.raises(DriverError) as caught:
-        duplicate.token_for(planned)
+        duplicate.token_for(planned, snapshot)
     assert caught.value.code == "element_not_uniquely_resolved"
 
 

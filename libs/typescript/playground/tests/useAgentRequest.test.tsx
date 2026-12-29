@@ -250,6 +250,25 @@ describe('destination and credentials', () => {
     expect(probe.chat.chatError?.message).toMatch(/has been removed/);
   });
 
+  it('is not misled by a computer whose other id is the same', async () => {
+    // Both kinds of id are often small numbers, so one record's id can be another's vmId.
+    const listed = (id: string, vmId: string) =>
+      ({ ...computer(id, `https://vm-${vmId}.example.com`), vmId }) as ComputerInfo;
+    const vm: Computer = { id: '3', vmId: '2', name: 'VM', status: 'running', vncUrl: null };
+    await mount([listed('2', '1'), listed('3', '2'), listed('4', '3')], {
+      chats: [{ ...chat('A', '3'), computer: vm }, chat('B', '3')],
+    });
+    // A new response each time: a body can be read only once
+    fetchMock.mockImplementation(async () => ok(reply('done')));
+    await send('go');
+    await openChat('B');
+    await send('go');
+    expect(sent().map(({ url, apiKey }) => [url, apiKey])).toEqual([
+      ['https://vm-2.example.com/responses', 'key-for-3'],
+      ['https://vm-2.example.com/responses', 'key-for-3'],
+    ]);
+  });
+
   it('sends only the key for the selected model', async () => {
     const { inference } = createLocalAdapter({
       providerApiKeys: { anthropic: 'anthropic-key', openai: 'openai-key' },

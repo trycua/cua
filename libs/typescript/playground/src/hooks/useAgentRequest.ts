@@ -4,15 +4,15 @@
 import { useRef, useCallback, useEffect } from 'react';
 import { usePlayground, useChat, useChatDispatch } from './usePlayground';
 import { classifyTrajectoryError, usePlaygroundTelemetry } from '../telemetry';
-import type { ComputerInfo } from '../adapters/types';
 import type { AgentRun, UnresolvedStep } from '../context/agentRuns';
-import type { AgentMessage, ChatAction, Computer, UserMessage } from '../types';
-import { getComputerId, getComputerName, isVM } from '../types';
+import type { AgentMessage, ChatAction, UserMessage } from '../types';
+import { getComputerName, isVM } from '../types';
 import {
   AgentRequestRejectedError,
   createAgentResponse,
   type AgentResponse,
 } from '../utils/agentClient';
+import { findChatComputer } from '../utils/computers';
 import { requireSecureAgentUrl } from '../utils/endpointUrl';
 import { getErrorMessage } from '../utils/errors';
 
@@ -20,30 +20,6 @@ type Messages = (UserMessage | AgentMessage)[];
 
 const OUTCOME_UNKNOWN_NOTE =
   'The agent may already have carried out this step. Check the screen before you try again.';
-
-function matchesComputerId(info: ComputerInfo, id: string): boolean {
-  if (info.id === id) return true;
-  const vmId = 'vmId' in info ? (info as { vmId?: string | number }).vmId : undefined;
-  return vmId !== undefined && vmId !== null && vmId.toString() === id;
-}
-
-/**
- * The listed record a chat's requests use for both their destination and their credentials, or
- * undefined if the computer is no longer listed.
- * Matches via getComputerId (vmId for cloud VMs, matching useSelectedComputer) first, falling back
- * to computer.id for non-custom records keyed by database id.
- * The URL saved in the chat is never used: the user may have removed that computer since.
- * TODO(cua-sdk): drive the sandbox through @trycua/cua.
- */
-function findChatComputer(computer: Computer, computers: ComputerInfo[]): ComputerInfo | undefined {
-  const computerId = getComputerId(computer);
-  return (
-    (computerId ? computers.find((c) => matchesComputerId(c, computerId)) : undefined) ??
-    (computerId !== computer.id && computer.id
-      ? computers.find((c) => !c.isCustom && c.id === computer.id)
-      : undefined)
-  );
-}
 
 /** Most agent steps one message or retry may run, unless `maxAgentSteps` says otherwise. */
 export const DEFAULT_MAX_AGENT_STEPS = 100;

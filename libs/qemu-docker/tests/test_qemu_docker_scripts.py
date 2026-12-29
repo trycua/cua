@@ -130,23 +130,49 @@ class EntrypointTest(ScriptTest):
                 self.wait_for_output(self.READY)
                 self.assertIn("--max-time 10", self.curl_log.read_text())
 
-    def android(self, **env):
+    def start_android(self, adb="", **env):
         runner = self.tmp / "vm"
         runner.write_text(VM.format(tmp=self.tmp))
         runner.chmod(0o755)
         self.stub(
             "adb",
-            'case "$*" in devices) echo "emulator-5554 device" ;; *getprop*) echo 1 ;;'
+            f'case "$*" in {adb} devices) echo "emulator-5554 device" ;; *getprop*) echo 1 ;;'
             " *packages) echo com.example.cua.wallpaper ;; esac",
         )
-        self.stub("pkill", "true")
+        # The container can share the host's processes: only its own emulator is its business.
+        self.stub("pkill", f'echo "$*" >>"{self.tmp}/pkill.log"')
         self.stub("sleep", "exec /bin/sleep 0.05")
         paths = {"/home/androidusr/docker-android/mixins/scripts/run.sh": str(runner)}
-        process = self.start(
+        return self.start(
             self.script("android/src/entry.sh", paths), EMULATOR_DEVICE="Phone", **env
         )
+
+    def android(self, adb=""):
+        process = self.start_android(adb)
         self.wait_for_output("control it over ADB")
         return process
+
+    def test_android_leaves_other_emulators_alone(self):
+        self.android()
+        self.assertFalse((self.tmp / "pkill.log").exists())
+
+    def test_an_emulator_that_dies_while_booting_is_an_error(self):
+        for code, expected in (("0", 1), ("3", 3)):
+            with self.subTest(code):
+                process = self.start_android("devices) ;;", VM_EXITS=code)
+                self.assertEqual(process.wait(timeout=5), expected)
+
+    def test_a_failed_wallpaper_install_leaves_the_emulator_running(self):
+        process = self.android("*packages) ;; install*) exit 1 ;;")
+        self.assertIsNone(process.poll())
+        self.assertIn("Failed to install", self.log.read_text(encoding="utf-8"))
+
+    def test_an_installed_wallpaper_is_found_in_a_long_package_list(self):
+        self.android(
+            "*packages) echo com.example.cua.wallpaper; i=0; while [ $i -lt 20000 ]; do"
+            " echo package:com.example.other || exit 1; i=$((i + 1)); done ;;"
+        )
+        self.assertIn("already installed", self.log.read_text(encoding="utf-8"))
 
     def test_android_ends_with_the_status_of_the_emulator(self):
         process = self.android()
@@ -255,6 +281,12 @@ class WindowsSetupTest(unittest.TestCase):
                 for url in tool["mirrors"]:
                     self.assertTrue(url.startswith("https://"), url)
                     self.assertNotIn("latest", url)
+
+    def test_a_failed_setup_script_fails_the_installation(self):
+        install = (WINDOWS_SETUP / "install.bat").read_text(encoding="utf-8")
+        after = install[install.index('setup.ps1" >>') :]
+        self.assertRegex(after, r"if %ERRORLEVEL% neq 0 \([^)]*exit /b 1\s*\)")
+        self.assertGreater(after.index("completed"), after.index("exit /b 1"))
 
     def test_setup_only_runs_verified_downloads(self):
         setup = (WINDOWS_SETUP / "setup.ps1").read_text(encoding="utf-8")

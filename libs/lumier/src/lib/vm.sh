@@ -96,6 +96,7 @@ start_vm() {
 
     # Check if VM exists and its status using JSON format - quietly
     VM_INFO=$(lume_get "$VM_NAME" "$STORAGE_PATH")
+    vm_status=$(extract_json_field "status" "$VM_INFO")
 
     # Check if VM not found error
     if [[ $VM_INFO == *"Virtual machine not found"* ]]; then
@@ -106,11 +107,12 @@ start_vm() {
         
         echo "Pulling VM image $IMAGE_NAME..."
         lume_pull "$IMAGE_NAME" "$VM_NAME" "$STORAGE_PATH" "$REGISTRY" "$ORGANIZATION" || return 1
-    else
-        # Parse the JSON status - check if it contains "status" : "running"
-        if [[ $VM_INFO == *'"status" : "running"'* ]]; then
-            lume_stop "$VM_NAME" "$STORAGE_PATH"
-        fi
+    elif [ -z "$vm_status" ]; then
+        echo "Error: could not get VM '$VM_NAME' from the Lume API: ${VM_INFO:-no answer}" >&2
+        return 1
+    elif [ "$vm_status" = "running" ]; then
+        # Settings and shared directories only apply to a VM that starts anew
+        lume_stop "$VM_NAME" "$STORAGE_PATH" || return 1
     fi
 
     # Format memory size for display purposes
@@ -123,7 +125,7 @@ start_vm() {
     if [[ "$LUMIER_DEBUG" == "1" ]]; then
         echo "Updating VM settings: cpu=$CPU_CORES memory=$MEMORY_DISPLAY display=$DISPLAY"
     fi
-    lume_set "$VM_NAME" "$STORAGE_PATH" "$CPU_CORES" "$RAM_SIZE" "$DISPLAY"
+    lume_set "$VM_NAME" "$STORAGE_PATH" "$CPU_CORES" "$RAM_SIZE" "$DISPLAY" || return 1
 
     # Share the host directory if there is one
     local run_args=(--storage "$STORAGE_PATH")
@@ -135,8 +137,8 @@ start_vm() {
         fi
     fi
 
-    # Run VM with VNC and shared directory using curl
-    lume_run "${run_args[@]}" "$VM_NAME" &
+    # The API answers once it accepted the request; the VM boots after that
+    lume_run "${run_args[@]}" "$VM_NAME" || return 1
 
     # Wait for VM to be running and VNC URL to be available
     vm_ip=""
@@ -161,11 +163,10 @@ start_vm() {
         attempt=$((attempt + 1))
     done
     
-    if [ -z "$vm_ip" ] || [ -z "$vnc_url" ]; then
+    if [ $attempt -ge $max_attempts ]; then
         echo "Timed out waiting for VM to start or VNC URL to become available."
         lume_stop "$VM_NAME" "$STORAGE_PATH" > /dev/null 2>&1
-        # lume stop "$VM_NAME" --storage "$STORAGE_PATH" > /dev/null 2>&1
-        exit 1
+        return 1
     fi
 
     # Parse VNC URL to extract password and port
@@ -253,18 +254,6 @@ stop_vm() {
     else
         echo "VM status is unknown ('$vm_status') or VM not found. Not attempting stop."
     fi
-}
-
-is_vm_running() {
-    # Check VM status using the API function
-    local vm_info
-    vm_info=$(lume_get "$VM_NAME" "$HOST_STORAGE_PATH")
-    if [[ $vm_info == *'"status" : "running"'* ]]; then
-        return 0 # Running
-    else
-        return 1 # Not running or doesn't exist
-    fi
-    # lume ls | grep -q "$VM_NAME" # Old CLI check
 }
 
 # Stop a VM in a storage location

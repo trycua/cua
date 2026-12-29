@@ -20,6 +20,9 @@ const WRITE_SETTLE: Duration = Duration::from_millis(150);
 /// How long one key may take to show in the field.
 const KEY_SETTLE: Duration = Duration::from_millis(500);
 
+type Read<O, A> = fn(&O, &Aimed<O, String, A>) -> Option<String>;
+type Watch<O, A> = fn(&O, &Aimed<O, String, A>) -> Signal;
+
 impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
     /// Read an accepted accessibility write back on a worker. Only a
     /// control that accepted nothing may fall back to typing.
@@ -27,21 +30,20 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         self,
         os: &O,
         written: Written,
-        read: fn(&O, &Self) -> Option<String>,
-        watch: fn(&O, &Self) -> Signal,
+        read: Read<O, A>,
+        watch: Watch<O, A>,
     ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
         self.confirm_with(os, written, read, watch, values_agree)
             .await
     }
 
-    /// Same as [`Self::confirm`], comparing text exactly after newline
-    /// normalization without numeric tolerance.
+    /// Same as [`Self::confirm`], using exact newline-normalized text equality.
     pub async fn confirm_exact(
         self,
         os: &O,
         written: Written,
-        read: fn(&O, &Self) -> Option<String>,
-        watch: fn(&O, &Self) -> Signal,
+        read: Read<O, A>,
+        watch: Watch<O, A>,
     ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
         self.confirm_with(os, written, read, watch, exact_text)
             .await
@@ -51,8 +53,8 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         self,
         os: &O,
         written: Written,
-        read: fn(&O, &Self) -> Option<String>,
-        watch: fn(&O, &Self) -> Signal,
+        read: Read<O, A>,
+        watch: Watch<O, A>,
         matches: fn(&str, &str) -> bool,
     ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
         let sent = match written {
@@ -62,69 +64,67 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         };
         let os = os.clone();
         crate::desktop_state::spawn_blocking(move || {
-            let value = &self.input.action;
-            shows_with(
-                &|| read(&os, &self),
-                watch(&os, &self),
-                value,
-                WRITE_SETTLE,
-                matches,
-            );
-            let sent = judged_with(sent, value, read(&os, &self), matches);
+            let sent = self.settle(&os, sent, read, watch, matches);
             (self, Some(sent))
         })
         .await
         .map_err(Refusal::task)
     }
 
-    /// Some apps load a field's own text over the value just written when the
-    /// field takes the focus: File Explorer's address bar does, some frames
-    /// later. Watch for that, and write the value once more if it happened.
+    fn settle(
+        &self,
+        os: &O,
+        sent: DeliveryOutcome,
+        read: Read<O, A>,
+        watch: Watch<O, A>,
+        matches: fn(&str, &str) -> bool,
+    ) -> DeliveryOutcome {
+        let v = &self.input.action;
+        shows(
+            &|| read(os, self),
+            watch(os, self),
+            v,
+            WRITE_SETTLE,
+            matches,
+        );
+        judged(sent, v, read(os, self), matches)
+    }
+
+    /// Watch a focused control for a delayed app reload over the written text,
+    /// and rewrite once if it happened.
     pub fn keep(
         &self,
         os: &O,
         sent: &mut DeliveryOutcome,
-        read: fn(&O, &Self) -> Option<String>,
-        watch: fn(&O, &Self) -> Signal,
+        read: Read<O, A>,
+        watch: Watch<O, A>,
         rewrite: impl FnOnce() -> Result<Written, Refusal>,
     ) {
-        let confirmed = sent.record.effect == ActionEffect::Confirmed;
-        if confirmed && !self.lost(os, sent, read, watch, WRITE_SETTLE) {
+        if (sent.record.effect == ActionEffect::Confirmed
+            && !self.lost(os, sent, read, watch, WRITE_SETTLE))
+            || sent.record.effect != ActionEffect::SuspectedNoop
+            || crate::desktop_state::Dispatch::current().check().is_err()
+        {
             return;
         }
-        if sent.record.effect != ActionEffect::SuspectedNoop {
-            return;
-        }
-        if crate::desktop_state::Dispatch::current().check().is_err() {
-            return;
-        }
-        // Without a second write, `sent` says already that the value is gone.
         let Ok(Written::Accepted(again)) = rewrite() else {
             return;
         };
-        let value = &self.input.action;
-        shows_with(
-            &|| read(os, self),
-            watch(os, self),
-            value,
-            WRITE_SETTLE,
-            exact_text,
-        );
-        *sent = judged_with(again, value, read(os, self), exact_text)
+        *sent = self
+            .settle(os, again, read, watch, exact_text)
             .note("The app replaced the value on focus, so it was written again.");
         if sent.record.effect == ActionEffect::Confirmed {
             self.lost(os, sent, read, watch, WRITE_SETTLE);
         }
     }
 
-    /// Whether the control shows another value within `cap`, which takes back
-    /// what `sent` says of the write. A `cap` of zero reads it once.
+    /// Whether the control shows another value within `cap`, retracting confirmation.
     pub fn lost(
         &self,
         os: &O,
         sent: &mut DeliveryOutcome,
-        read: fn(&O, &Self) -> Option<String>,
-        watch: fn(&O, &Self) -> Signal,
+        read: Read<O, A>,
+        watch: Watch<O, A>,
         cap: Duration,
     ) -> bool {
         let dispatch = crate::desktop_state::Dispatch::current();
@@ -203,17 +203,12 @@ fn focus_unconfirmed(mut sent: DeliveryOutcome, refusal: Refusal) -> DeliveryOut
     sent.note(note)
 }
 
-/// Exact text equality after newline normalization, without numeric tolerance.
 fn exact_text(wanted: &str, observed: &str) -> bool {
     normalize_newlines(wanted) == normalize_newlines(observed)
 }
 
 /// What the control shows after the write settles it.
-fn judged(sent: DeliveryOutcome, wanted: &str, shown: Option<String>) -> DeliveryOutcome {
-    judged_with(sent, wanted, shown, values_agree)
-}
-
-fn judged_with(
+fn judged(
     sent: DeliveryOutcome,
     wanted: &str,
     shown: Option<String>,
@@ -261,15 +256,6 @@ pub struct Edit<'a> {
 }
 
 fn shows(
-    read: &dyn Fn() -> Option<String>,
-    wait: impl FnMut(Duration),
-    text: &str,
-    cap: Duration,
-) -> bool {
-    shows_with(read, wait, text, cap, values_agree)
-}
-
-fn shows_with(
     read: &dyn Fn() -> Option<String>,
     wait: impl FnMut(Duration),
     text: &str,
@@ -322,7 +308,7 @@ impl Edit<'_> {
             .counted(value.chars().count() as u32)
             .noted(committed.why.as_deref().map(notes::not_committed));
         sent.record.committed = committed.state;
-        Ok(judged(sent, value, (self.read)()))
+        Ok(judged(sent, value, (self.read)(), values_agree))
     }
 
     /// Type over the selected `current` text. `false` when the first key never
@@ -334,7 +320,7 @@ impl Edit<'_> {
             }
             let mut wait = (self.watch)();
             (self.delete)().map_err(interrupted)?;
-            if !shows(self.read, &mut wait, "", KEY_SETTLE) {
+            if !shows(self.read, &mut wait, "", KEY_SETTLE, values_agree) {
                 return Err(interrupted(
                     "Its old text did not clear after Delete, so nothing was typed",
                 ));
@@ -359,7 +345,7 @@ impl Edit<'_> {
                 };
                 let mut wait = wait.borrow_mut();
                 wait.as_mut()
-                    .is_some_and(|wait| shows(self.read, wait, shown, cap))
+                    .is_some_and(|wait| shows(self.read, wait, shown, cap, values_agree))
             },
         );
         Err(match typed {

@@ -182,6 +182,22 @@ pub(crate) fn set(
     }))
 }
 
+/// Resolve `ValuePattern` first, run `before_write` immediately before
+/// `SetValue`, and write `value` without repeating control classification.
+pub(crate) fn rewrite_value_pattern(
+    element: &RetainedElement,
+    value: &str,
+    before_write: impl FnOnce() -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    let vp: IUIAutomationValuePattern =
+        unsafe { view(element).GetCurrentPattern(UIA_ValuePatternId) }
+            .and_then(|p| p.cast())
+            .map_err(|e| Refusal::failed(format!("UIA ValuePattern unavailable ({e})")))?;
+    before_write()?;
+    unsafe { vp.SetValue(&BSTR::from(value)) }
+        .map_err(|e| Refusal::failed(format!("UIA ValuePattern rewrite failed ({e})")))
+}
+
 /// Whether keys can give the element a value that can be read back: it is
 /// enabled, takes the focus and is writable. What a password field holds is
 /// not readable.

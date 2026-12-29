@@ -982,19 +982,15 @@ fn is_explorer_cabinet_window(hwnd: HWND, expected_pid: Option<u32>, windows_dir
     )
 }
 
-/// Whether `hwnd` (or its root top-level window) is a File Explorer
-/// `CabinetWClass` window owned by `<WindowsDir>\explorer.exe`.
+/// Whether `hwnd` (or its root top-level window) is a File Explorer `CabinetWClass`
+/// window owned by `<WindowsDir>\explorer.exe`.
 pub(crate) fn is_explorer_window(hwnd: u64) -> bool {
     let raw = HWND(hwnd as *mut _);
     let root = unsafe { GetAncestor(raw, GA_ROOT) };
     let root = if root.0.is_null() { raw } else { root };
-    if window_class_name(root) != crate::explorer_handoff::EXPLORER_WINDOW_CLASS {
-        return false;
-    }
-    let Some(windows_dir) = trusted_windows_directory() else {
-        return false;
-    };
-    is_explorer_cabinet_window(root, None, &windows_dir)
+    window_class_name(root) == crate::explorer_handoff::EXPLORER_WINDOW_CLASS
+        && trusted_windows_directory()
+            .is_some_and(|dir| is_explorer_cabinet_window(root, None, &dir))
 }
 
 /// Snapshot visible, uncloaked top-level `CabinetWClass` handles owned by

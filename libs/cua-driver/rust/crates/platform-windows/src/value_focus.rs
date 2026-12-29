@@ -38,50 +38,34 @@ pub(crate) fn decide_post_write_focus<E>(
     focus()
 }
 
-/// UIA identity snapshot used to identify File Explorer's XAML address bar
-/// without touching its Search Box, DirectUI property edits, or other controls.
-pub(crate) struct ElementIdentity<'a> {
-    pub(crate) is_edit: bool,
-    pub(crate) framework_id: &'a str,
-    pub(crate) class_name: &'a str,
-    pub(crate) automation_id: &'a str,
-    /// `(automation_id, class_name)` of enclosing UIA ancestors up to the window root.
-    pub(crate) ancestors: &'a [(String, String)],
+/// Whether a UIA element inside a verified File Explorer window is its
+/// WinUI/XAML address bar (positive `"address"` match, never `"search"`).
+pub(crate) fn is_explorer_address_bar_identity(
+    is_edit: bool,
+    framework_id: &str,
+    class_name: &str,
+    automation_id: &str,
+    ancestors: &[(String, String)],
+) -> bool {
+    let has = |s: &str, needle: &str| s.to_ascii_lowercase().contains(needle);
+    let has_any = |needle| {
+        has(automation_id, needle)
+            || has(class_name, needle)
+            || ancestors
+                .iter()
+                .any(|(a, c)| has(a, needle) || has(c, needle))
+    };
+    is_edit
+        && framework_id.eq_ignore_ascii_case("xaml")
+        && class_name == "TextBox"
+        && !has_any("search")
+        && has_any("address")
 }
 
-/// Whether a UIA element inside a verified File Explorer `CabinetWClass` window
-/// is the WinUI/XAML address bar (`Edit` + `XAML` + `TextBox` inside
-/// `PART_AutoSuggestBox` or an address-bar host, excluding any search box).
-pub(crate) fn is_explorer_address_bar_identity(id: &ElementIdentity<'_>) -> bool {
-    if !id.is_edit || !id.framework_id.eq_ignore_ascii_case("xaml") || id.class_name != "TextBox" {
-        return false;
-    }
-    let has_ci = |haystack: &str, needle: &str| haystack.to_ascii_lowercase().contains(needle);
-    if has_ci(id.automation_id, "search") || has_ci(id.class_name, "search") {
-        return false;
-    }
-    let mut saw_address_host = has_ci(id.automation_id, "address");
-    for (aid, cls) in id.ancestors {
-        if has_ci(aid, "search") || has_ci(cls, "search") {
-            return false;
-        }
-        if aid == "PART_AutoSuggestBox" || has_ci(aid, "address") || has_ci(cls, "address") {
-            saw_address_host = true;
-        }
-    }
-    saw_address_host
-}
-
-/// Whether user keyboard/mouse input may have happened between `before` and
-/// `now` (from `GetLastInputInfo`). Fails closed when `before` is unreadable.
 pub(crate) fn user_input_changed(before: Option<u32>, now: Option<u32>) -> bool {
     before.is_none() || now != before
 }
 
-/// Whether a foreground UIA `ValuePattern` write should watch for an app
-/// reload after focus. Restricted to reload-prone controls (File Explorer's
-/// XAML address bar) that are not Chromium and do not already hold focus, so
-/// ordinary controls pay neither the focus query nor the settle wait.
 pub(crate) fn should_watch_value_reload(
     foreground: bool,
     is_chromium: bool,
@@ -195,13 +179,13 @@ mod tests {
             ),
             ("AddressBar".to_owned(), "AddressBarControl".to_owned()),
         ];
-        assert!(is_explorer_address_bar_identity(&ElementIdentity {
-            is_edit: true,
-            framework_id: "XAML",
-            class_name: "TextBox",
-            automation_id: "TextBox",
-            ancestors: &addr_ancestors,
-        }));
+        assert!(is_explorer_address_bar_identity(
+            true,
+            "XAML",
+            "TextBox",
+            "TextBox",
+            &addr_ancestors
+        ));
 
         let search_ancestors = vec![
             ("LayoutRoot".to_owned(), "Grid".to_owned()),
@@ -214,44 +198,60 @@ mod tests {
                 "SearchBoxControl".to_owned(),
             ),
         ];
-        assert!(!is_explorer_address_bar_identity(&ElementIdentity {
-            is_edit: true,
-            framework_id: "XAML",
-            class_name: "TextBox",
-            automation_id: "TextBox",
-            ancestors: &search_ancestors,
-        }));
+        assert!(!is_explorer_address_bar_identity(
+            true,
+            "XAML",
+            "TextBox",
+            "TextBox",
+            &search_ancestors
+        ));
+
+        // Incomplete ancestry stopping at generic PART_AutoSuggestBox fails closed.
+        let truncated_ancestors = vec![
+            ("LayoutRoot".to_owned(), "Grid".to_owned()),
+            (
+                "PART_AutoSuggestBox".to_owned(),
+                "AutoSuggestBox".to_owned(),
+            ),
+        ];
+        assert!(!is_explorer_address_bar_identity(
+            true,
+            "XAML",
+            "TextBox",
+            "TextBox",
+            &truncated_ancestors
+        ));
 
         // Classic Server 2022 / Win10 Explorer Search Box and UIProperty cells.
-        assert!(!is_explorer_address_bar_identity(&ElementIdentity {
-            is_edit: true,
-            framework_id: "DirectUI",
-            class_name: "SearchEditBox",
-            automation_id: "SearchEditBox",
-            ancestors: &[],
-        }));
-        assert!(!is_explorer_address_bar_identity(&ElementIdentity {
-            is_edit: true,
-            framework_id: "DirectUI",
-            class_name: "UIProperty",
-            automation_id: "System.ItemNameDisplay",
-            ancestors: &[],
-        }));
+        assert!(!is_explorer_address_bar_identity(
+            true,
+            "DirectUI",
+            "SearchEditBox",
+            "SearchEditBox",
+            &[]
+        ));
+        assert!(!is_explorer_address_bar_identity(
+            true,
+            "DirectUI",
+            "UIProperty",
+            "System.ItemNameDisplay",
+            &[]
+        ));
         // WPF or non-Edit controls hosted inside a CabinetWClass window.
-        assert!(!is_explorer_address_bar_identity(&ElementIdentity {
-            is_edit: true,
-            framework_id: "WPF",
-            class_name: "TextBox",
-            automation_id: "ProbeOnce",
-            ancestors: &addr_ancestors,
-        }));
-        assert!(!is_explorer_address_bar_identity(&ElementIdentity {
-            is_edit: false,
-            framework_id: "XAML",
-            class_name: "TextBox",
-            automation_id: "TextBox",
-            ancestors: &addr_ancestors,
-        }));
+        assert!(!is_explorer_address_bar_identity(
+            true,
+            "WPF",
+            "TextBox",
+            "ProbeOnce",
+            &addr_ancestors
+        ));
+        assert!(!is_explorer_address_bar_identity(
+            false,
+            "XAML",
+            "TextBox",
+            "TextBox",
+            &addr_ancestors
+        ));
     }
 
     #[test]

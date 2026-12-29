@@ -141,76 +141,44 @@ impl RetainedElement {
         focused
     }
 
-    /// Whether this UIA element is Windows 11 / Server 2025 File Explorer's
-    /// XAML address bar (`Edit` + `XAML` + `TextBox` inside `PART_AutoSuggestBox`
-    /// or an address host, excluding search boxes and classic DirectUI/Win32 controls).
+    /// Whether this UIA element is File Explorer's WinUI/XAML address bar.
     pub(crate) fn is_explorer_address_bar(&self) -> bool {
         if !self.is_uia() || self.ptr == 0 {
             return false;
         }
-        let element = std::mem::ManuallyDrop::new(unsafe {
+        let s = |r: windows::core::Result<windows::core::BSTR>| {
+            r.ok().map(|b| b.to_string()).unwrap_or_default()
+        };
+        let el = std::mem::ManuallyDrop::new(unsafe {
             IUIAutomationElement::from_raw(self.ptr as *mut _)
         });
-        let is_edit =
-            unsafe { element.CurrentControlType() }.is_ok_and(|ct| ct == UIA_EditControlTypeId);
-        if !is_edit {
+        let (edit, fw, cls, aid) = unsafe {
+            (
+                el.CurrentControlType() == Ok(UIA_EditControlTypeId),
+                s(el.CurrentFrameworkId()),
+                s(el.CurrentClassName()),
+                s(el.CurrentAutomationId()),
+            )
+        };
+        if !edit || !fw.eq_ignore_ascii_case("xaml") || cls != "TextBox" {
             return false;
         }
-        let framework_id = unsafe { element.CurrentFrameworkId() }
-            .ok()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if !framework_id.eq_ignore_ascii_case("xaml") {
-            return false;
-        }
-        let class_name = unsafe { element.CurrentClassName() }
-            .ok()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if class_name != "TextBox" {
-            return false;
-        }
-        let automation_id = unsafe { element.CurrentAutomationId() }
-            .ok()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let ancestors = super::nav::with_client(|client| unsafe {
-            let Ok(walker) = client.automation.RawViewWalker() else {
+        let ancestors = super::nav::with_client(|c| unsafe {
+            let Ok(w) = c.automation.RawViewWalker() else {
                 return Vec::new();
             };
-            let mut out = Vec::new();
-            let mut current = walker.GetParentElement(&*element).ok();
-            for _ in 0..8 {
-                let Some(node) = current else {
-                    break;
-                };
-                let aid = node
-                    .CurrentAutomationId()
-                    .ok()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                let cls = node
-                    .CurrentClassName()
-                    .ok()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                let stop = cls == crate::explorer_handoff::EXPLORER_WINDOW_CLASS;
-                out.push((aid, cls));
-                if stop {
-                    break;
-                }
-                current = walker.GetParentElement(&node).ok();
+            let (mut out, mut cur) = (Vec::new(), w.GetParentElement(&*el).ok());
+            while let Some(n) = cur.filter(|_| out.len() < 16) {
+                let pair = (s(n.CurrentAutomationId()), s(n.CurrentClassName()));
+                cur = (pair.1 != crate::explorer_handoff::EXPLORER_WINDOW_CLASS)
+                    .then(|| w.GetParentElement(&n).ok())
+                    .flatten();
+                out.push(pair);
             }
             out
         })
         .unwrap_or_default();
-        crate::value_focus::is_explorer_address_bar_identity(&crate::value_focus::ElementIdentity {
-            is_edit,
-            framework_id: &framework_id,
-            class_name: &class_name,
-            automation_id: &automation_id,
-            ancestors: &ancestors,
-        })
+        crate::value_focus::is_explorer_address_bar_identity(true, &fw, &cls, &aid, &ancestors)
     }
 }
 

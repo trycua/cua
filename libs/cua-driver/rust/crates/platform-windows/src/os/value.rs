@@ -8,10 +8,7 @@ use super::{blocking, posted, target::Target, Native};
 use crate::{
     focus::{foreground_refused, Front, Fronted, Purpose},
     input::{delivery, keyboard, NoActivateGuard},
-    uia::{
-        snapshot::RetainedElement,
-        text::{self, ValueRefused, ValueSet},
-    },
+    uia::text::{self, ValueRefused, ValueSet},
     win32::{combo, edit},
 };
 use cua_driver_contract::ActionCommit;
@@ -36,11 +33,9 @@ pub(crate) struct Aim {
     target: Target,
     /// Where a click gives the field the focus, if UI Automation can't.
     at: Option<(i32, i32)>,
-    /// A foreground write set text through ValuePattern in a reload-prone
-    /// control without focus (File Explorer's XAML address bar).
-    watched: bool,
-    /// `GetLastInputInfo` timestamp sampled right before a watched write.
-    input_before: Option<u32>,
+    /// Present for a watched File Explorer XAML address-bar write, carrying the
+    /// `GetLastInputInfo` timestamp sampled right before the initial write.
+    watch: Option<Option<u32>>,
 }
 
 type Act = Aimed<Native, String, Aim>;
@@ -49,12 +44,12 @@ impl Native {
     pub(super) async fn send_value(&self, input: Input<Self, String>) -> Sent {
         let mut act = Aimed::prepare(self, input, Self::value_aim, Self::value_show).await?;
         let written = self.control_set_value(&mut act).await?;
-        let (act, sent) = if act.aim.watched {
-            act.confirm_exact(self, written, Self::control_read_value, Self::watch_value)
-                .await?
+        let exact = act.aim.watch.is_some();
+        let (read, watch_fn) = (Self::control_read_value, Self::watch_value);
+        let (act, sent) = if exact {
+            act.confirm_exact(self, written, read, watch_fn).await?
         } else {
-            act.confirm(self, written, Self::control_read_value, Self::watch_value)
-                .await?
+            act.confirm(self, written, read, watch_fn).await?
         };
         let Some(sent) = sent else {
             return act
@@ -62,88 +57,69 @@ impl Native {
                 .await;
         };
         let front = act.front(self, Self::value_front);
-        let noop = sent.record.effect == ActionEffect::SuspectedNoop;
-        let replaced = noop && act.aim.watched && Self::took_focus(&act).await;
+        let replaced = sent.record.effect == ActionEffect::SuspectedNoop
+            && exact
+            && Self::took_focus(&act).await;
         let act = Arc::new(act);
         let aimed = act.clone();
         let sent = act::focus_after_write(self, front, sent, replaced, move |os, guard, sent| {
             let target = &aimed.aim.target;
-            let input_before = if sent.record.effect == ActionEffect::SuspectedNoop {
-                // The write already took focus and the app replaced the value before
-                // confirm finished. Do not reclaim focus if it moved elsewhere since.
+            let refuse = |why| Err(foreground_refused(guard.hwnd, why));
+            if sent.record.effect == ActionEffect::SuspectedNoop {
                 if !Self::has_focus(target) {
                     return Ok(());
                 }
-                aimed.aim.input_before
             } else {
                 target.focus_without_click(guard)?;
-                crate::focus::last_input()
-            };
-            if aimed.aim.watched {
-                let (read, watch) = (Self::control_read_value, Self::watch_value);
-                aimed.keep(os, sent, read, watch, || {
-                    // Verify foreground, element focus, absence of user input,
-                    // and request admission immediately before rewriting.
-                    guard.confirm(guard.hwnd, true)?;
-                    if !Self::has_focus(target) {
-                        return Err(foreground_refused(
-                            guard.hwnd,
-                            "the control lost the keyboard focus",
-                        ));
-                    }
-                    if crate::value_focus::user_input_changed(
-                        input_before,
-                        crate::focus::last_input(),
-                    ) {
-                        return Err(foreground_refused(
-                            guard.hwnd,
-                            "user input occurred while watching the value",
-                        ));
-                    }
-                    Dispatch::current().admit()?;
-                    Ok(write(
-                        target,
-                        &aimed.input.action,
-                        true,
-                        None,
-                        &mut false,
-                        &mut None,
-                    )?
-                    .0)
+            }
+            if let Some(input_before) = aimed.aim.watch {
+                let el = target.element().expect("set_value names an element");
+                aimed.keep(os, sent, read, watch_fn, || {
+                    text::rewrite_value_pattern(el, &aimed.input.action, || {
+                        guard.confirm(guard.hwnd, true)?;
+                        if !Self::has_focus(target) {
+                            return refuse("the control lost the keyboard focus");
+                        }
+                        if crate::value_focus::user_input_changed(
+                            input_before,
+                            crate::focus::last_input(),
+                        ) {
+                            return refuse("user input occurred while watching the value");
+                        }
+                        Ok(Dispatch::current().admit()?)
+                    })?;
+                    let mode = ActualDelivery::Foreground;
+                    let out = DeliveryOutcome::sent(ActionTransport::WindowsUiaValue, mode);
+                    Ok(Written::Accepted(out.by("UIA ValuePattern")))
                 });
-                if sent.record.effect == ActionEffect::Confirmed && !Self::has_focus(target) {
-                    return Err(foreground_refused(
-                        guard.hwnd,
-                        "the control lost the keyboard focus while verifying the value",
-                    ));
+                if sent.record.effect != ActionEffect::SuspectedNoop && !Self::has_focus(target) {
+                    return refuse("the control lost the keyboard focus while verifying the value");
                 }
             }
             Ok(())
         })
         .await;
-        // The focus was refused, so nothing watched the value. The write may
-        // have moved the focus by itself.
-        let unwatched = sent.record.committed == Some(ActionCommit::Unproven);
-        if !(act.aim.watched && unwatched && sent.record.effect == ActionEffect::Confirmed) {
-            return Ok(sent);
+        if exact
+            && sent.record.committed == Some(ActionCommit::Unproven)
+            && sent.record.effect == ActionEffect::Confirmed
+        {
+            let (os, mut reread) = (self.clone(), sent.clone());
+            return Ok(blocking(move || {
+                act.lost(&os, &mut reread, read, watch_fn, Duration::ZERO);
+                reread
+            })
+            .await
+            .unwrap_or(sent));
         }
-        let (os, mut reread) = (self.clone(), sent.clone());
-        let reread = blocking(move || {
-            let (read, watch) = (Self::control_read_value, Self::watch_value);
-            act.lost(&os, &mut reread, read, watch, Duration::ZERO);
-            reread
-        });
-        Ok(reread.await.unwrap_or(sent))
+        Ok(sent)
     }
 
     fn has_focus(target: &Target) -> bool {
-        let focused = |e: &RetainedElement| e.element_has_keyboard_focus() == Some(true);
-        target.element().is_some_and(focused)
+        target
+            .element()
+            .is_some_and(|e| e.element_has_keyboard_focus() == Some(true))
     }
 
-    /// Whether the write itself gave the control the focus, in a window that is
-    /// in front: a XAML text box does. Only then can a value that did not stick
-    /// be written again without taking the front for it.
     async fn took_focus(act: &Act) -> bool {
         let target = act.aim.target.clone();
         blocking(move || target_is_foreground(target.hwnd) && Self::has_focus(&target))
@@ -204,8 +180,7 @@ impl Native {
         Ok(Aim {
             target,
             at: None,
-            watched: false,
-            input_before: None,
+            watch: None,
         })
     }
 
@@ -245,21 +220,23 @@ impl Native {
         self.pulse(&act.input.call, center(&target));
         let value = act.input.action.clone();
         let front = mode.is_foreground();
-        let ((written, at), watched, input_before) = blocking(move || {
-            let mut watched = false;
-            let mut input_before = None;
-            write(
-                &target,
-                &value,
+        let (written, at, watch) = blocking(move || {
+            let el = target.element().expect("set_value names an element");
+            let watch_input = crate::value_focus::should_watch_value_reload(
                 front,
-                still,
-                &mut watched,
-                &mut input_before,
+                el.in_web_content || crate::input::is_chromium_target_window(target.hwnd),
+                || crate::win32::is_explorer_window(target.hwnd) && el.is_explorer_address_bar(),
+                || el.element_has_keyboard_focus(),
             )
-            .map(|written| (written, watched, input_before))
+            .then(crate::focus::last_input);
+            let (written, at) = write(&target, &value, front, still)?;
+            let watch = matches!(written, Written::Accepted(_))
+                .then_some(watch_input)
+                .flatten();
+            Ok::<_, Refusal>((written, at, watch))
         })
         .await??;
-        (act.aim.at, act.aim.watched, act.aim.input_before) = (at, watched, input_before);
+        (act.aim.at, act.aim.watch) = (at, watch);
         Ok(written)
     }
 
@@ -291,14 +268,12 @@ impl Native {
 }
 
 /// Write the value without keys. The point is where a click focuses a control
-/// that takes keys alone. Sets `watched` and `input_before` for [`Aim`].
+/// that takes keys alone.
 fn write(
     target: &Target,
     value: &str,
     foreground: bool,
     _still: Option<NoActivateGuard>,
-    watched: &mut bool,
-    input_before: &mut Option<u32>,
 ) -> Result<(Written, Option<(i32, i32)>), Refusal> {
     let element = target.element().expect("set_value names an element");
     // A native Win32 combo box (or its edit field): select the option and
@@ -328,29 +303,15 @@ fn write(
     let sent = |mode| DeliveryOutcome::sent(ActionTransport::WindowsUiaValue, mode);
     let in_front = foreground && target_is_foreground(target.hwnd);
     let shield = crate::value_focus::should_shield_value_write(foreground, in_front);
-    let is_chromium =
-        element.in_web_content || crate::input::is_chromium_target_window(target.hwnd);
-    // Read ahead of the write, which can move the focus itself. Only File
-    // Explorer's XAML address bar pays the post-focus settle watch.
-    let unfocused = crate::value_focus::should_watch_value_reload(
-        foreground,
-        is_chromium,
-        || crate::win32::is_explorer_window(target.hwnd) && element.is_explorer_address_bar(),
-        || element.element_has_keyboard_focus(),
-    );
-    if unfocused {
-        *input_before = crate::focus::last_input();
-    }
     let written = match text::set(element, target.hwnd, value, shield) {
         // Chromium echoes the write whether or not the page took it, so a
         // read-back proves nothing there.
-        Ok(ValueSet::ValuePattern) if is_chromium => {
+        Ok(ValueSet::ValuePattern)
+            if element.in_web_content || crate::input::is_chromium_target_window(target.hwnd) =>
+        {
             Written::Done(sent(mode).by("UIA ValuePattern"))
         }
-        Ok(ValueSet::ValuePattern) => {
-            *watched = unfocused;
-            Written::Accepted(sent(mode).by("UIA ValuePattern"))
-        }
+        Ok(ValueSet::ValuePattern) => Written::Accepted(sent(mode).by("UIA ValuePattern")),
         Ok(ValueSet::RangeValuePattern) => {
             Written::Accepted(sent(mode).by("UIA RangeValuePattern"))
         }

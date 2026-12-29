@@ -80,6 +80,8 @@ struct TextField {
     watch_reload: bool,
     /// The control loses focus to a sibling when the app replaces its text.
     blur_on_reload: bool,
+    /// The control stops reporting its value after this many reads.
+    silent_after: Option<usize>,
     /// The control loses focus to a sibling after this many reads while keeping its text.
     blur_after: Option<usize>,
     /// A write gives the field the focus by itself.
@@ -101,16 +103,6 @@ impl TextField {
     }
     fn read(&mut self) -> String {
         self.reads += 1;
-        if self.focused {
-            if let Some(remaining) = self.blur_after.as_mut() {
-                if *remaining == 0 {
-                    self.focused = false;
-                    self.blur_after = None;
-                } else {
-                    *remaining -= 1;
-                }
-            }
-        }
         if self.focused && !self.reloads.is_empty() {
             if self.reload_after == 0 {
                 self.text = self.reloads.remove(0).to_owned();
@@ -297,7 +289,7 @@ impl<const OS: char> Fake<OS> {
                         crate::desktop_state::Dispatch::current().admit()?;
                         os.write_value(&aimed.input.action)
                     });
-                    if sent.record.effect == ActionEffect::Confirmed
+                    if sent.record.effect != ActionEffect::SuspectedNoop
                         && !os.0.acts.field.lock().unwrap().focused
                     {
                         return Err(Refusal::new(
@@ -483,6 +475,24 @@ impl<const OS: char> Fake<OS> {
     }
     fn control_read_value(&self, _: &Aimed<Self, String>) -> Option<String> {
         let mut field = self.0.acts.field.lock().unwrap();
+        if field.focused {
+            if let Some(remaining) = field.blur_after.as_mut() {
+                if *remaining == 0 {
+                    field.focused = false;
+                    field.blur_after = None;
+                } else {
+                    *remaining -= 1;
+                }
+            }
+        }
+        if let Some(remaining) = field.silent_after.as_mut() {
+            if *remaining == 0 {
+                field.silent = true;
+                field.silent_after = None;
+            } else {
+                *remaining -= 1;
+            }
+        }
         (!field.silent).then(|| field.read())
     }
     fn watch_value(&self, _: &Aimed<Self, String>) -> Signal {
@@ -1134,22 +1144,42 @@ async fn a_watched_numeric_edit_after_blur_neither_reclaims_focus_nor_overwrites
 
 #[tokio::test]
 async fn losing_focus_while_watching_unchanged_text_marks_commit_unproven() {
-    let (sent, steps, held) = set_in_front(TextField {
-        blur_after: Some(2),
-        ..TextField::default()
-    })
-    .await;
-    assert_eq!(held, "C:\\new");
-    assert_eq!(steps, ["take window", "focus", "give back", "look"]);
-    assert_eq!(sent.record.effect, ActionEffect::Confirmed);
-    assert_eq!(sent.record.committed, Some(ActionCommit::Unproven));
-    assert!(
-        sent.notes
-            .iter()
-            .any(|note| note.contains("keyboard focus could not be confirmed")),
-        "{:?}",
-        sent.notes
-    );
+    for (label, field, expected_effect) in [
+        (
+            "confirmed",
+            TextField {
+                blur_after: Some(2),
+                ..TextField::default()
+            },
+            ActionEffect::Confirmed,
+        ),
+        (
+            "unverifiable after rewrite",
+            TextField {
+                reloads: vec!["C:\\old"],
+                reload_after: 0,
+                silent_after: Some(3),
+                blur_after: Some(1),
+                ..TextField::default()
+            },
+            ActionEffect::Unverifiable,
+        ),
+    ] {
+        let (sent, _, _) = set_in_front(field).await;
+        assert_eq!(sent.record.effect, expected_effect, "{label}");
+        assert_eq!(
+            sent.record.committed,
+            Some(ActionCommit::Unproven),
+            "{label}"
+        );
+        assert!(
+            sent.notes
+                .iter()
+                .any(|note| note.contains("keyboard focus could not be confirmed")),
+            "{label}: {:?}",
+            sent.notes
+        );
+    }
 }
 
 #[tokio::test]

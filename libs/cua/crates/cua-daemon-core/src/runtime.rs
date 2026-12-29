@@ -584,6 +584,12 @@ impl Runtime {
         Arc::strong_count(&self.inner)
     }
 
+    /// How many port forwards are open.
+    #[cfg(all(test, feature = "spaces"))]
+    pub(crate) fn open_forwards(&self) -> usize {
+        self.inner.forwards.lock().unwrap().len()
+    }
+
     /// Opens the share records under `home` and starts the share gateway
     /// (the daemon calls this once).
     #[cfg(feature = "spaces")]
@@ -987,6 +993,20 @@ impl Runtime {
         Ok(run)
     }
 
+    /// Which sandbox `key` names now, for [`Self::space_replaced`].
+    #[cfg(feature = "spaces")]
+    pub(crate) fn space_mark(&self, key: &str) -> Incarnation {
+        self.incarnation(key)
+    }
+
+    /// Whether the Space `key` is not the one [`Self::space_mark`] saw any
+    /// more: it is gone, or another one has its name.
+    #[cfg(feature = "spaces")]
+    pub(crate) async fn space_replaced(&self, key: &str, was: &Incarnation) -> bool {
+        was.replaced_by(&self.incarnation(key))
+            || self.space_gone_since(key, cua_share::now_ms()).await
+    }
+
     /// Whether the Space of this computer that `key` named at `then_ms` is
     /// gone, or another one has its name by now. Anything that cannot be told
     /// (a store or an engine that does not answer, a Space elsewhere) is not
@@ -1386,6 +1406,12 @@ impl Runtime {
                 .lock()
                 .unwrap()
                 .retain(|_, (of, _)| *of != key);
+            // Again, now that it is gone: a share made while it was being
+            // deleted must not wait for a new Space of this name.
+            #[cfg(feature = "spaces")]
+            if let Some(hub) = self.inner.share_hub.get() {
+                hub.stop_space(self, &key);
+            }
             self.forget_space(&key).await;
         }
         ended

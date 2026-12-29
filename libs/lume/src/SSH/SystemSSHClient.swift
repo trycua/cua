@@ -505,8 +505,9 @@ public final class SystemSSHClient: Sendable {
 
         if timedOut { throw SSHError.timeout }
         let collected = try collector.result()
-        let output = String(data: collected.stdout, encoding: .utf8) ?? ""
-        let errorOutput = String(data: collected.stderr, encoding: .utf8) ?? ""
+        // Commands may print any bytes: one that is not UTF-8 must not cost the rest.
+        let output = String(decoding: collected.stdout, as: UTF8.self)
+        let errorOutput = String(decoding: collected.stderr, as: UTF8.self)
 
         // Filter out SSH warnings from stderr (known_hosts, etc.)
         let filteredError = errorOutput.components(separatedBy: "\n")
@@ -626,10 +627,10 @@ public final class SystemSSHClient: Sendable {
         let stderrData = try readOutput(of: process, from: stderrPipe, controller: controller)
 
         guard process.terminationStatus == 0 else {
-            let stderr = String(data: stderrData, encoding: .utf8)?
+            let stderr = String(decoding: stderrData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let message = stderr.flatMap { $0.isEmpty ? nil : $0 }
-                ?? "SCP exited with code \(process.terminationStatus)"
+            let message =
+                stderr.isEmpty ? "SCP exited with code \(process.terminationStatus)" : stderr
             throw RemoteDesktopCopyError.transferFailed(message)
         }
 
@@ -668,27 +669,13 @@ public final class SystemSSHClient: Sendable {
         recursive: Bool,
         timeout: TimeInterval = 600
     ) throws {
-        let remoteEndpoint = remoteScpEndpoint(path: remotePath)
-        let sources: [String]
-        let destination: String
-        if upload {
-            sources = [localPath]
-            destination = remoteEndpoint
-        } else {
-            sources = [remoteEndpoint]
-            destination = localPath
-        }
-
         let askpassPath = try Self.createAskpassScript()
         defer { try? FileManager.default.removeItem(atPath: askpassPath) }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.scpExecutablePath)
         process.arguments = fileCopyArguments(
-            sources: sources,
-            destination: destination,
-            recursive: recursive
-        )
+            localPath: localPath, remotePath: remotePath, upload: upload, recursive: recursive)
 
         process.environment = askpassEnvironment(askpassPath)
 
@@ -702,20 +689,21 @@ public final class SystemSSHClient: Sendable {
         }
     }
 
-    /// Build the `user@host:path` endpoint for scp, quoting the remote path so
-    /// the guest shell preserves spaces and other special characters.
-    func remoteScpEndpoint(path: String) -> String {
-        "\(user)@\(host):\(Self.shellQuote(path))"
-    }
-
     /// Build scp arguments for a general host ↔ guest file transfer.
+    ///
+    /// `-s` selects the SFTP protocol, where no guest shell reads the remote
+    /// path: quotes would become part of the file's name. scp itself expands
+    /// patterns in a remote source, but not in a remote destination.
     func fileCopyArguments(
-        sources: [String],
-        destination: String,
+        localPath: String,
+        remotePath: String,
+        upload: Bool,
         recursive: Bool
     ) -> [String] {
+        let endpoint =
+            "\(user)@\(host):" + (upload ? remotePath : Self.escapingPattern(remotePath))
         var args = [
-            "-q",
+            "-q", "-s",
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
@@ -733,9 +721,16 @@ public final class SystemSSHClient: Sendable {
         }
 
         args.append("--")
-        args.append(contentsOf: sources)
-        args.append(destination)
+        args += upload ? [localPath, endpoint] : [endpoint, localPath]
         return args
+    }
+
+    /// `path` as an scp pattern that matches only `path` itself.
+    private static func escapingPattern(_ path: String) -> String {
+        path.reduce(into: "") { pattern, character in
+            if "\\*?[]".contains(character) { pattern.append("\\") }
+            pattern.append(character)
+        }
     }
 
     /// Start an interactive SSH session using system ssh
@@ -907,7 +902,7 @@ public final class SystemSSHClient: Sendable {
     }
 
     private static func filteredSSHOutput(_ data: Data) -> String {
-        let output = String(data: data, encoding: .utf8) ?? ""
+        let output = String(decoding: data, as: UTF8.self)
         return output.components(separatedBy: "\n")
             .filter { line in
                 !line.contains("Warning: Permanently added")

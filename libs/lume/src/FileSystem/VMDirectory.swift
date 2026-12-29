@@ -184,6 +184,17 @@ extension VMDirectory {
 // MARK: - Disk Management
 
 extension VMDirectory {
+    /// Throws unless the disk can be resized to `size`: it only ever grows.
+    func requireDiskGrowth(to size: UInt64) throws {
+        let currentSize =
+            ((try? FileManager.default.attributesOfItem(atPath: diskPath.path))?[.size]
+            as? NSNumber)?.uint64Value ?? 0
+        guard size >= currentSize else {
+            throw VMDirectoryError.diskOperationFailed(
+                "refusing to shrink disk from \(currentSize) to \(size) bytes")
+        }
+    }
+
     /// Resizes the VM's disk to the specified size (grow-only).
     /// - Parameter size: The new size in bytes
     /// - Throws: VMDirectoryError if the disk operation fails or would shrink
@@ -195,13 +206,7 @@ extension VMDirectory {
             }
         }
 
-        let currentSize =
-            ((try? FileManager.default.attributesOfItem(atPath: diskPath.path))?[.size]
-            as? NSNumber)?.uint64Value ?? 0
-        guard size >= currentSize else {
-            throw VMDirectoryError.diskOperationFailed(
-                "refusing to shrink disk from \(currentSize) to \(size) bytes")
-        }
+        try requireDiskGrowth(to: size)
 
         let handle: FileHandle
         do {

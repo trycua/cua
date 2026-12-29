@@ -89,7 +89,7 @@ class LumierScripts(unittest.TestCase):
                 "CURL_REPLY": RUNNING,
                 "LUME_API_TOKEN": "token",
                 "LUMIER_DEBUG": "0",
-                "VERSION": "ghcr.io/trycua/image:latest",
+                "VERSION": "ghcr.io/example/image:latest",
                 "VM_NAME": "vm",
                 "HOST_STORAGE_PATH": "ephemeral",
                 "HOST_SHARED_PATH": "",

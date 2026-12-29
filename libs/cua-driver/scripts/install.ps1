@@ -1,5 +1,5 @@
-# cua-driver-rs installer (Windows) — download the latest cua-driver-rs
-# release zip from GitHub Releases and wire it up via a chain of
+# Cua Driver installer (Windows) — download the latest release zip
+# from GitHub Releases and wire it up via a chain of
 # directory junctions, so future upgrades / rollbacks retarget a
 # junction instead of overwriting files. Sudo-free, no Developer Mode
 # required, no admin elevation.
@@ -313,7 +313,7 @@ function Get-TargetTriple {
         "Arm64" { return "aarch64-pc-windows-msvc" }
         default {
             Write-ErrorStep "unsupported Windows architecture: $arch"
-            Write-ErrorStep "  cua-driver-rs ships prebuilts for: x86_64 (AMD64) and arm64 (ARM64)."
+            Write-ErrorStep "  Cua Driver ships prebuilts for: x86_64 (AMD64) and arm64 (ARM64)."
             Write-ErrorStep "  Please file an issue at https://github.com/trycua/cua/issues with the output of"
             Write-ErrorStep "  'echo `$env:PROCESSOR_ARCHITECTURE'."
             exit 1
@@ -928,7 +928,7 @@ function Acquire-InstallLock {
         }
         catch [System.IO.IOException] {
             if (-not $announced) {
-                Write-Step "another cua-driver-rs install is already in progress (lock at $($Script:LockFilePath)); waiting..."
+                Write-Step "another Cua Driver install is already in progress (lock at $($Script:LockFilePath)); waiting..."
                 $announced = $true
             }
             Start-Sleep -Seconds $Script:LockPollIntervalSeconds
@@ -1636,7 +1636,7 @@ function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir
 
 # ---------- Main -----------------------------------------------------------
 
-Write-Step "cua-driver-rs installer (Windows)"
+Write-Step "Cua Driver installer (Windows)"
 Write-Step "  install dir : $VisibleBinDir"
 Write-Step "  package home: $HomeDir"
 
@@ -2007,7 +2007,7 @@ function Write-ManualPathInstructions([string]$dir) {
 }
 
 Write-Host ""
-Write-Host "cua-driver-rs $version installed."
+Write-Host "Cua Driver $version installed."
 Write-Host ""
 $shadowingDriver = Get-ShadowingDriver $VisibleBinDir
 $onPath = Test-OnUserPath $VisibleBinDir

@@ -172,7 +172,7 @@ public static class PowerShellStandIn {
     Assert-True ($update.Output -match 'New version available: (\S+)') 'the updater did not select a newer release'
     $to = $Matches[1]
     foreach ($expected in @(
-            "cua-driver-rs $to installed.",
+            "Cua Driver $to installed.",
             'Stopping any previous cua-driver processes',
             'Registering auto-start (cua-driver autostart enable)',
             "Auto-start: 'cua-driver-serve' is registered at RunLevel=Highest.",

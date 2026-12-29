@@ -2,7 +2,7 @@
 # _install-rust.sh — private helper invoked by libs/cua-driver/scripts/install.sh
 # (the canonical user-facing installer).
 #
-# Downloads the latest cua-driver-rs release tarball from GitHub Releases
+# Downloads the latest Cua Driver release tarball from GitHub Releases
 # and drops the binary into ~/.local/bin (or a path given via --bin-dir /
 # CUA_DRIVER_RS_INSTALL_DIR). Sudo-free.
 #
@@ -441,7 +441,7 @@ acquire_install_lock() {
     local waited=0
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
         if (( waited == 0 )); then
-            log "another cua-driver-rs install is already in progress (lock at $LOCK_DIR); waiting..."
+            log "another Cua Driver install is already in progress (lock at $LOCK_DIR); waiting..."
         fi
         sleep "$LOCK_POLL_INTERVAL_SECONDS"
         waited=$((waited + LOCK_POLL_INTERVAL_SECONDS))
@@ -742,7 +742,7 @@ case "$OS-$ARCH_RAW" in
     Linux-aarch64|Linux-arm64)       LABEL="linux-arm64"   ; TARGET="aarch64-unknown-linux-gnu" ;;
     *)
         err "unsupported platform: $OS / $ARCH_RAW"
-        err "  cua-driver-rs ships prebuilts for: darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64."
+        err "  Cua Driver ships prebuilts for: darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64."
         err "  Windows users: install via install.ps1 (irm https://cua.ai/driver/install.ps1 | iex)."
         exit 1
         ;;
@@ -976,7 +976,6 @@ else
     log "resolving latest $SELECTED_CHANNEL release via GitHub API"
     if ! API_VERSION="$(resolve_latest_version_from_api)"; then
         err "no release matching ${SELECTED_TAG_PREFIX}* found on $REPO"
-        err "  (cua-driver-rs is a BETA-stage cross-platform port; releases may not be published yet.)"
         exit 1
     fi
     TAG="${SELECTED_TAG_PREFIX}${API_VERSION}"
@@ -1419,7 +1418,7 @@ DAEMONS_STOPPED_BEFORE_SWAP=0
 if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
     if [[ ! -w "/Applications" ]]; then
         err "/Applications is not writable. Re-run this installer in a shell where it is, or grant write access."
-        err "  Without the .app bundle, \`cua-driver-rs mcp\` from an IDE terminal will not auto-relaunch into a TCC-correct daemon."
+        err "  Without the .app bundle, \`cua-driver mcp\` from an IDE terminal will not auto-relaunch into a TCC-correct daemon."
         exit 1
     fi
     if ! command -v codesign >/dev/null 2>&1; then
@@ -1745,7 +1744,7 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
         PATH_LINE=$(printf 'export PATH="%s:$PATH"' "$BIN_DIR")
         if ! grep -Fqx "$PATH_LINE" "$SHELL_RC" 2>/dev/null; then
             {
-                printf '\n# Added by cua-driver-rs installer — see https://github.com/trycua/cua\n'
+                printf '\n# Added by the Cua Driver installer — see https://github.com/trycua/cua\n'
                 printf '%s\n' "$PATH_LINE"
             } >> "$SHELL_RC"
             log "appended PATH update to $SHELL_RC — open a new shell or run \`source $SHELL_RC\`"
@@ -1755,7 +1754,7 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
 fi
 
 echo ""
-echo "cua-driver-rs $VERSION installed."
+echo "Cua Driver $VERSION installed."
 echo ""
 print_shadow_warning
 

@@ -147,6 +147,10 @@ pub struct Pending {
     /// Offset and length of an inline body in the frame's data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<(u64, u64)>,
+    /// A write made now, not one saved while the owner was away: with no
+    /// condition it replaces the head, whatever that is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwrite: bool,
 }
 
 /// What the owner did with one pending change.

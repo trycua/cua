@@ -41,7 +41,7 @@ pub const METADATA_RULES: &str = "[Service]\n\
 pub const JOIN_ARG_VARS: &[&str] = &["CUA_SPACESD_ARGS", "CUA_GUESTD_ARGS", "CUA_ENV_DRIVER_ARGS"];
 
 /// What one VM's first boot needs.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VmBoot<'a> {
     /// The relay machine the sandbox joins as.
     pub join: &'a Join,
@@ -64,6 +64,23 @@ pub struct VmBoot<'a> {
     pub net_guard: bool,
     /// Public TCP shares: the container publishes the share slots.
     pub share_slots: bool,
+}
+
+/// Without the environment's values: the spacesd token is one of them.
+impl std::fmt::Debug for VmBoot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmBoot")
+            .field("join", &self.join)
+            .field("image", &self.image)
+            .field("env", &self.env.keys())
+            .field("expires", &self.expires)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("shm_mb", &self.shm_mb)
+            .field("provider", &self.provider)
+            .field("net_guard", &self.net_guard)
+            .field("share_slots", &self.share_slots)
+            .finish()
+    }
 }
 
 impl VmBoot<'_> {
@@ -445,5 +462,27 @@ mod tests {
         assert!(!script.contains("shutdown -h +"));
         assert!(script.contains("'x'\\''y'"), "{script}");
         assert!(script.contains("--shm-size 64m"));
+    }
+
+    #[test]
+    fn debug_output_never_holds_the_environments_values() {
+        let j = join();
+        let env = BTreeMap::from([("CUA_SPACESD_TOKEN".to_string(), "hush-hush".to_string())]);
+        let shown = format!(
+            "{:?}",
+            VmBoot {
+                join: &j,
+                image: "x",
+                env: &env,
+                expires: 0,
+                ttl_secs: 0,
+                shm_mb: 0,
+                provider: "gcp",
+                net_guard: true,
+                share_slots: false,
+            }
+        );
+        assert!(shown.contains("CUA_SPACESD_TOKEN"), "{shown}");
+        assert!(!shown.contains("hush-hush"), "{shown}");
     }
 }

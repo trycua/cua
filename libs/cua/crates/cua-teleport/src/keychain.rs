@@ -133,8 +133,7 @@ pub fn probe_generic(host: &dyn HostEffects, service: &str, account: Option<&str
 
 /// How long to wait for a Keychain authorization dialog before giving up and
 /// transferring the session without the key.
-#[cfg(target_os = "macos")]
-const KEYCHAIN_PROMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+pub(crate) const KEYCHAIN_PROMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Parse the account (`acct`) of the first generic-password item matching
 /// `service` from its attribute dump. macOS only.
@@ -142,11 +141,9 @@ const KEYCHAIN_PROMPT_BUDGET: std::time::Duration = std::time::Duration::from_se
 fn account_for_service(host: &dyn HostEffects, service: &str) -> Option<String> {
     let output = host
         .run(
-            &HostCommand::new(EffectKind::KeychainRead, "security").args([
-                "find-generic-password",
-                "-s",
-                service,
-            ]),
+            &HostCommand::new(EffectKind::KeychainRead, "security")
+                .args(["find-generic-password", "-s", service])
+                .timeout(KEYCHAIN_PROMPT_BUDGET),
         )
         .ok()?;
     if !output.success {
@@ -203,5 +200,19 @@ mod tests {
         assert_eq!(item.account, "Slack Key");
         assert_eq!(item.secret, b"s3cret");
         assert!(host.calls().iter().all(|c| c.program == "security"));
+    }
+
+    /// A locked keychain asks for its password on any lookup: none may wait
+    /// for an answer for ever.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_keychain_lookup_has_a_deadline() {
+        let host = FakeHost::new();
+        probe_generic(&host, "Some Safe Storage", None);
+        let calls = host.calls_of(EffectKind::KeychainRead);
+        assert!(!calls.is_empty());
+        for call in calls {
+            assert!(call.timeout.is_some(), "{call:?}");
+        }
     }
 }

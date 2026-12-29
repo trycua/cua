@@ -28,7 +28,8 @@ use tokio::sync::Mutex;
 
 /// Set in a record fragment's length when it is the record's last.
 const LAST: u32 = 1 << 31;
-/// Largest fragment taken: a 1 MiB write and room for its header.
+/// Largest fragment taken, and largest record: a 1 MiB write and room for its
+/// header. nfsserve keeps a record in memory until its last fragment.
 const MAX_FRAGMENT: usize = 8 << 20;
 /// Holds any call header (two credentials of at most 400 bytes) and a
 /// MOUNT path (at most 1024).
@@ -234,7 +235,12 @@ impl Gate {
     ) -> io::Result<()> {
         let mut r = BufReader::with_capacity(BUFFER, from_client);
         let mut starts = true;
+        let mut record = 0;
         while let Some((len, last)) = fragment(&mut r).await? {
+            record = if starts { len } else { record + len };
+            if record > MAX_FRAGMENT {
+                return Err(invalid("oversized RPC record"));
+            }
             let mut head = vec![0u8; if starts { len.min(HEAD) } else { 0 }];
             r.read_exact(&mut head).await?;
             let rest = len - head.len();
@@ -470,5 +476,40 @@ mod tests {
         let mut seen = vec![0u8; allowed.len()];
         server.read_exact(&mut seen).await.unwrap();
         assert_eq!(seen, allowed);
+    }
+
+    /// nfsserve gathers a record's fragments in memory: a record that never
+    /// ends is cut off, not passed on.
+    #[tokio::test]
+    async fn a_record_without_end_ends_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate = Gate {
+            port: listener.local_addr().unwrap().port(),
+            mount_key: "KEY".into(),
+        };
+        let (mut client, far) = tokio::io::duplex(1 << 20);
+        let relay = tokio::spawn(async move { gate.relay(far, None).await });
+        let (mut server, _) = listener.accept().await.unwrap();
+        let taken = tokio::spawn(async move {
+            tokio::io::copy(&mut server, &mut tokio::io::sink())
+                .await
+                .unwrap_or(0)
+        });
+        let first = call(7, NFS, testing::GETATTR, None, &[]);
+        client.write_u32(first.len() as u32).await.unwrap();
+        client.write_all(&first).await.unwrap();
+        let part = vec![0u8; 1 << 20];
+        let mut sent = 0;
+        while sent < 4 * MAX_FRAGMENT {
+            if client.write_u32(part.len() as u32).await.is_err()
+                || client.write_all(&part).await.is_err()
+            {
+                break;
+            }
+            sent += part.len();
+        }
+        assert!(sent < 4 * MAX_FRAGMENT, "all of it was taken");
+        assert!(relay.await.unwrap().is_err());
+        assert!(taken.await.unwrap() <= MAX_FRAGMENT as u64 + 1024);
     }
 }

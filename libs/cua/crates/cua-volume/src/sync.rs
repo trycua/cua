@@ -21,7 +21,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::Condition;
+use crate::backend::{Condition, ObjectMeta};
 use crate::{Error, Mode, Result, Session, path, sha256_hex};
 
 /// The manifest object's name inside a synced folder.
@@ -76,6 +76,23 @@ pub struct FileState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub files: BTreeMap<String, FileState>,
+    /// The stored object each entry of `files` was, by its content tag: a
+    /// file changed on the drive since has another one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub etags: BTreeMap<String, String>,
+}
+
+impl Manifest {
+    /// Whether `o`, stored as `rel`, still is what this manifest (written at
+    /// `written_ms`) records.
+    fn describes(&self, rel: &str, o: &ObjectMeta, written_ms: u64) -> bool {
+        match (self.files.get(rel), self.etags.get(rel)) {
+            (None, _) => false,
+            (Some(_), Some(etag)) => *etag == o.etag,
+            // Recorded before tags were: by size and time.
+            (Some(s), None) => s.size == o.size && o.modified_ms <= written_ms,
+        }
+    }
 }
 
 /// What a push did.
@@ -113,6 +130,11 @@ fn manifest_key(prefix: &str) -> String {
 
 /// The folder's manifest (empty when never pushed).
 pub async fn manifest(session: &Session, prefix: &str) -> Result<Manifest> {
+    Ok(dated_manifest(session, prefix).await?.0)
+}
+
+/// The folder's manifest, and when it was written (unix ms).
+async fn dated_manifest(session: &Session, prefix: &str) -> Result<(Manifest, u64)> {
     let prefix = path::folder(prefix)?;
     if session.mode(&prefix)?.is_none() {
         return Err(Error::Forbidden(format!("cannot read {prefix}")));
@@ -123,8 +145,8 @@ pub async fn manifest(session: &Session, prefix: &str) -> Result<Manifest> {
         .get(&manifest_key(&prefix), None)
         .await
     {
-        Ok((b, _)) => Ok(serde_json::from_slice(&b)?),
-        Err(Error::NotFound(_)) => Ok(Manifest::default()),
+        Ok((b, m)) => Ok((serde_json::from_slice(&b)?, m.modified_ms)),
+        Err(Error::NotFound(_)) => Ok((Manifest::default(), 0)),
         Err(e) => Err(e),
     }
 }
@@ -170,7 +192,13 @@ pub async fn push(
             };
         }
         match path::normalize(&rel) {
-            Ok(rel) => batch.push((format!("{prefix}{rel}"), bytes)),
+            Ok(key) if key == rel => batch.push((format!("{prefix}{rel}"), bytes)),
+            // It would land on another file's name, and take its place.
+            Ok(_) => {
+                recorded.remove(&rel);
+                let why = "a name may not start or end with a space";
+                report.blocked.push((rel, why.into()));
+            }
             // One name the drive cannot hold does not keep the rest out.
             Err(e) => {
                 recorded.remove(&rel);
@@ -179,9 +207,12 @@ pub async fn push(
         }
     }
     let (written, blocked) = session.write_many_quiet(batch).await?;
+    let mut etags = before.etags;
     for m in written {
         report.bytes += m.size;
-        report.uploaded.push(m.key[prefix.len()..].to_string());
+        let rel = m.key[prefix.len()..].to_string();
+        etags.insert(rel.clone(), m.etag);
+        report.uploaded.push(rel);
     }
     for (key, kind) in blocked {
         let rel = key[prefix.len()..].to_string();
@@ -209,7 +240,11 @@ pub async fn push(
     report.unchanged = recorded.len().saturating_sub(report.uploaded.len());
     report.held = recorded.keys().cloned().collect();
     recorded.extend(kept);
-    let m = Manifest { files: recorded };
+    etags.retain(|rel, _| recorded.contains_key(rel));
+    let m = Manifest {
+        files: recorded,
+        etags,
+    };
     session
         .drive()
         .backend()
@@ -254,12 +289,10 @@ pub async fn pull(
 ) -> Result<Pulled> {
     let prefix = path::folder(prefix)?;
     let mut out = Pulled::default();
-    let objects = match session.walk(&prefix).await {
-        Ok(o) => o,
-        Err(Error::NotFound(_)) => vec![],
-        Err(e) => return Err(e),
-    };
-    let m = manifest(session, &prefix).await?;
+    // Any error, `NotFound` too, is no word on what the folder holds: an empty
+    // answer here deletes the destination's files.
+    let objects = session.walk(&prefix).await?;
+    let (m, written_ms) = dated_manifest(session, &prefix).await?;
     for o in objects {
         let rel = o.key[prefix.len()..].to_string();
         if ignored(&rel) {
@@ -270,8 +303,13 @@ pub async fn pull(
             continue;
         }
         out.held.insert(rel.clone());
+        // Skipped only while the drive holds what the manifest says: a file
+        // edited there since is not in it.
         let known = m.files.get(&rel).map(|s| s.sha256.as_str());
-        if known.is_some() && have.get(&rel).map(|s| s.sha256.as_str()) == known {
+        if known.is_some()
+            && have.get(&rel).map(|s| s.sha256.as_str()) == known
+            && m.describes(&rel, &o, written_ms)
+        {
             continue;
         }
         let (bytes, _) = session.read_logged(&o.key, None, false).await?;
@@ -617,5 +655,118 @@ mod tests {
         assert_eq!(r.deleted, ["a.md"]);
         assert!(ada.read("agents/ada/a.md", None).await.is_err());
         assert!(ada.read("agents/ada/b.md", None).await.is_ok());
+    }
+
+    /// A store that cannot say what a folder holds (its bucket is gone) is not
+    /// an empty folder: nothing in the destination is deleted.
+    #[tokio::test]
+    async fn a_store_that_is_gone_deletes_nothing_here() {
+        struct Gone(std::sync::atomic::AtomicBool, crate::shelf::Shelf);
+        #[async_trait::async_trait]
+        impl crate::backend::Backend for Gone {
+            fn kind(&self) -> &'static str {
+                "gone"
+            }
+            async fn put(&self, k: &str, b: Vec<u8>, c: Condition) -> Result<ObjectMeta> {
+                self.1.put(k, b, c).await
+            }
+            async fn get(&self, k: &str, v: Option<&str>) -> Result<(Vec<u8>, ObjectMeta)> {
+                match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    true => Err(Error::NotFound(k.into())),
+                    false => self.1.get(k, v).await,
+                }
+            }
+            async fn head(&self, k: &str) -> Result<Option<ObjectMeta>> {
+                self.1.head(k).await
+            }
+            async fn list(&self, p: &str) -> Result<Vec<ObjectMeta>> {
+                match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    true => Err(Error::NotFound("the bucket does not exist".into())),
+                    false => self.1.list(p).await,
+                }
+            }
+            async fn delete(&self, k: &str, c: Condition) -> Result<()> {
+                self.1.delete(k, c).await
+            }
+            async fn versions(&self, k: &str) -> Result<Vec<crate::backend::VersionInfo>> {
+                self.1.versions(k).await
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Gone(false.into(), Default::default()));
+        let d = Drive::new(store.clone(), dir.path().join("state"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("MEMORY.md"), "likes tea").unwrap();
+        push_dir(&ada, "agents/ada/", &home, &BTreeSet::new())
+            .await
+            .unwrap();
+        store.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(pull_dir(&ada, "agents/ada/", &home).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(home.join("MEMORY.md")).unwrap(),
+            "likes tea"
+        );
+    }
+
+    /// A file edited on the drive reaches a home that still has the content
+    /// of the last push; an untouched one is not fetched again.
+    #[tokio::test]
+    async fn a_pull_brings_a_file_edited_on_the_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(&dir.path().join("home"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("MEMORY.md"), "likes tea").unwrap();
+        std::fs::write(src.join("same.md"), "as it was").unwrap();
+        push_dir(&ada, "agents/ada/", &src, &BTreeSet::new())
+            .await
+            .unwrap();
+        let p = pull_dir(&ada, "agents/ada/", &src).await.unwrap();
+        assert!(p.files.is_empty(), "{p:?}");
+        ada.write(
+            "agents/ada/MEMORY.md",
+            b"likes jam".to_vec(),
+            Condition::None,
+        )
+        .await
+        .unwrap();
+        // Also after a push of something else in between.
+        std::fs::write(src.join("other.md"), "new").unwrap();
+        push_dir(&ada, "agents/ada/", &src, &BTreeSet::new())
+            .await
+            .unwrap();
+        let p = pull_dir(&ada, "agents/ada/", &src).await.unwrap();
+        assert_eq!(p.files.len(), 1, "{p:?}");
+        assert_eq!(
+            std::fs::read_to_string(src.join("MEMORY.md")).unwrap(),
+            "likes jam"
+        );
+    }
+
+    /// ` notes.txt` is not `notes.txt`: it is kept out, and says so.
+    #[tokio::test]
+    async fn a_name_with_a_space_around_it_takes_no_other_files_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(&dir.path().join("home"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        let state = |b: &[u8]| FileState {
+            sha256: sha256_hex(b),
+            size: b.len() as u64,
+        };
+        let files = vec![
+            ("notes.txt".to_string(), b"mine".to_vec()),
+            ("notes.txt ".to_string(), b"other".to_vec()),
+        ];
+        let local = files.iter().map(|(n, b)| (n.clone(), state(b))).collect();
+        let r = push(&ada, "agents/ada/", &local, files, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(r.uploaded, ["notes.txt"]);
+        assert_eq!(r.blocked[0].0, "notes.txt ");
+        let (kept, _) = ada.read("agents/ada/notes.txt", None).await.unwrap();
+        assert_eq!(kept, b"mine");
     }
 }

@@ -47,6 +47,10 @@ or rows and 524288 cells: a recording that asks for more is a
 marks in a row the text gains an invisible U+034F (Unicode's Stream-Safe Text
 Format), because comparing strings with longer runs takes quadratic time.
 
+A number in a control sequence is at most 65535. A window title longer than
+65536 bytes is dropped, as is one that never ends: CAN, SUB or the ESC of the
+next sequence abandons it, and `unsupportedSequences` counts it.
+
 ## The honesty rule
 
 The rule is binding: **the SDK must never mint a structured element the agent

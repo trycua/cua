@@ -7,6 +7,7 @@ PATH: no root, network, VM or container.
 from __future__ import annotations
 
 import bz2
+import functools
 import gzip
 import hashlib
 import http.client
@@ -361,6 +362,67 @@ class MacosTiers(ScriptCase):
         self.assertEqual([p.name for p in self.vms.iterdir()], ["mine-slim-2"])
 
 
+class MacosDoctorGate(ScriptCase):
+    """doctor-gate.sh saves its record whatever the doctor and the probe left behind."""
+
+    def gate(self, exit_file: str, probe: str, *args: str) -> tuple[int, dict]:
+        self.stub(
+            "lume",
+            f"""case "$*" in
+  *http_code*) echo 204 ;;
+  *"cat /tmp/cua-doctor/exit") {exit_file} ;;
+  get*) echo '{{"ipAddress": "192.0.2.1"}}' ;;
+esac
+""",
+        )
+        self.stub("sleep", "exit 0\n")
+        self.stub("timeout", 'shift; exec "$@"\n')
+        self.stub("uv", LOG + probe)
+        out = self.tmp / "out"
+        res = self.run_cmd(
+            "bash", str(IMAGES / "macos/doctor-gate.sh"), "--vm", "vm", "--out", str(out), *args
+        )
+        self.assertTrue((out / "lane.json").exists(), res.stderr)
+        return res.returncode, json.loads((out / "lane.json").read_text())
+
+    def test_a_doctor_that_never_finished_is_recorded(self) -> None:
+        code, lane = self.gate("exit 1", "exit 0\n")
+        self.assertEqual((code, lane["exit"]), (2, 2))
+
+    def test_a_probe_that_wrote_no_record_is_retried(self) -> None:
+        probe = '[ "$(grep -c "^uv" "$TMP_DIR/log")" = 2 ]\n'
+        code, lane = self.gate("echo 0", probe, "--token-file", "token")
+        self.assertEqual((code, lane["ax_probe"]), (0, "pass"))
+
+
+class MacosTierChecks(ScriptCase):
+    """A check of a tool's output holds when the match comes before the end of it."""
+
+    MORE = "for i in $(seq 1 20000); do echo 'another line of output'; done\n"
+
+    def check(self, script: str, start: str, end: str, **env: str) -> subprocess.CompletedProcess[str]:
+        text = (IMAGES / "macos/files" / script).read_text(encoding="utf-8")
+        block = text[text.index(start) :]
+        block = block[: block.index(end)]
+        return self.run_cmd("/bin/bash", "-c", "set -euo pipefail\n" + block + "\necho accepted", **env)
+
+    def test_chrome_signature(self) -> None:
+        for team, accepted in (("EQHXZ8M8AV", True), ("XXXXXXXXXX", False)):
+            with self.subTest(team):
+                self.stub("codesign", f"echo TeamIdentifier={team} >&2\n{{ {self.MORE}}} >&2\n")
+                res = self.check("tier-slim.sh", "codesign --verify", "got=")
+                self.assertEqual("accepted" in res.stdout, accepted, res.stderr)
+
+    def test_command_line_tools_offer(self) -> None:
+        self.stub("softwareupdate", f"echo '* Label: CLT 1'\n{self.MORE}")
+        for label, accepted in (("CLT 1", True), ("CLT 2", False)):
+            with self.subTest(label):
+                res = self.check(
+                    "tier-full.sh", '    touch "$flag"', "    sudo_run softwareupdate", CLT_LABEL=label, flag=str(self.tmp / "flag"),
+                )
+                self.assertEqual("accepted" in res.stdout, accepted, res.stderr)
+
+
 class WindowsBuild(ScriptCase):
     """Blocks of windows-2022/build-image.sh, which as a whole needs KVM."""
 
@@ -580,6 +642,30 @@ class ContentLength(unittest.TestCase):
             with self.subTest(length):
                 self.assertEqual(self.post(module.Handler, "/echo", length), 400)
         self.assertEqual(self.post(module.Handler, "/echo", "0"), 200)
+
+    def test_fixture_server_logs_the_status_it_sent(self) -> None:
+        sys.path.insert(0, str(IMAGES / "linux/fixtures"))
+        self.addCleanup(sys.path.remove, str(IMAGES / "linux/fixtures"))
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            unittest.mock.patch.dict(os.environ, CUA_FIXTURE_LOG_DIR=tmp),
+        ):
+            module = load(IMAGES / "linux/fixtures/http_server.py")
+        module.LOG._fh.close()
+        logged: list[tuple[str, int]] = []
+        module.LOG = types.SimpleNamespace(emit=lambda _t, **k: logged.append((k["path"], k["status"])))
+        web = str(IMAGES / "linux/fixtures/web")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(module.Handler, directory=web))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        want = [("/", 200), ("/missing", 404), ("/health", 200)]
+        for path, status in want:
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            conn.request("GET", path)
+            self.assertEqual(conn.getresponse().status, status)
+            conn.close()
+        server.shutdown()
+        server.server_close()  # waits for the handlers
+        self.assertEqual(logged, want)
 
     def test_bench_web_ctl(self) -> None:
         # websocket-client is in the image, not needed here

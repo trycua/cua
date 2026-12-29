@@ -234,3 +234,12 @@ def test_sdk_workflow_second_mirror_allows_overwrite():
     job = wf[wf.index("  cdn-publish-xcframework:"):]
     assert 'allow-overwrite: "true"' in job
 
+
+def test_an_object_marked_bad_is_copied_again_without_a_known_sha():
+    src, store = FakeSource({}), FakeStore()
+    src.add("app-v1", {"a.bin": b"good"})
+    del src.rel["app-v1"]["assets"][0]["digest"]
+    store.objs["app-v1/a.bin"] = {"body": b"evil", "ct": "", "cc": "", "meta": {"sha256": "BAD:none"}}
+    assert run(src, store, ["app-v1"]) == 0
+    assert store.objs["app-v1/a.bin"]["body"] == b"good"
+    assert store.objs["app-v1/a.bin"]["meta"]["sha256"] == sha(b"good")

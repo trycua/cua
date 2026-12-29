@@ -21,13 +21,16 @@ export interface Progress {
   total: number;
 }
 
-/** Uploads `blob` to the guest `path` (parents created, replaced). */
+/** Uploads `blob` to the guest `path` (parents created, replaced).
+ * `beforeCommit` runs once the bytes are in and before they replace the file;
+ * throwing there drops the upload. */
 export async function uploadBlob(
   api: Api,
   path: string,
   blob: Blob,
   onProgress?: (progress: Progress) => void,
   signal?: AbortSignal,
+  beforeCommit?: () => Promise<void>,
 ): Promise<EntryInfo | undefined> {
   const begin = await api.files.beginUpload(
     {
@@ -52,6 +55,7 @@ export async function uploadBlob(
       offset = Number(response.receivedBytes);
       onProgress?.({ path, done: offset, total: blob.size });
     }
+    await beforeCommit?.();
     const committed = await api.files.commitUpload({ uploadId, sha256: "" }, { signal });
     onProgress?.({ path, done: blob.size, total: blob.size });
     return committed.entry;

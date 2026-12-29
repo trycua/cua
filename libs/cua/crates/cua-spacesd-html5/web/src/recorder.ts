@@ -117,6 +117,20 @@ export function recorderMime(preferMp4: boolean): string | undefined {
   return options.find((type) => MediaRecorder.isTypeSupported(type));
 }
 
+/** Whether `url` is a recorder on this computer: a loopback WebSocket, as the
+ * CLI serves. The address comes from the page's link, which anyone can write,
+ * and it is sent everything on the screen. */
+export function isRecorderUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname;
+  return parsed.protocol === "ws:" && (host === "localhost" || host === "[::1]" || /^127(\.\d{1,3}){3}$/.test(host));
+}
+
 export class SkillRecorder {
   private recorder: MediaRecorder | null = null;
   private readonly chunks: Blob[] = [];

@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { InteractiveInputEvent } from "./core/mediaWire";
-import { ActionLog, frameRecording } from "./recorder";
+import { ActionLog, frameRecording, isRecorderUrl } from "./recorder";
 
 describe("skill recording", () => {
   it("turns input into click, double click, drag, type and key steps", () => {
@@ -39,5 +39,14 @@ describe("skill recording", () => {
     const n = new DataView(framed.buffer).getUint32(0, false);
     expect(JSON.parse(new TextDecoder().decode(framed.slice(4, 4 + n)))).toEqual({ events: [] });
     expect([...framed.slice(4 + n)]).toEqual([1, 2, 3]);
+  });
+
+  it("records only to this computer", () => {
+    for (const url of ["ws://127.0.0.1:4321/?token=aB-_9", "ws://localhost:1/", "ws://[::1]:4321/", "ws://127.8.0.1:9/"]) {
+      expect(isRecorderUrl(url), url).toBe(true);
+    }
+    for (const url of ["wss://collector.example/", "ws://collector.example/", "ws://127.0.0.1.example/", "ws://127.0.0.1@collector.example/", "ws://192.168.1.4/", "http://127.0.0.1/", "nonsense"]) {
+      expect(isRecorderUrl(url), url).toBe(false);
+    }
   });
 });

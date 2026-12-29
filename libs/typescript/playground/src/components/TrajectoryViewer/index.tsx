@@ -13,6 +13,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDarkMode } from '../../hooks/useDarkMode';
 import { getErrorMessage } from '../../utils/errors';
 import { fetchBounded } from '../../utils/boundedFetch';
+import { toAction, toText } from '../../utils/messageProcessing';
 import { loadTrajectoryZip } from '../../utils/trajectoryZip';
 
 const MIB = 1024 * 1024;
@@ -71,6 +72,9 @@ interface TurnFolder {
     model?: string; // Model name that generated the response
   };
 }
+
+/** Turn names come from the trajectory, so `__proto__` must be a key like any other. */
+const createTurnFolders = (): Record<string, TurnFolder> => Object.create(null);
 
 interface TrajectoryViewerProps {
   files?: File[];
@@ -282,7 +286,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
 
         // Extract model information if available
         if (data.model) {
-          result.model = data.model;
+          result.model = toText(data.model);
         }
 
         // First check for content field (simple text response)
@@ -322,8 +326,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
               }
             }
           } else if (outputType === 'computer_call') {
-            const action = output.action || {};
-            if (Object.keys(action).length > 0) {
+            if (Object.keys(output.action || {}).length > 0) {
+              const action = { keys: [], ...toAction(output.action) } as unknown as Action;
               result.actions.push(action);
               // Extract cursor position if available
               if (
@@ -409,7 +413,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       if (!files || files.length === 0) return;
 
       setIsLoading(true);
-      const turnFolders: { [key: string]: TurnFolder } = {};
+      const turnFolders = createTurnFolders();
 
       // First identify the trajectory folder structure
       let trajectoryFolderName = '';
@@ -1054,7 +1058,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         const jsonData = JSON.parse(jsonText);
         const { screenshots, agent_responses } = jsonData;
 
-        const turnFolders: { [key: string]: TurnFolder } = {};
+        const turnFolders = createTurnFolders();
 
         // Create turn folders from screenshots with frame indices for lazy loading
         if (screenshots) {

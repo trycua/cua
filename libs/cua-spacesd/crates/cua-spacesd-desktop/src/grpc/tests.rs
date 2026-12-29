@@ -29,6 +29,10 @@ use cua_proto::env::v1::{
     UpdateCursorRequest, WindowFilter, WindowRef,
 };
 use cua_spacesd_provider_api::*;
+use cua_spacesd_session::media::audio::{
+    AudioFrameSink, AudioProvider, AudioSourceInfo, AudioSourceKind, AudioTrackConfig,
+    AudioTrackLease,
+};
 use cua_spacesd_session::media::MediaProviders;
 use futures_util::StreamExt as _;
 use prost::Message as _;
@@ -57,12 +61,15 @@ struct Calls {
     clipboard_on_set: Option<ClipboardSetHook>,
     /// Runs on every read of the desktop (displays, windows, readiness).
     desktop_on_read: Option<DesktopReadHook>,
+    /// How far the windows were moved.
+    windows_moved_by: f64,
 }
 
 struct FakeBackend {
     calls: Arc<Mutex<Calls>>,
     capture: Arc<FakeCapture>,
     a11y_generation: Mutex<u64>,
+    audio: Option<Arc<dyn AudioProvider>>,
 }
 
 fn window(id: &str, title: &str, kind: WindowKind, x: f64) -> WindowRecord {
@@ -115,9 +122,10 @@ impl DesktopBackend for FakeBackend {
 
     fn windows(&self) -> Result<Vec<WindowRecord>, ProviderError> {
         self.read()?;
+        let moved = self.calls.lock().unwrap().windows_moved_by;
         Ok(vec![
-            window("w1", "One", WindowKind::Standard, 10.0),
-            window("w2", "Two", WindowKind::Standard, 300.0),
+            window("w1", "One", WindowKind::Standard, 10.0 + moved),
+            window("w2", "Two", WindowKind::Standard, 300.0 + moved),
             window("phantom", "", WindowKind::Phantom, 0.0),
             window("dock", "Dock", WindowKind::System, 0.0),
         ])
@@ -284,10 +292,13 @@ impl DesktopBackend for FakeBackend {
     }
 
     fn media_providers(&self) -> MediaProviders {
-        media_over(Arc::new(FakeProviders {
-            capture: self.capture.clone(),
-            scale: 1.0,
-        }))
+        MediaProviders {
+            audio: self.audio.clone(),
+            ..media_over(Arc::new(FakeProviders {
+                capture: self.capture.clone(),
+                scale: 1.0,
+            }))
+        }
     }
 
     fn features(&self) -> Vec<FeatureStatus> {
@@ -494,12 +505,17 @@ struct Server {
 }
 
 async fn server() -> Server {
+    server_with_audio(None).await
+}
+
+async fn server_with_audio(audio: Option<Arc<dyn AudioProvider>>) -> Server {
     let calls = Arc::new(Mutex::new(Calls::default()));
     let capture = Arc::new(FakeCapture::default());
     let backend = Arc::new(FakeBackend {
         calls: calls.clone(),
         capture: capture.clone(),
         a11y_generation: Mutex::new(0),
+        audio,
     });
     let ctx = ServerContext::new(ServerConfig::default(), None);
     let provider = DesktopServiceProvider::new(backend, ctx.clone());
@@ -660,6 +676,69 @@ async fn open_media_ticket_attaches_the_websocket_with_server_first_hello_and_a_
         Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 410),
         other => panic!("expected 410, got {other:?}"),
     }
+}
+
+/// A click by a screenshot of window `w2` (or of `region` in it), at image
+/// point (5, 5).
+async fn click_by_screenshot(
+    computer: &mut ComputerServiceClient<tonic::transport::Channel>,
+    region: Option<cua_proto::env::v1::Rect>,
+) -> PointerRequest {
+    let w2 = WindowRef {
+        id: "w2".into(),
+        epoch: 1,
+    };
+    let source = cua_proto::env::v1::screenshot_request::Source::Window(w2.clone());
+    let shot = computer
+        .screenshot(ScreenshotRequest {
+            source: Some(source),
+            format: ImageFormat::Png as i32,
+            region,
+            ..ScreenshotRequest::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    PointerRequest {
+        target: Some(InputTarget {
+            window: Some(w2),
+            space: CoordinateSpace::Screenshot as i32,
+            screenshot_id: shot.screenshot_id,
+            ..InputTarget::default()
+        }),
+        action: Some(pointer_request::Action::Click(PointerClick {
+            position: Some(Point { x: 5.0, y: 5.0 }),
+            count: 1,
+            ..PointerClick::default()
+        })),
+    }
+}
+
+#[tokio::test]
+async fn a_click_by_a_screenshot_of_a_region_lands_in_it() {
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    let region = cua_proto::env::v1::Rect {
+        x: 100.0,
+        y: 40.0,
+        width: 50.0,
+        height: 20.0,
+    };
+    let click = click_by_screenshot(&mut computer, Some(region)).await;
+    computer.pointer(click).await.unwrap();
+    assert_eq!(server.calls.lock().unwrap().pointer[0].2, (405.0, 95.0));
+}
+
+/// The click would land where the window was.
+#[tokio::test]
+async fn a_click_by_a_screenshot_of_a_window_that_moved_is_refused() {
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    let click = click_by_screenshot(&mut computer, None).await;
+    server.calls.lock().unwrap().windows_moved_by = 40.0;
+    let refused = computer.pointer(click).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert!(server.calls.lock().unwrap().pointer.is_empty());
 }
 
 #[tokio::test]
@@ -2705,6 +2784,87 @@ async fn a_hung_display_does_not_block_the_daemon() {
         assert!(!blocked, "call {call} blocked the daemon");
         running.await.unwrap().unwrap();
     }
+}
+
+/// A sound server that notes the threads it is asked on.
+struct ThreadNotingAudio(Arc<Mutex<Vec<std::thread::ThreadId>>>);
+
+impl AudioProvider for ThreadNotingAudio {
+    fn sources(&self) -> Vec<AudioSourceInfo> {
+        self.0.lock().unwrap().push(std::thread::current().id());
+        vec![AudioSourceInfo {
+            source_id: "fixture".into(),
+            kind: AudioSourceKind::Application,
+            name: "Fixture".into(),
+            pid: Some(100),
+            available: true,
+            limitation: None,
+            desktop_fallback: false,
+        }]
+    }
+
+    fn codecs(&self) -> Vec<cua_media_protocol::v2::AudioCodecName> {
+        Vec::new()
+    }
+
+    fn start(
+        &self,
+        _: &AudioTrackConfig,
+        _: Arc<dyn AudioFrameSink>,
+    ) -> Result<Arc<dyn AudioTrackLease>, ProviderError> {
+        Err(ProviderError::new(ProviderErrorCode::Unsupported, "fake"))
+    }
+}
+
+/// The display and the sound server can hang, so what opens a stream with
+/// sound asks them on a thread that may block, never on the daemon's worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn opening_a_stream_with_sound_reads_the_desktop_off_the_workers() {
+    let worker = tokio::spawn(async { std::thread::current().id() })
+        .await
+        .unwrap();
+    let (audio_reads, desktop_reads) = (Arc::default(), Arc::<Mutex<Vec<_>>>::default());
+    let audio = ThreadNotingAudio(Arc::clone(&audio_reads));
+    let server = server_with_audio(Some(Arc::new(audio))).await;
+    let noted = desktop_reads.clone();
+    server.calls.lock().unwrap().desktop_on_read = Some(Arc::new(move || {
+        noted.lock().unwrap().push(std::thread::current().id());
+        Ok(())
+    }));
+    let mut stream = StreamServiceClient::new(server.channel.clone());
+    stream
+        .list_targets(ListTargetsRequest {
+            include_windows: true,
+            ..ListTargetsRequest::default()
+        })
+        .await
+        .unwrap();
+    let listed = audio_reads.lock().unwrap().len();
+    assert!(listed > 0);
+    assert!(!audio_reads.lock().unwrap().contains(&worker), "listing");
+    let before = desktop_reads.lock().unwrap().len();
+    // Whether the fake sound can be streamed does not matter here.
+    let _ = stream
+        .open_media(OpenMediaRequest {
+            target: Some(MediaTarget {
+                target: Some(media_target::Target::Window(WindowRef {
+                    id: "w1".into(),
+                    epoch: 0,
+                })),
+            }),
+            codecs: vec![MediaCodec::Bgra as i32],
+            audio: Some(cua_proto::env::v1::AudioOptions {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..OpenMediaRequest::default()
+        })
+        .await;
+    assert!(audio_reads.lock().unwrap().len() > listed);
+    // One read finds the window, one its process.
+    assert!(desktop_reads.lock().unwrap().len() >= before + 2);
+    assert!(!audio_reads.lock().unwrap().contains(&worker), "opening");
+    assert!(!desktop_reads.lock().unwrap().contains(&worker), "opening");
 }
 
 /// Polling `Health` while the display hangs must not pile up threads.

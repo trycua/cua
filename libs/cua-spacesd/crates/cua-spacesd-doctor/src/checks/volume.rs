@@ -105,14 +105,13 @@ pub async fn mount_round_trip(client: &SpacesdClient, nonce: &str, work: Duratio
     // Serves the volume until it is detached (stopped on drop): unmounting
     // one whose server is gone can hang.
     let mut peers = tokio::task::JoinSet::new();
-    let trip = round_trip(client, dir.path(), nonce, &mut peers);
+    let mut attached = None;
+    let trip = round_trip(client, dir.path(), nonce, &mut peers, &mut attached);
     let result = tokio::time::timeout_at(deadline, trip)
         .await
         .unwrap_or_else(|_| Err(late()));
     // Always leave nothing behind.
-    let detach = volume.detach_volume(pb::DetachVolumeRequest {
-        volume_id: String::new(),
-    });
+    let detach = detach_own(client, attached, dir.path());
     let _ = tokio::time::timeout(2 * crate::TIDY_TIME, detach).await;
     drop(peers);
     match result {
@@ -127,11 +126,41 @@ pub async fn mount_round_trip(client: &SpacesdClient, nonce: &str, work: Duratio
     }
 }
 
+/// Detaches the volume this check attached, and no other: a client may have
+/// attached the user's meanwhile. `attached` is its id; when AttachVolume was
+/// never answered, it is known by its mount point in `dir`.
+async fn detach_own(client: &SpacesdClient, attached: Option<String>, dir: &std::path::Path) {
+    let mut volume = client.volume();
+    let volume_id = match attached {
+        Some(id) => id,
+        None => {
+            let Ok(current) = volume
+                .get_volume_status(pb::GetVolumeStatusRequest {})
+                .await
+            else {
+                return;
+            };
+            let current = current.into_inner();
+            if current.volume_id.is_empty()
+                || !std::path::Path::new(&current.mount_path).starts_with(dir)
+            {
+                return;
+            }
+            current.volume_id
+        }
+    };
+    let _ = volume
+        .detach_volume(pb::DetachVolumeRequest { volume_id })
+        .await;
+}
+
+/// `attached` gets the id of the volume as soon as there is one.
 async fn round_trip(
     client: &SpacesdClient,
     dir: &std::path::Path,
     nonce: &str,
     peers: &mut tokio::task::JoinSet<()>,
+    attached_id: &mut Option<String>,
 ) -> Result<(String, u128), String> {
     use cua_volume::{Condition, Context, Drive};
     let t0 = std::time::Instant::now();
@@ -164,6 +193,7 @@ async fn round_trip(
         .await
         .map_err(|s| format!("AttachVolume: {}", s.message()))?
         .into_inner();
+    *attached_id = Some(attached.volume_id.clone()).filter(|id| !id.is_empty());
     let ws_path = if attached.ws_path.is_empty() {
         format!(
             "{}?ticket={}",

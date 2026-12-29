@@ -187,11 +187,14 @@ pub struct RepoCache {
 pub(crate) struct Policy {
     pub allow: &'static str,
     pub check_host: bool,
+    /// The free bytes of the disk a path is on.
+    pub free_bytes: fn(&Path) -> Option<u64>,
 }
 
 pub(crate) const STRICT: Policy = Policy {
     allow: "https",
     check_host: true,
+    free_bytes: store::free_bytes,
 };
 
 pub(crate) struct State {
@@ -199,6 +202,9 @@ pub(crate) struct State {
     pub gate: tokio::sync::Mutex<()>,
     /// Repositories found not public (or unreachable), until when.
     pub negative: Mutex<std::collections::HashMap<(PathBuf, String), std::time::Instant>>,
+    /// Repositories [`RepoCache::learn`] is filling or refreshing, or has
+    /// waiting for the gate.
+    pub learning: Mutex<std::collections::HashSet<(PathBuf, String)>>,
     /// Roots whose leftovers were swept.
     pub swept: Mutex<std::collections::HashSet<PathBuf>>,
 }
@@ -208,8 +214,34 @@ pub(crate) fn state() -> &'static State {
     S.get_or_init(|| State {
         gate: tokio::sync::Mutex::new(()),
         negative: Mutex::new(Default::default()),
+        learning: Mutex::new(Default::default()),
         swept: Mutex::new(Default::default()),
     })
+}
+
+/// Repositories [`RepoCache::learn`] has in hand at most: they take turns, so
+/// more would only wait. One left out is learned the next time it is cloned.
+const MAX_LEARNING: usize = 64;
+
+/// One repository [`RepoCache::learn`] has in hand, until this is dropped.
+struct Learning((PathBuf, String));
+
+impl Learning {
+    /// `None` when it is in hand already, or too many are.
+    fn start(root: &Path, key: &str) -> Option<Self> {
+        let id = (root.to_path_buf(), key.to_string());
+        let mut all = state().learning.lock().unwrap_or_else(|e| e.into_inner());
+        let of_this_cache = all.iter().filter(|(r, _)| r == root).count();
+        // Built only when it is taken: dropping one takes this lock.
+        (of_this_cache < MAX_LEARNING && all.insert(id.clone())).then(|| Self(id))
+    }
+}
+
+impl Drop for Learning {
+    fn drop(&mut self) {
+        let mut all = state().learning.lock().unwrap_or_else(|e| e.into_inner());
+        all.remove(&self.0);
+    }
 }
 
 impl RepoCache {
@@ -229,6 +261,7 @@ impl RepoCache {
         self.policy = Policy {
             allow: "file,https",
             check_host: false,
+            ..STRICT
         };
         self
     }
@@ -382,8 +415,12 @@ impl RepoCache {
             } else {
                 self.note_miss();
             }
+            let Some(learning) = Learning::start(&self.root, &r.key) else {
+                continue;
+            };
             let me = self.clone();
             rt.spawn(async move {
+                let _learning = learning;
                 let _ = me.ensure(&r).await;
             });
         }
@@ -466,7 +503,7 @@ impl RepoCache {
             return;
         }
         let _ = self.prepare();
-        fill::enforce_cap(self, None);
+        fill::enforce_cap(self);
         let now = store::now_ms();
         for e in store::entries(&self.root).into_iter().rev() {
             let used_recently = now.saturating_sub(e.used_ms) < 7 * 24 * 3600 * 1000;

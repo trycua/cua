@@ -1,7 +1,15 @@
 // Provider for playground state management
 // Adapted from cloud/src/website/app/providers/PlaygroundProvider.tsx
 
-import { useCallback, useReducer, useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useReducer,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { AgentRuns } from './agentRuns';
 import {
   PlaygroundContext,
@@ -42,6 +50,17 @@ function playgroundReducer(state: PlaygroundState, action: PlaygroundAction): Pl
     case 'SET_CHATS':
       return { ...state, chats: action.payload };
 
+    case 'MERGE_CHATS': {
+      const current = new Map(state.chats.map((chat) => [chat.id, chat]));
+      const merged = action.payload.map((listed) => {
+        const known = current.get(listed.id);
+        if (!known) return listed;
+        current.delete(listed.id);
+        return known.messages?.length ? known : { ...known, messages: listed.messages };
+      });
+      return { ...state, chats: [...merged, ...current.values()] };
+    }
+
     case 'ADD_CHAT':
       return { ...state, chats: [...state.chats, action.payload] };
 
@@ -80,7 +99,9 @@ function playgroundReducer(state: PlaygroundState, action: PlaygroundAction): Pl
     case 'LOAD_CHAT_MESSAGES': {
       const { id, replaces, messages } = action.payload;
       const updatedChats = state.chats.map((chat) =>
-        chat.id === id && chat.messages === replaces ? { ...chat, messages } : chat
+        chat.id === id && (chat.messages === replaces || !chat.messages?.length)
+          ? { ...chat, messages }
+          : chat
       );
       return { ...state, chats: updatedChats };
     }
@@ -188,17 +209,54 @@ export function PlaygroundProvider({
 
   const [agentRuns] = useState(() => new AgentRuns());
 
-  // A deleted chat has no Stop button, so its agent must not keep using the computer
+  const [deletedChatIds] = useState(() => new Set<string>());
+  const listsChatsWithoutMessages = !!adapters.persistence.loadChat;
+
   const dispatch = useCallback(
     (action: PlaygroundAction) => {
-      if (action.type === 'DELETE_CHAT') agentRuns.abort(action.payload, 'manual');
+      switch (action.type) {
+        case 'SET_CHATS':
+        case 'MERGE_CHATS': {
+          // A list requested before a chat was deleted can still contain it
+          const chats =
+            action.type === 'MERGE_CHATS'
+              ? action.payload.filter((chat) => !deletedChatIds.has(chat.id))
+              : action.payload;
+          if (listsChatsWithoutMessages) {
+            for (const chat of chats) {
+              if (!chat.messages?.length) agentRuns.unloadedChats.add(chat.id);
+            }
+          }
+          dispatchAction({ ...action, payload: chats });
+          return;
+        }
+        case 'DELETE_CHAT':
+          // A deleted chat has no Stop button, so its agent must not keep using the computer
+          agentRuns.abort(action.payload, 'manual');
+          agentRuns.unloadedChats.delete(action.payload);
+          deletedChatIds.add(action.payload);
+          break;
+        case 'ADD_CHAT':
+        case 'SET_CHAT_MESSAGES':
+        case 'LOAD_CHAT_MESSAGES':
+          agentRuns.unloadedChats.delete(action.payload.id);
+          break;
+      }
       dispatchAction(action);
     },
-    [agentRuns]
+    [agentRuns, deletedChatIds, listsChatsWithoutMessages]
   );
 
   // The same goes for every run once the playground is closed
   useEffect(() => () => agentRuns.abortAll(), [agentRuns]);
+
+  // Hosts often pass a new array on every render, which must not start the playground over
+  const initialChatsRef = useRef(initialChats);
+  useEffect(() => {
+    if (initialChatsRef.current === initialChats) return;
+    initialChatsRef.current = initialChats;
+    if (initialChats) dispatch({ type: 'MERGE_CHATS', payload: initialChats });
+  }, [initialChats, dispatch]);
 
   // Initialize from adapters
   useEffect(() => {
@@ -208,13 +266,13 @@ export function PlaygroundProvider({
     async function initialize() {
       try {
         const [chats, computers, models] = await Promise.all([
-          initialChats ? Promise.resolve(initialChats) : adapters.persistence.loadChats(),
+          initialChatsRef.current ?? adapters.persistence.loadChats(),
           adapters.computer.listComputers(),
           adapters.inference.getAvailableModels(),
         ]);
         if (cancelled) return;
 
-        dispatch({ type: 'SET_CHATS', payload: chats });
+        dispatch({ type: 'SET_CHATS', payload: initialChatsRef.current ?? chats });
         dispatch({ type: 'SET_COMPUTERS', payload: computers });
         dispatch({ type: 'SET_MODELS', payload: models });
 
@@ -244,7 +302,7 @@ export function PlaygroundProvider({
     return () => {
       cancelled = true;
     };
-  }, [adapters, initialChats, dispatch]);
+  }, [adapters, dispatch]);
 
   // Sync currentComputerId when active chat changes
   // This ensures the VNC iframe shows the correct VM for each chat

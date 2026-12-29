@@ -3283,10 +3283,17 @@ fn run_multi_tab(spec: &BrowserSpec) {
         *evidence = recording_evidence(fixture.driver.recording_dir());
         let session = format!("standalone-multi-tab-{}", fixture.pid);
         let _ = bind(&mut fixture, &session);
+        // The journal keeps the entire history. Publish the loaded URL so
+        // the first document cannot satisfy the post-navigation wait.
         let second_html = standalone_fixture_html()
             .replace(
                 "<title>cua-driver Web Harness</title>",
-                "<title>cua-driver Background Harness</title>",
+                r#"<title>cua-driver Background Harness</title>
+                <script>
+                  window.addEventListener("load", () => {
+                    document.querySelector('[data-cua-id="page-marker"]').textContent = location.href;
+                  });
+                </script>"#,
             )
             .replace(
                 "</style>",
@@ -3303,7 +3310,7 @@ fn run_multi_tab(spec: &BrowserSpec) {
             }),
         );
         assert!(created["targetId"].is_string(), "{created}");
-        wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
+        wait_for_observed(&second_server, second_server.page_url());
 
         // The multi-tab fixture launches Chromium with a non-1 device scale so
         // screenshot/coordinate parity is exercised consistently in headful
@@ -3397,7 +3404,7 @@ fn run_multi_tab(spec: &BrowserSpec) {
                 "Page.navigate",
                 serde_json::json!({"url":navigated_url}),
             );
-            wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
+            wait_for_observed(&second_server, &navigated_url);
             let viewport = evaluate(
                 &mut fixture.driver,
                 &session,

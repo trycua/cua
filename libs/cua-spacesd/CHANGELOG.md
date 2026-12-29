@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.13](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.12...cua-spacesd-v0.27.13) (2026-12-29)
+
+
+### Performance Improvements
+
+* **cua-driver:** share native window frames with live views ([#11266](https://github.com/trycua/cua/issues/11266)) ([13bd121](https://github.com/trycua/cua/commit/13bd121a9379515bb2ca2e008b790fd4de179988))
+
 ## [0.27.12](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.11...cua-spacesd-v0.27.12) (2026-12-29)
 
 

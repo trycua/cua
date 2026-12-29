@@ -112,3 +112,43 @@ def test_malformed_adapter_output_is_a_wrong_answer_not_a_crash(output):
     assert not result.valid
     assert not result.correct
     assert result.reason
+
+
+@pytest.mark.parametrize("gold", ["click", "skip"])
+def test_a_tie_is_never_a_correct_answer(gold):
+    uniform = {option_key("el_0", "click"): 0.5, option_key("el_0", "skip"): 0.5}
+    result = score_task(_make_task("t1", gold), uniform)
+    assert result.valid
+    assert not result.correct
+    assert result.per_element_predicted["el_0"] not in ("click", "skip")
+    assert result.confidence == 0.5
+
+
+@pytest.mark.parametrize("modality", ["text", "multimodal"])
+def test_a_model_under_test_never_sees_the_gold(modality):
+    task = _make_task("t1", "click")
+    task.modality_available = ["text", "multimodal"]
+    task.screenshot = "shot.png"
+    task.provenance = {
+        "request": "Send the form",
+        "subtask": "Press Submit",
+        "prior_actions": ["fill"],
+        "gold_action": "click",
+        "raw_action": "{}",
+        "dom_elements": [{"label": "Submit"}],
+    }
+    seen = []
+
+    class Spy:
+        name = "spy"
+
+        def predict(self, task, modality):
+            seen.append(task)
+            return {option_key("el_0", "click"): 1.0, option_key("el_0", "skip"): 0.0}
+
+    results = run([task], Spy(), modality)
+    assert seen[0].expected == {}
+    assert set(seen[0].provenance) == {"request", "subtask", "prior_actions"}
+    assert seen[0].goal == task.goal
+    assert results[0].correct
+    assert task.expected == {"el_0": "click"}

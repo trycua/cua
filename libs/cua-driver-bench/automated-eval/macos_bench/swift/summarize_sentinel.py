@@ -4,8 +4,9 @@
 """Summarize a BenchSentinel JSONL log over its armed window.
 
 The armed window runs from the first {"ev":"armed"} line to the next
-{"ev":"disarmed"} line, or to EOF if the log is never disarmed. Lines outside
-the window are ignored.
+{"ev":"disarmed"} line, or to EOF if the log is never disarmed (`window_closed`
+is then false: the sentinel died or was never told to stop). Lines outside the
+window are ignored.
 """
 
 from __future__ import annotations
@@ -97,6 +98,7 @@ def summarize(log_path: str) -> dict[str, Any]:
         "samples": 0,
         "duration_s": 0.0,
         "available": False,
+        "window_closed": False,
     }
     if not window:
         return result
@@ -105,6 +107,7 @@ def summarize(log_path: str) -> dict[str, Any]:
     last = window[-1]
     # A closing "disarmed" line is a boundary, not part of the measured events.
     body = window[:-1] if last.get("ev") == "disarmed" and len(window) > 1 else window
+    result["window_closed"] = last.get("ev") == "disarmed"
     result["duration_s"] = round((last["t"] - armed_line["t"]) / 1000.0, 3)
 
     origin = _point(armed_line.get("mouse"))

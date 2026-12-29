@@ -260,7 +260,10 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
         if cdb is not None:
             evaluation = cdb.evaluate(124 if timed_out else int(agent.returncode or 0))
             result.write_text(json.dumps(evaluation, indent=1), encoding="utf-8")
-            cdb.snapshot_workspace(out / "workspace-final.zip")
+            try:
+                cdb.snapshot_workspace(out / "workspace-final.zip")
+            except (OSError, ValueError) as error:  # evidence only: the score stands
+                row["snapshot_error"] = f"{type(error).__name__}: {error}"
         else:
             evaluation = v2.evaluate_probe(
                 BENCH / "probes" / args.task, seed, state, events, result

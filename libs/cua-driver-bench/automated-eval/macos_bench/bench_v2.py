@@ -352,21 +352,78 @@ def read_result(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def run_evaluator(
+    command: list[str],
+    result: Path,
+    timeout: float,
+    cwd: Path | None = None,
+    logs: Path | None = None,
+) -> dict[str, Any]:
+    """Run an evaluator and return the result it wrote. A result with `harness_error` set means that the
+    harness, not the agent, failed (the evaluator crashed, hung or was cut off): the runner re-runs that trial
+    and never scores it. The result of an earlier trial in the same directory is never read. The end of the
+    evaluator's output goes to `evaluator.stdout` and `evaluator.stderr` under ``logs``."""
+    result.unlink(missing_ok=True)
+    try:
+        done = subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout)
+        stdout, stderr = done.stdout, done.stderr
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout or b""
+        stderr = (error.stderr or b"") + f"\nevaluator stopped after {timeout:g} s\n".encode()
+    if logs is not None:
+        (logs / "evaluator.stdout").write_bytes(stdout[-4000:])
+        (logs / "evaluator.stderr").write_bytes(stderr[-4000:])
+    return read_result(result) or {
+        "passed": False,
+        "score": None,
+        "error": "evaluator wrote no result",
+        "harness_error": "evaluator_no_result",
+    }
+
+
+def probe_command(probe: Path, seed: int, state: Path, events: Path, result: Path) -> list[str]:
+    return [
+        sys.executable, str(probe / "evaluate.py"), "--seed", str(seed), "--state", str(state),
+        "--events", str(events), "--result", str(result),
+    ]  # fmt: skip
+
+
 def evaluate_probe(
     probe: Path, seed: int, state: Path, events: Path, result: Path
 ) -> dict[str, Any]:
-    """Run a BenchLab task's evaluator. A result with `harness_error` set means that the harness, not the
-    agent, failed; the result of an earlier trial in the same directory is never read."""
-    result.unlink(missing_ok=True)
-    try:
-        subprocess.run(
-            [sys.executable, str(probe / "evaluate.py"), "--seed", str(seed), "--state", str(state),
-             "--events", str(events), "--result", str(result)],
-            capture_output=True, timeout=60,
-        )  # fmt: skip
-    except subprocess.TimeoutExpired:
-        pass
-    return read_result(result) or {"passed": False, "harness_error": "evaluator_no_result"}
+    """Run a BenchLab task's evaluator (see `run_evaluator`)."""
+    return run_evaluator(probe_command(probe, seed, state, events, result), result, timeout=60)
+
+
+def evaluation_fields(data: dict[str, Any]) -> dict[str, Any]:
+    """The fields of an evaluator result that a trial row keeps."""
+    checks = data.get("checks") or (data.get("detail") or {}).get("checks") or {}
+    fields = {
+        "passed": bool(data.get("passed")),
+        "score": data.get("score"),
+        "checks": {
+            name: bool(check.get("passed")) if isinstance(check, dict) else check
+            for name, check in checks.items()
+        },
+        "diagnostics": data.get("diagnostics"),
+    }
+    return fields | {k: data[k] for k in ("error", "harness_error") if data.get(k)}
+
+
+class Cleanup:
+    """Runs the steps that end a trial. One that fails is recorded and the later ones still run: a process
+    left behind by a skipped step would act on the next trial's desktop."""
+
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+
+    def run(self, name: str, step: Callable[..., Any], *args: Any) -> Any:
+        try:
+            return step(*args)
+        except Exception as error:  # noqa: BLE001 - recorded in the row
+            self.errors.append(f"{name}: {type(error).__name__}: {error}")
+            print(f"cleanup step failed: {self.errors[-1]}", file=sys.stderr)
+            return None
 
 
 class GuiOnlyGuard(threading.Thread):
@@ -521,8 +578,14 @@ class GuiOnlyGuard(threading.Thread):
 
 
 def background_score(disturbance: dict[str, Any], sentinel_frontmost: bool) -> dict[str, Any]:
-    """The per-trial background-operation score (Amendment 14, A14.4)."""
-    measured = bool(disturbance.get("available")) and sentinel_frontmost
+    """The per-trial background-operation score (Amendment 14, A14.4). A sentinel that died before it was
+    disarmed saw only part of the trial, so that trial is not measured. Rows from before `window_closed`
+    was recorded do not say."""
+    measured = (
+        bool(disturbance.get("available"))
+        and sentinel_frontmost
+        and disturbance.get("window_closed") is not False
+    )
     raised = disturbance.get("windows_raised")
     leaked = (
         int(disturbance.get("keystrokes_leaked") or 0)

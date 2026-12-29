@@ -29,6 +29,7 @@ configuration is copied into the run directory.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -44,7 +45,7 @@ from typing import Any
 
 from arms import PI_ARMS as ARMS
 from claude_events import _text_of
-from desktop_runtime import record_or_reap, stop_group
+from desktop_runtime import record_or_reap, stop_group, stop_on_error
 
 SOURCE_ARM = {arm: "cc-" + arm.removeprefix("pi-") for arm in ARMS}
 PROVIDER = os.environ.get("CDB_PI_PROVIDER") or "openai-codex"
@@ -343,6 +344,7 @@ def run_pi(
         raw_path.open("w", encoding="utf-8") as raw,
         stream_path.open("w", encoding="utf-8") as stream,
         stderr_path.open("wb") as err,
+        contextlib.ExitStack() as cleanup,
     ):
         proc = subprocess.Popen(
             cmd,
@@ -354,6 +356,7 @@ def run_pi(
             start_new_session=True,
         )
         record_or_reap(proc, "pi")
+        cleanup.push(stop_on_error(proc))
 
         def write(obj: dict[str, Any]) -> None:
             stream.write(f"{time.time() * 1000:.1f}\t{json.dumps(obj)}\n")

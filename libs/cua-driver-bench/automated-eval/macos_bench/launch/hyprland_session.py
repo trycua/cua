@@ -83,16 +83,27 @@ def render_brief(task: str, seed: int, condition: str) -> str:
 
 
 def kill_group(proc: subprocess.Popen) -> None:
+    """End a process and everything left in the group it leads, also when the process itself is already gone:
+    a tool server that outlives the agent could still act on the desktop. `proc` was started in its own group."""
+    if proc.pid is None or proc.pid <= 1 or proc.pid == os.getpgrp():
+        return
+
+    def gone() -> bool:
+        ended = proc.poll() is not None  # reaps the leader, which would keep the group alive
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:
+            return ended
+        return False
+
     for sig in (signal.SIGTERM, signal.SIGKILL):
+        if gone():
+            return
         try:
             os.killpg(proc.pid, sig)
         except OSError:
-            return
-        try:
-            proc.wait(timeout=3)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+            pass
+        wait_for(gone, 3)
 
 
 def kill_pid(pid: int) -> None:
@@ -278,7 +289,8 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
         try:
             agent.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            kill_group(agent)
+            pass
+        kill_group(agent)  # what the agent left running must not act during the evaluation
         row["agent_exit"] = agent.returncode
         row["agent_wall_s"] = round(time.monotonic() - t0, 1)
         row["timed_out"] = timed_out
@@ -315,8 +327,7 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
             c.write("quit\n")
         time.sleep(0.5)
         for proc in procs:
-            if proc.poll() is None:
-                kill_group(proc)
+            kill_group(proc)
         row["finished"] = time.time()
         (out / "row.json").write_text(json.dumps(row, indent=1), encoding="utf-8")
 

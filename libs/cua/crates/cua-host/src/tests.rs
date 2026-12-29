@@ -928,6 +928,65 @@ async fn a_spare_machine_provides_spaces_without_its_desktop() {
     assert!(e.to_string().contains("Apple"), "{e}");
 }
 
+/// Setting up again (to rename the computer, say) keeps the limits the owner
+/// set with `cua host config` and the share edges the daemon joined; naming a
+/// limit changes that one.
+#[tokio::test]
+async fn setting_up_again_keeps_the_owners_limits() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct-token", "user-1", Some("ada@example.com"));
+    for direct in [false, true] {
+        let f = fixture();
+        let host = f.host();
+        let mut opts = f.relay_opts(&relay.url);
+        if direct {
+            opts.mode = HostMode::Direct {
+                listen: "127.0.0.1:3211".parse().unwrap(),
+            };
+        }
+        opts.provide_spaces = Some(true);
+        let token = StaticToken("acct-token".into());
+        host.setup(opts.clone(), &token).await.unwrap();
+        host.configure(HostSettingsChange {
+            max_spaces: Some(6),
+            max_macos_vms: Some(1),
+            max_memory_gb: Some(32),
+            max_disk_gb: Some(200),
+            max_run_minutes: Some(480),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        host.set_share_edges(&[("wss://e.example".into(), "t".into())])
+            .unwrap();
+        let edges = host.policy().unwrap().unwrap().edges;
+        assert_eq!(edges.len(), 1);
+
+        host.setup(opts.clone(), &token).await.unwrap();
+        let limits = |p: &HostPolicy| {
+            (
+                p.max_spaces,
+                p.max_macos_vms,
+                p.max_memory_gb,
+                p.max_disk_gb,
+                p.max_run_minutes,
+            )
+        };
+        let policy = host.policy().unwrap().unwrap();
+        assert_eq!(limits(&policy), (6, 1, 32, 200, 480), "direct={direct}");
+        assert_eq!(policy.edges, edges, "direct={direct}");
+        assert!(
+            policy.shares && policy.shares_gateway.is_some(),
+            "the edges reach nothing without the gateway"
+        );
+
+        opts.max_memory_gb = Some(0);
+        host.setup(opts, &token).await.unwrap();
+        let policy = host.policy().unwrap().unwrap();
+        assert_eq!(limits(&policy), (6, 1, 0, 200, 480), "direct={direct}");
+    }
+}
+
 fn spec_args(f: &Fixture) -> Vec<String> {
     f.manager.spec.lock().unwrap().clone().unwrap().args
 }

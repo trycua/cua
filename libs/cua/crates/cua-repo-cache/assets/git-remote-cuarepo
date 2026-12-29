@@ -137,7 +137,10 @@ if [ "$((fresh + 0))" -le "$now" ] 2>/dev/null && [ "$((now - fresh))" -lt "$lea
     *) rm -f "$GIT_DIR/objects/info/alternates"; exit 1 ;;
   esac
   printf '\n'
-  git upload-pack "$mirror"
+  # The mount belongs to the host's user, and some gits (2.39.5, say) refuse to
+  # serve a repository of another user ("dubious ownership"). This process opens
+  # only the mirror, which the daemon verified, so the exception ends with it.
+  git -c safe.directory='*' upload-pack "$mirror"
   finish $? hit_lease
 fi
 

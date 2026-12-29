@@ -377,6 +377,74 @@ async fn a_clone_through_the_helper_is_complete_independent_and_matches_the_remo
     assert_eq!(git(&dest, &["log", "--oneline"]).lines().count(), 4);
 }
 
+/// The mount belongs to the host's user, not the Space's, and some gits
+/// (2.39.5, say) then refuse `upload-pack`, after the helper took the fetch
+/// over from the plain way. Others (2.50) only refuse to work in the
+/// repository, so the `git` here asks that first.
+#[tokio::test]
+async fn the_mirror_of_another_user_is_served() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let (t, src, root) = dirs();
+    let repo = source(&src, "a", 4, 64);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    let path = std::env::var("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let bin = t.path().join("strict-bin");
+    std::fs::create_dir(&bin).unwrap();
+    let strict = bin.join("git");
+    std::fs::write(
+        &strict,
+        format!(
+            "#!/bin/sh\nreal='{}'\nfor mirror; do :; done\ncase \" $* \" in\n  \
+             *' upload-pack '*)\n    config=\n    [ \"$1\" = -c ] && config=$2\n    \
+             env -u GIT_DIR \"$real\" -c \"${{config:-core.bare=true}}\" -C \"$mirror\" \
+             rev-parse --git-dir >/dev/null || exit 128 ;;\nesac\nexec \"$real\" \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&strict, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // What git runs for a clone that is just starting.
+    let dest = t.path().join("clone");
+    git(t.path(), &["init", "-q", dest.to_str().unwrap()]);
+    let mut helper = Command::new(root.join("bin").join(shim::HELPER_NAME))
+        .args(["origin", &format!("{}::{}", repo.key, repo.url)])
+        .env("GIT_DIR", dest.join(".git"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .env("CUA_REPO_CACHE_ROOT", &root)
+        .env("CUA_REPO_CACHE_LOG", root.join("guest.log"))
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Asks for the refs, then for nothing.
+    helper
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"capabilities\nconnect git-upload-pack\n0000")
+        .unwrap();
+    let out = helper.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let head = git(&src.join("a"), &["rev-parse", "HEAD"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&head),
+        "{out:?}"
+    );
+    let log = std::fs::read_to_string(root.join("guest.log")).unwrap();
+    assert!(log.contains(&format!("hit_lease {}", repo.key)), "{log}");
+}
+
 #[tokio::test]
 async fn a_clone_past_the_lease_without_a_remote_goes_the_plain_way_and_is_never_stale() {
     let (t, src, root) = dirs();

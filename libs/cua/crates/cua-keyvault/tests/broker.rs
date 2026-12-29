@@ -2032,6 +2032,35 @@ async fn verify_passphrase_needs_a_passphrase_protector() {
     assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
 }
 
+/// Setup that cannot write the anti-rollback counter fails without leaving a
+/// vault behind: the recovery key was never shown, and the next try works.
+#[tokio::test]
+async fn init_that_fails_at_the_generation_anchor_can_be_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Broker::new(
+        BrokerConfig {
+            dir: dir.path().join("keyvault"),
+            keychain_path: None,
+            os_protector: false,
+        },
+        Arc::new(FakeBackend::default()),
+        Arc::new(FakePresence::new(true)),
+    )
+    .unwrap();
+    let cua = CallerIdentity::for_tests("com.trycua.cua", true);
+    let init = || InitRequest {
+        os_protector: false,
+        passphrase: Some("correct horse battery".into()),
+        recovery_key: true,
+    };
+    let anchor = dir.path().join("keyvault.generation");
+    std::fs::create_dir(&anchor).unwrap();
+    broker.init(&cua, init()).await.unwrap_err();
+    std::fs::remove_dir(&anchor).unwrap();
+    let recovery = broker.init(&cua, init()).await.unwrap();
+    assert!(recovery.is_some(), "the recovery key is shown");
+}
+
 #[test]
 fn credential_requests_never_print_secrets() {
     let init = InitRequest {

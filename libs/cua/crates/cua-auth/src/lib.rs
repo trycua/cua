@@ -1147,16 +1147,22 @@ impl Store {
         let path = self.secret_path(name)?;
         match self {
             #[cfg(target_os = "macos")]
-            Store::Keyring => match vault_get(secret_entry(name)?) {
-                Ok(s) => {
-                    adopt_read(&format!("{KEYRING_ACCOUNT}.{name}"), &s);
-                    Ok(Some(s))
+            Store::Keyring => {
+                let account = format!("{KEYRING_ACCOUNT}.{name}");
+                match macos_keychain::read_recovering(
+                    macos_keychain::Keychain::Default,
+                    keyring_service(),
+                    &account,
+                    || vault_get(VaultEntry::new(keyring_service(), &account)?),
+                ) {
+                    Ok(s) => {
+                        adopt_read(&account, &s);
+                        Ok(Some(s))
+                    }
+                    Err(keyring::Error::NoEntry) => move_legacy_item(&account),
+                    Err(e) => Err(vault_err(e)),
                 }
-                Err(keyring::Error::NoEntry) => {
-                    move_legacy_item(&format!("{KEYRING_ACCOUNT}.{name}"))
-                }
-                Err(e) => Err(vault_err(e)),
-            },
+            }
             #[cfg(target_os = "windows")]
             Store::Keyring => {
                 let account = format!("{KEYRING_ACCOUNT}.{name}");

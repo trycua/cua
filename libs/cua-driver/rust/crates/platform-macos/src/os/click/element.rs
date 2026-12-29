@@ -877,8 +877,8 @@ pub(super) fn gate_covers_pointer(
             .is_execute()
 }
 
-/// Click an element with no working AXPress by what it can take instead; `None` when nothing fits. A label or row of an AppKit collection is one: a verified AXSelected write beats a
-/// hollow press.
+/// Click an element with no working AXPress by what it can take instead; `None` when nothing fits.
+/// A label or row of an AppKit collection is one: a verified AXSelected write beats a hollow press.
 pub(super) fn click_without_press(
     click: &ElementClick,
     role: &str,

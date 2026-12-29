@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::TryStreamExt;
@@ -18,6 +20,40 @@ use crate::error::{ImageError, Result};
 use crate::manifest::{Descriptor, ImageIndex, ImageManifest, Manifest, select_platform};
 use crate::media_types::ACCEPTED_MANIFESTS;
 
+/// The most a blob read into memory (an image config) may be.
+const MAX_BLOB_BYTES: u64 = 16 << 20;
+
+/// A blob in memory, which takes `left` bytes more and then fails: a registry
+/// may send more than the size its manifest gives, or never stop.
+struct Bounded {
+    buf: Vec<u8>,
+    left: usize,
+}
+
+impl tokio::io::AsyncWrite for Bounded {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let Some(left) = self.left.checked_sub(data.len()) else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the blob is longer than its manifest says",
+            )));
+        };
+        self.left = left;
+        self.buf.extend_from_slice(data);
+        Poll::Ready(Ok(data.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
 /// Parse an image reference (`docker.io` defaults like the docker CLI).
 pub fn parse_ref(reference: &str) -> Result<Reference> {
     reference
@@ -28,7 +64,7 @@ pub fn parse_ref(reference: &str) -> Result<Reference> {
 /// `CUA_REGISTRY_MIRRORS`: pull-through mirrors, `registry=mirror` pairs
 /// separated by commas (`docker.io=mirror.example:5000`; `*` matches every
 /// registry). A mirror written `http://host:port` is spoken to over plain
-/// HTTP. Pulls (manifests, blobs, tag lists) go to the mirror, which gets
+/// HTTP. Pulls (manifests, blobs) go to the mirror, which gets
 /// the original registry as `?ns=`; references, digests and pushes are
 /// unchanged. Hermetic tests point this at a local fixture registry.
 pub const MIRRORS_ENV: &str = "CUA_REGISTRY_MIRRORS";
@@ -390,6 +426,13 @@ impl RegistryClient {
         dest: &Path,
         mut on_bytes: impl FnMut(u64) + Send + Unpin,
     ) -> Result<()> {
+        if crate::digest::hex_of(&desc.digest).is_none() {
+            // Nothing here could check the content against it.
+            return Err(ImageError::Registry(format!(
+                "unsupported digest '{}'",
+                desc.digest
+            )));
+        }
         let r = self.pull_ref(reference)?;
         // The blob's manifest was read first, which found out whether this
         // repository wants credentials (`pull_with`).
@@ -447,7 +490,7 @@ impl RegistryClient {
         let (actual, _) = tokio::task::spawn_blocking(move || crate::digest::sha256_file(&check))
             .await
             .map_err(|e| ImageError::Registry(e.to_string()))??;
-        if desc.digest.starts_with("sha256:") && actual != desc.digest {
+        if actual != desc.digest {
             let _ = tokio::fs::remove_file(&partial).await;
             return Err(ImageError::Digest {
                 what: format!("blob of {reference}"),
@@ -459,8 +502,14 @@ impl RegistryClient {
         Ok(())
     }
 
-    /// Small blob into memory (configs).
+    /// Small blob into memory (configs), at most [`MAX_BLOB_BYTES`].
     pub async fn blob_bytes(&self, reference: &str, desc: &Descriptor) -> Result<Vec<u8>> {
+        if desc.size > MAX_BLOB_BYTES {
+            return Err(ImageError::Registry(format!(
+                "blob {} of {reference} is {} bytes, more than the {MAX_BLOB_BYTES} it may be",
+                desc.digest, desc.size
+            )));
+        }
         let r = self.pull_ref(reference)?;
         let r = &r;
         self.pull_with(r, |client, _| async move {
@@ -470,9 +519,12 @@ impl RegistryClient {
                 size: desc.size as i64,
                 ..Default::default()
             };
-            let mut out = Vec::with_capacity(desc.size as usize);
+            let mut out = Bounded {
+                buf: Vec::new(),
+                left: desc.size as usize,
+            };
             client.pull_blob(r, &layer, &mut out).await?;
-            Ok(out)
+            Ok(out.buf)
         })
         .await
     }
@@ -558,15 +610,6 @@ impl RegistryClient {
         self.push_manifest_json(reference, serde_json::to_vec(idx)?, &idx.media_type)
             .await
     }
-
-    pub async fn list_tags(&self, reference: &str) -> Result<Vec<String>> {
-        let r = self.pull_ref(reference)?;
-        let r = &r;
-        self.pull_with(r, |client, a| async move {
-            Ok(client.list_tags(r, &a, None, None).await?.tags)
-        })
-        .await
-    }
 }
 
 /// An `AsyncWrite` that reports the bytes written through it.
@@ -589,6 +632,8 @@ fn continues_after(e: &ImageError) -> bool {
 /// One request for the blob into `partial`: continues after the bytes it
 /// already holds (a `206` answer) or starts again (a `200` answer, or a
 /// file longer than the blob). `on_bytes` gets the blob bytes on disk so far.
+/// Never more than `size` bytes go to disk: an answer that goes on is wrong
+/// content, however long it would be.
 async fn download_blob(
     client: &Client,
     r: &Reference,
@@ -599,10 +644,10 @@ async fn download_blob(
 ) -> Result<()> {
     use oci_client::client::BlobResponse;
     let mut have = tokio::fs::metadata(partial).await.map_or(0, |m| m.len());
-    if size > 0 && have > size {
+    if have > size {
         have = 0;
     }
-    if size > 0 && have == size {
+    if have > 0 && have == size {
         on_bytes(have);
         return Ok(());
     }
@@ -631,8 +676,16 @@ async fn download_blob(
     let mut stream = stream.stream;
     let res: Result<()> = async {
         while let Some(chunk) = stream.try_next().await? {
+            let next = written.saturating_add(chunk.len() as u64);
+            if next > size {
+                return Err(ImageError::Digest {
+                    what: format!("blob {}", layer.digest),
+                    expected: format!("{size} bytes"),
+                    actual: "more".into(),
+                });
+            }
             out.write_all(&chunk).await?;
-            written += chunk.len() as u64;
+            written = next;
             on_bytes(written);
         }
         Ok(())
@@ -641,7 +694,7 @@ async fn download_blob(
     // What arrived stays on disk for the next request, also on a break.
     out.flush().await?;
     res?;
-    if size > 0 && written < size {
+    if written < size {
         return Err(ImageError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             format!(

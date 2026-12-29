@@ -270,7 +270,7 @@ struct CFRangeValue {
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn is_attribute_settable(element: AXUIElementRef, attr_name: &str) -> bool {
-    is_attribute_settable_checked(element, attr_name).unwrap_or(false)
+    is_attribute_settable_checked(element, &CFStr::new(attr_name)).unwrap_or(false)
 }
 
 /// [`is_attribute_settable`], preserving the `AXError` on failure so callers
@@ -279,11 +279,10 @@ pub unsafe fn is_attribute_settable(element: AXUIElementRef, attr_name: &str) ->
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
-pub(crate) unsafe fn is_attribute_settable_checked(
+pub(super) unsafe fn is_attribute_settable_checked(
     element: AXUIElementRef,
-    attr_name: &str,
+    attr: &CFStr,
 ) -> Result<bool, AXError> {
-    let attr = CFStr::new(attr_name);
     let mut settable = 0_u8;
     let err = AXUIElementIsAttributeSettable(element, attr.as_concrete_TypeRef(), &mut settable);
     if err == kAXErrorSuccess {
@@ -298,7 +297,14 @@ pub(crate) unsafe fn read_attr(
     element: AXUIElementRef,
     attr_name: &str,
 ) -> Result<Option<CFType>, AXError> {
-    let attr = CFStr::new(attr_name);
+    read_named_attr(element, &CFStr::new(attr_name))
+}
+
+/// Reuse the name from the batch on single-attribute fallback.
+pub(super) unsafe fn read_named_attr(
+    element: AXUIElementRef,
+    attr: &CFStr,
+) -> Result<Option<CFType>, AXError> {
     let mut value: CFTypeRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
     let value = (!value.is_null()).then(|| CFType::wrap_under_create_rule(value));
@@ -343,13 +349,25 @@ pub unsafe fn copy_string_attr(element: AXUIElementRef, attr_name: &str) -> Opti
 /// A CFString's text, with U+FFFD for each unpaired surrogate. An app can cut an
 /// emoji in half, and `to_string` panics on the half that is left.
 pub(crate) fn lossy_string(string: &CFStr) -> String {
-    let length = string.char_len();
-    let mut utf16 = vec![0u16; length as usize];
-    let range = CFRange::init(0, length);
+    // Most roles, action names and labels fit in a small scratch buffer.
+    // Use the exact UTF-16 length even for strings with interior NULs.
+    let length = string.char_len() as usize;
+    let mut short = [0u16; 64];
+    let mut long;
+    let utf16 = if length <= short.len() {
+        &mut short[..length]
+    } else {
+        long = vec![0u16; length];
+        &mut long[..]
+    };
     unsafe {
-        CFStringGetCharacters(string.as_concrete_TypeRef(), range, utf16.as_mut_ptr());
+        CFStringGetCharacters(
+            string.as_concrete_TypeRef(),
+            CFRange::init(0, length as CFIndex),
+            utf16.as_mut_ptr(),
+        );
     }
-    String::from_utf16_lossy(&utf16)
+    String::from_utf16_lossy(utf16)
 }
 
 /// A CFString, empty included; anything else (a number, kCFNull, the AXError
@@ -2162,6 +2180,14 @@ mod tests {
             },
         );
         (windows, probed)
+    }
+
+    #[test]
+    fn short_and_long_ax_strings_preserve_embedded_nuls_and_unicode() {
+        for n in [0, 58, 59, 60, 61, 62, 63, 64, 4096] {
+            let text = format!("{}\0中😀", "x".repeat(n));
+            assert_eq!(lossy_string(&CFStr::new(&text)), text);
+        }
     }
 
     #[test]

@@ -15,9 +15,7 @@
 //! - AXStaticText with no title/value is omitted.
 //! - Tree is walked depth-first; element_index is assigned in DFS order.
 
-use super::batch::{
-    copy_rows_within, copy_string_attrs, copy_string_attrs_within, NodeAttr, NodeAttributes,
-};
+use super::batch::{copy_string_attrs_within, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::enablement::ChromiumEnablement;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
@@ -183,37 +181,34 @@ fn read_identity_attrs(
     }
 }
 
+/// Keep the string owned by the AX read when it already has its final form.
+pub(super) fn normalized_label(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let text = value.trim();
+    if text.is_empty() {
+        None
+    } else if text.len() == value.len() {
+        Some(value)
+    } else {
+        Some(text.to_owned())
+    }
+}
+
 /// AXTitle, or, for a control with neither AXTitle nor AXDescription, the
 /// text of its AXTitleUIElement. A SwiftUI grouped `Form` names its toggles
 /// only through that separate label (#6697), and VoiceOver reads it the same
 /// way. Following it costs round trips only for unnamed controls.
-pub(crate) fn title_or_title_element(
-    title: Option<&str>,
+pub(super) fn title_or_title_element(
+    title: Option<String>,
     description: Option<&str>,
     title_element_text: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
-    let named = |text: Option<&str>| text.is_some_and(|t| !t.trim().is_empty());
-    if named(title) || named(description) {
-        return title.map(str::to_owned);
+    if title.as_ref().is_some_and(|s| !s.trim().is_empty())
+        || description.is_some_and(|s| !s.trim().is_empty())
+    {
+        return title;
     }
-    title_element_text()
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty())
-}
-
-/// A label's AXValue (static text) or AXTitle.
-pub(crate) unsafe fn title_element_text(label: Ax, timeout_seconds: f32) -> Option<String> {
-    label.set_timeout(timeout_seconds);
-    let [value, title] = copy_string_attrs(*label, ["AXValue", "AXTitle"]);
-    value.filter(|v| !v.trim().is_empty()).or(title)
-}
-
-unsafe fn title_element_text_within(
-    label: Ax,
-    deadline: Option<Instant>,
-) -> (Option<String>, Option<AxIpcStop>) {
-    let ([value, title], stop) = copy_string_attrs_within(*label, ["AXValue", "AXTitle"], deadline);
-    (value.filter(|v| !v.trim().is_empty()).or(title), stop)
+    normalized_label(title_element_text())
 }
 
 fn role_supports_value_addressing(role: &str) -> bool {
@@ -863,6 +858,7 @@ pub(crate) fn walk_tree_reaching(
         }
 
         tree = Walk::new(&mut budget, max_depth).prune_echoes();
+        let mut labels = WalkLabels::default();
         let shares = SiblingShares::reserve(tree.budget, false, walk_these.len());
         for (position, child) in walk_these.into_iter().enumerate() {
             tree.budget.release(shares.of(position));
@@ -874,6 +870,7 @@ pub(crate) fn walk_tree_reaching(
                 false,
                 false,
                 &mut tree,
+                &mut labels,
                 every_row,
                 walk_deadline,
                 &mut rows_out_of_view,
@@ -1464,24 +1461,22 @@ fn has_rows(role: &str) -> bool {
 }
 
 /// Sequence the three phases of one node visit under a single `deadline`.
-/// If `deadline` expires after `read_attrs`, `read_row` (secondary IPCs such
+/// If `deadline` expires after `read_attrs`, `read_and_emit_row` (secondary IPCs such
 /// as `copy_action_names_checked`) and `read_children` are skipped. If it
-/// expires after `emit_row`, the emitted node stays in the partial tree and
+/// expires after the row is emitted, the node stays in the partial tree and
 /// `read_children` is skipped.
-fn run_node_phases<A, R, C>(
+fn run_node_phases<A, C>(
     deadline: Option<Instant>,
     mut now: impl FnMut() -> Instant,
     read_attrs: impl FnOnce(f32) -> Result<A, AxIpcStop>,
-    read_row: impl FnOnce(&A) -> Result<R, AxIpcStop>,
-    emit_row: impl FnOnce(&A, R) -> Result<bool, AxIpcStop>,
+    read_and_emit_row: impl FnOnce(&A) -> Result<bool, AxIpcStop>,
     read_children: impl FnOnce(A) -> Result<C, AxIpcStop>,
 ) -> Result<Option<C>, AxIpcStop> {
     let attrs = run_deadline_step(deadline, now(), AX_MESSAGING_TIMEOUT_SECONDS, read_attrs)?;
     if deadline.is_some_and(|d| now() >= d) {
         return Err(AxIpcStop::Timeout);
     }
-    let row = read_row(&attrs)?;
-    let reads_children = emit_row(&attrs, row)?;
+    let reads_children = read_and_emit_row(&attrs)?;
     if !reads_children {
         return Ok(None);
     }
@@ -1511,6 +1506,30 @@ fn enter_walk_node<N>(
     tree.enter(depth, walk_depth)
 }
 
+/// An AXTitleUIElement often points back to static text already visited in
+/// this snapshot. Its nonempty string AXValue wins over AXTitle. Index those
+/// rows lazily, once, only if a control actually needs a separate label.
+/// No derived titles, control state, or readings from previous walks qualify.
+#[derive(Default)]
+struct WalkLabels {
+    scanned: usize,
+    rows: HashMap<Ax, usize>,
+}
+
+impl WalkLabels {
+    fn value(&mut self, nodes: &[AXNode], label: &Ax) -> Option<String> {
+        for (index, node) in nodes.iter().enumerate().skip(self.scanned) {
+            if node.role == "AXStaticText" {
+                if let Some(element) = &node.element {
+                    self.rows.insert(element.clone(), index);
+                }
+            }
+        }
+        self.scanned = nodes.len();
+        nodes[*self.rows.get(label)?].value.clone()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_element(
     element: &Ax,
@@ -1520,6 +1539,7 @@ unsafe fn walk_element(
     in_native_menu: bool,
     in_web_content: bool,
     tree: &mut Walk<'_, AXNode>,
+    labels: &mut WalkLabels,
     every_row: bool,
     walk_deadline: Option<Instant>,
     rows_out_of_view: &mut usize,
@@ -1528,8 +1548,7 @@ unsafe fn walk_element(
         return;
     }
 
-    let next_index = tree.indexed;
-    let mut role = String::new();
+    let mut next_walk_depth = walk_depth;
     let mut next_in_web_content = in_web_content;
     let mut next_in_native_menu = in_native_menu;
     let mut next_parent = parent_index;
@@ -1540,61 +1559,40 @@ unsafe fn walk_element(
         walk_deadline,
         Instant::now,
         |applied| {
-            element.set_timeout(applied);
-            // Under a native menu subtree the children are deferred until
-            // `may_read_children` decides the menu is open.
-            let started = Instant::now();
+            // A native menu's children stay deferred until it is known open.
             let attrs = NodeAttributes::read_within(
-                **element,
+                element,
                 children_read_for(in_native_menu),
                 walk_deadline,
+                applied,
             );
-            if let Some(error) = attrs.unanswered_error() {
-                if let Some(stop) = classify_ipc_error(
-                    error,
-                    started.elapsed(),
-                    applied,
-                    walk_deadline,
-                    Instant::now(),
-                ) {
-                    return Err(stop);
-                }
-            }
             let read_role = attrs
                 .string(NodeAttr::Role)
                 .unwrap_or_else(|| "AXUnknown".into());
-            // A Single fallback whose circuit breaker tripped means the app
-            // stopped answering individual attribute reads (or the deadline
-            // expired). Stop the walk immediately.
+            // A stalled batch or single-attribute fallback ends the walk.
             if let Some(stop) = attrs.ipc_stop() {
                 return Err(stop);
             }
             Ok((attrs, read_role))
         },
         |(attrs, read_role)| {
-            // Compute in_web_content BEFORE the menu-read decision: ARIA
-            // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
-            // so its children must always be read inside web content.
+            // An ARIA menu item also reports AXMenuItem. Only native menus
+            // defer child reads until the menu is known to be open.
             let web = in_web_content || is_web_content_role(read_role);
-            let mut ipc_stop = None;
             let node = read_row(
-                element,
                 attrs,
                 read_role,
                 depth,
                 parent_index,
                 web,
-                next_index,
-                walk_deadline,
-                &mut ipc_stop,
+                tree.indexed,
+                |label| labels.value(&tree.nodes, label),
             );
-            if let Some(stop) = ipc_stop.or_else(|| attrs.ipc_stop()) {
+            if let Some(stop) = attrs.ipc_stop() {
                 return Err(stop);
             }
-            Ok((node, web))
-        },
-        |(attrs, read_role), (node, web)| {
-            role = read_role.clone();
+
+            next_walk_depth = child_walk_depth(read_role, walk_depth);
             next_in_web_content = web;
             // Sticky: once inside a native menu subtree (outside web content),
             // all descendants use Deferred so intermediate wrappers (AXGroup,
@@ -1642,39 +1640,30 @@ unsafe fn walk_element(
             }
             Ok(reads_children)
         },
-        |(attrs, _)| {
-            let (children, children_stop) = attrs.children_of_within(**element, walk_deadline);
-            if let Some(stop) = children_stop {
-                return Err(stop);
+        |(attrs, role)| {
+            let children = attrs.children_of()?;
+            // Web rows are all laid out. Only a native container's visible
+            // rows can leave anything out of the walk.
+            if !every_row && !in_web_content && has_rows(&role) && !children.is_empty() {
+                if let Some((rows, visible)) = attrs.rows()? {
+                    let (children, left_out) = children_in_view(children, rows, &visible);
+                    *rows_out_of_view += left_out;
+                    return Ok(children);
+                }
             }
             Ok(children)
         },
     );
 
-    let mut children = match phase_result {
+    let children = match phase_result {
         Ok(Some(children)) => children,
-        Ok(None) => Vec::new(),
+        Ok(None) => return,
         Err(stop) => {
             record_ipc_stop(tree.budget, stop);
             tree.mark_incomplete();
             return;
         }
     };
-    // A web table's rows are all laid out, and its "visible" ones are all of
-    // them, so only native containers are worth asking.
-    if !every_row && !next_in_web_content && has_rows(&role) && !children.is_empty() {
-        let (rows_result, rows_stop) = copy_rows_within(**element, walk_deadline);
-        if let Some(stop) = rows_stop {
-            record_ipc_stop(tree.budget, stop);
-            tree.mark_incomplete();
-            return;
-        }
-        if let Some((rows, visible)) = rows_result {
-            let left_out;
-            (children, left_out) = children_in_view(children, rows, &visible);
-            *rows_out_of_view += left_out;
-        }
-    }
     drop(timeout_reset);
     let shares = SiblingShares::reserve(tree.budget, next_in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
@@ -1682,11 +1671,12 @@ unsafe fn walk_element(
         walk_element(
             &child,
             child_depth,
-            child_walk_depth(&role, walk_depth),
+            next_walk_depth,
             next_parent,
             next_in_native_menu,
             next_in_web_content,
             tree,
+            labels,
             every_row,
             walk_deadline,
             rows_out_of_view,
@@ -1694,79 +1684,35 @@ unsafe fn walk_element(
     }
 }
 
-/// Decide whether this element has its own row. Child admission and
-/// sibling budgets are the same for kept rows and collapsed wrappers.
-#[allow(clippy::too_many_arguments)]
-unsafe fn read_row(
-    element: &Ax,
-    attrs: &NodeAttributes,
+struct RowActions {
+    advertised: super::actions::ElementActions,
+    actions_confirmed_empty: bool,
+    value_settable: bool,
+}
+
+/// The title and description have already been trimmed and empty strings removed.
+fn read_row_actions(
     role: &str,
-    depth: usize,
-    parent_index: Option<usize>,
-    in_web_content: bool,
-    next_index: usize,
-    walk_deadline: Option<Instant>,
-    ipc_stop: &mut Option<AxIpcStop>,
-) -> Option<AXNode> {
-    // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
-    // the Swift reference: title → "title", description → (description).
-    // This is critical for Calculator where AXTitle="" but AXDescription="2"
-    // (digit buttons). Merging them would produce "2" (quoted) instead of (2)
-    // (parens), breaking _find_calc_button which searches for "(2)".
-    let title = attrs.string(NodeAttr::Title);
-    // Read AXValue once with enough type information to preserve the existing
-    // string-only text while also exposing numeric/boolean control state.
-    let copied_value = attrs.stringish(NodeAttr::Value);
-    let value = copied_value
-        .as_ref()
-        .and_then(|copied| copied.string_value.clone());
-    let value = value.filter(|v| !v.trim().is_empty());
-    let description = attrs.string(NodeAttr::Description);
-    let help = attrs
-        .string(NodeAttr::Help)
-        .filter(|h| !h.trim().is_empty());
-
-    if let Some(stop) = attrs.ipc_stop() {
-        *ipc_stop = Some(stop);
-        return None;
-    }
-
-    // AX action names have a separate API. Even an unnamed group can
-    // advertise a custom action. Share this one result with the kept row.
-    let Some(actions_applied) =
-        apply_messaging_timeout(**element, walk_deadline, AX_MESSAGING_TIMEOUT_SECONDS)
-    else {
-        *ipc_stop = Some(AxIpcStop::Timeout);
-        return None;
-    };
-    let actions_started = Instant::now();
-    let raw_actions = copy_action_names_checked(**element);
-    if let Err(error) = raw_actions {
-        if let Some(stop) = classify_ipc_error(
-            error,
-            actions_started.elapsed(),
-            actions_applied,
-            walk_deadline,
-            Instant::now(),
-        ) {
-            *ipc_stop = Some(stop);
-            return None;
-        }
-    }
-    let actions_confirmed_empty =
-        super::actions::confirmed_empty(raw_actions.as_deref().map_err(|&error| error));
+    title: Option<&str>,
+    description: Option<&str>,
+    has_value_or_help: bool,
+    read_names: impl FnOnce() -> Option<Result<Vec<String>, AXError>>,
+    read_settable: impl FnOnce() -> Option<bool>,
+) -> Option<RowActions> {
+    // Neither role nor the attribute batch proves an empty action list.
+    // Even static text can have a custom action, and WebKit gives text and
+    // images menu/scroll actions that spend an element index.
+    let raw_actions = read_names()?;
+    let actions_confirmed =
+        super::actions::read_is_confirmed(raw_actions.as_deref().map_err(|&error| error));
     let advertised = super::actions::split(raw_actions.unwrap_or_default());
-    if collapse_layout_container(
-        role,
-        title.as_deref(),
-        description.as_deref(),
-        value.is_some() || help.is_some(),
-        || !advertised.custom.is_empty(),
-    ) {
+    let actions_confirmed_empty = actions_confirmed && advertised.is_empty();
+    if collapse_layout_container(role, title, description, has_value_or_help, || {
+        !advertised.custom.is_empty()
+    }) {
         return None;
     }
-    let named = !title.as_deref().unwrap_or("").trim().is_empty()
-        || !description.as_deref().unwrap_or("").trim().is_empty();
+    let named = title.is_some() || description.is_some();
     let advertised = layout_group_actions(role, named, advertised);
     // Some native controls expose no AX action names but do expose a writable
     // AXValue. Finder's transient inline-rename field is the important case:
@@ -1775,32 +1721,55 @@ unsafe fn read_row(
     // small family of value controls so arbitrary display nodes do not pay an
     // extra AX round trip.
     let value_settable = if advertised.is_empty() && role_supports_value_addressing(role) {
-        let Some(applied) =
-            apply_messaging_timeout(**element, walk_deadline, AX_MESSAGING_TIMEOUT_SECONDS)
-        else {
-            *ipc_stop = Some(AxIpcStop::Timeout);
-            return None;
-        };
-        let started = Instant::now();
-        match is_attribute_settable_checked(**element, "AXValue") {
-            Ok(settable) => settable,
-            Err(error) => {
-                if let Some(stop) = classify_ipc_error(
-                    error,
-                    started.elapsed(),
-                    applied,
-                    walk_deadline,
-                    Instant::now(),
-                ) {
-                    *ipc_stop = Some(stop);
-                    return None;
-                }
-                false
-            }
-        }
+        read_settable()?
     } else {
         false
     };
+    Some(RowActions {
+        advertised,
+        actions_confirmed_empty,
+        value_settable,
+    })
+}
+
+/// Decide whether this element has its own row. Child admission and
+/// sibling budgets are the same for kept rows and collapsed wrappers.
+unsafe fn read_row(
+    attrs: &NodeAttributes,
+    role: &str,
+    depth: usize,
+    parent_index: Option<usize>,
+    in_web_content: bool,
+    next_index: usize,
+    known_label: impl FnOnce(&Ax) -> Option<String>,
+) -> Option<AXNode> {
+    // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
+    // the Swift reference: title → "title", description → (description).
+    // This is critical for Calculator where AXTitle="" but AXDescription="2"
+    // (digit buttons). Merging them would produce "2" (quoted) instead of (2)
+    // (parens), breaking _find_calc_button which searches for "(2)".
+    let title = normalized_label(attrs.string(NodeAttr::Title));
+    // Read AXValue once with enough type information to preserve the existing
+    // string-only text while also exposing numeric/boolean control state.
+    let mut copied_value = attrs.stringish(NodeAttr::Value);
+    let value = normalized_label(copied_value.as_mut().and_then(|v| v.string_value.take()));
+    let description = normalized_label(attrs.string(NodeAttr::Description));
+    let help = attrs
+        .string(NodeAttr::Help)
+        .filter(|h| !h.trim().is_empty());
+
+    let RowActions {
+        advertised,
+        actions_confirmed_empty,
+        value_settable,
+    } = read_row_actions(
+        role,
+        title.as_deref(),
+        description.as_deref(),
+        value.is_some() || help.is_some(),
+        || attrs.action_names(),
+        || attrs.value_settable(),
+    )?;
     let actions_present = !advertised.is_empty();
     let mut frame_cache: Option<Option<[f64; 4]>> = None;
     let is_actionable = is_addressable(
@@ -1825,19 +1794,14 @@ unsafe fn read_row(
         } else {
             None
         };
-    let mut title_stop = None;
     let title = if is_actionable {
-        title_or_title_element(title.as_deref(), description.as_deref(), || {
-            let label = attrs.title_element()?;
-            let (text, stop) = title_element_text_within(label, walk_deadline);
-            title_stop = stop;
-            text
+        title_or_title_element(title, description.as_deref(), || {
+            attrs.title_text(known_label)
         })
     } else {
         title
     };
-    if let Some(stop) = title_stop.or_else(|| attrs.ipc_stop()) {
-        *ipc_stop = Some(stop);
+    if attrs.ipc_stop().is_some() {
         return None;
     }
     let identity = read_identity_attrs(is_actionable, value.is_none(), |attr| attrs.string(attr));
@@ -1849,15 +1813,7 @@ unsafe fn read_row(
             .as_deref()
             .is_some_and(|p| !p.trim().is_empty());
 
-    let visible_title = title.as_deref().unwrap_or("").trim().to_owned();
-    let visible_description = description.as_deref().unwrap_or("").trim().to_owned();
-    let visible_value = value.as_deref().unwrap_or("").trim().to_owned();
-
-    let has_content = !visible_title.is_empty()
-        || !visible_description.is_empty()
-        || !visible_value.is_empty()
-        || has_hint;
-
+    let has_content = title.is_some() || description.is_some() || value.is_some() || has_hint;
     if !keeps_row(role, is_actionable, has_content, help.is_some()) {
         return None;
     }
@@ -1866,47 +1822,32 @@ unsafe fn read_row(
     // Structured `elements` only contains actionable nodes. Keep all new AX
     // round-trips behind that same gate so display-only rows pay no cost.
     let control_state = read_control_state_if_actionable(is_actionable, || ControlState {
-        value_state: copied_value
-            .map(|copied| copied.state_value)
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| value.clone())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty()),
-        value_description: attrs
-            .string(NodeAttr::ValueDescription)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty()),
+        value_state: normalized_label(copied_value.map(|v| v.state_value)),
+        value_description: normalized_label(attrs.string(NodeAttr::ValueDescription)),
         min_value: attrs.number(NodeAttr::MinValue),
         max_value: attrs.number(NodeAttr::MaxValue),
         enabled,
         selected: attrs.bool(NodeAttr::Selected),
         url: if role_exposes_link_url(role) {
-            attrs
-                .url(NodeAttr::Url)
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
+            normalized_label(attrs.url(NodeAttr::Url))
         } else {
             None
         },
     });
     let identifier = attrs.string(NodeAttr::Identifier);
-    if let Some(stop) = attrs.ipc_stop() {
-        *ipc_stop = Some(stop);
-        return None;
-    }
     Some(AXNode {
         element_index: is_actionable.then_some(next_index),
         role: role.to_owned(),
-        title: (!visible_title.is_empty()).then_some(visible_title),
-        value: (!visible_value.is_empty()).then_some(visible_value),
-        description: (!visible_description.is_empty()).then_some(visible_description),
+        title,
+        value,
+        description,
         placeholder: identity.placeholder,
         subrole: identity.subrole,
         identifier,
         help,
         actions: advertised.standard,
         custom_actions: advertised.custom,
-        element: Some(element.clone()),
+        element: Some(attrs.element.clone()),
         depth,
         parent_element_index: parent_index,
         frame,
@@ -1923,9 +1864,9 @@ unsafe fn read_row(
 
 pub(crate) fn is_web_content_role(role: &str) -> bool {
     let normalized = role
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase() as char)
         .collect::<String>();
     normalized.contains("webarea") || normalized.contains("documentweb") || normalized == "document"
 }
@@ -1936,7 +1877,13 @@ mod web_content_role_tests {
 
     #[test]
     fn recognizes_native_web_document_roles_without_marking_app_chrome() {
-        for role in ["AXWebArea", "AXDocumentWeb", "document"] {
+        for role in [
+            "AXWebArea",
+            "AXDocumentWeb",
+            "document",
+            "AXWeb-Area",
+            "Document_Web",
+        ] {
             assert!(is_web_content_role(role), "{role} must start web trust");
         }
         for role in ["AXWindow", "AXButton", "AXToolbar"] {
@@ -2031,6 +1978,154 @@ mod tests {
         ] {
             assert!(!has_rows(role), "{role}");
         }
+    }
+
+    #[test]
+    fn one_action_read_preserves_custom_wrappers_and_clickable_leaves() {
+        let pin = "Name:Pin item\nTarget:0x0\nSelector:(null)";
+        let read = |role: &str, title, names| {
+            read_row_actions(
+                role,
+                title,
+                None,
+                false,
+                || Some(Ok(names)),
+                || panic!("unexpected writability probe for {role}"),
+            )
+            .expect("the row must survive action filtering")
+        };
+        for role in [
+            "AXGroup",
+            "AXScrollArea",
+            "AXGenericElement",
+            "AXStaticText",
+            "AXImage",
+            "AXSplitter",
+        ] {
+            let row = read(role, None, vec!["AXShowMenu".into(), pin.into()]);
+            assert_eq!(row.advertised.standard, ["AXShowMenu"]);
+            assert_eq!(row.advertised.custom[0].raw, pin);
+            assert!(!row.actions_confirmed_empty);
+        }
+        for role in ["AXStaticText", "AXImage", "AXSplitter", "AXGenericElement"] {
+            assert!(read(role, None, vec![]).actions_confirmed_empty);
+            let menu = read(
+                role,
+                None,
+                vec!["AXShowMenu".into(), "AXScrollToVisible".into()],
+            );
+            assert_eq!(
+                menu.advertised.standard,
+                ["AXShowMenu", "AXScrollToVisible"]
+            );
+        }
+        let group = read("AXGroup", Some("Details"), vec!["AXPress".into()]);
+        assert_eq!(group.advertised.standard, ["AXPress"]);
+    }
+
+    #[test]
+    fn finder_rename_needs_writability_only_when_actions_are_absent() {
+        let rename = read_row_actions(
+            "AXTextField",
+            None,
+            None,
+            true,
+            || Some(Ok(vec![])),
+            || Some(true),
+        )
+        .unwrap();
+        assert!(rename.value_settable);
+        assert!(is_addressable(
+            "AXTextField",
+            false,
+            true,
+            rename.value_settable,
+            false,
+            || unreachable!()
+        ));
+        let field = read_row_actions(
+            "AXTextField",
+            None,
+            None,
+            true,
+            || Some(Ok(vec!["AXConfirm".into()])),
+            || panic!("redundant writability read"),
+        )
+        .unwrap();
+        assert!(!field.value_settable);
+    }
+
+    #[test]
+    fn swiftui_link_click_fallback_requires_confirmed_empty_actions() {
+        // #9254 requires positive evidence of no usable actions. A stale or
+        // timed-out link must never acquire the coordinate-click fallback.
+        for (reply, native, web, publishes_enabled) in [
+            (Ok(Vec::new()), true, false, false),
+            (Err(kAXErrorActionUnsupported), true, false, false),
+            (Err(kAXErrorCannotComplete), false, false, false),
+            (Err(kAXErrorFailure), false, false, false),
+            (Err(kAXErrorInvalidUIElement), false, false, false),
+            (Ok(vec!["AXShowMenu".to_owned()]), true, true, true),
+        ] {
+            let link = read_row_actions(
+                "AXLink",
+                None,
+                None,
+                false,
+                || Some(reply),
+                || unreachable!(),
+            )
+            .unwrap();
+            let actions = !link.advertised.is_empty();
+            let indexed = |in_web| {
+                is_addressable(
+                    "AXLink",
+                    actions,
+                    link.actions_confirmed_empty,
+                    link.value_settable,
+                    in_web,
+                    || Some([1., 2., 30., 10.]),
+                )
+            };
+            assert_eq!(indexed(false), native);
+            assert_eq!(indexed(true), web);
+            assert_eq!(
+                should_read_enabled(actions, link.value_settable, false),
+                publishes_enabled
+            );
+        }
+    }
+
+    #[test]
+    fn labels_reuse_only_observed_static_string_values_within_one_walk() {
+        let pid = std::process::id() as i32;
+        let label = Ax::app(pid).unwrap();
+        let proxy = Ax::app(pid).unwrap();
+        let mut labels = WalkLabels::default();
+        let mut nodes = vec![AXNode {
+            role: "AXStaticText".into(),
+            element: Some(label),
+            title: Some("Derived title".into()),
+            value_state: Some("1".into()),
+            ..text_field(None, None)
+        }];
+        assert_eq!(labels.value(&nodes, &proxy), None);
+        nodes.push(AXNode {
+            value: Some("Volume".into()),
+            ..nodes[0].clone()
+        });
+        assert_eq!(labels.value(&nodes, &proxy).as_deref(), Some("Volume"));
+        assert_eq!(labels.scanned, nodes.len());
+        nodes.push(nodes[0].clone());
+        assert_eq!(
+            labels.value(&nodes, &proxy),
+            None,
+            "empty value needs a fresh title read"
+        );
+        let mut next = WalkLabels::default();
+        assert_eq!(next.value(&[], &proxy), None);
+        nodes[1].role = "AXTextField".into();
+        assert_eq!(next.value(&nodes[..2], &proxy), None);
     }
 
     #[test]
@@ -2540,7 +2635,7 @@ mod tests {
             Some("Launch at login")
         );
         assert_eq!(
-            title_or_title_element(Some(" "), Some(""), label).as_deref(),
+            title_or_title_element(Some(" ".into()), Some(""), label).as_deref(),
             Some("Launch at login")
         );
         assert_eq!(title_or_title_element(None, None, || None), None);
@@ -2554,7 +2649,7 @@ mod tests {
     fn a_named_control_never_reads_its_title_element() {
         let unread = || -> Option<String> { panic!("AXTitleUIElement read for a named control") };
         assert_eq!(
-            title_or_title_element(Some("Save"), None, unread).as_deref(),
+            title_or_title_element(Some("Save".into()), None, unread).as_deref(),
             Some("Save")
         );
         assert_eq!(title_or_title_element(None, Some("2"), unread), None);
@@ -2666,9 +2761,8 @@ mod tests {
             Some(deadline),
             || start,
             |_| Ok("AXWindow"),
-            |_| Ok("window-row"),
-            |_, row| {
-                tree.push(row, 0, Some(0), Some(RowText::default()));
+            |_| {
+                tree.push("window-row", 0, Some(0), Some(RowText::default()));
                 Ok(true)
             },
             |_| Ok(vec!["child-1"]),
@@ -2690,7 +2784,6 @@ mod tests {
                 Ok("AXWebArea")
             },
             |_| panic!("copy_action_names_checked must be skipped after deadline expiry"),
-            |_, (): ()| panic!("emit_row must not run when read_row was skipped"),
             |_| panic!("children_of must be skipped after deadline expiry"),
         );
         assert_eq!(second, Err(AxIpcStop::Timeout));
@@ -2711,10 +2804,7 @@ mod tests {
             |_| Ok("AXButton"),
             |_| {
                 clock2.set(deadline + Duration::from_millis(1));
-                Ok("button-row")
-            },
-            |_, row| {
-                tree2.push(row, 0, Some(0), Some(RowText::default()));
+                tree2.push("button-row", 0, Some(0), Some(RowText::default()));
                 Ok(true)
             },
             |_| panic!("children_of must be skipped once read_row exhausts deadline"),
@@ -2764,8 +2854,7 @@ mod tests {
                         seen_in_scope.set(element.current.get());
                         Ok("AXTable")
                     },
-                    |_| Ok("row"),
-                    |_, _| {
+                    |_| {
                         retained.push(Rc::clone(element));
                         if matches!(mode, Mode::StopAfterEmit) {
                             clock.set(deadline + Duration::from_millis(1));
@@ -2972,9 +3061,8 @@ mod tests {
                     assert!((applied - 1.0).abs() < 1e-4, "got {applied}");
                     Ok("AXTextField")
                 },
-                |_| Ok("omnibox"),
-                |_, row| {
-                    tree.push(row, 0, Some(0), Some(RowText::default()));
+                |_| {
+                    tree.push("omnibox", 0, Some(0), Some(RowText::default()));
                     Ok(false)
                 },
                 |_| Ok(Vec::<&str>::new()),

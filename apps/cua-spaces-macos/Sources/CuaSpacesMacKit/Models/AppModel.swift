@@ -950,21 +950,21 @@ public final class AppModel {
     /// with the number of the read that answered. `fresh`: a new read, not
     /// one already in flight, which started before the change just made
     /// and may answer without it.
-    private func readRows(fresh: Bool = false) async throws -> (list: AppListRead, read: Int) {
+    private func readRows(fresh: Bool = false) async -> (answer: Result<AppListRead, Error>, read: Int) {
         if fresh || rowsInFlight == nil {
             rowsReads += 1
             rowsInFlightRead = rowsReads
             rowsInFlight = Task { [backend] in try await backend.listRead() }
         }
-        guard let task = rowsInFlight else { throw CancellationError() }
         let read = rowsInFlightRead
+        guard let task = rowsInFlight else { return (.failure(CancellationError()), read) }
         let result = await withTimeout(seconds: listTimeout, deadline: listDeadline) { try await task.value }
         if case .failure(TimeoutError.timedOut) = result {
             // Still running: the next refresh waits on the same read.
         } else if rowsInFlight == task {
             rowsInFlight = nil
         }
-        return (try result.get(), read)
+        return (result, read)
     }
 
     /// Re-reads the registry (and the host). Bounded: a daemon that stopped
@@ -977,8 +977,9 @@ public final class AppModel {
         // machine" joins them once the host answered (it recomposes then).
         async let hostRead: Void = refreshHostThenRecompose()
         defer { followIncompleteList() }
+        let (answer, read) = await readRows(fresh: fresh)
         do {
-            let (list, read) = try await readRows(fresh: fresh)
+            let list = try answer.get()
             lastListOk = listClock()
             lastListAnswer = lastListOk
             // A read from before a newer one already shown is out of date.
@@ -1034,6 +1035,11 @@ public final class AppModel {
             await hostRead
         } catch {
             if Self.daemonAnswered(error) { lastListAnswer = listClock() }
+            // A read from before a newer one already shown says nothing new.
+            guard read >= rowsShownRead else {
+                await hostRead
+                return
+            }
             // Errors may contain server bodies or credential-bearing URLs.
             rosterError = loaded
                 ? "Could not refresh Spaces. Previously loaded rows may be out of date."
@@ -1940,7 +1946,9 @@ public final class AppModel {
             accountGeneration += 1
             let mine = accountGeneration
             let previous = identity
-            identity = who ?? account.identity()
+            let next = who ?? account.identity()
+            if previous != nil, next != previous { forgetAccountSpaces() }
+            identity = next
             host.identity = identity
             devices.signedIn = identity != nil
             if identity != previous {
@@ -1957,6 +1965,7 @@ public final class AppModel {
             }
             signIn = .idle
             signInURL = nil
+            rereadList()
             if shown { comeForward() }
             // Relay sharing paused while signed out comes back for its
             // owner (another account is asked to set it up again).
@@ -2011,6 +2020,28 @@ public final class AppModel {
                                                     hasUrl: signInURL != nil))
     }
 
+    /// The account left: its relay Spaces and machines go now, not when the
+    /// next read answers (it may fail). What runs on this Mac or was added
+    /// by address stays: it works signed out.
+    private func forgetAccountSpaces() {
+        // Reads already asked may still answer for it.
+        rowsReads += 1
+        rowsShownRead = rowsReads
+        rowsInFlight = nil
+        hostsGeneration &+= 1
+        hosts = []
+        hostsError = nil
+        listCreating = []
+        registrySpaces.removeAll { $0.provider == .relay }
+        if loaded { recompose() }
+    }
+
+    /// Reads the list for the account now signed in; a sign-in or sign-out
+    /// never waits on it.
+    private func rereadList() {
+        Task { await refresh(fresh: true) }
+    }
+
     public func signOut() async {
         // A sign-in still in the browser is over, and reads of this account
         // still out are dropped, from now on.
@@ -2035,11 +2066,13 @@ public final class AppModel {
         }
         // Signed in again while it signed out.
         guard accountGeneration == generation else { return }
+        if identity != nil { forgetAccountSpaces() }
         identity = nil
         host.identity = nil
         devices.signedIn = false
         teamsState = .signedOut
         shareRemovalNote = nil
+        rereadList()
         // Signed out: relay sharing stops (the setup stays to resume).
         await host.reconcileAccount()
         await devices.refresh()

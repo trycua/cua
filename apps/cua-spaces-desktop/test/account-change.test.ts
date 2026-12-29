@@ -73,6 +73,9 @@ function appModel(devices: DevicesModel, signOut: () => Promise<void> = async ()
     signIn: { tag: "Idle" },
     listeners: new Set(),
     observeChecklist: () => {},
+    registrySpaces: [],
+    rowsReads: 0,
+    refresh: async () => {},
   });
   devices.signedIn = true;
   return { model, host };
@@ -125,6 +128,58 @@ describe("the devices of an account that is no longer signed in", () => {
     r.reads[1]!.resolve(snapshot("after"));
     await renamed;
     expect(devices.relayOnline).toEqual({ "after-mac": true });
+  });
+});
+
+describe("the Spaces of an account that is no longer signed in", () => {
+  const list = (...ids: string[]) => ({
+    rows: ids.map((id) => ({ id, provider: id.split(":")[0] })),
+    incomplete: false,
+    reaching: 0,
+    stale: false,
+    notice: "",
+  });
+
+  it("go at the sign-out, and a read from before it does not bring them back", async () => {
+    const { model } = sharingApp();
+    const reads: ReturnType<typeof deferred<ReturnType<typeof list>>>[] = [];
+    Object.assign(model, {
+      native: Object.assign(Object.create(core as object), { appRowsToSpaces: (rows: unknown) => rows, appCreatesSettle: (c: unknown) => c }),
+      backend: {
+        loggedIn: async () => false,
+        listRead: () => {
+          const d = deferred<ReturnType<typeof list>>();
+          reads.push(d);
+          return d.promise;
+        },
+      },
+      selectedSpaceId: "local:dev",
+      checklistReadAgents: true,
+      hosts: [{ id: "studio" }],
+    });
+    model.thumbnails.warm = async () => {};
+    model.thumbnails.retain = () => {};
+    Object.defineProperty(model, "streamableSpaceIds", { value: [] });
+    Object.defineProperty(model, "spaces", { value: [] });
+    const ids = () => model.registrySpaces.map((s) => s.id);
+
+    const first = model.refresh();
+    reads[0]!.resolve(list("local:dev", "relay:studio"));
+    await first;
+    expect(ids()).toEqual(["local:dev", "relay:studio"]);
+    const poll = model.refresh();
+    await model.signOut();
+    // Before any read answers; what runs here stays.
+    expect(ids()).toEqual(["local:dev"]);
+    expect(model.hosts).toEqual([]);
+    // Read again for nobody signed in, not joined to the poll's read.
+    expect(reads).toHaveLength(3);
+    reads[1]!.resolve(list("local:dev", "relay:studio"));
+    await poll;
+    expect(ids()).toEqual(["local:dev"]);
+    reads[2]!.resolve(list("local:dev"));
+    await flush();
+    expect(ids()).toEqual(["local:dev"]);
   });
 });
 
@@ -192,7 +247,7 @@ function sharingApp() {
     account,
     host,
     devices,
-    backend: {},
+    backend: { loggedIn: async () => false, listRead: () => new Promise(() => {}) },
     startup: {},
     cloud: {},
     telemetry: null,

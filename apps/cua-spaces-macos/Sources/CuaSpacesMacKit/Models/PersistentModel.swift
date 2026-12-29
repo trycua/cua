@@ -321,14 +321,23 @@ public final class PersistentModel {
 
     // MARK: - Notifications
 
+    /// Polls overlap (the timer, one after each change): one asked before
+    /// the newest answer is dropped.
+    @ObservationIgnored private var pollsAsked = 0
+    @ObservationIgnored private var pollShown = 0
+
     /// One poll of the feed: post what the core says, save the marker.
     public func pollNotifications() async {
+        pollsAsked += 1
+        let read = pollsAsked
         guard let r = try? await call("notifications_list") else { return }
         let rows = r.arr("notifications").map { n in
             ["id": n["id"] ?? "", "atMs": n["at_ms"] ?? 0, "agent": n["agent"] ?? NSNull(), "kind": n["kind"] ?? "",
              "title": n["title"] ?? "", "body": n["body"] ?? "", "read": n["read"] ?? false] as [String: Any]
         }
         guard let typed = try? appNotificationsFromJson(json: json(rows)) else { return }
+        guard read >= pollShown else { return }
+        pollShown = read
         feed = typed
         feedSpaces = Dictionary(r.arr("notifications").compactMap { n -> (String, String)? in
             guard let id = n["id"] as? String, let space = n["space"] as? String, !space.isEmpty else { return nil }

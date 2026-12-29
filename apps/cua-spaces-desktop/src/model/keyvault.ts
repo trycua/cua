@@ -120,6 +120,9 @@ export class KeyvaultModel {
   onDismissed: ((ids: string[]) => void) | null = null;
   private readonly listeners = new Set<() => void>();
   private poll: NodeJS.Timeout | null = null;
+  /** Reads of the broker overlap (the poll, one after each action): one asked before the newest answer is dropped. */
+  private overviewsAsked = 0;
+  private overviewShown = 0;
 
   constructor(
     private readonly native: Native,
@@ -262,7 +265,10 @@ export class KeyvaultModel {
     if (!client) return;
     // Only a different answer is a change: the page asks again on every
     // change, and each ask reads the broker.
+    const read = ++this.overviewsAsked;
     const next = await client.overview();
+    if (read < this.overviewShown) return;
+    this.overviewShown = read;
     let moved = false;
     if (!sameOverview(next, this.overview)) {
       this.overview = next;

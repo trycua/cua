@@ -216,8 +216,8 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
         tokio::time::sleep(FOCUS_CLICK_SETTLE).await;
     }
 
-    /// Whether a background window action reaches its target without using
-    /// the shared desktop input queue.
+    /// Whether background keyboard input reaches its window without using the
+    /// shared desktop input queue.
     fn independent_window_input(&self, _input: WindowInput) -> bool {
         false
     }

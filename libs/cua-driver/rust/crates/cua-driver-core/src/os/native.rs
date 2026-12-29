@@ -69,12 +69,11 @@ pub struct ImageLimits {
     pub desktop: u32,
 }
 
-/// A background window action without an element token, a focus click, or a
-/// persistent pointer hold, candidate for leaving the shared desktop lane.
+/// Background keyboard input to a window, without an element token, a focus
+/// click or modifiers: the candidates for leaving the shared desktop lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowInput {
-    Click { window_id: u64 },
-    Key { window_id: u64, has_modifiers: bool },
+    Key { window_id: u64 },
     Text { window_id: u64 },
 }
 

@@ -150,15 +150,7 @@ impl Os for Native {
         use crate::input::delivery::{is_winui3_target_window, posted_input_reaches, Event};
         use cua_driver_core::os::WindowInput::*;
         let (window, event) = match input {
-            Click { window_id } => (window_id, Event::Click),
-            Key {
-                window_id,
-                has_modifiers: false,
-            } => (window_id, Event::Key),
-            Key {
-                has_modifiers: true,
-                ..
-            } => return false,
+            Key { window_id } => (window_id, Event::Key),
             Text { window_id } => (window_id, Event::Text),
         };
         !crate::input::has_chromium_descendant(window)

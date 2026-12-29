@@ -854,51 +854,22 @@ impl<A> Source<A> {
     }
 }
 impl<O: Os> Command<O> {
-    pub(crate) fn window_input(&self) -> Option<crate::os::WindowInput> {
+    fn window_input(&self) -> Option<crate::os::WindowInput> {
         use crate::{element_token::ResolvedElement, os::WindowInput};
-        let Body::Native(action) = &self.body else {
-            return None;
-        };
-        let plain_window = |desktop: bool,
-                            delivery: crate::command::DeliveryMode,
-                            window_id: Option<u64>,
-                            has_element: bool| {
-            (!desktop && delivery.is_background() && !has_element)
-                .then_some(window_id)
-                .flatten()
-                .filter(|&w| w > 0)
-        };
-        match action {
-            NativeCommand::Click(input)
-                if input.action.modifiers.is_empty() && input.action.hold.is_none() =>
+        fn plain<O: Os, T>(input: &Input<O, T>) -> bool {
+            !input.desktop
+                && input.call.delivery.is_background()
+                && input.point.is_none()
+                && matches!(input.element, ResolvedElement::None)
+        }
+        let window_id = self.target.window_id.filter(|&w| w > 0)?;
+        match &self.body {
+            Body::Native(NativeCommand::Key(input))
+                if plain(input) && input.action.modifiers.is_empty() =>
             {
-                let window_id = plain_window(
-                    input.desktop,
-                    input.call.delivery,
-                    input.window_id,
-                    !matches!(input.element, ResolvedElement::None),
-                )?;
-                Some(WindowInput::Click { window_id })
+                Some(WindowInput::Key { window_id })
             }
-            NativeCommand::Key(input) if input.point.is_none() => {
-                let window_id = plain_window(
-                    input.desktop,
-                    input.call.delivery,
-                    input.window_id,
-                    !matches!(input.element, ResolvedElement::None),
-                )?;
-                Some(WindowInput::Key {
-                    window_id,
-                    has_modifiers: !input.action.modifiers.is_empty(),
-                })
-            }
-            NativeCommand::Text(input) if input.point.is_none() => {
-                let window_id = plain_window(
-                    input.desktop,
-                    input.call.delivery,
-                    input.window_id,
-                    !matches!(input.element, ResolvedElement::None),
-                )?;
+            Body::Native(NativeCommand::Text(input)) if plain(input) => {
                 Some(WindowInput::Text { window_id })
             }
             _ => None,
@@ -1044,20 +1015,19 @@ mod tests {
         assert_eq!(steps(&desk), ["up left", "up middle", "up right"]);
     }
     fn command(name: &str, args: Value) -> Command<Fake> {
-        let os = Fake::default();
         let op = if name == "launch_app" {
             Operation::Launch
         } else {
             Operation::Kill
         };
-        let action = wire::decode(
-            &os,
-            op,
-            args.clone(),
-            Call::parse(&args),
-            &Default::default(),
-        )
-        .unwrap();
+        decoded(&Fake::default(), op, args)
+    }
+    fn decoded<O: Os>(os: &O, op: Operation, mut args: Value) -> Command<O> {
+        let name = op.name();
+        wire::normalize_argument_aliases(name, &mut args).unwrap();
+        let call = Call::parse(&args);
+        let action = wire::decode(os, op, args.clone(), call, &Default::default())
+            .unwrap_or_else(|error| panic!("{name} {args}: {error:?}"));
         Command {
             name: name.into(),
             target: Target::from_args(&args),
@@ -1268,123 +1238,81 @@ resources:
             .snapshots()
             .publish(7, 9, crate::snapshot_test_support::Payload(vec![1]));
         let element_token = crate::element_token::token_for(token, 0);
-        let decode = |op: Operation, name: &str, mut args: Value| {
-            wire::normalize_argument_aliases(name, &mut args).unwrap();
-            let action = wire::decode(
-                &os,
-                op,
-                args.clone(),
-                Call::parse(&args),
-                &Default::default(),
-            )
-            .unwrap();
-            Command {
-                name: name.into(),
-                target: Target::from_args(&args),
-                cursor: crate::cursor_events::Activity::decode(name, &args),
-                source: Source::Wire(args),
-                prompts_os_permission: false,
-                expected_ui_tree_revision: None,
-                body: Body::Native(action),
-                read_only: false,
-                internal_view: false,
-            }
-            .window_input()
-        };
+        let input = |op, args| decoded(&os, op, args).window_input();
 
         assert_eq!(
-            decode(
+            input(
                 Operation::Click,
-                "click",
                 json!({"pid": 7, "window_id": 9, "x": 10, "y": 20})
             ),
-            Some(WindowInput::Click { window_id: 9 })
+            None
         );
         assert_eq!(
-            decode(
+            input(
                 Operation::Click,
-                "click",
                 json!({"pid": 7, "window_id": 9, "x": 10, "y": 20, "modifier": ["ctrl"]})
             ),
             None
         );
         assert_eq!(
-            decode(
+            input(
                 Operation::Click,
-                "click",
                 json!({"pid": 7, "window_id": 9, "x": 10, "y": 20, "hold": "down"})
             ),
             None
         );
         assert_eq!(
-            decode(
+            input(
                 Operation::Click,
-                "click",
                 json!({"pid": 7, "window_id": 9, "element_token": element_token})
             ),
             None
         );
         assert_eq!(
-            decode(
+            input(
                 Operation::Click,
-                "click",
                 json!({"pid": 7, "window_id": 9, "x": 10, "y": 20, "delivery_mode": "foreground"})
             ),
             None
         );
         assert_eq!(
-            decode(
+            input(
                 Operation::PressKey,
-                "press_key",
                 json!({"pid": 7, "window_id": 9, "key": "return"})
             ),
-            Some(WindowInput::Key {
-                window_id: 9,
-                has_modifiers: false
-            })
+            Some(WindowInput::Key { window_id: 9 })
         );
         assert_eq!(
-            decode(
+            input(
                 Operation::PressKey,
-                "press_key",
                 json!({"pid": 7, "window_id": 9, "key": "ctrl+s"})
             ),
-            Some(WindowInput::Key {
-                window_id: 9,
-                has_modifiers: true
-            })
+            None
         );
         assert_eq!(
-            decode(
+            input(
                 Operation::PressKey,
-                "press_key",
                 json!({"pid": 7, "window_id": 9, "key": "s", "modifiers": ["ctrl"]})
             ),
-            Some(WindowInput::Key {
-                window_id: 9,
-                has_modifiers: true
-            })
+            None
         );
         assert_eq!(
-            decode(
+            input(
                 Operation::PressKey,
-                "press_key",
                 json!({"pid": 7, "window_id": 9, "key": "return", "x": 10, "y": 20})
             ),
             None
         );
         assert_eq!(
-            decode(
+            input(
                 Operation::TypeText,
-                "type_text",
                 json!({"pid": 7, "window_id": 9, "text": "hello"})
             ),
             Some(WindowInput::Text { window_id: 9 })
         );
         assert_eq!(
-            decode(
+            input(
                 Operation::TypeText,
-                "type_text",
                 json!({"pid": 7, "window_id": 9, "text": "hello", "x": 10, "y": 20})
             ),
             None

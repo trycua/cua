@@ -50,6 +50,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::auth::{RelayCaller, LINK_KEY_PERIOD};
 use crate::context::ServerContext;
+use crate::filesystem::offworker::OffWorker;
 use crate::filesystem::paths::open_for_read_async;
 use crate::filesystem::relay_write::RelayedWrite;
 use crate::filesystem::runas::Acting;
@@ -831,20 +832,81 @@ async fn get(
         return builder.body(Body::from_stream(bytes)).expect("response");
     }
     let mut file = match open_for_read_async(&path).await {
-        Ok(f) => f,
+        Ok(f) => OffWorker::new(f),
         Err(e) => return *failure(&e),
     };
     if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return text(StatusCode::INTERNAL_SERVER_ERROR, "seek failed");
     }
-    let stream = tokio_util::io::ReaderStream::with_capacity(file.take(body_len), 256 * 1024);
-    builder.body(Body::from_stream(stream)).expect("response")
+    builder.body(file_body(file, body_len)).expect("response")
+}
+
+/// The next `len` bytes of `file`, closed on a blocking thread however the
+/// response ends.
+fn file_body<R>(file: OffWorker<R>, len: u64) -> Body
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+{
+    let reader = std::pin::Pin::new(file).take(len);
+    Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+        reader,
+        256 * 1024,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::ServerConfig;
+
+    /// An endless file whose close needs the runtime it is closed from, like
+    /// one on the Cua Volume.
+    struct VolumeFile(
+        std::sync::mpsc::Receiver<()>,
+        tokio::sync::oneshot::Sender<bool>,
+    );
+
+    impl tokio::io::AsyncRead for VolumeFile {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            buf.put_slice(&[0; 16]);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Drop for VolumeFile {
+        fn drop(&mut self) {
+            let answered = self.0.recv_timeout(Duration::from_secs(5)).is_ok();
+            let (unused, _) = tokio::sync::oneshot::channel();
+            let _ = std::mem::replace(&mut self.1, unused).send(answered);
+        }
+    }
+
+    /// With one worker, closing the file on it would stop the whole server.
+    #[tokio::test]
+    async fn a_download_closes_its_file_off_the_worker() {
+        for read_all in [true, false] {
+            let (answer, asked) = std::sync::mpsc::channel();
+            let (closed, was_closed) = tokio::sync::oneshot::channel();
+            let body = file_body(OffWorker::new(VolumeFile(asked, closed)), 64);
+            let volume = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = answer.send(());
+            });
+            if read_all {
+                let data = axum::body::to_bytes(body, 1024).await.unwrap();
+                assert_eq!(data.len(), 64);
+            } else {
+                // The client went away.
+                drop(body);
+            }
+            assert!(was_closed.await.unwrap(), "closed on the worker");
+            volume.await.unwrap();
+        }
+    }
 
     fn ctx() -> ServerContext {
         ServerContext::new(ServerConfig::default(), Some("tok".into()))

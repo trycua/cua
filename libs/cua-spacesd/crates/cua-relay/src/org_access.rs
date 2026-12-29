@@ -19,7 +19,8 @@
 //! and anyone never allowed (cache miss) is refused (fail closed). Personal
 //! machines never depend on the API. The API pushes `POST /internal/v1/membership-
 //! changed {org, sub?}` when a member is removed or their role changes: the
-//! relay drops what it cached for them and re-checks their open sessions.
+//! relay drops what it cached for them, asks again where it was still waiting
+//! for an answer, and re-checks their open sessions.
 //!
 //! [`TeamsSource`] picks where team access comes from: `file` (the relay's
 //! own `teams.json`, the default), `shadow` (still `teams.json`, while the
@@ -81,6 +82,8 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
 /// an explicit "no" is always honoured at once, and a caller never allowed
 /// before fails closed straight away.
 pub const DEFAULT_STALE_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Times one lookup asks when membership pushes keep overtaking its answer.
+const ASK_ROUNDS: usize = 3;
 /// Most cached access answers kept (expired ones are swept first).
 const MAX_ENTRIES: usize = 50_000;
 /// How often the clean-up of outside shares runs.
@@ -300,6 +303,67 @@ impl ShareEntry {
     }
 }
 
+/// The questions the Spaces API has yet to answer. A change that drops cached
+/// answers also marks the matching questions overtaken: their answers may
+/// predate it, so they are not kept or used. Both that and keeping an answer
+/// happen under the cache's lock.
+#[derive(Debug)]
+struct Asking<K>(Mutex<Questions<K>>);
+
+#[derive(Debug)]
+struct Questions<K> {
+    next: u64,
+    /// What each is about, and whether it was overtaken.
+    open: HashMap<u64, (K, bool)>,
+}
+
+impl<K> Default for Asking<K> {
+    fn default() -> Self {
+        Self(Mutex::new(Questions {
+            next: 0,
+            open: HashMap::new(),
+        }))
+    }
+}
+
+impl<K> Asking<K> {
+    /// Call before the request is sent.
+    fn begin(&self, about: K) -> Question<'_, K> {
+        let mut q = self.0.lock().expect("open questions");
+        let id = q.next;
+        q.next += 1;
+        q.open.insert(id, (about, false));
+        Question { all: self, id }
+    }
+
+    fn overtake(&self, hit: impl Fn(&K) -> bool) {
+        let mut q = self.0.lock().expect("open questions");
+        for (about, overtaken) in q.open.values_mut() {
+            *overtaken |= hit(about);
+        }
+    }
+}
+
+/// One open question, until it is dropped.
+struct Question<'a, K> {
+    all: &'a Asking<K>,
+    id: u64,
+}
+
+impl<K> Question<'_, K> {
+    fn overtaken(&self) -> bool {
+        let q = self.all.0.lock().expect("open questions");
+        q.open.get(&self.id).is_none_or(|(_, overtaken)| *overtaken)
+    }
+}
+
+impl<K> Drop for Question<'_, K> {
+    fn drop(&mut self) {
+        let mut q = self.all.0.lock().expect("open questions");
+        q.open.remove(&self.id);
+    }
+}
+
 /// Why sharing is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShareRefusal {
@@ -425,9 +489,16 @@ pub struct OrgAccess {
     /// token endpoint or secret (a test API without auth).
     tokens: Option<Arc<ServiceTokens>>,
     entries: Mutex<HashMap<Key, Entry>>,
+    asking_access: Asking<Key>,
     machines: Mutex<HashMap<String, MachineList>>,
+    /// By organization.
+    asking_machines: Asking<String>,
     /// (owner, person) -> may the owner share with them.
     shares: Mutex<HashMap<(String, String), ShareEntry>>,
+    /// Of any owner: a push does not say whose answers it changes.
+    asking_shares: Asking<()>,
+    /// Told of every membership push ([`Self::memberships_changed`]).
+    membership_push: tokio::sync::Notify,
     /// One share-check in flight per owner: callers that miss together
     /// wait (bounded) for its answer or its error instead of each asking
     /// in turn.
@@ -732,8 +803,12 @@ impl OrgAccess {
             http,
             tokens,
             entries: Mutex::default(),
+            asking_access: Asking::default(),
             machines: Mutex::default(),
+            asking_machines: Asking::default(),
             shares: Mutex::default(),
+            asking_shares: Asking::default(),
+            membership_push: tokio::sync::Notify::new(),
             flights: Mutex::default(),
             logged: Mutex::default(),
             counters,
@@ -1022,14 +1097,36 @@ impl OrgAccess {
                 .cloned()
                 .collect()
         };
+        // From the answers held; `None` when one is missing (forgotten since
+        // it was given).
+        let verdict = || {
+            let shares = self.shares.lock().expect("share entries");
+            let mut outside = Vec::new();
+            let mut no_team = false;
+            for w in who {
+                let e = shares.get(&key(w))?;
+                if !e.allowed {
+                    no_team |= e.no_team;
+                    outside.push(w.clone());
+                }
+            }
+            Some(if outside.is_empty() {
+                Ok(())
+            } else if no_team {
+                Err(ShareRefusal::NeedsTeam)
+            } else {
+                Err(ShareRefusal::OutsideTeam(outside))
+            })
+        };
         // At most a few rounds: a follower whose people the leader's call
         // did not cover leads the next one.
-        let mut settled = false;
         for _ in 0..4 {
             let missing = missing_now();
             if missing.is_empty() {
-                settled = true;
-                break;
+                match verdict() {
+                    Some(v) => return Ok(v),
+                    None => continue,
+                }
             }
             let follow = {
                 let mut flights = self.flights.lock().expect("share flights");
@@ -1068,8 +1165,9 @@ impl OrgAccess {
                     flight.tx.send_replace(Some(r.clone()));
                     drop(flight);
                     if r.is_ok() {
-                        settled = true;
-                        break;
+                        if let Some(v) = verdict() {
+                            return Ok(v);
+                        }
                     }
                     r
                 }
@@ -1080,30 +1178,24 @@ impl OrgAccess {
                 return Err(e);
             }
         }
-        if !settled {
-            self.counters.fail_closed.fetch_add(1, Ordering::Relaxed);
-            return Err("Spaces API: share check did not settle".into());
-        }
-        let shares = self.shares.lock().expect("share entries");
-        let outside: Vec<String> = who
-            .iter()
-            .filter(|w| !shares.get(&key(w)).is_some_and(|e| e.allowed))
-            .cloned()
-            .collect();
-        if outside.is_empty() {
-            Ok(Ok(()))
-        } else if outside
-            .iter()
-            .any(|w| shares.get(&key(w)).is_some_and(|e| e.no_team))
-        {
-            Ok(Err(ShareRefusal::NeedsTeam))
-        } else {
-            Ok(Err(ShareRefusal::OutsideTeam(outside)))
-        }
+        self.counters.fail_closed.fetch_add(1, Ordering::Relaxed);
+        Err("Spaces API: share check did not settle".into())
     }
 
-    /// One `/internal/v1/share-check` call for `missing`; caches the answers.
+    /// Asks `/internal/v1/share-check` about `missing` and caches the
+    /// answers, again when a change overtook them.
     async fn ask_share(&self, owner: &str, missing: &[String]) -> Result<(), String> {
+        for _ in 0..ASK_ROUNDS {
+            if self.ask_share_once(owner, missing).await? {
+                return Ok(());
+            }
+        }
+        Err("Spaces API: team membership kept changing during the share check".into())
+    }
+
+    /// One call; false when its answers were overtaken and not kept.
+    async fn ask_share_once(&self, owner: &str, missing: &[String]) -> Result<bool, String> {
+        let question = self.asking_shares.begin(());
         let key = |w: &String| (owner.to_owned(), w.to_ascii_lowercase());
         let body = serde_json::json!({"owner_sub": owner, "who": missing});
         match self
@@ -1124,6 +1216,9 @@ impl OrgAccess {
                     .cloned()
                     .unwrap_or_default();
                 let mut shares = self.shares.lock().expect("share entries");
+                if question.overtaken() {
+                    return Ok(false);
+                }
                 if shares.len() >= MAX_ENTRIES {
                     shares.retain(|_, e| e.fresh());
                     if shares.len() >= MAX_ENTRIES {
@@ -1147,7 +1242,7 @@ impl OrgAccess {
                         },
                     );
                 }
-                Ok(())
+                Ok(true)
             }
             Ok((status, _)) => Err(format!("Spaces API: HTTP {status}")),
             Err(e) => Err(e),
@@ -1180,11 +1275,15 @@ impl OrgAccess {
         let mut n = 0;
         let mut entries = self.entries.lock().expect("org entries");
         let before = entries.len();
-        entries.retain(|k, _| k.sub != sub && !machines.contains(&k.machine));
+        let of_account = |k: &Key| k.sub == sub || machines.contains(&k.machine);
+        self.asking_access.overtake(of_account);
+        entries.retain(|k, _| !of_account(k));
         n += before - entries.len();
         drop(entries);
         let mut shares = self.shares.lock().expect("share entries");
         let before = shares.len();
+        // Any of them may be asking about the account as the person.
+        self.asking_shares.overtake(|()| true);
         shares.retain(|(owner, person), _| !mine(owner) && !mine(person));
         n += before - shares.len();
         drop(shares);
@@ -1196,7 +1295,9 @@ impl OrgAccess {
             .lock()
             .expect("shadow log")
             .retain(|k, _| !k.contains(sub) && !emails.iter().any(|e| k.contains(e.as_str())));
-        for list in self.machines.lock().expect("org machines").values_mut() {
+        let mut lists = self.machines.lock().expect("org machines");
+        self.asking_machines.overtake(|_| true);
+        for list in lists.values_mut() {
             list.machines.retain(|m| !machines.contains(m));
         }
         n
@@ -1222,17 +1323,33 @@ impl OrgAccess {
             machine: machine.to_owned(),
             device: device.unwrap_or_default().to_owned(),
         };
-        if let Some(e) = self.entries.lock().expect("org entries").get(&key) {
-            if e.fresh(self.config.clock.now()) {
-                self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(e.answer.clone());
+        for _ in 0..ASK_ROUNDS {
+            if let Some(answer) = self.access_once(&key, device).await? {
+                return Ok(answer);
             }
         }
+        Err("Spaces API: team membership kept changing during the access check".into())
+    }
+
+    /// One try of [`Self::access`]; `None` when a change overtook the answer,
+    /// which is then not kept.
+    async fn access_once(
+        &self,
+        key: &Key,
+        device: Option<&str>,
+    ) -> Result<Option<AccessAnswer>, String> {
+        if let Some(e) = self.entries.lock().expect("org entries").get(key) {
+            if e.fresh(self.config.clock.now()) {
+                self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(e.answer.clone()));
+            }
+        }
+        let question = self.asking_access.begin(key.clone());
         let query = {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
-            q.append_pair("sub", sub)
-                .append_pair("org", org)
-                .append_pair("machine", machine);
+            q.append_pair("sub", &key.sub)
+                .append_pair("org", &key.org)
+                .append_pair("machine", &key.machine);
             if let Some(d) = device {
                 q.append_pair("device", d);
             }
@@ -1247,8 +1364,8 @@ impl OrgAccess {
                 // The API could not be reached (network, timeout, 5xx): the
                 // last "allowed" holds for the stale window; anything else
                 // fails closed.
-                return match self.stale_allowed(&key, &e) {
-                    Some(a) => Ok(a),
+                return match self.stale_allowed(key, &e) {
+                    Some(a) => Ok(Some(a)),
                     None => Err(e),
                 };
             }
@@ -1261,7 +1378,7 @@ impl OrgAccess {
                 .map_err(|e| format!("Spaces API access answer: {}", e.without_url()))?
         } else {
             // An unexpected 4xx is not an outage and not a yes: fail closed.
-            self.entries.lock().expect("org entries").remove(&key);
+            self.entries.lock().expect("org entries").remove(key);
             return Err(format!("Spaces API: HTTP {}", r.status()));
         };
         let ttl = answer
@@ -1270,6 +1387,9 @@ impl OrgAccess {
             .unwrap_or(self.ttl())
             .min(self.ttl());
         let mut entries = self.entries.lock().expect("org entries");
+        if question.overtaken() {
+            return Ok(None);
+        }
         if entries.len() >= MAX_ENTRIES {
             let now = self.config.clock.now();
             let window = self.stale_window();
@@ -1279,14 +1399,14 @@ impl OrgAccess {
             }
         }
         entries.insert(
-            key,
+            key.clone(),
             Entry {
                 answer: answer.clone(),
                 at: self.config.clock.now(),
                 ttl,
             },
         );
-        Ok(answer)
+        Ok(Some(answer))
     }
 
     /// What the organization path says about `sub` (in `orgs`) opening
@@ -1506,6 +1626,18 @@ impl OrgAccess {
     /// The machines of organization `org` (ETag-revalidated once the
     /// cached list is older than the TTL).
     pub async fn org_machines(&self, org: &str) -> Result<Vec<String>, String> {
+        for _ in 0..ASK_ROUNDS {
+            if let Some(machines) = self.org_machines_once(org).await? {
+                return Ok(machines);
+            }
+        }
+        Err("Spaces API: the team kept changing while its computers were listed".into())
+    }
+
+    /// One try of [`Self::org_machines`]; `None` when a change overtook the
+    /// answer, which is then not kept.
+    async fn org_machines_once(&self, org: &str) -> Result<Option<Vec<String>>, String> {
+        let question = self.asking_machines.begin(org.to_owned());
         let cached = self
             .machines
             .lock()
@@ -1515,7 +1647,7 @@ impl OrgAccess {
         if let Some(c) = &cached {
             if self.config.clock.now().saturating_duration_since(c.at) < self.ttl() {
                 self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(c.machines.clone());
+                return Ok(Some(c.machines.clone()));
             }
         }
         let path = format!(
@@ -1528,11 +1660,11 @@ impl OrgAccess {
         {
             Ok(r) => r,
             Err(e) => {
-                if let Some(c) = &cached {
+                if let Some(c) = cached.as_ref().filter(|_| !question.overtaken()) {
                     let age = self.config.clock.now().saturating_duration_since(c.at);
                     if age < self.stale_window() {
                         self.note_stale("org_machines", org, age, &e);
-                        return Ok(c.machines.clone());
+                        return Ok(Some(c.machines.clone()));
                     }
                 }
                 self.machines.lock().expect("org machines").remove(org);
@@ -1558,7 +1690,11 @@ impl OrgAccess {
         } else {
             return Err(format!("Spaces API: HTTP {status}"));
         };
-        self.machines.lock().expect("org machines").insert(
+        let mut lists = self.machines.lock().expect("org machines");
+        if question.overtaken() {
+            return Ok(None);
+        }
+        lists.insert(
             org.to_owned(),
             MachineList {
                 machines: machines.clone(),
@@ -1566,27 +1702,50 @@ impl OrgAccess {
                 at: self.config.clock.now(),
             },
         );
-        Ok(machines)
+        Ok(Some(machines))
+    }
+
+    /// Returns after the next membership push, or at once when one came in
+    /// since the last call returned.
+    pub(crate) async fn memberships_changed(&self) {
+        self.membership_push.notified().await;
     }
 
     /// A membership push: drops what is cached for `sub` in `org` (every
-    /// member when `sub` is `None`) and that org's machine list. Returns the
-    /// machines whose sessions must be re-checked.
+    /// member when `sub` is `None`) and that org's machine list. Every share
+    /// answer is asked for again before its next use: the push names neither
+    /// the owners concerned nor the person's emails. Until then it stands for
+    /// the synchronous re-checks, which leave access as it is without one.
+    /// Returns the machines whose sessions must be re-checked.
     pub fn membership_changed(&self, org: &str, sub: Option<&str>) -> Vec<String> {
         self.counters
             .membership_pushes
             .fetch_add(1, Ordering::Relaxed);
         let mut machines: BTreeSet<String> = BTreeSet::new();
-        self.entries.lock().expect("org entries").retain(|k, _| {
-            let hit = k.org == org && sub.is_none_or(|s| k.sub == s);
+        let changed = |k: &Key| k.org == org && sub.is_none_or(|s| k.sub == s);
+        let mut entries = self.entries.lock().expect("org entries");
+        self.asking_access.overtake(changed);
+        entries.retain(|k, _| {
+            let hit = changed(k);
             if hit {
                 machines.insert(k.machine.clone());
             }
             !hit
         });
-        if let Some(list) = self.machines.lock().expect("org machines").remove(org) {
+        drop(entries);
+        let mut lists = self.machines.lock().expect("org machines");
+        self.asking_machines.overtake(|o| o == org);
+        if let Some(list) = lists.remove(org) {
             machines.extend(list.machines);
         }
+        drop(lists);
+        let mut shares = self.shares.lock().expect("share entries");
+        self.asking_shares.overtake(|()| true);
+        for e in shares.values_mut() {
+            e.ttl = Duration::ZERO;
+        }
+        drop(shares);
+        self.membership_push.notify_one();
         machines.into_iter().collect()
     }
 
@@ -2009,6 +2168,90 @@ mod tests {
         *mode.lock().unwrap() = Some(404);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!o.access("bo", "o1", "m1", None).await.unwrap().member);
+    }
+
+    /// A Spaces API that says yes to the first question on each route, but
+    /// only once `answer` is notified, and no to later ones. `asked` is
+    /// notified when the first question arrives.
+    async fn slow_yes_then_no() -> (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let (asked, answer): (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) =
+            Default::default();
+        let calls = Arc::new(AtomicU64::new(0));
+        let (a, b) = (asked.clone(), answer.clone());
+        let app = axum::Router::new().fallback(move || {
+            let (asked, answer, calls) = (a.clone(), b.clone(), calls.clone());
+            async move {
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                if first {
+                    asked.notify_one();
+                    answer.notified().await;
+                }
+                axum::Json(serde_json::json!({
+                    "member": first, "machine_in_org": first, "device_approved": first,
+                    "machines": if first { vec!["m1"] } else { vec![] },
+                    "can_share": true,
+                    "results": [{"who": "bob@team.test", "allowed": first}],
+                }))
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (url, asked, answer)
+    }
+
+    #[tokio::test]
+    async fn an_answer_a_membership_push_overtook_is_not_kept() {
+        // Access.
+        let (url, asked, answer) = slow_yes_then_no().await;
+        let o = org_for(&url, 60_000, 60_000);
+        let (got, ()) = tokio::join!(o.access("bob", "o1", "m1", None), async {
+            asked.notified().await;
+            o.membership_changed("o1", Some("bob"));
+            answer.notify_one();
+        });
+        assert!(!got.unwrap().member, "the yes predates the push");
+        assert!(!o.access("bob", "o1", "m1", None).await.unwrap().member);
+
+        // An organization's computers.
+        let (url, asked, answer) = slow_yes_then_no().await;
+        let o = org_for(&url, 60_000, 60_000);
+        let (got, ()) = tokio::join!(o.org_machines("o1"), async {
+            asked.notified().await;
+            o.membership_changed("o1", None);
+            answer.notify_one();
+        });
+        assert!(got.unwrap().is_empty());
+
+        // A direct share.
+        let (url, asked, answer) = slow_yes_then_no().await;
+        let o = org_for(&url, 60_000, 60_000);
+        let bob = ["bob@team.test".to_owned()];
+        let (got, ()) = tokio::join!(o.share_check("ada", &bob), async {
+            asked.notified().await;
+            o.membership_changed("o1", Some("bob"));
+            answer.notify_one();
+        });
+        assert_eq!(
+            got.unwrap(),
+            Err(ShareRefusal::OutsideTeam(bob.to_vec())),
+            "the yes predates the push"
+        );
+        assert_eq!(o.cached_share_allowed("ada", &bob), Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_push_about_someone_else_leaves_an_answer_alone() {
+        let (url, asked, answer) = slow_yes_then_no().await;
+        let o = org_for(&url, 60_000, 60_000);
+        let (got, ()) = tokio::join!(o.access("bob", "o1", "m1", None), async {
+            asked.notified().await;
+            o.membership_changed("o1", Some("eve"));
+            o.membership_changed("o2", None);
+            answer.notify_one();
+        });
+        assert!(got.unwrap().member);
+        assert_eq!(o.counters.api_calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

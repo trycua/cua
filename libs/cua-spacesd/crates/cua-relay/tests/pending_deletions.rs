@@ -357,3 +357,58 @@ async fn a_second_removal_adds_to_the_record() {
     want.sort();
     assert_eq!(ids(&v), want);
 }
+
+#[tokio::test]
+async fn another_account_that_takes_the_computers_id_never_sees_its_deletions() {
+    let env = Env::start().await;
+    let host = env.new_id();
+    let host_token = env.register(&env.ada, &host, None).await;
+    let kid = env.new_id();
+    env.register(&env.ada, &kid, Some(&host)).await;
+    env.remove(&host, true).await;
+
+    // The id is free: Bob registers it and reads an empty list.
+    let bob_token = env.register(&env.bob, &host, None).await;
+    let (s, v) = env.pending(&host, Some(&bob_token)).await;
+    assert_eq!((s, v["spaces"].clone()), (StatusCode::OK, json!([])), "{v}");
+    // His ack changes nothing of hers.
+    assert_eq!(
+        env.ack(&host, &kid, &bob_token).await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, v) = env.pending(&host, Some(&host_token)).await;
+    assert_eq!((s, ids(&v)), (StatusCode::OK, vec![kid.clone()]), "{v}");
+
+    // He removes it the same way: each computer deletes its own Spaces.
+    let bobs_kid = env.new_id();
+    env.register(&env.bob, &bobs_kid, Some(&host)).await;
+    let (s, v) = env
+        .call(
+            Method::DELETE,
+            &format!("/v1/machines/{host}?spaces=delete"),
+            Some(&env.bob),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let (s, v) = env.pending(&host, Some(&bob_token)).await;
+    assert_eq!((s, ids(&v)), (StatusCode::OK, vec![bobs_kid]), "{v}");
+    let (s, v) = env.pending(&host, Some(&host_token)).await;
+    assert_eq!((s, ids(&v)), (StatusCode::OK, vec![kid]), "{v}");
+}
+
+#[tokio::test]
+async fn another_account_cannot_take_a_computers_id_while_its_spaces_are_kept() {
+    let env = Env::start().await;
+    let host = env.new_id();
+    env.register(&env.ada, &host, None).await;
+    let kid = env.new_id();
+    env.register(&env.ada, &kid, Some(&host)).await;
+    env.remove(&host, false).await;
+
+    // With it Bob could remove her Spaces along with "his" computer.
+    let (s, v) = env.try_register(&env.bob, &host, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    env.register(&env.ada, &host, None).await;
+    assert!(env.listed(&env.ada).await.contains(&kid));
+}

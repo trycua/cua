@@ -499,7 +499,7 @@ fn lock_beside(path: &Path) -> Result<std::fs::File, Error> {
     let open = || {
         cua_home::guard_write(&lock)?;
         if let Some(dir) = lock.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
+            cua_home::create_private_dirs(dir)?;
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).truncate(false).write(true);
@@ -1361,6 +1361,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&opened[..], b"bundle bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_key_and_pin_folders_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        MachineKeypair::load_or_create(&dir.path().join("a/keys/machine.key")).unwrap();
+        let pins = PinStore::open(dir.path().join("b/pins")).unwrap();
+        pins.pin("space-1", MachineKeypair::generate().public())
+            .unwrap();
+        for made in ["a", "a/keys", "b"] {
+            let mode = std::fs::metadata(dir.path().join(made))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{made}");
+        }
     }
 
     #[test]

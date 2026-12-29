@@ -2564,11 +2564,12 @@ impl Broker {
         let what = if spec.sites.is_empty() {
             "every saved password".to_string()
         } else {
-            format!("the saved passwords for {}", spec.sites.join(", "))
+            let sites: Vec<String> = spec.sites.iter().map(|s| display_site(s)).collect();
+            format!("the saved passwords for {}", sites.join(", "))
         };
         self.confirm(format!(
             "Import {what} from {} into the Cua Keyvault ({})",
-            spec.app,
+            display_safe(&spec.app),
             caller.display()
         ))
         .await?;

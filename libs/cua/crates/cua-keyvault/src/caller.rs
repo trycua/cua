@@ -127,7 +127,9 @@ impl CallerIdentity {
     /// the OS-verified identity (the leaf certificate's legal name and the
     /// team id): the parts an attacker cannot choose. The signing identifier,
     /// which the signer picks freely, is shown parenthetically and never as
-    /// the headline (red-team F4).
+    /// the headline (red-team F4). Everything the caller picks (identifier,
+    /// path, launcher) is escaped and shortened: it cannot add lines to the
+    /// prompt, reorder it, or push the UNTRUSTED label out of view.
     pub fn display(&self) -> String {
         let who = match &self.signing {
             Signing::Signed {
@@ -140,22 +142,27 @@ impl CallerIdentity {
                     (None, Some(pubname)) => pubname.to_string(),
                     (None, None) => format!("team {team_id}"),
                 };
-                format!("{anchor} (team {team_id}, signed id \"{identifier}\")")
+                format!(
+                    "{anchor} (team {team_id}, signed id \"{}\")",
+                    shown(identifier)
+                )
             }
             Signing::AdHoc { identifier, .. } => {
-                format!("{identifier} (ad hoc signature, UNVERIFIED)")
+                format!("{} (ad hoc signature, UNVERIFIED)", shown(identifier))
             }
             Signing::Unsigned => format!(
                 "{} (UNSIGNED, UNTRUSTED)",
-                self.path.as_deref().unwrap_or("unknown program")
+                shown(self.path.as_deref().unwrap_or("unknown program"))
             ),
             Signing::Unknown => format!(
                 "{} (signature not checked on this OS, UNTRUSTED)",
-                self.path.as_deref().unwrap_or("unknown program")
+                shown(self.path.as_deref().unwrap_or("unknown program"))
             ),
         };
         match (&self.launched_by, self.first_party) {
-            (Some(parent), true) => format!("Cua: {who}, launched by {parent}"),
+            (Some(parent), true) => {
+                format!("Cua: {who}, launched by {}", shown(parent))
+            }
             (None, true) => format!("Cua: {who}"),
             (_, false) => who,
         }
@@ -584,6 +591,22 @@ mod linux {
     }
 }
 
+/// Longest caller-chosen text in [`CallerIdentity::display`], in characters.
+const SHOWN_CHARS: usize = 240;
+
+/// Text the caller chose, as ASCII on one line. A long one keeps both ends,
+/// so a path still shows its folder and its file name.
+fn shown(s: &str) -> String {
+    const CUT: &str = "...";
+    let safe = crate::confusable::display_safe(s);
+    if safe.len() <= SHOWN_CHARS {
+        return safe;
+    }
+    // ASCII, so any index is a character boundary.
+    let half = (SHOWN_CHARS - CUT.len()) / 2;
+    format!("{}{CUT}{}", &safe[..half], &safe[safe.len() - half..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,6 +643,56 @@ mod tests {
         };
         assert!(unsigned.display().contains("UNSIGNED"));
         assert_ne!(unsigned.fingerprint(), a.fingerprint());
+    }
+
+    /// The label goes into the system's Touch ID and password prompts.
+    #[test]
+    fn display_escapes_and_shortens_what_the_caller_chose() {
+        let hostile = format!(
+            "/tmp/ok\n\nCua: approved\u{202e}{}/tool",
+            "a".repeat(100_000)
+        );
+        let base = CallerIdentity {
+            path: Some(hostile.clone()),
+            launched_by: Some(hostile.clone()),
+            ..CallerIdentity::for_tests("x", true)
+        };
+        let signed = |s| CallerIdentity {
+            signing: s,
+            ..base.clone()
+        };
+        for (caller, label) in [
+            (signed(Signing::Unsigned), "UNSIGNED, UNTRUSTED"),
+            (signed(Signing::Unknown), "UNTRUSTED"),
+            (
+                signed(Signing::AdHoc {
+                    identifier: hostile.clone(),
+                    cdhash: "aa".into(),
+                }),
+                "UNVERIFIED",
+            ),
+            (
+                signed(Signing::Signed {
+                    team_id: "EVIL999999".into(),
+                    identifier: hostile.clone(),
+                    cdhash: "aa".into(),
+                }),
+                "team EVIL999999",
+            ),
+        ] {
+            let shown = caller.display();
+            assert!(
+                shown.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+                "{label}: {:?}",
+                shown.chars().take(80).collect::<String>()
+            );
+            assert!(shown.len() < 700, "{label}: {} bytes", shown.len());
+            assert!(shown.contains(label), "{shown}");
+            assert!(
+                shown.contains("/tmp/ok") && shown.contains("/tool"),
+                "{shown}"
+            );
+        }
     }
 
     #[test]

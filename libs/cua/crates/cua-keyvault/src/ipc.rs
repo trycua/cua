@@ -892,17 +892,18 @@ pub async fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
     if std::fs::symlink_metadata(path).is_ok() {
         // `WouldBlock` on a non-blocking Unix connect indicates a full listen
         // backlog on a live (possibly stopped) listener, never a stale socket.
-        let busy = match tokio::net::UnixStream::connect(path).await {
-            Ok(_) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
-        };
-        if busy {
-            return Err(Error::Invalid(format!(
-                "{ALREADY_LISTENING_PREFIX}{}",
-                path.display()
-            )));
+        match tokio::net::UnixStream::connect(path).await {
+            Err(e) if cua_home::is_stale_socket(path, &e) => {
+                unlink_if_exists(parent_fd.as_fd(), file_name_c.as_c_str())?;
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.into()),
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "{ALREADY_LISTENING_PREFIX}{}",
+                    path.display()
+                )));
+            }
         }
-        unlink_if_exists(parent_fd.as_fd(), file_name_c.as_c_str())?;
     }
     let try_staged = cfg!(target_os = "linux")
         || parent
@@ -2121,6 +2122,27 @@ mod tests {
             drop(listener);
             std::fs::remove_file(&sock).unwrap();
         }
+    }
+
+    /// Failing to connect is no proof that nobody serves the socket.
+    #[tokio::test]
+    async fn bind_leaves_a_live_socket_it_may_not_connect_to() {
+        let base = tempfile::Builder::new()
+            .prefix("kv")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock = base.path().join("run/keyvault.sock");
+        let _live = bind(&sock).await.unwrap();
+        let mode = |m| std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+            return; // root: permissions do not apply
+        }
+        bind(&sock).await.expect_err("a live socket was taken over");
+        mode(0o600);
+        tokio::net::UnixStream::connect(&sock)
+            .await
+            .expect("the first listener still answers");
     }
 
     #[tokio::test]

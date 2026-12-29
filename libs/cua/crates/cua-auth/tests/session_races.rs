@@ -360,3 +360,20 @@ async fn an_unsaved_refresh_is_saved_later_but_never_after_a_sign_out() {
         }
     }
 }
+
+/// The keep-alive has nothing to refresh without a refresh token; it must not
+/// sign the user out while the access token is still good.
+#[tokio::test]
+async fn the_keep_alive_leaves_a_session_without_a_refresh_token() {
+    let issuer = Issuer::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let mut only_access = account("a", 4);
+    only_access.refresh_token = None;
+    store(d.path()).save(&only_access).unwrap();
+    let session = issuer.session(d.path());
+    within(session.refresh_if_due(Duration::from_secs(300)))
+        .await
+        .unwrap();
+    assert_eq!(store(d.path()).load().unwrap(), Some(only_access));
+    assert_eq!(within(session.access_token(false)).await.unwrap(), "at-a");
+}

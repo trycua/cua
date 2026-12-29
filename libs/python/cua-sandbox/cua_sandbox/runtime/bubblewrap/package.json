@@ -11,6 +11,6 @@
   "overrides": {
     "extract-zip": "npm:@electron-internal/extract-zip@1.0.10",
     "file-type": "21.3.4",
-    "tar": "8.0.2"
+    "tar": "8.2.3"
   }
 }

@@ -100,6 +100,7 @@ export class ElectronUpdater implements UpdaterDriving {
   private poll: NodeJS.Timeout | null = null;
   private startup: NodeJS.Timeout | null = null;
   state: UpdateStateValue = initialUpdateState(app.getVersion());
+  /** The app is restarting to update; an install that fails ends it (`failed`). */
   private installing = false;
   private loaded: Promise<AutoUpdater> | null = null;
   private listening = false;
@@ -207,8 +208,8 @@ export class ElectronUpdater implements UpdaterDriving {
     void this.updater()
       .then((u) => u.quitAndInstall())
       .catch((e: unknown) => {
-        this.installing = false;
-        this.failed(e instanceof Error ? e : new Error(String(e)), true);
+        // Not one the "error" event already reported.
+        if (this.installing) this.failed(e instanceof Error ? e : new Error(String(e)));
       });
   }
 
@@ -359,12 +360,17 @@ export class ElectronUpdater implements UpdaterDriving {
     this.report({ type: "downloaded", version });
   }
 
-  /** `install`: the click's own failure, which gets a window like a failed Check Now. */
-  private failed(error: Error, install = false): void {
+  /**
+   * A check, a download or an install failed. A failed install (an administrator
+   * prompt declined) mostly comes as electron-updater's "error" event, not as a
+   * throw: it gets a window like a failed Check Now, and the button works again.
+   */
+  private failed(error: Error): void {
     this.reported = true;
     this.onUpdateEvent?.("failed");
-    const user = this.userCheck || install;
+    const user = this.userCheck || this.installing;
     this.userCheck = false;
+    this.installing = false;
     const reason = describeUpdateError(error);
     console.warn(`[cua-spaces] update: ${reason}`);
     this.report({ type: "error", message: reason });

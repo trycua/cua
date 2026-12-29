@@ -21,6 +21,7 @@ vi.mock("electron", () => ({
 vi.mock("../src/settings", () => ({ readSettings: () => settings, writeSettings: (change: Settings) => void (settings = { ...settings, ...change }) }));
 vi.mock("../src/electron-updater", () => ({ electronUpdater: async () => ({ autoUpdater: lib }) }));
 
+import { dialog } from "electron";
 import { ElectronUpdater } from "../src/updater";
 
 class FakeUpdater extends EventEmitter {
@@ -35,6 +36,9 @@ class FakeUpdater extends EventEmitter {
   /** Holds a check's answer until released. */
   hold: Promise<void> | null = null;
   finishDownload: () => void = () => {};
+  /** Why the next install fails; electron-updater emits it and returns, it never throws. */
+  installError: Error | null = null;
+  installs = 0;
   private download: Promise<string[]> | null = null;
 
   setFeedURL() {}
@@ -54,6 +58,10 @@ class FakeUpdater extends EventEmitter {
       };
     }).finally(() => (this.download = null));
     return { cancellationToken: { cancel }, downloadPromise: this.download };
+  }
+  quitAndInstall() {
+    this.installs++;
+    if (this.installError) this.emit("error", this.installError);
   }
   quit() {
     if (this.autoInstallOnAppQuit && this.file) this.installed = this.file;
@@ -131,5 +139,57 @@ describe("an update of the channel left behind", () => {
     await flush();
     lib.quit();
     expect(lib.installed).toBeNull();
+  });
+});
+
+describe("Restart to update", () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  let updater: ElectronUpdater;
+  let events: string[];
+  beforeEach(async () => {
+    Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+    vi.mocked(dialog.showMessageBox).mockClear();
+    settings = { updateChannel: "stable", updateChannelChosen: true, autoUpdate: false, autoInstall: true };
+    lib = new FakeUpdater();
+    updater = new ElectronUpdater();
+    events = [];
+    updater.checkNow();
+    await flush();
+    lib.finishDownload();
+    await flush();
+    updater.onUpdateEvent = (event) => events.push(event);
+  });
+  afterEach(() => void Object.defineProperty(process, "platform", platform));
+
+  it("says why an install failed (the administrator prompt was declined), and works again", async () => {
+    lib.installError = new Error("Command pkexec exited with code 126");
+    updater.installNow();
+    await flush();
+    expect(dialog.showMessageBox).toHaveBeenCalledTimes(1);
+    expect(updater.state).toMatchObject({ status: "downloaded", version: "1.1.0" });
+    lib.installError = null;
+    updater.installNow();
+    await flush();
+    expect(lib.installs).toBe(2);
+    expect(events).toEqual(["installed", "failed", "installed"]);
+  });
+
+  it("installs once however often it is pressed", async () => {
+    updater.installNow();
+    updater.installNow();
+    await flush();
+    updater.installNow();
+    await flush();
+    expect(lib.installs).toBe(1);
+  });
+
+  it("reports an install that throws once", async () => {
+    lib.quitAndInstall = () => {
+      throw new Error("no installer");
+    };
+    updater.installNow();
+    await flush();
+    expect(events).toEqual(["installed", "failed"]);
+    expect(dialog.showMessageBox).toHaveBeenCalledTimes(1);
   });
 });

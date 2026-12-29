@@ -184,8 +184,9 @@ pub fn read_generic(
 /// Remove a generic-password item (by service and account) that spacesd
 /// installed, from spacesd's own keychain. Never touches the login keychain or
 /// any other: an item an app made there (Chrome's own Safe Storage key) is not
-/// ours to delete. Returns whether one was removed. Off macOS nothing was ever
-/// installed, so this is `Ok(false)`.
+/// ours to delete. Returns whether one was removed; an item that is, or may
+/// be, still there is an error, so the wipe that asked tries again. Off macOS
+/// nothing was ever installed, so this is `Ok(false)`.
 pub fn remove_generic(
     host: &dyn HostEffects,
     service: &str,
@@ -193,10 +194,13 @@ pub fn remove_generic(
 ) -> std::io::Result<bool> {
     #[cfg(target_os = "macos")]
     {
-        let Some(keychain) = existing_cua_keychain(host) else {
+        if !cua_keychain_path(host).is_some_and(|path| path.exists()) {
             return Ok(false);
-        };
-        let output = security(
+        }
+        let keychain = existing_cua_keychain(host).ok_or_else(|| {
+            std::io::Error::other("the keychain that holds it could not be opened")
+        })?;
+        let removed = security(
             host,
             EffectKind::KeychainWrite,
             vec![
@@ -205,17 +209,42 @@ pub fn remove_generic(
                 service.into(),
                 "-a".into(),
                 account.into(),
-                keychain,
+                keychain.clone(),
             ],
             None,
-        )?;
-        Ok(output.success)
+        )?
+        .success;
+        if !removed && is_present(host, service, account, &keychain)? {
+            return Err(std::io::Error::other("it could not be deleted"));
+        }
+        Ok(removed)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (host, service, account);
         Ok(false)
     }
+}
+
+/// Whether `keychain` has the item (attributes only: neither `-g` nor `-w`, so
+/// no secret is printed).
+#[cfg(target_os = "macos")]
+fn is_present(
+    host: &dyn HostEffects,
+    service: &str,
+    account: &str,
+    keychain: &str,
+) -> std::io::Result<bool> {
+    let args = [
+        "find-generic-password",
+        "-s",
+        service,
+        "-a",
+        account,
+        keychain,
+    ];
+    let args = args.map(str::to_string).to_vec();
+    Ok(security(host, EffectKind::KeychainRead, args, None)?.success)
 }
 
 /// Reads a generic-password item's secret from the DESTINATION's own
@@ -351,24 +380,9 @@ fn install_into(
         Some(line.into_bytes()),
     )?;
     // Interactive mode's exit status does not reliably reflect the command's,
-    // so confirm the item exists (attributes only: neither `-g` nor `-w`, so no
-    // secret is printed).
-    let present = output.success
-        && security(
-            host,
-            EffectKind::KeychainRead,
-            vec![
-                "find-generic-password".into(),
-                "-s".into(),
-                item.service.clone(),
-                "-a".into(),
-                item.account.clone(),
-                keychain.to_string(),
-            ],
-            None,
-        )
-        .map(|o| o.success)
-        .unwrap_or(false);
+    // so confirm the item exists.
+    let present =
+        output.success && is_present(host, &item.service, &item.account, keychain).unwrap_or(false);
     if !present {
         return Err(std::io::Error::other(format!(
             "security add-generic-password failed for {:?}",
@@ -402,6 +416,26 @@ fn install_into(
     Ok(authorized)
 }
 
+/// [`install_generic_noted`] for the import `record`, which names the item from
+/// then on. One that could not be installed for use is taken out again, and is
+/// only named when it may still be there.
+pub(crate) fn install_for(
+    host: &dyn HostEffects,
+    item: &KeychainItem,
+    record: &mut ImportRecord,
+) -> std::io::Result<()> {
+    record.installing_keychain(&item.service, &item.account)?;
+    let installed = install_generic_noted(host, item, &mut record.notices);
+    let there = match &installed {
+        Ok(()) => cfg!(target_os = "macos"),
+        Err(_) => remove_generic(host, &item.service, &item.account).is_err(),
+    };
+    if there {
+        record.keychain_installed(&item.service, &item.account);
+    }
+    installed
+}
+
 /// Parse a [`KEYCHAIN_ENTRY`] payload and install every item, returning how
 /// many were installed. Best-effort: a single item's failure is skipped so the
 /// rest still land (a partly-usable session beats none).
@@ -419,25 +453,16 @@ pub fn install_all_recorded(
     let items = cua_teleport_bundle::keychain::parse(bytes);
     items
         .iter()
-        .filter(|item| {
-            let installed = record
-                .installing_keychain(&item.service, &item.account)
-                .and_then(|()| install_generic_noted(host, item, &mut record.notices));
-            let ok = match installed {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!(
-                        "teleport: keychain item {:?} not installed: {e}",
-                        item.service
-                    );
-                    record.notices.push(format!("{}: {e}", item.service));
-                    false
-                }
-            };
-            if ok && cfg!(target_os = "macos") {
-                record.keychain_installed(&item.service, &item.account);
+        .filter(|item| match install_for(host, item, record) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!(
+                    "teleport: keychain item {:?} not installed: {e}",
+                    item.service
+                );
+                record.notices.push(format!("{}: {e}", item.service));
+                false
             }
-            ok
         })
         .count()
 }
@@ -1261,6 +1286,97 @@ mod tests {
                 .contains("could not pre-authorize Chrome to read its saved key"),
             "{err}"
         );
+    }
+
+    /// A home with spacesd's keychain, in which `security` holds one item: added
+    /// and deleted as asked, unless `fails` names the subcommand.
+    #[cfg(target_os = "macos")]
+    fn space_with_keychain(
+        home: &std::path::Path,
+        present: bool,
+        fails: &'static [&'static str],
+    ) -> (FakeHost, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = home.join("Library/Keychains");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cua.keychain-db"), b"").unwrap();
+        let there = std::sync::Arc::new(AtomicBool::new(present));
+        let item = there.clone();
+        let host = FakeHost::new().with_home(home).with_responder(move |c| {
+            let sub = c.args.first().map(String::as_str).unwrap_or_default();
+            if fails.contains(&sub) {
+                return Ok(HostOutput::failed());
+            }
+            let ok = match sub {
+                _ if is_add_command(c) => {
+                    item.store(true, Ordering::SeqCst);
+                    true
+                }
+                "delete-generic-password" => item.swap(false, Ordering::SeqCst),
+                "find-generic-password" => item.load(Ordering::SeqCst),
+                _ => true,
+            };
+            Ok(if ok {
+                HostOutput::ok("")
+            } else {
+                HostOutput::failed()
+            })
+        });
+        (host, there)
+    }
+
+    /// The key was added but its app could not be authorized: it does not stay
+    /// behind, where no ledger would name it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_item_that_cannot_be_authorized_is_taken_out_again() {
+        let home = tempfile::tempdir().unwrap();
+        let (host, there) =
+            space_with_keychain(home.path(), false, &["set-generic-password-partition-list"]);
+        let mut record = ImportRecord::default();
+        let bytes = cua_teleport_bundle::keychain::serialize(&[chrome_item()]);
+        assert_eq!(install_all_recorded(&host, &bytes, &mut record), 0);
+        assert!(!there.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(record.keychain_items.is_empty());
+    }
+
+    /// When it cannot be taken out either, the import still names it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_item_that_may_have_stayed_is_recorded() {
+        let home = tempfile::tempdir().unwrap();
+        let (host, there) = space_with_keychain(
+            home.path(),
+            false,
+            &[
+                "set-generic-password-partition-list",
+                "delete-generic-password",
+            ],
+        );
+        let mut record = ImportRecord::default();
+        let made = crate::cookies::ensure_safe_storage_secret(
+            &host,
+            cua_teleport_bundle::Platform::MacOS,
+            "Chrome Safe Storage",
+            &mut record,
+        );
+        assert!(made.is_err());
+        assert!(there.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(record.keychain_items.len(), 1);
+    }
+
+    /// A wipe must not count an item as gone that is still in the keychain.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_item_that_cannot_be_removed_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        for fails in [&["unlock-keychain"], &["delete-generic-password"]] {
+            let (host, _) = space_with_keychain(home.path(), true, fails);
+            assert!(remove_generic(&host, "svc", "acct").is_err(), "{fails:?}");
+        }
+        // One that is not there is not an error.
+        let (host, _) = space_with_keychain(home.path(), false, &[]);
+        assert!(!remove_generic(&host, "svc", "acct").unwrap());
     }
 
     #[test]

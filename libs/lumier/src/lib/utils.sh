@@ -57,76 +57,33 @@ execute_remote_script() {
         return 1
     fi
 
-    # Only show VNC info in debug mode
-    if [ "${LUMIER_DEBUG:-0}" == "1" ]; then
-        echo "VNC password exported to VM: $vnc_password"
-    fi
-
-    # Set the shared folder path for the VM
+    # The VM always sees shared folders at this path, regardless of container path
+    local shared_folder_path=""
     if [ -n "$data_folder" ]; then
-        # VM always sees shared folders at this path, regardless of container path
         shared_folder_path="/Volumes/My Shared Files"
-        
-        # Only show path in debug mode
-        if [ "${LUMIER_DEBUG:-0}" == "1" ]; then
-            echo "Data folder path in VM: $shared_folder_path"
+    fi
+
+    # Everything goes over stdin: values quoted for bash, and nothing in the
+    # VM's process list.
+    local script_content
+    script_content=$(
+        printf 'set -- %q %q\n' "$vnc_password" "$data_folder"
+        printf 'export VNC_PASSWORD=%q\n' "$vnc_password"
+        if [ -n "$shared_folder_path" ]; then
+            printf 'export SHARED_FOLDER_PATH=%q\n' "$shared_folder_path"
         fi
-    else
-        shared_folder_path=""
+        printf 'export VNC_DEBUG=%q\n' "${LUMIER_DEBUG:-0}"
+        cat "$script_path"
+    ) || return 1
+
+    local errors=/dev/null
+    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
+        errors=/dev/stderr
+        echo "[DEBUG] Executing $script_path on $user@$host"
     fi
 
-    # Read the script content and prepend the shebang
-    script_content="#!/usr/bin/env bash\n"
-    # Always export VNC_PASSWORD
-    script_content+="export VNC_PASSWORD='$vnc_password'\n"
-    # Export SHARED_FOLDER_PATH only if we have a data folder path
-    if [ -n "$shared_folder_path" ]; then
-        script_content+="export SHARED_FOLDER_PATH='$shared_folder_path'\n"
-    fi
-    # Pass debug setting to the VM
-    script_content+="export VNC_DEBUG='${LUMIER_DEBUG:-0}'\n"
-    
-    # Add debug messages only if debug mode is enabled
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        script_content+="echo \"[DEBUG] Starting on-logon script execution...\"\n"
-    fi
-    
-    # Add the original script content
-    script_content+="$(<"$script_path")"
-    
-    # Add debug messages only if debug mode is enabled
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        script_content+="\necho \"[DEBUG] Finished executing on-logon script.\"\n"
-    fi
-    
-    # Print debug info only when debug mode is enabled
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        echo "[DEBUG] Executing remote script with content length: $(echo -n "$script_content" | wc -c) bytes"
-        echo "[DEBUG] Script path: $script_path"
-    fi
-    
-    # Use a here-document to send the script content
-    # We'll capture both stdout and stderr when debug is enabled
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        echo "[DEBUG] Connecting to $user@$host to execute script..."
-        sshpass -p "$password" ssh -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$user@$host" "bash -s -- '$vnc_password' '$data_folder'" 2>&1 <<EOF
-$script_content
-EOF
-    else
-        # Otherwise run quietly
-        sshpass -p "$password" ssh -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$user@$host" "bash -s -- '$vnc_password' '$data_folder'" 2>/dev/null <<EOF
-$script_content
-EOF
-    fi
-
-    # Print completion message only in debug mode
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        echo "[DEBUG] Script execution completed."
-    fi
-
-    # Check the exit status of the sshpass command
-    if [ $? -ne 0 ]; then
-        echo "Failed to execute script on remote host $host."
+    if ! sshpass -p "$password" ssh -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$user@$host" "bash -s" 2>"$errors" <<<"$script_content"; then
+        echo "Failed to execute script on remote host $host." >&2
         return 1
     fi
 }

@@ -1,0 +1,334 @@
+"""Entrypoints stop with their VM; guest setup verifies what it installs and fails loudly.
+
+The scripts run here with their fixed paths moved into a temporary directory
+and stand-ins for the system commands. The PowerShell tests need ``pwsh``. Run
+with ``python3 -m unittest discover libs/qemu-docker/tests``.
+"""
+
+import functools
+import hashlib
+import http.server
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WINDOWS_SETUP = ROOT / "windows" / "src" / "vm" / "setup"
+# Loops are bounded, so nothing survives a failing test for long.
+VM = """#!/bin/sh
+trap 'echo stopped >"{tmp}/vm.stopped"; exit 0' TERM
+[ -z "$VM_EXITS" ] || exit "$VM_EXITS"
+i=0
+while [ $i -lt 200 ]; do
+    [ -e "{tmp}/vm.crash" ] && exit 7
+    /bin/sleep 0.05
+    i=$((i + 1))
+done
+"""
+
+
+class ScriptTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.log = self.tmp / "output"
+        (self.tmp / "bin").mkdir()
+
+    def stub(self, name, body):
+        path = self.tmp / "bin" / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def script(self, source, paths):
+        text = (ROOT / source).read_text(encoding="utf-8")
+        for old, new in paths.items():
+            self.assertIn(old, text)
+            text = text.replace(old, new)
+        path = self.tmp / "script.sh"
+        path.write_text(text)
+        return path
+
+    def start(self, script, **env):
+        env = {"PATH": f"{self.tmp}/bin:{os.environ['PATH']}", **env}
+        with self.log.open("wb") as log:
+            process = subprocess.Popen(["bash", str(script)], stdout=log, stderr=log, env=env)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def wait_for_output(self, text):
+        deadline = time.monotonic() + 8
+        while text not in self.log.read_text(encoding="utf-8", errors="replace"):
+            self.assertLess(time.monotonic(), deadline, self.log.read_text(errors="replace"))
+            time.sleep(0.02)
+
+
+class EntrypointTest(ScriptTest):
+    READY = "Container running"
+
+    def entrypoint(self, flavor):
+        vm = self.tmp / "vm"
+        vm.write_text(VM.format(tmp=self.tmp))
+        vm.chmod(0o755)
+        self.stub("ps", "echo dnsmasq")
+        self.stub("grep", 'case "$1" in -oP) echo 192.0.2.1 ;; *) cat ;; esac')
+        self.stub("curl", 'echo "$*" >>"$CURL_LOG"; printf "%s" "$HTTP_STATUS"')
+        self.stub("sleep", "exec /bin/sleep 0.05")
+        self.stub("tail", "exec /bin/sleep 8")
+        self.stub("find", "true")
+        (self.tmp / "oem").mkdir(exist_ok=True)
+        paths = {"/run/cua-qmp": f"{self.tmp}/qmp", "/usr/bin/tini -s /run/entry.sh": str(vm)}
+        if flavor == "windows":
+            paths["/oem/"] = f"{self.tmp}/oem/"
+        return self.script(f"{flavor}/src/entry.sh", paths)
+
+    def boot(self, flavor, status="200", **env):
+        self.curl_log = self.tmp / "curl.log"
+        script = self.entrypoint(flavor)
+        return self.start(script, HTTP_STATUS=status, CURL_LOG=str(self.curl_log), **env)
+
+    def test_docker_stop_reaches_the_vm(self):
+        for flavor in ("linux", "windows"):
+            with self.subTest(flavor):
+                (self.tmp / "vm.stopped").unlink(missing_ok=True)
+                process = self.boot(flavor)
+                self.wait_for_output(self.READY)
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertTrue((self.tmp / "vm.stopped").exists())
+
+    def test_the_container_ends_with_the_vm(self):
+        process = self.boot("linux")
+        self.wait_for_output(self.READY)
+        (self.tmp / "vm.crash").touch()
+        self.assertEqual(process.wait(timeout=5), 7)
+
+    def test_a_vm_that_dies_while_booting_is_an_error(self):
+        for flavor in ("linux", "windows"):
+            for code, expected in (("0", 1), ("3", 3)):
+                with self.subTest(flavor=flavor, code=code):
+                    process = self.boot(flavor, status="000", VM_EXITS=code)
+                    self.assertEqual(process.wait(timeout=5), expected)
+
+    def test_the_readiness_probe_is_bounded(self):
+        for flavor in ("linux", "windows"):
+            with self.subTest(flavor):
+                self.boot(flavor)
+                self.wait_for_output(self.READY)
+                self.assertIn("--max-time 10", self.curl_log.read_text())
+
+    def android(self, **env):
+        runner = self.tmp / "vm"
+        runner.write_text(VM.format(tmp=self.tmp))
+        runner.chmod(0o755)
+        self.stub(
+            "adb",
+            'case "$*" in devices) echo "emulator-5554 device" ;; *getprop*) echo 1 ;;'
+            " *packages) echo com.example.cua.wallpaper ;; esac",
+        )
+        self.stub("pkill", "true")
+        self.stub("sleep", "exec /bin/sleep 0.05")
+        paths = {"/home/androidusr/docker-android/mixins/scripts/run.sh": str(runner)}
+        process = self.start(
+            self.script("android/src/entry.sh", paths), EMULATOR_DEVICE="Phone", **env
+        )
+        self.wait_for_output("control it over ADB")
+        return process
+
+    def test_android_ends_with_the_status_of_the_emulator(self):
+        process = self.android()
+        (self.tmp / "vm.crash").touch()
+        self.assertEqual(process.wait(timeout=5), 7)
+
+    def test_docker_stop_reaches_the_android_emulator(self):
+        process = self.android()
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertTrue((self.tmp / "vm.stopped").exists())
+
+
+class LinuxSetupTest(ScriptTest):
+    SETUP = "linux/src/vm/setup/"
+
+    def setUp(self):
+        super().setUp()
+        self.oem = self.tmp / "oem"
+        self.oem.mkdir()
+        # sudo without root: package and service commands do nothing here.
+        self.stub(
+            "sudo",
+            'case "$1" in apt-get|systemctl|ufw) exit 0 ;; chown) ls -l "$3" >>"$CHOWN_LOG"; exit 0 ;;'
+            ' install) shift; for a in "$@"; do shift; case "$a" in -o|root|-g|docker) ;;'
+            ' *) set -- "$@" "$a" ;; esac; done; exec install "$@" ;; esac; exec "$@"',
+        )
+        self.stub("sleep", "true")
+
+    def run_setup(self, name, **env):
+        script = self.script(self.SETUP + name, {"/opt/oem": str(self.oem)})
+        return self.start(script, **env).wait(timeout=30)
+
+    def test_a_failed_setup_step_fails_the_installation(self):
+        (self.oem / "setup.sh").write_text("exit 3\n")
+        self.assertNotEqual(self.run_setup("install.sh"), 0)
+        self.assertNotIn("Completed", self.log.read_text())
+
+        (self.oem / "setup-spacesd.sh").write_text("exit 3\n")
+        self.assertNotEqual(self.run_setup("setup.sh"), 0)
+        self.assertNotIn("Completed", self.log.read_text())
+
+        (self.oem / "setup-spacesd.sh").unlink()
+        self.assertNotEqual(self.run_setup("setup.sh"), 0)
+
+    def test_working_setup_steps_complete(self):
+        (self.oem / "setup.sh").write_text("true\n")
+        self.assertEqual(self.run_setup("install.sh"), 0, self.log.read_text())
+        (self.oem / "setup-spacesd.sh").write_text("true\n")
+        self.assertEqual(self.run_setup("setup.sh"), 0, self.log.read_text())
+
+    def install_spacesd(self, checksum=None):
+        archive = self.tmp / "archive"
+        with tarfile.open(archive, "w:gz") as tar:
+            member = tarfile.TarInfo("cua-spacesd")
+            member.size = 6
+            tar.addfile(member, io.BytesIO(b"daemon"))
+        digest = checksum or hashlib.sha256(archive.read_bytes()).hexdigest()
+        (self.tmp / "archive.sha256").write_text(f"{digest}  asset\n")
+        self.stub(
+            "curl",
+            'file=archive; out=/dev/stdout; while [ $# -gt 0 ]; do case "$1" in'
+            ' *.sha256) file=archive.sha256 ;; -o) out="$2" ;; esac; shift; done;'
+            f' cat "{self.tmp}/$file" >"$out"',
+        )
+        self.stub("sha256sum", 'exec shasum -a 256 "$@"')
+        self.stub("ufw", "true")
+        self.stub("uname", "echo x86_64")
+        for name in ("local", "etc/systemd/system", "etc/X11/Xsession.d"):
+            (self.tmp / name).mkdir(parents=True)
+        text = (ROOT / self.SETUP / "setup-spacesd.sh").read_text(encoding="utf-8")
+        for old, new in {
+            "/usr/local/bin": f"{self.tmp}/local",
+            "/etc/": f"{self.tmp}/etc/",
+            "/opt/oem": str(self.oem),
+        }.items():
+            self.assertIn(old, text)
+            text = text.replace(old, new)
+        script = self.tmp / "script.sh"
+        script.write_text(text)
+        return self.start(script, CHOWN_LOG=str(self.tmp / "chown.log")).wait(timeout=30)
+
+    @unittest.skipUnless(shutil.which("shasum"), "needs shasum")
+    def test_spacesd_with_the_published_checksum_is_installed(self):
+        self.assertEqual(self.install_spacesd(), 0, self.log.read_text())
+        self.assertEqual((self.tmp / "local" / "cua-spacesd").read_text(), "daemon")
+        token = self.tmp / "etc" / "cua" / "env-token"
+        self.assertRegex(token.read_text(), r"\A[0-9a-f]{64}\Z")
+        self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o640)
+        # The token was never written first and restricted later.
+        self.assertFalse((self.tmp / "chown.log").exists())
+
+    @unittest.skipUnless(shutil.which("shasum"), "needs shasum")
+    def test_spacesd_with_another_checksum_is_refused(self):
+        self.assertNotEqual(self.install_spacesd("0" * 64), 0)
+        self.assertFalse((self.tmp / "local" / "cua-spacesd").exists())
+
+
+class WindowsSetupTest(unittest.TestCase):
+    def test_every_tool_is_pinned(self):
+        tools = json.loads((WINDOWS_SETUP / "tools_config.json").read_text(encoding="utf-8"))
+        self.assertIn("git", tools)
+        for name, tool in tools.items():
+            with self.subTest(name):
+                self.assertRegex(tool.get("sha256", ""), r"\A[0-9a-f]{64}\Z")
+                for url in tool["mirrors"]:
+                    self.assertTrue(url.startswith("https://"), url)
+                    self.assertNotIn("latest", url)
+
+    def test_setup_only_runs_verified_downloads(self):
+        setup = (WINDOWS_SETUP / "setup.ps1").read_text(encoding="utf-8")
+        calls = re.findall(r"Invoke-DownloadFileFromAvailableMirrors (.*)", setup)
+        self.assertEqual(len(calls), 9)
+        for call in calls:
+            self.assertRegex(call, r"\A-mirrorUrls (\$\w+)\.mirrors -sha256 \1\.sha256 -outfile ")
+        for path in WINDOWS_SETUP.glob("*.ps*1"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"Invoke-Expression|DownloadString|\biex\b", path.name)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
+    def test_powershell_scripts_parse(self):
+        for path in sorted(WINDOWS_SETUP.glob("*.ps*1")):
+            with self.subTest(path.name):
+                result = self.pwsh(
+                    "$errors = $null; [void][System.Management.Automation.Language.Parser]::"
+                    f"ParseFile('{path}', [ref]$null, [ref]$errors); $errors; exit $errors.Count"
+                )
+                self.assertEqual(result.returncode, 0, result.stdout)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
+    def test_spacesd_is_unpacked_only_with_the_published_checksum(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with zipfile.ZipFile(root / "spacesd.zip", "w") as archive:
+                archive.writestr("cua-spacesd.exe", "daemon")
+            digest = hashlib.sha256((root / "spacesd.zip").read_bytes()).hexdigest()
+            (root / "spacesd.zip.sha256").write_text(f"{digest}  spacesd.zip\n")
+            self.assertEqual(self.install_spacesd(root, "good").returncode, 0)
+            self.assertEqual((root / "good" / "cua-spacesd.exe").read_text(), "daemon")
+            (root / "spacesd.zip.sha256").write_text("0" * 64 + "  spacesd.zip\n")
+            self.assertNotEqual(self.install_spacesd(root, "bad").returncode, 0)
+            self.assertFalse((root / "bad").exists())
+
+    def install_spacesd(self, root, name):
+        """The download step of setup-spacesd.ps1 against a local server."""
+        text = (WINDOWS_SETUP / "setup-spacesd.ps1").read_text(encoding="utf-8")
+        step = text[text.index("$zip = ") : text.index("$Exe = ")]
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), functools.partial(Handler, directory=str(root))
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            return self.pwsh(
+                f"""
+                $ErrorActionPreference = 'Continue'
+                Import-Module '{WINDOWS_SETUP / "setup-utils.psm1"}'
+                function Start-Sleep {{}}
+                $env:TEMP = '{root}/temp-{name}'
+                New-Item -ItemType Directory $env:TEMP | Out-Null
+                $script:LogFile = '{root}/log'
+                $InstallDir = '{root}/{name}'
+                $Url = 'http://127.0.0.1:{server.server_port}/spacesd.zip'
+                {step}
+                """
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def pwsh(self, script):
+        return subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Optional
 
@@ -81,6 +82,7 @@ class Endpoints:
         self.session = session
         self.server = server
         self._bridges: dict = {}
+        self._scratch: Optional[tempfile.TemporaryDirectory] = None
 
     @property
     def sandbox(self) -> Any:
@@ -126,8 +128,21 @@ class Endpoints:
             bridge = self._bridges[target] = PathBridge(url)
         return await bridge.start()
 
+    def scratch_dir(self) -> str:
+        """A private host directory of this episode, the same from setup to
+        evaluate, for upstream code that caches files. Removed by
+        :meth:`aclose`, or with the session when evaluate never ran."""
+        if self._scratch is None:
+            self._scratch = tempfile.TemporaryDirectory(
+                prefix="cua-bench-", ignore_cleanup_errors=True
+            )
+        return self._scratch.name
+
     async def aclose(self) -> None:
-        """Stop the bridges :meth:`host_port` started."""
+        """Stop the bridges :meth:`host_port` started and remove the scratch directory."""
+        scratch, self._scratch = self._scratch, None
+        if scratch is not None:
+            scratch.cleanup()
         bridges, self._bridges = list(self._bridges.values()), {}
         for bridge in bridges:
             await bridge.aclose()

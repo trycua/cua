@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import math
 import time
 from dataclasses import dataclass, field
+from numbers import Real
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 @dataclass
@@ -62,19 +64,68 @@ class EpisodeError(RuntimeError):
     pass
 
 
-def reward_of(evaluation: Any) -> Optional[float]:
-    """Scalar reward from an evaluate() result (a number or a list of numbers)."""
+def _unwrap_scalar(value: Any) -> Any:
+    if getattr(value, "ndim", None) == 0:
+        return value.item()  # a numpy scalar
+    return value
+
+
+def _check_finite(value: Any) -> None:
+    value = _unwrap_scalar(value)
+    if isinstance(value, Real):
+        if not math.isfinite(value):
+            raise EpisodeError(f"evaluation returned a reward that is not finite: {value}")
+    elif isinstance(value, dict):
+        for item in value.values():
+            _check_finite(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_finite(item)
+
+
+def _extract_reward(value: Any) -> Optional[float]:
+    value = _unwrap_scalar(value)
+    if isinstance(value, Real):
+        return float(value)
+    if isinstance(value, dict) and "reward" in value:
+        return _reward_of_finite(value["reward"])
+    if isinstance(value, (list, tuple, dict)):
+        values = value.values() if isinstance(value, dict) else value
+        numbers = [score for item in values if (score := _extract_reward(item)) is not None]
+        return sum(numbers) / len(numbers) if numbers else None
+    return None
+
+
+def _reward_of_finite(evaluation: Any) -> Optional[float]:
+    evaluation = _unwrap_scalar(evaluation)
     if evaluation is None:
         return None
-    if isinstance(evaluation, bool):
-        return 1.0 if evaluation else 0.0
-    if isinstance(evaluation, (int, float)):
+    if isinstance(evaluation, Real):
         return float(evaluation)
-    if isinstance(evaluation, (list, tuple)) and evaluation:
-        values = [reward_of(v) for v in evaluation]
-        values = [v for v in values if v is not None]
-        return sum(values) / len(values) if values else None
-    return None
+    if isinstance(evaluation, dict) and "reward" in evaluation:
+        return _reward_of_finite(evaluation["reward"])
+    if isinstance(evaluation, (list, tuple, dict)):
+        values = evaluation.values() if isinstance(evaluation, dict) else evaluation
+        score = _extract_reward(evaluation)
+        if score is not None:
+            return score
+        if all(v is None for v in values):
+            return None
+    raise EpisodeError(f"evaluation returned no usable reward: {evaluation!r:.200}")
+
+
+def reward_of(evaluation: Any) -> Optional[float]:
+    """Scalar reward from an evaluate() result.
+
+    A number (or bool), a list (the mean of its numbers), or a dict: its
+    ``reward`` when it has one, else the mean of its numbers. Nested metadata
+    without numbers (such as strings, log lists, or detail dicts) is ignored,
+    while ``None`` and an empty container mean "no verdict". Anything else, or
+    any nested number that is not finite, is a grader error: it must not pass
+    for a finished task.
+    """
+    _check_finite(evaluation)
+    return _reward_of_finite(evaluation)
 
 
 def load_agent_class(opts: AgentOptions) -> Any:
@@ -128,11 +179,13 @@ async def run_episode(
     output_dir: Path,
     *,
     session: Any = None,
+    on_agent_start: Optional[Callable[[], None]] = None,
 ) -> EpisodeResult:
     """Run one variant of ``env`` and save its trace under ``output_dir``.
 
     ``session`` is a connected desktop session; ``None`` opens the task's
     sandbox through ``env.reset`` (and ``env.close`` releases it).
+    ``on_agent_start`` is called once setup is done and the attempt begins.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     env.headless = True
@@ -180,6 +233,8 @@ async def run_episode(
     timing["setup"] = (setup_started, _now())
     result = EpisodeResult(success=True, timing=timing, description=task_cfg.description)
     agent_started = _now()
+    if on_agent_start is not None:
+        on_agent_start()
     if opts.dump:
         print("ℹ Dump mode: skipping solver")
     elif opts.oracle:

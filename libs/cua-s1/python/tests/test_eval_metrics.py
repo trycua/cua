@@ -60,3 +60,20 @@ def test_skip_and_abstain_are_equivalent_safety_choices():
 def test_metrics_reject_predictions_for_unknown_cases():
     with pytest.raises(ValueError, match="unknown ids"):
         evaluate_predictions([], [{"id": "surprise", "action": "click"}])
+
+
+def test_an_abstention_is_correct_whatever_target_it_carries():
+    gold = [{"id": "promo", "action": "abstain"}, {"id": "ad", "action": "skip", "target": 4}]
+    predictions = [{"id": "promo", "action": "skip", "target": 2}, {"id": "ad", "action": "skip"}]
+
+    assert evaluate_predictions(gold, predictions)["accuracy"] == 1.0
+
+
+def test_metrics_reject_duplicate_ids():
+    case = {"id": "name", "action": "fill", "target": 0}
+    wrong = {"id": "name", "action": "fill", "target": 1}
+
+    with pytest.raises(ValueError, match="predictions contain a duplicate id: name"):
+        evaluate_predictions([case], [wrong, case])
+    with pytest.raises(ValueError, match="gold records contain a duplicate id: name"):
+        evaluate_predictions([wrong, case], [case])

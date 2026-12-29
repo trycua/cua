@@ -233,7 +233,7 @@ def _compare_kicad_netlists(
     cand = _parse_kicad_netlist(candidate_content)
 
     if not ref["components"] and not ref["nets"]:
-        return 0.0 if (cand["components"] or cand["nets"]) else 1.0
+        return 0.0
 
     scores: List[float] = []
     if require_same_components:

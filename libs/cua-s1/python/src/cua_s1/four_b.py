@@ -398,6 +398,11 @@ class FourBModel:
         import torch
 
         modality = modality or self.modality
+        if modality == "multimodal" and self.modality != "multimodal":
+            raise ValueError(
+                "this model was loaded for text; scoring a screenshot needs "
+                "FourBModel(modality='multimodal')"
+            )
         assignment = assign_letters(options)
         letter_ids = self._letter_token_ids(assignment)
         messages = build_prompt(
@@ -410,7 +415,7 @@ class FourBModel:
             goal=goal,
         )
 
-        if modality == "multimodal" and self._processor is not None:
+        if modality == "multimodal":
             from PIL import Image
 
             image = Image.open(screenshot).convert("RGB")

@@ -87,10 +87,10 @@ jobs:
       - name: Fetch the feeds
         run: |
           set -euo pipefail
-          mkdir -p feed
-          for pattern in 'latest*.yml' 'beta*.yml' cua-spaces-appcast.xml cua-spaces-appcast-paused.xml; do
-            gh release download "$TAG" --pattern "$pattern" --dir feed --clobber --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
-          done
+          # A paused item lives only in cua-spaces-appcast-paused.xml: reading a
+          # failed download as "nothing is paused" would overwrite and lose it.
+          .github/scripts/download_published_assets.sh "$TAG" feed \
+            'latest*.yml' 'beta*.yml' cua-spaces-appcast.xml cua-spaces-appcast-paused.xml
           ls -l feed
           [ -n "$(ls feed)" ] || { echo "::error::no feed files on $TAG"; exit 1; }
       - name: Install xmllint
@@ -115,23 +115,31 @@ jobs:
           true
       - name: Upload the feeds
         if: ${{ !inputs.dry_run }}
+        env:
+          INPUT_STAGE: ${{ inputs.stage }}
         run: |
           set -euo pipefail
           . "$GITHUB_WORKSPACE/.github/scripts/retry.sh"
           shopt -s nullglob
-          files=(out/*.yml out/*.xml)
-          if [ ${#files[@]} -gt 0 ]; then
-            gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          # One file at a time, each read back before the next. An item moves
+          # between the live and the paused appcast, so the file it moves to
+          # goes first: a run that stops halfway leaves it in both, never in none.
+          appcasts=(out/cua-spaces-appcast.xml out/cua-spaces-appcast-paused.xml)
+          if [ "$INPUT_STAGE" = pause ]; then
+            appcasts=(out/cua-spaces-appcast-paused.xml out/cua-spaces-appcast.xml)
           fi
+          files=()
+          mkdir -p live
+          for f in out/*.yml "${appcasts[@]}"; do
+            [ -f "$f" ] || continue
+            retry gh release upload "$TAG" "$f" --clobber --repo "$GITHUB_REPOSITORY"
+            retry gh release download "$TAG" --pattern "$(basename "$f")" --dir live --clobber --repo "$GITHUB_REPOSITORY"
+            cmp "$f" "live/$(basename "$f")"
+            files+=("$f")
+          done
           while read -r name; do
             [ -n "$name" ] && gh release delete-asset "$TAG" "$name" --yes --repo "$GITHUB_REPOSITORY"
           done < out/deletions.txt
-          # Read back what is live.
-          mkdir -p live
-          for f in "${files[@]}"; do
-            retry gh release download "$TAG" --pattern "$(basename "$f")" --dir live --clobber --repo "$GITHUB_REPOSITORY"
-            cmp "$f" "live/$(basename "$f")"
-          done
           echo "Uploaded: ${files[*]:-nothing}" >> "$GITHUB_STEP_SUMMARY"
       - name: Dry run note
         if: ${{ inputs.dry_run }}

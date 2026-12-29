@@ -910,7 +910,7 @@ jobs:
             -s -k "$KEYCHAIN_PASSWORD" build.keychain > /dev/null 2>&1
           rm application.p12
 
-          CERT_COUNT=$(security find-identity -v -p codesigning build.keychain | grep -c "Developer ID Application" || echo 0)
+          CERT_COUNT=$(security find-identity -v -p codesigning build.keychain | grep -c "Developer ID Application" || true)
           if [ "$CERT_COUNT" -eq 0 ]; then
             echo "Error: no Developer ID Application certificate imported" >&2
             security find-identity -v -p codesigning build.keychain

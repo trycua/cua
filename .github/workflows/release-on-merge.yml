@@ -77,7 +77,9 @@ jobs:
           echo "Bump type: $BUMP_TYPE"
 
           # Get changed files
-          CHANGED_FILES=$(gh pr diff "$PR_NUMBER" --repo "$REPO" --name-only 2>/dev/null || true)
+          # Not `gh pr diff`: it refuses pull requests over 300 files. A failure
+          # stops the job, or a labelled release would be skipped in a green run.
+          CHANGED_FILES=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
 
           if [ -z "$CHANGED_FILES" ]; then
             echo "No changed files, skipping."

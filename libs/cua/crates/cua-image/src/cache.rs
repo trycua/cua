@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crate::digest::hex_of;
 use crate::error::{ImageError, Result};
+use crate::manifest::Descriptor;
 
 #[derive(Clone, Debug)]
 pub struct ImageCache {
@@ -51,8 +52,35 @@ impl ImageCache {
             .join(Self::hex(digest)?))
     }
 
-    pub fn has_blob(&self, digest: &str) -> bool {
-        self.blob_path(digest).is_ok_and(|p| p.exists())
+    /// Whether the blob `desc` describes is here, whole: one cut short (by a
+    /// power cut, a full disk) is not, and is downloaded again.
+    pub fn has_blob(&self, desc: &Descriptor) -> bool {
+        self.blob_path(&desc.digest)
+            .is_ok_and(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == desc.size))
+    }
+
+    /// [`ImageCache::has_blob`], its content checked against the digest too,
+    /// for a blob about to be unpacked and kept as the image: it was right
+    /// when it was downloaded, but a power cut may have left zeros in it. One
+    /// that is wrong is removed.
+    pub async fn has_intact_blob(&self, desc: &Descriptor) -> Result<bool> {
+        if !self.has_blob(desc) {
+            return Ok(false);
+        }
+        let path = self.blob_path(&desc.digest)?;
+        let blob = path.clone();
+        let (actual, _) = tokio::task::spawn_blocking(move || crate::digest::sha256_file(&blob))
+            .await
+            .map_err(|e| ImageError::Registry(e.to_string()))??;
+        if actual == desc.digest {
+            return Ok(true);
+        }
+        tracing::warn!(blob = %path.display(), "removing a damaged blob from the image cache");
+        match std::fs::remove_file(&path) {
+            // Another pull that found it damaged was first.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(false),
+        }
     }
 
     pub fn disk_dir(&self, manifest_digest: &str) -> Result<PathBuf> {

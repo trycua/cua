@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cua_image::cache::{CacheLock, LOCK_STALE};
-use cua_vmm::container::ledger::PullLedger;
+use cua_vmm::container::ledger::{PullLedger, PullRecord};
 use cua_vmm::disk::{self, CacheConfig, Space};
 use serde::Serialize;
 
@@ -250,6 +250,14 @@ fn runs_a_vm(dir: &Path) -> bool {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ),
         })
+}
+
+/// Whether two spellings name one image (`alpine:3.20` is
+/// `docker.io/library/alpine:3.20`): an engine need not list a tag the way it
+/// was pulled.
+fn same_image(a: &str, b: &str) -> bool {
+    let name = |r: &str| cua_image::rootfs::image_name(r).ok();
+    a == b || name(a).is_some_and(|a| Some(a) == name(b))
 }
 
 /// What the QEMU entries use.
@@ -863,6 +871,18 @@ impl Scanner {
                 ..Default::default()
             });
         }
+        // The reference of a recorded pull names another image now (the user
+        // pulled or built it again): that one is not the SDK's to remove.
+        let moved = |r: &PullRecord| {
+            images
+                .iter()
+                .any(|i| i.id != r.image_id && i.tags.iter().any(|t| same_image(t, &r.reference)))
+        };
+        // Whether `r` still speaks for image `i`. One whose reference moved on
+        // is left over from the SDK's pull, unless the user gave it a name.
+        let recorded = |r: &PullRecord, i: &docker::DockerImage| {
+            r.image_id == i.id && (i.tags.is_empty() || !moved(r))
+        };
         // Images the SDK wrote (labelled or in its own repositories) or
         // pulled (ledger). Nothing else is listed or touched.
         for i in &images {
@@ -871,7 +891,7 @@ impl Scanner {
                 .tags
                 .iter()
                 .any(|t| t.starts_with(docker::MANAGED_REPO_PREFIX));
-            let record = records.iter().find(|r| r.image_id == i.id);
+            let record = records.iter().find(|r| recorded(r, i));
             if (docker::is_managed(&i.labels) || ours_repo) && !this_home(&i.labels) {
                 continue;
             }
@@ -905,6 +925,7 @@ impl Scanner {
             // Remove by the SDK's own reference: an image the user also
             // tagged keeps its other names.
             let target = match (&kind[..], record) {
+                ("pulled-image", Some(r)) if moved(r) => image_target(i.id.clone()),
                 ("pulled-image", Some(r)) => image_target(r.reference.clone()),
                 _ => image_target(
                     i.tags
@@ -945,9 +966,10 @@ impl Scanner {
                 ..Default::default()
             });
         }
-        // Ledger records whose image is gone (removed outside the SDK).
+        // Ledger records whose image is gone (removed outside the SDK), or is
+        // the user's now.
         for r in &records {
-            if !images.iter().any(|i| i.id == r.image_id) {
+            if !images.iter().any(|i| recorded(r, i)) {
                 items.push(Item {
                     category: Category::DockerImages,
                     kind: "stale-record".into(),

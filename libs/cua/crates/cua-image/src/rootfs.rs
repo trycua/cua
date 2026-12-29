@@ -443,7 +443,7 @@ pub async fn pull(
             });
         }
         let blob = cache.blob_path(&layer.digest)?;
-        if !blob.exists() {
+        if !cache.has_intact_blob(layer).await? {
             client.blob_to_file(&pinned, layer, &blob).await?;
         }
         files.push(blob);
@@ -648,7 +648,7 @@ async fn fetch_layers(
     manifest: &crate::manifest::ImageManifest,
 ) -> Result<Vec<PathBuf>> {
     let layers = manifest.layers.iter();
-    let missing = total_size(layers.filter(|l| !cache.has_blob(&l.digest)));
+    let missing = total_size(layers.filter(|l| !cache.has_blob(l)));
     if missing > 0 {
         cua_vmm::disk::ensure_space(cache.root(), missing, &format!("pull {reference}"))
             .map_err(cua_vmm::VmmError::from)?;
@@ -665,7 +665,7 @@ async fn fetch_layers(
             });
         }
         let blob = cache.blob_path(&layer.digest)?;
-        if !blob.exists() {
+        if !cache.has_blob(layer) {
             cua_vmm::progress::report(
                 cua_vmm::progress::Progress::phase(cua_vmm::progress::Phase::Pulling)
                     .fraction(done as f64 / total as f64)

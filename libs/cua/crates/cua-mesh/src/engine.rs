@@ -196,7 +196,21 @@ struct PathState {
 /// every address it pings from), so the list is bounded.
 const MAX_CANDIDATES: usize = 64;
 
+/// How long a ping waits for its pong.
+const PING_EXPIRY: Duration = Duration::from_secs(10);
+/// Unanswered pings to one peer's endpoints past which it gets no more by
+/// asking. It names the endpoints and says when to ping them (a ping, a
+/// call-me-maybe), so without a limit it could aim this node's pings at
+/// anyone, at any rate. Discovery paces itself and does not stop here.
+const MAX_PENDING: usize = 256;
+
 impl PathState {
+    /// Forgets the pings no pong will come for.
+    fn expire_pending(&mut self, now: Instant) {
+        self.pending
+            .retain(|_, (_, at)| now.duration_since(*at) < PING_EXPIRY);
+    }
+
     /// The candidate `addr`, added when new. At the limit the least useful
     /// one goes: never the path in use, and those that answered last.
     fn learn(&mut self, addr: SocketAddr) -> &mut Candidate {
@@ -300,7 +314,9 @@ impl Peer {
 struct PeerTable {
     by_key: HashMap<PublicKey, Arc<Peer>>,
     by_addr: HashMap<Ipv6Addr, Arc<Peer>>,
-    by_disco: HashMap<PublicKey, Arc<Peer>>,
+    /// More than one peer may name the same disco key: only the node key is
+    /// proven to the coordinator, so a peer can claim another's.
+    by_disco: HashMap<PublicKey, Vec<Arc<Peer>>>,
     by_index: HashMap<u32, Arc<Peer>>,
 }
 
@@ -570,7 +586,10 @@ impl Engine {
                 _ => Arc::new(self.new_peer(info.clone())),
             };
             next.by_addr.insert(info.addr(), peer.clone());
-            next.by_disco.insert(info.disco_key, peer.clone());
+            next.by_disco
+                .entry(info.disco_key)
+                .or_default()
+                .push(peer.clone());
             next.by_index.insert(peer.index, peer.clone());
             next.by_key.insert(info.node_key, peer);
         }
@@ -616,7 +635,12 @@ impl Engine {
         if let Some(p) = table.by_key.remove(key) {
             let info = p.info.read().expect("info").clone();
             table.by_addr.remove(&info.addr());
-            table.by_disco.remove(&info.disco_key);
+            if let Some(same) = table.by_disco.get_mut(&info.disco_key) {
+                same.retain(|o| !Arc::ptr_eq(o, &p));
+                if same.is_empty() {
+                    table.by_disco.remove(&info.disco_key);
+                }
+            }
             table.by_index.remove(&p.index);
         }
         drop(table);
@@ -825,30 +849,35 @@ impl Engine {
         let Some(sender) = disco::sender(data) else {
             return;
         };
-        let Some(peer) = self
+        let mut named = self
             .peers
             .read()
             .expect("peers")
             .by_disco
             .get(&sender)
             .cloned()
-        else {
+            .unwrap_or_default();
+        if let Some(src) = relay_src {
+            named.retain(|p| p.key() == src);
+        }
+        // One disco key, so one sealer opens it for all of them.
+        let Some(msg) = named.first().and_then(|p| p.sealer.open(data)) else {
             return;
         };
-        if let Some(src) = relay_src
-            && src != peer.key()
-        {
-            return;
+        // Whose it is: a ping says, a pong answers a ping of ours.
+        match &msg {
+            Message::Ping { node, .. } => named.retain(|p| p.key() == *node),
+            Message::Pong { tx, .. } => {
+                named.retain(|p| p.path.lock().expect("path").pending.contains_key(tx));
+            }
+            Message::CallMeMaybe { .. } => {}
         }
-        let Some(msg) = peer.sealer.open(data) else {
+        let [peer] = named.as_slice() else {
             return;
         };
         let now = Instant::now();
         match msg {
-            Message::Ping { tx, node } => {
-                if node != peer.key() {
-                    return;
-                }
+            Message::Ping { tx, .. } => {
                 let observed = match path {
                     Path::Direct(a) => a,
                     Path::Relay => SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -869,7 +898,7 @@ impl Engine {
                     if fresh || unconfirmed {
                         // Ping back right away: a ping that got through
                         // means our ping back likely gets through too.
-                        self.ping(&peer, a);
+                        self.ping_asked(peer, a);
                         // The peer may have moved: check the current path
                         // too, so a silent one is noticed within a round
                         // trip or two (see `reselect`).
@@ -877,7 +906,7 @@ impl Engine {
                         if let Some(best) = best
                             && best != a
                         {
-                            self.ping(&peer, best);
+                            self.ping_asked(peer, best);
                         }
                     }
                 }
@@ -954,11 +983,23 @@ impl Engine {
                 peer.touch();
                 for e in targets.into_iter().take(32) {
                     if e.port() != 0 && !e.ip().is_unspecified() {
-                        self.ping(&peer, e);
+                        self.ping_asked(peer, e);
                     }
                 }
             }
         }
+    }
+
+    /// A ping the peer asked for, within [`MAX_PENDING`].
+    fn ping_asked(&self, peer: &Peer, addr: SocketAddr) {
+        {
+            let mut ps = peer.path.lock().expect("path");
+            ps.expire_pending(Instant::now());
+            if ps.pending.len() >= MAX_PENDING {
+                return;
+            }
+        }
+        self.ping(peer, addr);
     }
 
     fn ping(&self, peer: &Peer, addr: SocketAddr) {
@@ -969,8 +1010,7 @@ impl Engine {
         {
             let mut ps = peer.path.lock().expect("path");
             let now = Instant::now();
-            ps.pending
-                .retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(10));
+            ps.expire_pending(now);
             ps.pending.insert(tx, (addr, now));
             ps.learn(addr).last_ping = Some(now);
         }
@@ -1446,5 +1486,84 @@ mod lan_tests {
                 .map_err(|e| e.kind()),
             Err(io::ErrorKind::PermissionDenied)
         );
+    }
+}
+
+#[cfg(test)]
+mod hostile_peer_tests {
+    use super::*;
+    use crate::proto::NodeKind;
+
+    fn info(id: &NodeIdentity, disco_key: PublicKey) -> PeerInfo {
+        PeerInfo {
+            node_key: id.public(),
+            disco_key,
+            quic_pin: id.cert_pin(),
+            kind: NodeKind::Client,
+            machine_id: None,
+            name: "c".into(),
+            endpoints: vec![],
+            online: true,
+            version: crate::proto::VERSION,
+            grant: None,
+        }
+    }
+
+    /// A peer that asks for pings again and again (call-me-maybe names the
+    /// endpoints) gets a bounded number of them.
+    #[tokio::test]
+    async fn a_peer_cannot_make_this_node_ping_without_end() {
+        let e = Engine::new(NodeIdentity::generate().unwrap(), 0, false)
+            .await
+            .unwrap();
+        let theirs = NodeIdentity::generate().unwrap();
+        e.set_peers(vec![info(&theirs, theirs.disco.public())]);
+        let sealer = Sealer::new(&theirs.disco, &e.identity.disco.public());
+        for round in 0..40u16 {
+            let endpoints = (0..32)
+                .map(|i| SocketAddr::from(([127, 0, 0, 1], 20_000 + round * 32 + i)))
+                .collect();
+            let cmm = sealer.seal(&Message::CallMeMaybe { endpoints });
+            e.on_disco(Path::Relay, Some(theirs.public()), &cmm);
+        }
+        let peer = e.peer(&theirs.public()).unwrap();
+        let sent = peer.path.lock().unwrap().pending.len();
+        assert!((32..=256).contains(&sent), "{sent} pings");
+    }
+
+    /// A peer that claims another's disco key changes nothing for that one,
+    /// whichever the map lists last, nor when the claimant is removed.
+    #[tokio::test]
+    async fn a_claimed_disco_key_does_not_cut_off_its_owner() {
+        let e = Engine::new(NodeIdentity::generate().unwrap(), 0, false)
+            .await
+            .unwrap();
+        let owner = NodeIdentity::generate().unwrap();
+        let claimant = NodeIdentity::generate().unwrap();
+        let key = owner.disco.public();
+        e.set_peers(vec![info(&owner, key), info(&claimant, key)]);
+        let sealer = Sealer::new(&owner.disco, &e.identity.disco.public());
+        let ping_from = |addr: SocketAddr| {
+            let ping = sealer.seal(&Message::Ping {
+                tx: rand::random(),
+                node: owner.public(),
+            });
+            e.on_disco(Path::Direct(addr), None, &ping);
+            let peer = e.peer(&owner.public()).unwrap();
+            peer.path.lock().unwrap().candidates.contains_key(&addr)
+        };
+        assert!(ping_from(SocketAddr::from(([127, 0, 0, 1], 20_001))));
+        // Its pong counts too.
+        let peer = e.peer(&owner.public()).unwrap();
+        let (tx, addr) = {
+            let ps = peer.path.lock().unwrap();
+            let (tx, (addr, _)) = ps.pending.iter().next().expect("pinged back");
+            (*tx, *addr)
+        };
+        let pong = sealer.seal(&Message::Pong { tx, src: addr });
+        e.on_disco(Path::Direct(addr), None, &pong);
+        assert_eq!(peer.path(), Path::Direct(addr));
+        e.remove_peer(&claimant.public());
+        assert!(ping_from(SocketAddr::from(([127, 0, 0, 1], 20_002))));
     }
 }

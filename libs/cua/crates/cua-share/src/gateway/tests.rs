@@ -269,7 +269,7 @@ async fn public_links_expire_and_are_removed_on_stop() {
             .0,
         200
     );
-    r.store.remove_where(|s| s.handle == live.handle).unwrap();
+    r.store.remove_where(|s| s.handle == live.handle);
     assert_eq!(
         req(&r.sock, "GET", &format!("/share/pub/{}/", live.key), &[])
             .await
@@ -523,7 +523,7 @@ async fn a_stopped_share_ends_the_responses_it_is_sending() {
     let s = mk(Access::Public, Target::Port { port }, None);
     r.store.add(s.clone()).unwrap();
     let mut stream = open_stream(&r.sock, &format!("/share/pub/{}/events", s.key)).await;
-    r.store.remove_where(|o| o.handle == s.handle).unwrap();
+    r.store.remove_where(|o| o.handle == s.handle);
     let mut rest = Vec::new();
     let end = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
     assert!(end.is_ok(), "the response outlived its share");
@@ -541,7 +541,7 @@ async fn a_connection_that_is_done_with_a_share_outlives_it() {
     r.store.add(b.clone()).unwrap();
     // The relay sends requests for other shares over one connection.
     let mut conn = open_stream(&r.sock, &format!("/share/pub/{}/", a.key)).await;
-    r.store.remove_where(|o| o.handle == a.handle).unwrap();
+    r.store.remove_where(|o| o.handle == a.handle);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let next = format!(
         "GET /share/pub/{}/ HTTP/1.1\r\nhost: s1.share.test\r\nconnection: close\r\n\r\n",

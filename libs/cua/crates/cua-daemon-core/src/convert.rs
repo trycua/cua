@@ -140,9 +140,17 @@ pub fn dur(d: Duration) -> pbjson_types::Duration {
 }
 
 #[allow(dead_code)] // used by the server feature
+///
+/// Capped at [`MAX_WIRE_DURATION`]: callers add it to the current time, and
+/// a time past what the system clock can hold is a panic. A lifetime like
+/// that would also be saved, and panic again on every later look at it.
 pub fn from_dur(d: &pbjson_types::Duration) -> Duration {
-    Duration::new(d.seconds.max(0) as u64, d.nanos.max(0) as u32)
+    Duration::new(d.seconds.max(0) as u64, d.nanos.max(0) as u32).min(MAX_WIRE_DURATION)
 }
+
+/// The longest duration taken from the wire: 100 years, which means "for
+/// good" to every caller.
+pub const MAX_WIRE_DURATION: Duration = Duration::from_secs(100 * 365 * 86_400);
 
 /// Record → wire.
 pub fn info_to_pb(r: &SandboxRecord) -> pb::Sandbox {

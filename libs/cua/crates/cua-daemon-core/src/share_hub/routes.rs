@@ -193,14 +193,8 @@ impl ShareHub {
     }
 
     fn write_pending(&self, all: &[Pending]) -> Result<()> {
-        let path = self.pending_path();
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(all).unwrap_or_default())?;
-        std::fs::rename(tmp, path)?;
-        Ok(())
+        let json = serde_json::to_vec_pretty(all).map_err(|e| Error::Internal(e.to_string()))?;
+        Ok(cua_home::write_private(&self.pending_path(), &json)?)
     }
 
     fn take_pending(&self, id: &str) -> Option<Pending> {
@@ -247,27 +241,38 @@ impl ShareHub {
         self.home.join("share").join("usage.json")
     }
 
-    pub(crate) fn usage(&self) -> Usage {
-        std::fs::read(self.usage_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// The day's data; empty when there is no file yet. One that cannot be
+    /// read is an error: taken as empty, it would start the day's cap again.
+    pub(crate) fn usage(&self) -> Result<Usage> {
+        let path = self.usage_path();
+        let why = |e: &dyn std::fmt::Display| {
+            Error::Internal(format!(
+                "the data public shares moved today cannot be read ({}: {e}); repair or remove the file",
+                path.display()
+            ))
+        };
+        match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| why(&e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Usage::default()),
+            Err(e) => Err(why(&e)),
+        }
     }
 
     fn save_usage(&self, u: &Usage) {
         if !self.home.is_dir() {
             return;
         }
-        let path = self.usage_path();
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, serde_json::to_vec(u).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(tmp, path);
+        let saved = serde_json::to_vec(u)
+            .map_err(std::io::Error::from)
+            .and_then(|json| cua_home::write_private(&self.usage_path(), &json));
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, "could not save the data public shares moved today");
         }
     }
 
     /// Data public TCP shares moved today.
     pub fn used_today(&self) -> u64 {
-        let u = self.usage();
+        let u = self.usage().unwrap_or_default();
         if u.today.day == utc_day(now_secs()) {
             u.today.bytes
         } else {
@@ -405,6 +410,10 @@ impl ShareHub {
                 let mut all = self.read_pending();
                 // One waiting request per Space port: a repeat replaces it.
                 all.retain(|p| p.share.target != share.target);
+                if share.origin.is_some() {
+                    let waiting: Vec<Share> = all.iter().map(|p| p.share.clone()).collect();
+                    self.check_waiting_cap(rt, &waiting, &target)?;
+                }
                 all.push(Pending {
                     share: share.clone(),
                     req: CreateShare {
@@ -453,7 +462,7 @@ impl ShareHub {
                 Ok(())
             })?;
         }
-        let max_bytes = budget(&settings, &self.usage().today, &utc_day(now_secs()))
+        let max_bytes = budget(&settings, &self.usage()?.today, &utc_day(now_secs()))
             .map_err(Error::HostCapacity)?;
         // Cua's relay needs the cua.ai sign-in; the owner's own cloud does
         // not (the account only names the owner in lists and the audit).
@@ -892,26 +901,30 @@ impl ShareHub {
         }
         let settings = self.settings();
         let day = utc_day(now_secs());
-        let before = self.usage();
-        let mut usage = before.clone();
-        let mut over = usage.today.over(&day, settings.daily_cap_mib);
-        for (h, b) in &moved {
-            let last = usage.seen.get(h).copied().unwrap_or(0);
-            let delta = if *b >= last { b - last } else { *b };
-            over |= usage.today.add(&day, delta, settings.daily_cap_mib);
-            usage.seen.insert(h.clone(), *b);
-        }
-        let live: std::collections::HashSet<String> =
-            tcp.iter().map(|s| s.handle.clone()).collect();
-        usage.seen.retain(|h, _| live.contains(h));
-        if usage != before {
-            self.save_usage(&usage);
+        let mut over = false;
+        match self.usage() {
+            Ok(before) => {
+                let mut usage = before.clone();
+                over = usage.today.over(&day, settings.daily_cap_mib);
+                for (h, b) in &moved {
+                    let last = usage.seen.get(h).copied().unwrap_or(0);
+                    let delta = if *b >= last { b - last } else { *b };
+                    over |= usage.today.add(&day, delta, settings.daily_cap_mib);
+                    usage.seen.insert(h.clone(), *b);
+                }
+                let live: std::collections::HashSet<String> =
+                    tcp.iter().map(|s| s.handle.clone()).collect();
+                usage.seen.retain(|h, _| live.contains(h));
+                if usage != before {
+                    self.save_usage(&usage);
+                }
+            }
+            // Never written over. No share is made meanwhile, and each open
+            // one still ends at the bytes it was given.
+            Err(e) => tracing::warn!(error = %e, "the day's share data is not counted"),
         }
         let ended = |hub: &Self, handles: &[String], why: &str| {
-            let removed = hub
-                .store
-                .remove_where(|o| handles.contains(&o.handle))
-                .unwrap_or_default();
+            let removed = hub.store.remove_where(|o| handles.contains(&o.handle));
             for r in &removed {
                 hub.audit_record("system", why, r);
                 hub.release_forward(rt, r);
@@ -970,8 +983,7 @@ impl ShareHub {
     pub async fn remove_edge(&self, rt: &Runtime) -> Result<Vec<Share>> {
         let gone = self
             .store
-            .remove_where(|s| s.tcp.as_ref().is_some_and(|t| t.route == "edge"))
-            .map_err(|e| Error::Internal(e.to_string()))?;
+            .remove_where(|s| s.tcp.as_ref().is_some_and(|t| t.route == "edge"));
         for s in &gone {
             self.audit_record("user", "stop", s);
             self.release_forward(rt, s);

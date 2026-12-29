@@ -483,9 +483,7 @@ async fn a_space_that_goes_away_mid_splice_ends_the_connection() {
     .await;
     assert!(late.is_ok(), "a send after the end returned in time");
     // The share's record was removed with the Space: the next open is refused.
-    rig.store
-        .remove_where(|s| s.handle == share.handle)
-        .unwrap();
+    rig.store.remove_where(|s| s.handle == share.handle);
     assert!(matches!(open(&rig, &share).await, Err(404) | Err(429)));
 }
 
@@ -529,9 +527,7 @@ async fn a_stopped_share_ends_the_connections_it_has() {
         .await
         .unwrap();
     assert_eq!(read_bytes(&mut ws, 4).await, b"ping");
-    rig.store
-        .remove_where(|s| s.handle == share.handle)
-        .unwrap();
+    rig.store.remove_where(|s| s.handle == share.handle);
     assert!(ends(&mut ws).await, "the connection outlived its share");
     // Only that share's.
     kept.send(Message::Binary(b"pong".to_vec().into()))
@@ -574,4 +570,40 @@ async fn an_app_that_ignores_a_client_leaving_does_not_keep_the_splice() {
         .await
         .expect("the splice ended")
         .unwrap();
+}
+
+/// Every open connection may hold one message in memory: a message far larger
+/// than the relay ever sends ends the connection and never reaches the Space.
+#[tokio::test]
+async fn an_oversized_message_ends_the_connection() {
+    let rig = rig().await;
+    let (base, _) = echo_port().await;
+    rig.spaces.set(SPACE, PORT, &base);
+    let share = tcp_share(space_port());
+    rig.store.add(share.clone()).unwrap();
+
+    // The most the relay sends at once passes.
+    let mut ws = open(&rig, &share).await.expect("upgraded");
+    let most = vec![7u8; 256 * 1024];
+    ws.send(Message::Binary(most.clone().into())).await.unwrap();
+    assert_eq!(read_bytes(&mut ws, most.len()).await, most);
+
+    let _ = ws.send(Message::Binary(vec![7u8; 2 << 20].into())).await;
+    let back = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut back = 0;
+        while let Some(Ok(m)) = ws.next().await {
+            match m {
+                Message::Binary(b) => back += b.len(),
+                Message::Close(_) => break,
+                _ => {}
+            }
+            if back >= 2 << 20 {
+                break;
+            }
+        }
+        back
+    })
+    .await
+    .expect("ended");
+    assert_eq!(back, 0, "none of it reached the Space");
 }

@@ -12,9 +12,9 @@
 //! 20 to 30 s for a cold boot).
 //!
 //! What is in a golden image is its [`GoldenSpec`]; the spec's
-//! [`digest`](GoldenSpec::digest) names the checkpoint, so a changed spec is
-//! a different image and the old one is never mistaken for it
-//! ([`assess`]). It is rebuilt when:
+//! [`digest`](GoldenSpec::digest) and the build's id name the checkpoint, so
+//! a changed spec or a rebuild of the same one is a different image and the
+//! old one is never mistaken for it ([`assess`]). It is rebuilt when:
 //!
 //! - the base image, the Xcode version, a pinned tool or the runner version
 //!   changes (at once: jobs would otherwise run the wrong toolchain),
@@ -61,6 +61,19 @@ pub const MACOS_RECIPE: &str = include_str!("../../golden/macos.sh");
 
 /// The Space label that marks a golden build VM.
 pub const LABEL_GOLDEN_BUILD: &str = "cua-ci-golden";
+
+/// The Space label that names the pool a build or verification VM belongs
+/// to: the pool deletes the ones an interrupted build left.
+pub const LABEL_GOLDEN_OWNER: &str = "cua-ci-golden-pool";
+
+/// A new build's id. Two builds of one spec (a weekly refresh, a rebuild
+/// after failed forks) must not share checkpoint names: retiring the old
+/// image would delete the new one.
+pub fn new_build_id() -> String {
+    use rand::Rng as _;
+    let r: u32 = rand::rng().random();
+    format!("{r:08x}")
+}
 
 /// What is in a golden image.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,20 +167,22 @@ impl GoldenSpec {
         }
     }
 
-    /// The checkpoint of variant `i`.
-    pub fn checkpoint_name(&self, i: u32) -> String {
+    /// The checkpoint of variant `i` of the build `build`
+    /// ([`new_build_id`]).
+    pub fn checkpoint_name(&self, build: &str, i: u32) -> String {
         format!(
-            "cua-ci-golden-{}-{}-{}-v{}",
+            "cua-ci-golden-{}-{}-{}-{build}-v{i}",
             self.os.as_str(),
             self.arch,
             self.short(),
-            i
         )
     }
 
-    /// The image a fork starts from.
-    pub fn fork_image(&self, i: u32) -> String {
-        format!("checkpoint:{}", self.checkpoint_name(i))
+    /// Every checkpoint of the build `build`, by variant.
+    pub fn checkpoint_names(&self, build: &str) -> Vec<String> {
+        (0..self.variants())
+            .map(|i| self.checkpoint_name(build, i))
+            .collect()
     }
 
     /// What differs from `other`.
@@ -256,6 +271,19 @@ pub struct GoldenRecord {
     pub versions: BTreeMap<String, String>,
 }
 
+impl GoldenRecord {
+    /// Names this build, not only its content: the first checkpoint.
+    pub fn key(&self) -> &str {
+        self.checkpoints.first().unwrap_or(&self.digest)
+    }
+
+    /// `key` names this build. Slots saved by an earlier version carry the
+    /// digest.
+    pub fn is_key(&self, key: &str) -> bool {
+        key == self.key() || key == self.digest
+    }
+}
+
 /// What survives a restart: `golden.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoldenState {
@@ -272,6 +300,10 @@ pub struct GoldenState {
     /// The last build attempt (Unix ms), success or not.
     #[serde(default)]
     pub last_attempt_ms: u64,
+    /// The checkpoints a build is about to take; still here after it only
+    /// when the process ended in the middle, and then deleted.
+    #[serde(default)]
+    pub building: Vec<String>,
 }
 
 impl GoldenState {
@@ -292,9 +324,9 @@ impl GoldenState {
         Ok(())
     }
 
-    /// The key warm VMs carry (the current digest).
+    /// The key warm VMs carry (the current build's).
     pub fn key(&self) -> Option<String> {
-        self.current.as_ref().map(|r| r.digest.clone())
+        self.current.as_ref().map(|r| r.key().to_string())
     }
 }
 
@@ -487,6 +519,10 @@ pub fn lockfile_digests(paths: &[&Path]) -> BTreeMap<String, String> {
 
 /// What a refresh runs on.
 pub struct Refresh {
+    /// The pool it is for ([`LABEL_GOLDEN_OWNER`]).
+    pub pool: String,
+    /// The build's id ([`new_build_id`]).
+    pub build: String,
     /// Spaces.
     pub spaces: Arc<dyn Spaces>,
     /// Runner tarballs.
@@ -525,7 +561,7 @@ pub async fn refresh(
     in_use: &(dyn Fn(&str) -> bool + Sync),
 ) -> Result<Refreshed> {
     let t0 = r.clock.now_ms();
-    let name = format!("cua-ci-golden-build-{}", &spec.short()[..8]);
+    let name = format!("cua-ci-golden-build-{}", r.build);
     let build = r
         .spaces
         .create(&SpaceSpec {
@@ -537,9 +573,10 @@ pub async fn refresh(
             labels: BTreeMap::from([
                 (SPACE_LABEL_POOL.to_string(), LABEL_GOLDEN_BUILD.to_string()),
                 (LABEL_GOLDEN_BUILD.to_string(), spec.short()),
+                (LABEL_GOLDEN_OWNER.to_string(), r.pool.clone()),
             ]),
             timeout: Duration::from_secs(20 * 60),
-            create_id: format!("cua-ci:golden:{}", spec.short()),
+            create_id: format!("cua-ci:golden:{}", r.build),
             ..Default::default()
         })
         .await
@@ -548,20 +585,24 @@ pub async fn refresh(
     let out = build_in(r, spec, &id).await;
     // The build VM never outlives the refresh.
     let _ = r.spaces.delete(&id).await;
-    let (names, versions) = out?;
-
+    let names = spec.checkpoint_names(&r.build);
     // Verify: a fork answers, reports the pinned versions, and how fast.
-    let fork = verify_fork(r, spec, &names[0]).await;
-    let (fork_ms, vers) = match fork {
+    let out = match out {
+        Ok(versions) => verify_fork(r, spec, &names[0])
+            .await
+            .map(|(fork_ms, vers)| (versions, fork_ms, vers)),
+        Err(e) => Err(e),
+    };
+    let (mut versions, fork_ms, vers) = match out {
         Ok(v) => v,
         Err(e) => {
+            // Only this build's own; the current image is another build.
             for n in &names {
                 let _ = r.spaces.delete_checkpoint(n).await;
             }
             return Err(e);
         }
     };
-    let mut versions = versions;
     versions.extend(vers);
     let now = r.clock.now_ms();
     let record = GoldenRecord {
@@ -586,12 +627,9 @@ pub async fn refresh(
     Ok(Refreshed { record, retire })
 }
 
-/// The recipe inside the build VM, then the checkpoints.
-async fn build_in(
-    r: &Refresh,
-    spec: &GoldenSpec,
-    id: &str,
-) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+/// The recipe inside the build VM, then the checkpoints. Returns the
+/// versions the image reported.
+async fn build_in(r: &Refresh, spec: &GoldenSpec, id: &str) -> Result<BTreeMap<String, String>> {
     let g = |e: SpacesError| Error::Spaces(e);
     let probe = r.spaces.sh(id, guest::PROBE, SH_TIMEOUT).await.map_err(g)?;
     let probe = guest::parse_probe(&probe.stdout).map_err(Error::Guest)?;
@@ -684,13 +722,10 @@ async fn build_in(
             SH_TIMEOUT,
         )
         .await;
-    let mut names = Vec::new();
-    for i in 0..spec.variants() {
-        let n = spec.checkpoint_name(i);
+    for n in spec.checkpoint_names(&r.build) {
         r.spaces.checkpoint(id, &n).await.map_err(g)?;
-        names.push(n);
     }
-    Ok((names, vers))
+    Ok(vers)
 }
 
 /// The versions the image reports must match the pins of the spec.
@@ -726,19 +761,19 @@ async fn verify_fork(
     checkpoint: &str,
 ) -> Result<(u64, BTreeMap<String, String>)> {
     let t0 = r.clock.now_ms();
-    let name = format!("cua-ci-golden-verify-{}", &spec.short()[..8]);
+    let name = format!("cua-ci-golden-verify-{}", r.build);
     let row = r
         .spaces
         .create(&SpaceSpec {
             name,
             image: format!("checkpoint:{checkpoint}"),
             on: r.on.clone(),
-            labels: BTreeMap::from([(
-                SPACE_LABEL_POOL.to_string(),
-                LABEL_GOLDEN_BUILD.to_string(),
-            )]),
+            labels: BTreeMap::from([
+                (SPACE_LABEL_POOL.to_string(), LABEL_GOLDEN_BUILD.to_string()),
+                (LABEL_GOLDEN_OWNER.to_string(), r.pool.clone()),
+            ]),
             timeout: Duration::from_secs(5 * 60),
-            create_id: format!("cua-ci:golden-verify:{}", spec.short()),
+            create_id: format!("cua-ci:golden-verify:{}", r.build),
             ..Default::default()
         })
         .await

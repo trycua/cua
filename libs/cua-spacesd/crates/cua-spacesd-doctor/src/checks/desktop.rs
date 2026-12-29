@@ -14,10 +14,11 @@
 //! on screen by colour (no window-manager geometry assumptions) and checks
 //! the pixel under a click.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use cua_spacesd_client::diagnose::{Artifact, Check, Status};
-use cua_spacesd_client::{pb, Command, ScreenshotOptions};
+use cua_spacesd_client::{pb, Command, ScreenshotOptions, SpacesdClient};
 use serde_json::Value;
 
 use crate::{Ctx, Recorder};
@@ -1107,89 +1108,127 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
             "windows.launch_app",
             &["feature:launch_app"],
             Duration::from_secs(app.timeout_s.max(10) as u64 + 20),
-            async {
-                let response = ctx
-                    .client
-                    .windows()
-                    .launch_app(pb::LaunchAppRequest {
-                        app: Some(pb::AppSpec {
-                            app: Some(pb::app_spec::App::Executable(app.app.clone())),
-                        }),
-                        args: app.args.clone(),
-                        wait_for_window: Some(pbjson_types::Duration {
-                            seconds: app.timeout_s.max(10) as i64,
-                            nanos: 0,
-                        }),
-                        ..Default::default()
-                    })
-                    .await;
-                let response = match response {
-                    Ok(r) => r.into_inner(),
-                    Err(status) => {
-                        return Check::new(
-                            "windows.launch_app",
-                            Status::Fail,
-                            format!("LaunchApp {}: {}", app.app, status.message()),
-                        )
-                    }
-                };
-                let mut windows = response.windows.clone();
-                if windows.is_empty() {
-                    if let Some(w) = find_window(
-                        ctx,
-                        &app.window_match,
-                        Duration::from_secs(app.timeout_s.max(10) as u64),
-                    )
-                    .await
-                    {
-                        windows.push(w);
-                    }
-                }
-                // A crash dialog carries the app's name ("Firefox Crash
-                // Reporter"): the app did not come up.
-                let crashed: Vec<String> = windows
-                    .iter()
-                    .filter(|w| is_crash_window(&w.title))
-                    .map(|w| w.title.clone())
-                    .collect();
-                let matched = windows.iter().any(|w| {
-                    !is_crash_window(&w.title)
-                        && (w.title.contains(&app.window_match)
-                            || w.app
-                                .as_ref()
-                                .is_some_and(|a| a.name.contains(&app.window_match)))
-                });
-                // Close what we opened.
-                for w in &windows {
-                    let _ = ctx
-                        .client
-                        .windows()
-                        .close_window(pb::CloseWindowRequest {
-                            window: w.r#ref.clone(),
-                            force: true,
-                        })
-                        .await;
-                }
-                let check = Check::new(
-                    "windows.launch_app",
-                    super::verdict(matched && crashed.is_empty()),
-                    format!(
-                        "{}{} (pid {}) mapped {} window(s): {:?}",
-                        limited.as_deref().unwrap_or(""),
-                        app.app,
-                        response.pid,
-                        windows.len(),
-                        windows.iter().map(|w| w.title.clone()).collect::<Vec<_>>()
-                    ),
-                );
-                if crashed.is_empty() {
-                    check
-                } else {
-                    check.fix(format!("{} crashed on start: {crashed:?}", app.app))
-                }
-            },
+            launch_app(&ctx.client, &app, limited.as_deref()),
         )
         .await;
+    }
+}
+
+/// The windows whose title contains `title` (all when empty).
+async fn list_windows(client: &SpacesdClient, title: &str) -> Result<Vec<pb::WindowInfo>, String> {
+    let request = pb::ListWindowsRequest {
+        filter: Some(pb::WindowFilter {
+            title_contains: title.into(),
+            ..Default::default()
+        }),
+    };
+    match client.windows().list_windows(request).await {
+        Ok(listed) => Ok(listed.into_inner().windows),
+        Err(status) => Err(format!("ListWindows: {}", status.message())),
+    }
+}
+
+fn window_id(window: &pb::WindowInfo) -> &str {
+    window.r#ref.as_ref().map_or("", |r| r.id.as_str())
+}
+
+/// Launches `app`, waits for its window and closes what it opened. A window
+/// that was there before is the user's (their browser may be the same app) and
+/// is neither counted nor closed. `limited` goes in front of the result.
+pub async fn launch_app(
+    client: &SpacesdClient,
+    app: &cua_spacesd_client::manifest::LaunchApp,
+    limited: Option<&str>,
+) -> Check {
+    let id = "windows.launch_app";
+    let wait = app.timeout_s.max(10);
+    let before: HashSet<String> = match list_windows(client, "").await {
+        Ok(windows) => windows.iter().map(|w| window_id(w).to_owned()).collect(),
+        Err(e) => return Check::new(id, Status::Fail, e),
+    };
+    let opened = |windows: Vec<pb::WindowInfo>| -> Vec<pb::WindowInfo> {
+        windows
+            .into_iter()
+            .filter(|w| !before.contains(window_id(w)))
+            .collect()
+    };
+    let response = client
+        .windows()
+        .launch_app(pb::LaunchAppRequest {
+            app: Some(pb::AppSpec {
+                app: Some(pb::app_spec::App::Executable(app.app.clone())),
+            }),
+            args: app.args.clone(),
+            wait_for_window: Some(pbjson_types::Duration {
+                seconds: wait as i64,
+                nanos: 0,
+            }),
+            ..Default::default()
+        })
+        .await;
+    let response = match response {
+        Ok(r) => r.into_inner(),
+        Err(status) => {
+            return Check::new(
+                id,
+                Status::Fail,
+                format!("LaunchApp {}: {}", app.app, status.message()),
+            )
+        }
+    };
+    let mut windows = opened(response.windows);
+    let deadline = Instant::now() + crate::scaled(Duration::from_secs(wait as u64));
+    while windows.is_empty() {
+        if let Ok(listed) = list_windows(client, &app.window_match).await {
+            windows = opened(listed);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if windows.is_empty() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+    // A crash dialog carries the app's name ("Firefox Crash
+    // Reporter"): the app did not come up.
+    let crashed: Vec<String> = windows
+        .iter()
+        .filter(|w| is_crash_window(&w.title))
+        .map(|w| w.title.clone())
+        .collect();
+    let matched = windows.iter().any(|w| {
+        !is_crash_window(&w.title)
+            && (w.title.contains(&app.window_match)
+                || w.app
+                    .as_ref()
+                    .is_some_and(|a| a.name.contains(&app.window_match)))
+    });
+    // Close what we opened.
+    for w in &windows {
+        let _ = client
+            .windows()
+            .close_window(pb::CloseWindowRequest {
+                window: w.r#ref.clone(),
+                force: true,
+            })
+            .await;
+    }
+    let check = Check::new(
+        id,
+        super::verdict(matched && crashed.is_empty()),
+        format!(
+            "{}{} (pid {}) mapped {} new window(s): {:?}",
+            limited.unwrap_or(""),
+            app.app,
+            response.pid,
+            windows.len(),
+            windows.iter().map(|w| w.title.clone()).collect::<Vec<_>>()
+        ),
+    );
+    if crashed.is_empty() {
+        check
+    } else {
+        check.fix(format!("{} crashed on start: {crashed:?}", app.app))
     }
 }
 

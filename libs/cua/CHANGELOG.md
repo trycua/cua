@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.36.12](https://github.com/trycua/cua/compare/cua-sdk-v0.36.11...cua-sdk-v0.36.12) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench-rl, cua-s1, cua-vmm:** keep episodes, form fields and warm-start templates apart ([#11185](https://github.com/trycua/cua/issues/11185)) ([dadf422](https://github.com/trycua/cua/commit/dadf422a7f39daa62c758ab93f88cf65e29cb5f8))
+* **cua-daemon:** end deleted Space state and enforce provider network rules ([#11172](https://github.com/trycua/cua/issues/11172)) ([b4d85bc](https://github.com/trycua/cua/commit/b4d85bcf2c5ac6435def69f0b1a7e4971d96d431))
+* **cua-spaces:** keep every network block when an agent changes a Space, and judge exits by address ([#11191](https://github.com/trycua/cua/issues/11191)) ([1ea18e1](https://github.com/trycua/cua/commit/1ea18e188c40711c899c9ae9deacfeff6a25f6a3))
+* **cua:** harden snapshot copies, cloud host guards and pool handoff ([#11193](https://github.com/trycua/cua/issues/11193)) ([7edccc9](https://github.com/trycua/cua/commit/7edccc95d26978ac16a8e623f29eaf0b861f2fe3))
+* **cua:** keep guest network rules, bulk lanes, mirrors and thread logs correct across changes and crashes ([#11194](https://github.com/trycua/cua/issues/11194)) ([25e055e](https://github.com/trycua/cua/commit/25e055e915e0803850a02f196d927260e415d278))
+* **cua:** keep keys, pools, sessions and durable Spaces across races and re-creation ([#11169](https://github.com/trycua/cua/issues/11169)) ([e03ec82](https://github.com/trycua/cua/commit/e03ec821de14be9a1ac21df1626a5461a43f5aa4))
+* **cua:** one site grouping for teleport and Keyvault, check chaos kill targets ([#11165](https://github.com/trycua/cua/issues/11165)) ([7b89c02](https://github.com/trycua/cua/commit/7b89c02ee27ad504a0da2facd6a2632bfbeec01d))
+* **volume, cli, spacesd:** keep files, output and the access log whole when something fails ([#11183](https://github.com/trycua/cua/issues/11183)) ([24bdae3](https://github.com/trycua/cua/commit/24bdae381197a146e6e3c655aecd24c2c8e5d82a))
+
 ## [0.36.11](https://github.com/trycua/cua/compare/cua-sdk-v0.36.10...cua-sdk-v0.36.11) (2026-12-29)
 
 

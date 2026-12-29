@@ -136,6 +136,9 @@ fn generic_title(t: &str) -> bool {
 /// The subagents in `events`, in the order they started.
 pub fn fold<'a>(events: impl IntoIterator<Item = &'a AgentEvent>) -> Vec<Subagent> {
     let mut subs: Vec<Subagent> = vec![];
+    // What each has said, or its call returned, as it came: chunks may end
+    // or start in the space between two words.
+    let mut words: Vec<String> = vec![];
     for e in events {
         if is_subagent_call(e) {
             let id = e.tool_id.clone().unwrap_or_default();
@@ -158,6 +161,7 @@ pub fn fold<'a>(events: impl IntoIterator<Item = &'a AgentEvent>) -> Vec<Subagen
                         started_ms: e.ts_ms,
                         ended_ms: None,
                     });
+                    words.push(String::new());
                     subs.len() - 1
                 }
             };
@@ -186,37 +190,32 @@ pub fn fold<'a>(events: impl IntoIterator<Item = &'a AgentEvent>) -> Vec<Subagen
                 Some("failed") => {
                     s.state = "failed";
                     s.ended_ms = Some(e.ts_ms);
-                    s.result = e.text.as_deref().map(|t| one_line(t, RESULT_MAX));
+                    words[i] = e.text.clone().unwrap_or_default();
                 }
                 // The call returned. A background subagent has only started.
                 Some("completed") if !s.background => {
                     s.state = "done";
                     s.ended_ms = Some(e.ts_ms);
-                    s.result = e
-                        .text
-                        .as_deref()
-                        .map(|t| one_line(t, RESULT_MAX))
-                        .filter(|t| !t.is_empty());
+                    words[i] = e.text.clone().unwrap_or_default();
                 }
                 _ => {}
             }
             continue;
         }
         if let Some(p) = &e.parent_tool_id {
-            let Some(s) = subs.iter_mut().find(|s| &s.id == p) else {
+            let Some(i) = subs.iter().position(|s| &s.id == p) else {
                 continue;
             };
+            let s = &mut subs[i];
             match e.kind {
                 "tool_call" => {
                     s.steps += 1;
                     s.last_step = Some(e.tool_row().line);
+                    // What it says next is another message.
+                    words[i].push('\n');
                 }
                 "message" => {
-                    if let Some(t) = e.text.as_deref().filter(|t| !t.trim().is_empty()) {
-                        let r = s.result.get_or_insert_with(String::new);
-                        r.push_str(t);
-                        *r = one_line(r, RESULT_MAX);
-                    }
+                    words[i].push_str(e.text.as_deref().unwrap_or_default());
                 }
                 _ => {}
             }
@@ -247,7 +246,8 @@ pub fn fold<'a>(events: impl IntoIterator<Item = &'a AgentEvent>) -> Vec<Subagen
             _ => {}
         }
     }
-    for s in &mut subs {
+    for (s, words) in subs.iter_mut().zip(&words) {
+        s.result = Some(one_line(words, RESULT_MAX)).filter(|t| !t.is_empty());
         if s.title.is_empty() {
             s.title = "Subagent".into();
         }
@@ -409,6 +409,38 @@ mod tests {
                 .unwrap();
         let evs = [task_call(1, None, false), launched, gone];
         assert_eq!(fold(evs.iter())[0].state, "failed");
+    }
+
+    #[test]
+    fn a_subagents_words_keep_the_spaces_between_chunks() {
+        let child = |seq, text: &str| {
+            ev(
+                seq,
+                1,
+                json!({"_meta": {"claudeCode": {"parentToolUseId": "toolu_1"}}, "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
+            )
+        };
+        let evs = [
+            task_call(1, None, true),
+            child(2, "Found "),
+            child(3, "three"),
+            child(4, " "),
+            child(5, "files."),
+            child_tool(6),
+            child(7, "All read."),
+        ];
+        assert_eq!(
+            fold(evs.iter())[0].result.as_deref(),
+            Some("Found three files. All read.")
+        );
+        // What the call returned is the result, whatever was said before it.
+        let mut evs = evs.to_vec();
+        evs[0] = task_call(1, None, false);
+        evs.push(task_call(8, Some("completed"), false));
+        assert_eq!(
+            fold(evs.iter())[0].result.as_deref(),
+            Some("Found 3 files.")
+        );
     }
 
     #[test]

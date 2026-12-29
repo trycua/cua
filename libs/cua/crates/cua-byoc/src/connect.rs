@@ -461,15 +461,14 @@ async fn connect_sealed(
     };
 
     // 3. The checks, with the token in memory only (nothing is created).
-    let mut staged = target.clone();
-    staged.token = Some(token.expose().to_string());
-    p.stage_secret(&staged);
-    let _staged = crate::manager::StagedGuard(p);
-    if let Some(t) = staged.token.as_mut() {
+    let mut given = target.clone();
+    given.token = Some(token.expose().to_string());
+    let staged = clouds.stage(p, &given).await;
+    if let Some(t) = given.token.as_mut() {
         zeroize::Zeroize::zeroize(t);
     }
     let tested = p.test(&candidate).await;
-    drop(_staged);
+    drop(staged);
     if !tested.ok() {
         return Ok(outcome(
             clouds,

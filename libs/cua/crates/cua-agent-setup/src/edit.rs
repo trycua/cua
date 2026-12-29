@@ -206,7 +206,7 @@ fn write(
     let back = get(format, file, &out, path, name)?;
     if back.as_ref() != Some(value) {
         return Err(Error::Internal(format!(
-            "edit of {} did not round-trip (got {back:?})",
+            "edit of {} did not round-trip",
             file.display()
         )));
     }
@@ -728,7 +728,25 @@ fn to_cst(v: &Value) -> CstInputValue {
 
 fn parse_toml(file: &Path, text: &str) -> Result<toml_edit::DocumentMut> {
     text.parse::<toml_edit::DocumentMut>()
-        .map_err(|e| malformed(file, Format::Toml, e.to_string().trim()))
+        .map_err(|e| malformed(file, Format::Toml, toml_error(text, &e)))
+}
+
+/// What is wrong in `text` and where, without the line itself: these files
+/// hold API keys, and the error's own text quotes the line.
+pub(crate) fn toml_error(text: &str, e: &toml_edit::TomlError) -> String {
+    let what = e.message().trim().replace('\n', ", ");
+    let Some(before) = e.span().and_then(|s| text.get(..s.start)) else {
+        return what;
+    };
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    format!("{what} at line {line}, column {column}")
 }
 
 fn toml_container_ref<'a>(
@@ -954,6 +972,28 @@ mod tests {
         let out = upsert(Format::Json, p(), text, &["mcpServers"], "cua", &v).unwrap();
         let order = names(Format::Json, p(), &out, &["mcpServers"]).unwrap();
         assert_eq!(order, ["a", "cua", "z"]);
+    }
+
+    /// The files hold API keys: an error says where, never what is there.
+    #[test]
+    fn a_parse_error_never_quotes_the_file() {
+        for (format, text) in [
+            (Format::Toml, "model = \"x\"\n[env]\nKEY = \"sk-secret-1\n"),
+            (Format::Toml, "[env]\nKEY = sk-secret-1\n"),
+            (Format::Toml, "KEY = \"sk-secret-1\" \"\n"),
+            (Format::Json, "{\"KEY\": \"sk-secret-1\" \"}"),
+            (Format::Json, "{\"KEY\": sk-secret-1}"),
+            (Format::Yaml, "a:\n  KEY: \"sk-secret-1\n b: ]\n"),
+            (Format::Yaml, "KEY: sk-secret-1: x\n"),
+        ] {
+            let e = get(format, p(), text, &["env"], "KEY").unwrap_err();
+            let shown = format!("{e} {e:?}");
+            assert!(matches!(e, Error::Malformed { .. }), "{shown}");
+            assert!(!shown.contains("secret-1"), "{shown}");
+            if matches!(format, Format::Toml) {
+                assert!(shown.contains("line"), "{shown}");
+            }
+        }
     }
 
     #[test]

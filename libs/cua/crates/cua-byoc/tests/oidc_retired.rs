@@ -716,3 +716,49 @@ async fn failed_connect_and_test_do_not_poison_staged_hetzner_token() {
     );
     assert_eq!(token_store.load().as_deref(), Some("hcloud-good"));
 }
+
+/// Two connects of one cloud at once: each is checked with its own token
+/// alone, and the token saved is one whose checks passed on the link saved.
+#[tokio::test]
+async fn connects_at_the_same_time_never_swap_tokens() {
+    let (url, fake) = start_hetzner().await;
+    let home = tempfile::tempdir().unwrap();
+    let token_store = Arc::new(MemStore::default());
+    let store = Arc::new(Store::new(home.path()));
+    let clouds = Clouds::new(
+        home.path(),
+        vec![Arc::new(
+            Hetzner::with_endpoint(&url, token_store.clone(), None)
+                .with_poll(Duration::from_millis(10)),
+        ) as Arc<dyn CloudApi>],
+        store.clone(),
+    );
+    let target = |region: &str, token: &str| Target {
+        provider: "hetzner".into(),
+        region: Some(region.into()),
+        token: Some(token.into()),
+        ..Default::default()
+    };
+    let (a, b) = (target("fsn1", "tok-fsn1"), target("hel1", "tok-hel1"));
+    let (ra, rb) = tokio::join!(
+        clouds.connect(&a, false, None),
+        clouds.connect(&b, false, None)
+    );
+    ra.unwrap();
+    rb.unwrap();
+    // The same checks for both: half of the calls each, one after the other.
+    let used = fake.lock().unwrap().tokens.clone();
+    let (first, second) = used.split_at(used.len() / 2);
+    assert!(
+        !first.is_empty()
+            && first.iter().all(|t| t == "Bearer tok-fsn1")
+            && second.iter().all(|t| t == "Bearer tok-hel1"),
+        "{used:?}"
+    );
+    let saved = store.connection("hetzner").unwrap().unwrap();
+    assert_eq!(
+        token_store.load().unwrap(),
+        format!("tok-{}", saved.region),
+        "the link and its token are of one connect"
+    );
+}

@@ -805,10 +805,7 @@ impl Persistent {
     /// Forgets an external member's record (its key stops at once).
     fn drop_external(&self, rec: &AgentRecord) -> Result<()> {
         let _ = self.fail_open_tasks(rec, &format!("{} was removed", rec.name));
-        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-            all.retain(|a| a.name != rec.name)
-        })?;
-        Ok(())
+        self.forget_record(rec)
     }
 
     /// A `member_removed` note for `rec`, removed by `by`.

@@ -24,7 +24,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{AgentRecord, AgentSpec, MAX_SESSIONS, Persistent, locked_json};
+use super::{AgentRecord, AgentSpec, MAX_SESSIONS, Persistent};
 use crate::DriveResult as _;
 use crate::thread::claims::{ClaimEntries, Holder};
 use crate::thread::policy::{self, Right, Rights};
@@ -484,9 +484,7 @@ impl Persistent {
                 let mut spec = spec;
                 if let Ok(other) = self.get(&wanted) {
                     if self.space_is_gone(&other.space) {
-                        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-                            all.retain(|a| a.name != other.name)
-                        })?;
+                        self.forget_record(&other)?;
                     } else {
                         spec.name = self.free_key(&wanted)?;
                     }
@@ -1252,7 +1250,8 @@ impl Persistent {
 
     /// Records in the thread, authored by `caller`, a message already
     /// delivered to `name`'s running turn (queued behind it): the running
-    /// task keeps its place, so this is only a message the thread shows.
+    /// task keeps its place, so this is only a message the thread shows. The
+    /// `task` right is checked before the delivery, not here.
     /// None when it looks like a secret (never written).
     pub fn record_sent(&self, caller: &Caller, name: &str, text: &str) -> Result<Option<u64>> {
         let rec = self.get(name)?;

@@ -619,14 +619,19 @@ impl AgentTools {
         }
     }
 
-    /// `list_space_windows` and `stream_space_window` for one of this agent's own child Spaces. The window is shown
-    /// in this agent's Space (`into` is fixed here, whatever the arguments say): its Stream list, where the person
-    /// watches, streamed straight from the child. Any other Space is refused. These tools live here, on the host,
-    /// so a home whose image carries an older `cua` has them too.
-    async fn child_windows(&self, tool: &str, mut a: Value) -> Result<ToolOutcome> {
+    /// Whether `target` names this agent's own Space.
+    fn is_own_space(&self, target: &str) -> bool {
+        self.persistent
+            .spaces
+            .resolve(target)
+            .is_ok_and(|id| id.to_string() == self.space)
+    }
+
+    /// The id of `target` when it is a child Space of this agent's (made by it, or by one of those); any other
+    /// Space is refused. `what`: what the agent may do with its children only.
+    async fn child_space(&self, target: &str, what: &str) -> Result<String> {
         let spaces = &self.persistent.spaces;
-        let target = str_arg(&a, "space")?.to_string();
-        let info = spaces.find(&target).await.map_err(|_| {
+        let info = spaces.find(target).await.map_err(|_| {
             Error::invalid(format!(
                 "no Space {target:?} among yours: pass the name of a child Space you made"
             ))
@@ -634,9 +639,20 @@ impl AgentTools {
         let id = info.id.to_string();
         if !spaces.descendants(&self.space)?.contains(&id) {
             return Err(Error::invalid(format!(
-                "{target:?} is not a child Space of yours: you can only show windows of Spaces you made"
+                "{target:?} is not a child Space of yours: you can only {what} Spaces you made"
             )));
         }
+        Ok(id)
+    }
+
+    /// `list_space_windows` and `stream_space_window` for one of this agent's own child Spaces. The window is shown
+    /// in this agent's Space (`into` is fixed here, whatever the arguments say): its Stream list, where the person
+    /// watches, streamed straight from the child. Any other Space is refused. These tools live here, on the host,
+    /// so a home whose image carries an older `cua` has them too.
+    async fn child_windows(&self, tool: &str, mut a: Value) -> Result<ToolOutcome> {
+        let spaces = &self.persistent.spaces;
+        let target = str_arg(&a, "space")?.to_string();
+        let id = self.child_space(&target, "show windows of").await?;
         if let Some(o) = a.as_object_mut() {
             o.insert("space".into(), json!(id));
             if tool == "stream_space_window" {
@@ -652,17 +668,7 @@ impl AgentTools {
         let spaces = &self.persistent.spaces;
         let target = str_arg(&a, "space")?.to_string();
         let app = str_arg(&a, "app")?.to_string();
-        let info = spaces.find(&target).await.map_err(|_| {
-            Error::invalid(format!(
-                "no Space {target:?} among yours: pass the name of a child Space you made"
-            ))
-        })?;
-        let id = info.id.to_string();
-        if !spaces.descendants(&self.space)?.contains(&id) {
-            return Err(Error::invalid(format!(
-                "{target:?} is not a child Space of yours: you can only open apps in Spaces you made"
-            )));
-        }
+        let id = self.child_space(&target, "open apps in").await?;
         // The child's own driver tool (the same one `computer_launch` calls), on its desktop.
         let child = spaces.space(&id).await?;
         let mut arguments = Map::new();
@@ -856,6 +862,18 @@ impl AgentTools {
         if !cua_spaces::agents::github_auth::valid_host(host) {
             return Err(Error::invalid("`host` is not a valid GitHub host name"));
         }
+        // The repository is read before anyone is asked, so it must be in
+        // this agent's Space or in one it made.
+        let from = match a.get("from_space").and_then(Value::as_str) {
+            Some(s) if !self.is_own_space(s) => match self.child_space(s, "push code from").await {
+                Ok(id) => id,
+                Err(e) => {
+                    self.audit("denied", ht::REPO_PUSH, "not a Space of this agent's");
+                    return Err(e);
+                }
+            },
+            _ => self.space.clone(),
+        };
         let mut req = ht::PushRequest {
             repo: repo.into(),
             host: host.into(),
@@ -896,10 +914,7 @@ impl AgentTools {
             );
             return Err(conn.refusal());
         }
-        let from = a
-            .get("from_space")
-            .and_then(Value::as_str)
-            .unwrap_or(&self.space);
+        let from = from.as_str();
         let space = self.persistent.spaces.space(from).await?;
         let bundle = format!("/tmp/cua-push-{}.bundle", self.run_id);
         let m = ht::measure_in_space(&space, path, &bundle).await?;
@@ -1046,7 +1061,7 @@ impl ToolExtension for AgentTools {
                            "open_pr": {"type": "boolean", "description": "Open a pull request (default true)."},
                            "base": {"type": "string", "description": "Target branch (default: the repository's)."},
                            "host": {"type": "string", "description": "The GitHub host (default github.com; a GitHub Enterprise host name otherwise)."},
-                           "from_space": {"type": "string", "description": "The Space holding the repository (default: yours)."}}),
+                           "from_space": {"type": "string", "description": "The Space holding the repository: yours (the default) or a child Space you made."}}),
                     &["path", "repo", "branch"],
                 ),
                 false,

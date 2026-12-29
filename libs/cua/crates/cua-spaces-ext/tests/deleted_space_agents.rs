@@ -153,3 +153,121 @@ async fn an_agent_of_a_space_missing_from_the_registry_is_marked_gone_and_left_a
     p.remove("ada").await.unwrap();
     assert!(p.list().unwrap().is_empty());
 }
+
+struct Yes;
+impl cua_volume::Presence for Yes {
+    fn confirm(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+const MAC: &str = "relay:0123456789abcdef";
+
+/// Allows `ada` everything a person can allow an agent by name.
+fn allow_ada(fx: &Fx) {
+    let p = fx.spaces.persistent();
+    p.access().grant(&Yes, "ada", MAC, None).unwrap();
+    cua_spaces_ext::thread::grants::add(
+        &p.thread_store(&fx.space),
+        cua_spaces_ext::thread::grants::Grant {
+            key: cua_spaces_ext::thread::grants::key("ada", "install a package"),
+            agent: "ada".into(),
+            action: "install a package".into(),
+            approval: 1,
+            by: "owner".into(),
+            by_name: "Owner".into(),
+            ts_ms: cua_volume::now_ms(),
+            device: None,
+            from_phone: false,
+        },
+    )
+    .unwrap();
+    volume(fx)
+        .with_presence(std::sync::Arc::new(Yes))
+        .grant(
+            "agent:ada",
+            "agents/writer/outputs/",
+            cua_volume::Mode::Read,
+            None,
+            "",
+        )
+        .unwrap();
+}
+
+fn volume(fx: &Fx) -> cua_volume::Drive {
+    fx.spaces
+        .extension::<cua_spaces_ext::DriveExtension>()
+        .unwrap()
+        .drive()
+        .clone()
+}
+
+/// What an agent named `ada` is still allowed: computers, standing answers,
+/// Cua Volume grants.
+fn allowed(fx: &Fx) -> (bool, bool, bool) {
+    let p = fx.spaces.persistent();
+    (
+        p.access().live("ada", MAC).unwrap().is_some(),
+        cua_spaces_ext::thread::grants::find(
+            &p.thread_store(&fx.space),
+            "ada",
+            "install a package",
+        )
+        .unwrap()
+        .is_some(),
+        volume(fx)
+            .grants()
+            .unwrap()
+            .iter()
+            .any(|g| g.principal == "agent:ada" && !g.revoked),
+    )
+}
+
+#[tokio::test]
+async fn a_new_agent_does_not_inherit_what_a_removed_one_was_allowed() {
+    let fx = setup().await;
+    add_agent(&fx, "ada").await;
+    allow_ada(&fx);
+    // Another agent's access is its own.
+    let p = fx.spaces.persistent();
+    p.access().grant(&Yes, "bob", MAC, None).unwrap();
+    assert_eq!(allowed(&fx), (true, true, true));
+
+    call(&fx.mcp, "agent_remove", json!({"name": "ada"})).await;
+    add_agent(&fx, "ada").await;
+
+    assert_eq!(allowed(&fx), (false, false, false));
+    assert!(p.access().live("bob", MAC).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_name_freed_by_a_gone_space_is_not_allowed_anything() {
+    let fx = setup().await;
+    add_agent(&fx, "ada").await;
+    allow_ada(&fx);
+    // Its Space is gone, so the next `ada` takes the name over.
+    let path = fx.home.path().join("persistent").join("agents.json");
+    let mut all: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    all[0]["space"] = json!("local:home-deleted");
+    std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
+
+    add_agent(&fx, "ada").await;
+
+    assert_eq!(fx.spaces.persistent().get("ada").unwrap().space, fx.space);
+    assert_eq!(allowed(&fx), (false, false, false));
+}
+
+/// An older Cua removed the agent and left its computer access behind.
+#[tokio::test]
+async fn access_left_by_an_older_cua_does_not_pass_to_a_new_agent() {
+    let fx = setup().await;
+    add_agent(&fx, "ada").await;
+    allow_ada(&fx);
+    let path = fx.home.path().join("persistent").join("agents.json");
+    std::fs::write(&path, b"[]").unwrap();
+
+    add_agent(&fx, "ada").await;
+
+    let (computers, answers, _) = allowed(&fx);
+    assert_eq!((computers, answers), (false, false));
+}

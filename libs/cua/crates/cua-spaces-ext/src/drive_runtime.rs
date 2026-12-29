@@ -227,6 +227,23 @@ pub fn agent_context(spaces: &Spaces, agent: &str, space: Option<&str>) -> cua_v
     }
 }
 
+/// What the mounted volume of the Space `id` shows: the view of the agent
+/// that holds it, or the Space's own, with the named volumes the Space
+/// mounted. Every change of hands uses it, so the volume never shows more (or
+/// another folder) after an agent took it or gave it back.
+fn view_context(
+    spaces: &Spaces,
+    id: &str,
+    holder: Option<&str>,
+    access: &[cua_volume::MountAccess],
+) -> cua_volume::Context {
+    match holder {
+        Some(agent) => agent_context(spaces, agent, Some(id)),
+        None => space_context(spaces, id),
+    }
+    .with_mounts(access.to_vec())
+}
+
 /// What the mounts of a Space grant it in the Cua Volume.
 pub fn mount_access(
     mounts: &[cua_spaces::named_volumes::VolumeMount],
@@ -458,7 +475,7 @@ impl SpacesDrive for Spaces {
             ));
         let vfs = Vfs::new(
             drive,
-            space_context(self, &id).with_mounts(access.clone()),
+            view_context(self, &id, None, &access),
             svc.as_ref().map(|s| s.cache().clone()),
             svc.as_ref().map(|s| s.feed().clone()),
             &state,
@@ -564,7 +581,7 @@ impl SpacesDrive for Spaces {
                 return Ok(None);
             }
             m.holder = Some(agent.to_string());
-            let ctx = cua_volume::Context::agent(agent, Some(&id)).with_mounts(m.access.clone());
+            let ctx = view_context(self, &id, Some(agent), &m.access);
             (m.vfs().clone(), ctx, m.info(&id))
         };
         let switched = match tokio::time::timeout(VIEW_SWITCH_TIMEOUT, vfs.set_context(ctx)).await {
@@ -611,10 +628,9 @@ impl SpacesDrive for Spaces {
         let (vfs, ctx) = {
             let volumes = ext.runtime.volumes.lock().await;
             match volumes.get(&id) {
-                Some(m) if m.holder.as_deref() == Some(agent) => (
-                    m.vfs().clone(),
-                    cua_volume::Context::space(&id).with_mounts(m.access.clone()),
-                ),
+                Some(m) if m.holder.as_deref() == Some(agent) => {
+                    (m.vfs().clone(), view_context(self, &id, None, &m.access))
+                }
                 _ => return Ok(()),
             }
         };
@@ -968,5 +984,65 @@ mod unregistered_tests {
         let home = tempfile::tempdir().unwrap();
         let spaces = Spaces::builder().home(home.path()).build();
         assert!(space_is_unregistered(&spaces, "local:gone"));
+    }
+}
+
+#[cfg(test)]
+mod view_context_tests {
+    use super::{agent_context, space_context, view_context};
+    use cua_spaces::Spaces;
+    use cua_spaces::registry::VolumeSetting;
+    use cua_volume::acl::default_mode;
+    use cua_volume::{Mode, MountAccess};
+
+    /// Taking the volume and giving it back keep the Space's own folder (the
+    /// one with its id), its isolation and its Volume setting.
+    #[tokio::test]
+    async fn a_change_of_hands_keeps_the_rules_of_the_space() {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = Spaces::builder().home(home.path()).build();
+        let id = "local:work";
+        let own = format!(
+            "{}notes.md",
+            cua_volume::path::space_folder(&spaces.volume_space_id(id).unwrap())
+        );
+        let bare = format!("{}notes.md", cua_volume::path::space_folder(id));
+        assert_ne!(own, bare, "the folder carries the Space's id");
+        let access = vec![MountAccess {
+            prefix: "volumes/data/".into(),
+            mode: Mode::Read,
+        }];
+
+        for holder in [Some("ada"), None] {
+            let ctx = view_context(&spaces, id, holder, &access);
+            assert_eq!(
+                default_mode(&ctx, &own),
+                Some(Mode::ReadWrite),
+                "{holder:?}"
+            );
+            assert_eq!(default_mode(&ctx, &bare), None, "{holder:?}");
+            assert_eq!(default_mode(&ctx, "public/x"), None, "{holder:?}");
+            assert_eq!(
+                default_mode(&ctx, "volumes/data/x"),
+                Some(Mode::Read),
+                "{holder:?}"
+            );
+            let same = match holder {
+                Some(a) => agent_context(&spaces, a, Some(id)),
+                None => space_context(&spaces, id),
+            };
+            assert_eq!(ctx, same.with_mounts(access.clone()));
+        }
+
+        // Volume off: no folder of its own, whoever holds the volume.
+        spaces
+            .set_volume_setting(id, VolumeSetting::Off)
+            .await
+            .unwrap();
+        for holder in [Some("ada"), None] {
+            let ctx = view_context(&spaces, id, holder, &access);
+            assert_eq!(default_mode(&ctx, &own), None, "{holder:?}");
+            assert_eq!(default_mode(&ctx, &bare), None, "{holder:?}");
+        }
     }
 }

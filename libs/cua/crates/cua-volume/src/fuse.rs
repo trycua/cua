@@ -335,20 +335,22 @@ impl Filesystem for DriveFs {
         self.rt.spawn(async move {
             match vfs.readdir(ino.0).await {
                 Ok(entries) => {
-                    let mut all = vec![
-                        (ino.0, FileType::Directory, ".".to_string()),
-                        (ino.0, FileType::Directory, "..".to_string()),
-                    ];
-                    for (n, a) in entries {
+                    // An offset is where the next call goes on: past `.` (1),
+                    // past `..` (2), then past the inode it stands for.
+                    const DOTS: u64 = 2;
+                    for (at, name) in [(1, "."), (DOTS, "..")] {
+                        if offset < at && reply.add(ino, at, FileType::Directory, name) {
+                            return reply.ok();
+                        }
+                    }
+                    let last = offset.saturating_sub(DOTS);
+                    for (n, a) in crate::listing::after(entries, last) {
                         let kind = if a.is_dir {
                             FileType::Directory
                         } else {
                             FileType::RegularFile
                         };
-                        all.push((a.ino, kind, n));
-                    }
-                    for (i, (ino, kind, n)) in all.into_iter().enumerate().skip(offset as usize) {
-                        if reply.add(INodeNo(ino), (i + 1) as u64, kind, n) {
+                        if reply.add(INodeNo(a.ino), a.ino + DOTS, kind, n) {
                             break;
                         }
                     }

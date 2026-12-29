@@ -1196,14 +1196,15 @@ impl Session {
                 "names starting with {INTERNAL_PREFIX} are reserved"
             )));
         }
+        // First: whether a folder is empty is not for everyone to know.
+        let marker = format!("{folder}{FOLDER_MARKER}");
+        self.require(&marker, Mode::ReadWrite, "delete")?;
         let (files, folders) = self.drive.backend().list_dir(&folder).await?;
         let visible = files.iter().filter(|m| !is_internal(&m.key)).count()
             + folders.iter().filter(|f| !is_internal(f)).count();
         if visible > 0 {
             return Err(Error::Precondition(format!("{folder} is not empty")));
         }
-        let marker = format!("{folder}{FOLDER_MARKER}");
-        self.require(&marker, Mode::ReadWrite, "delete")?;
         match self.drive.backend().delete(&marker, Condition::None).await {
             Ok(()) | Err(Error::NotFound(_)) => {}
             Err(e) => return Err(e),
@@ -2069,6 +2070,21 @@ mod tests {
                 .unwrap_err();
             assert_eq!(e.tag(), "invalid_argument", "{marker}");
             assert!(b.head(&marker).await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_anothers_folder_does_not_say_whether_it_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = drive(dir.path());
+        d.session(Context::agent("ada", None))
+            .write("agents/ada/full/a.md", b"a".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let bob = d.session(Context::agent("bob", None));
+        for folder in ["agents/ada/full", "agents/ada/none"] {
+            let e = bob.rmdir(folder).await.unwrap_err();
+            assert_eq!(e.tag(), "forbidden", "{folder}");
         }
     }
 

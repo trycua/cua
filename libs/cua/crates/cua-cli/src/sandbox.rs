@@ -3839,18 +3839,19 @@ async fn exec_agentless(
             match c {
                 cua_sandbox_core::GuestOutput::Stdout(b) if json => stdout.extend(b),
                 cua_sandbox_core::GuestOutput::Stderr(b) if json => stderr.extend(b),
-                cua_sandbox_core::GuestOutput::Stdout(b) => {
-                    out.write_all(&b).ok();
-                    out.flush().ok();
-                }
+                cua_sandbox_core::GuestOutput::Stdout(b) => shell::write_through(out, &b)?,
                 cua_sandbox_core::GuestOutput::Stderr(b) => {
-                    std::io::stderr().write_all(&b).ok();
+                    shell::write_through(&mut std::io::stderr(), &b)?;
                 }
             }
         }
+        Ok(())
     };
-    let (code, ()) = tokio::join!(run, forward);
-    let code = i32::try_from(code?).unwrap_or(1);
+    // Output that cannot be written ends the command: dropping `run` does.
+    let code = match tokio::try_join!(async { Ok(run.await) }, forward) {
+        Ok((code, ())) => i32::try_from(code?).unwrap_or(1),
+        Err(e) => return shell::output_failed(e),
+    };
     if json {
         line(
             out,

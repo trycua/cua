@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.88.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.88.1...cua-driver-rs-v0.88.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-driver:** keep skill hints on the local CLI for source builds ([#11214](https://github.com/trycua/cua/issues/11214)) ([ae153bc](https://github.com/trycua/cua/commit/ae153bcce57645c4ddf3d2f86f7942c69093e711)), closes [#4066](https://github.com/trycua/cua/issues/4066)
+* **cua-driver:** skip window inheritance for desktop actions in run_steps ([#11202](https://github.com/trycua/cua/issues/11202)) ([03f0389](https://github.com/trycua/cua/commit/03f0389da6d50f1baf4a4d0a120b92804a0b02eb))
+* **cua-driver:** use the shipped CLI name in release installer messages ([#11211](https://github.com/trycua/cua/issues/11211)) ([c435c92](https://github.com/trycua/cua/commit/c435c92d29cd1473be58d3dafb858f287c469668)), closes [#2215](https://github.com/trycua/cua/issues/2215)
+
 ## [0.88.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.88.0...cua-driver-rs-v0.88.1) (2026-12-29)
 
 

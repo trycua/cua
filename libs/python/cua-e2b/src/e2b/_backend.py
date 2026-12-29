@@ -1555,15 +1555,20 @@ class CuaBackend:
         """The cua client, opened once for the process. The sync API runs on
         its own event-loop thread, so the first caller (from any loop) opens
         it and the others wait on that result."""
-        if self._c is not None:
-            return self._c
-        with self._guard:
-            fut = self._opening
-            owner = fut is None
-            if owner:
-                fut = self._opening = concurrent.futures.Future()
-        if not owner:
-            return await asyncio.wrap_future(fut)
+        while True:
+            if self._c is not None:
+                return self._c
+            with self._guard:
+                opening = self._opening
+                if opening is None:
+                    fut = self._opening = concurrent.futures.Future()
+                    break
+            # Shielded: a waiter that is cancelled must not cancel the result
+            # that the others wait for.
+            c = await asyncio.shield(asyncio.wrap_future(opening))
+            if c is not None:
+                return c
+            # The caller that was opening it was cancelled: open it here.
         try:
             import cua
 
@@ -1580,7 +1585,10 @@ class CuaBackend:
         except BaseException as e:
             with self._guard:
                 self._opening = None  # a later call may try again
-            fut.set_exception(e)
+            if isinstance(e, Exception):
+                fut.set_exception(e)
+            else:  # cancelled or interrupted: that is about this caller only
+                fut.set_result(None)
             raise
 
     async def _daemon_or_embedded(self, cua, address):

@@ -3,6 +3,7 @@ cua did not create, and no name escapes the state directory."""
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import os
@@ -246,8 +247,16 @@ elif args[0] == "delete":
     shutil.rmtree(vms / args[1])
 elif args[0] == "run":
     print("vnc://:secret@127.0.0.1:61777", flush=True)
+    if os.environ.get("FAKE_TART_NOISE"):
+        for stream in (sys.stdout, sys.stderr):
+            stream.write("log line\\n" * 100_000)
+            stream.flush()
+        (home / "wrote-all").touch()
     time.sleep(30)
 elif args[0] == "ip":
+    if os.environ.get("FAKE_TART_NO_IP"):
+        (home / "ip-pid").write_text(str(os.getpid()))
+        time.sleep(30)
     print("192.168.64.2")
 """
 
@@ -345,6 +354,29 @@ async def test_a_persistent_tart_vm_survives_stop(tart_host, runtime_opt, start_
     assert (tart_host.vms / "dev").exists()
     await Sandbox.delete("dev")
     assert not (tart_host.vms / "dev").exists()
+
+
+async def test_a_noisy_tart_vm_does_not_stop_at_a_full_pipe(tart_host, monkeypatch):
+    monkeypatch.setenv("FAKE_TART_NOISE", "1")
+    runtime = TartRuntime()
+    await runtime.start(IMAGE, "dev", ephemeral=True)
+    try:
+        for _ in range(100):
+            if (tart_host.home / "wrote-all").exists():
+                break
+            await asyncio.sleep(0.05)
+        assert (tart_host.home / "wrote-all").exists()
+    finally:
+        await runtime.stop("dev")
+
+
+async def test_a_tart_ip_that_hangs_is_ended(tart_host, monkeypatch):
+    monkeypatch.setenv("FAKE_TART_NO_IP", "1")
+    pid_file = tart_host.home / "ip-pid"
+    # The timeout is its argument plus 10 seconds.
+    assert await TartRuntime()._get_ip("dev", timeout=-8) is None
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)  # signal 0 only asks if it runs
 
 
 async def test_a_failed_tart_boot_leaves_no_vm(tart_host, monkeypatch):

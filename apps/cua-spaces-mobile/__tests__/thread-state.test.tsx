@@ -4,7 +4,7 @@
 import { act, render, waitFor } from "@testing-library/react-native";
 
 import { createDemoBackend } from "../src/data/demo/backend";
-import type { Backend, SpaceList, ThreadEntry, ThreadPage } from "../src/data/types";
+import type { AgentMember, Backend, SpaceList, ThreadEntry, ThreadPage } from "../src/data/types";
 import { BackendProvider, clearThreadMemory, useSpaceList, useThread, type ThreadState } from "../src/state/backend";
 
 const entry = (seq: number, space: string): ThreadEntry =>
@@ -172,5 +172,45 @@ describe("the list of Spaces", () => {
     await act(async () => asked[1]!(list("new")));
     await act(async () => asked[0]!(list("old")));
     expect(l.list?.machines[0]?.id).toBe("new");
+  });
+});
+
+describe("the agents of a thread", () => {
+  it("an older answer that comes late is not shown over a newer one", async () => {
+    const asked: ((m: AgentMember[]) => void)[] = [];
+    const agent = (seqs: number[]) => [{ name: "claude", needsYou: seqs.map((seq) => ({ seq })) }] as unknown as AgentMember[];
+    const b = backendWith((_id, o) => (o?.limit === 100 ? Promise.resolve(pageOf(range(1, 1, "a"))) : o?.followMs ? never : Promise.resolve(pageOf([]))), {
+      members: () => new Promise((r) => asked.push(r)),
+    });
+    await render(ui(b, "a"));
+    await waitFor(() => expect(asked).toHaveLength(1));
+    await act(() => state.refresh());
+    expect(asked).toHaveLength(2);
+    // The approval was answered between the two reads.
+    await act(async () => asked[1]!(agent([])));
+    await act(async () => asked[0]!(agent([7])));
+    expect(state.members[0]!.needsYou).toEqual([]);
+  });
+
+  it("scrolling up reads one earlier page at a time, and one that fails is asked for again", async () => {
+    const before: { ok(p: ThreadPage): void; no(e: Error): void }[] = [];
+    const b = backendWith((_id, o) => {
+      if (o?.before) return new Promise((ok, no) => before.push({ ok, no }));
+      return o?.limit === 100 ? Promise.resolve(pageOf(range(101, 110, "a"), true)) : never;
+    });
+    await render(ui(b, "a"));
+    await waitFor(() => expect(state.hasMoreBefore).toBe(true));
+    const first = state.loadEarlier();
+    const second = state.loadEarlier();
+    expect(before).toHaveLength(1);
+    before[0]!.no(new TypeError("Network request failed"));
+    await expect(Promise.all([first, second])).resolves.toBeDefined();
+    const again = state.loadEarlier();
+    expect(before).toHaveLength(2);
+    await act(async () => {
+      before[1]!.ok(pageOf(range(100, 100, "a")));
+      await again;
+    });
+    expect(state.entries[0]!.seq).toBe(100);
   });
 });

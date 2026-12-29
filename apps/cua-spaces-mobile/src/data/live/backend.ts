@@ -212,6 +212,30 @@ export function createLiveBackend(d: LiveDeps): Backend {
     why: { sleep: "Putting a Space to sleep from the phone is not available yet." },
   };
 
+  /** The last change to who each Space is shared with, by Space. */
+  const sharing = new Map<string, Promise<void>>();
+  async function changeShare(spaceId: string, address: string, role: "editor" | "viewer"): Promise<void> {
+    // The relay keeps addresses in lower case: another spelling would be a second entry, and the old role would stay.
+    const email = address.trim().toLowerCase();
+    const s = await spaceOf(spaceId);
+    const token = await d.token();
+    const sess = await d.deviceSession();
+    const row = (await d.relay.machines(token, sess)).find((m) => m.id === s.machine.id);
+    // The change below replaces the whole list, and only the owner's view has the list as it is now: without it everyone
+    // else would lose access.
+    if (row?.role !== "owner") throw new Error("Could not read who this Space is shared with. Pull to refresh and try again.");
+    const allow = new Set(row.allow ?? []);
+    const viewers = new Set(row.viewers ?? []);
+    if (role === "editor") {
+      allow.add(email);
+      viewers.delete(email);
+    } else {
+      viewers.add(email);
+      allow.delete(email);
+    }
+    await d.relay.patchMachine(token, s.machine.id, { allow: [...allow], viewers: [...viewers] }, sess);
+  }
+
   return {
     kind: "live",
     capabilities,
@@ -482,26 +506,15 @@ export function createLiveBackend(d: LiveDeps): Backend {
     async sleep() {
       throw new Error(capabilities.why.sleep);
     },
-    async share(spaceId, address, role) {
-      // The relay keeps addresses in lower case: another spelling would be a second entry, and the old role would stay.
-      const email = address.trim().toLowerCase();
-      const s = await spaceOf(spaceId);
-      const token = await d.token();
-      const sess = await d.deviceSession();
-      const row = (await d.relay.machines(token, sess)).find((m) => m.id === s.machine.id);
-      // The change below replaces the whole list, and only the owner's view has the list as it is now: without it everyone
-      // else would lose access.
-      if (row?.role !== "owner") throw new Error("Could not read who this Space is shared with. Pull to refresh and try again.");
-      const allow = new Set(row.allow ?? []);
-      const viewers = new Set(row.viewers ?? []);
-      if (role === "editor") {
-        allow.add(email);
-        viewers.delete(email);
-      } else {
-        viewers.add(email);
-        allow.delete(email);
-      }
-      await d.relay.patchMachine(token, s.machine.id, { allow: [...allow], viewers: [...viewers] }, sess);
+    share(spaceId, address, role) {
+      // Each change replaces the whole list with the one it read, so changes to a Space go one after another: two at once
+      // would both start from the same list, and the second would undo the first.
+      const mine = (sharing.get(spaceId) ?? Promise.resolve()).then(() => changeShare(spaceId, address, role));
+      sharing.set(
+        spaceId,
+        mine.catch(() => {}),
+      );
+      return mine;
     },
   };
 }

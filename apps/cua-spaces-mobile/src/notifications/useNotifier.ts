@@ -58,6 +58,8 @@ export function useNotifier(): void {
   useEffect(() => {
     if (!list || !needsYouOn) return;
     const waiting = list.spaces.filter((x) => x.tone === "you").map((x) => x.id);
+    // The alert about a Space with no entry of its own to name: once the Space stops waiting, the next time is news again.
+    for (const key of [...seen.current]) if (key.endsWith("#") && !waiting.includes(key.slice(0, -1))) seen.current.delete(key);
     // Only entries that appear after the app has the first list notify: opening the app is not news.
     old.current = new Set(old.current ? waiting.filter((id) => old.current!.has(id)) : waiting);
     const quiet = new Set(old.current);

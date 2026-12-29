@@ -64,3 +64,23 @@ describe("whose data is on this phone", () => {
     jest.useRealTimers();
   });
 });
+
+describe("an account that leaves while it is being settled", () => {
+  it("wipes, forgets and registers nothing from then on: all of it is the next account's", async () => {
+    for (const leaveAt of ["read", "check"] as const) {
+      const s = setup({ state: "pending", code: null, expiresAt: null });
+      await s.store.set("owner", "ada");
+      const clear = jest.spyOn(s.store, "clear");
+      if (leaveAt === "read") s.store.close();
+      else
+        s.device.check.mockImplementation(async () => {
+          s.store.close();
+          return { state: "pending", code: null, expiresAt: null };
+        });
+      expect(await s.run("ada")).toEqual({ state: "refused", message: "Signed out." });
+      expect(clear).not.toHaveBeenCalled();
+      expect(s.forgetRegistration).not.toHaveBeenCalled();
+      expect(s.device.enroll).not.toHaveBeenCalled();
+    }
+  });
+});

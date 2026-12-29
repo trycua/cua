@@ -101,4 +101,15 @@ describe("alerts for what waits on you", () => {
     await postNeedsYou({ spaceName: "x", payload: { spaceId: "relay:0", seq: 7, kind: "approval" }, text: "approval 7" });
     expect(schedule.mock.calls.map((c) => c[0].content.categoryIdentifier)).toEqual([undefined, "needs-you"]);
   });
+
+  it("a Space that waits with nothing to name alerts again the next time it waits", async () => {
+    mockList.current = list("idle");
+    const { show } = await mount(jest.fn().mockResolvedValue([]));
+    await show(list("you"));
+    await show(list("you"));
+    expect(posted()).toEqual(["Waiting for you"]);
+    await show(list("idle"));
+    await show(list("you"));
+    expect(posted()).toEqual(["Waiting for you", "Waiting for you"]);
+  });
 });

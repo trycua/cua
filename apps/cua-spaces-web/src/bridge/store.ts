@@ -9,7 +9,7 @@
  * `state/cloud.tsx` does. Hooks read it with `useSyncExternalStore`.
  */
 
-import { accountOf, setStorageAccount, signOutStorage } from "../lib/account-storage";
+import { accountOf, accountWatch, onAccountLeft, setStorageAccount, signOutStorage } from "../lib/account-storage";
 import { getDriver, hiddenSpaceIdsNow, onHiddenSpacesChange } from "../lib/prepare/store";
 import { cloudsInput, cloudsView } from "./clouds";
 import { Reads } from "./reads";
@@ -200,6 +200,13 @@ interface TimelineEntry {
   busy: boolean;
 }
 
+/** A conversation nothing was read of yet. */
+const newTimeline = (): Pick<TimelineEntry, "transcript" | "cursor" | "view"> => ({
+  transcript: new Transcript(),
+  cursor: 0,
+  view: { items: [], status: null, phase: "", caughtUp: false, isLoading: true, error: null, unsupported: false, lastEventMs: null },
+});
+
 const timelineKey = (r: RunRef) => `${r.spaceId}\n${r.runId}`;
 
 /** `createSpace`'s request: the SDK's create config, plus the OS when the image doesn't say. */
@@ -236,6 +243,9 @@ const EVENTS_LIVE_MS = 500;
 const EVENTS_IDLE_MS = 4_000;
 /** Most pages read in one go when a run has a backlog. */
 const EVENTS_MAX_PAGES = 20;
+
+/** What the host answers for the account signed in: another account's is never shown (settings and the Keyvault are this device's). */
+const ACCOUNT_RESOURCES: readonly ResourceName[] = ["spaces", "machines", "agents"];
 
 const idle = <T>(): Resource<T> => ({ data: undefined, isLoading: false, error: null });
 const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
@@ -289,6 +299,13 @@ export class BridgeStore {
   private creates: CreatesState = { ...NO_CREATES, streaks: loadCreateStreaks() };
   private machineRows: MachineRow[] = [];
   private settingsSnap: SettingsSnapshot | undefined;
+  /** The settings as the host last said them, without the choices still on their way to it. */
+  private settingsSaved: SettingsValues | undefined;
+  /** Each setting's newest choice the host has not answered yet: shown over whatever else it answers meanwhile. */
+  private readonly settingsPending = new Map<SettingKey, { value: SettingsValues[SettingKey] }>();
+  /** Counts the settings asked for, and the newest of those shown: an older answer that comes late is not. */
+  private settingsAsked = 0;
+  private settingsShown = 0;
   private sessionSnap: SessionSnapshot | undefined;
   private signInPhase: SignInPhase = { kind: "idle" };
   /** Settings, AI agents (`AppModel.agentRows`, `agentsBusy`, `agentsPending`): null until read. */
@@ -346,9 +363,11 @@ export class BridgeStore {
     this.offHidden = onHiddenSpacesChange(() => {
       if (!this.disposed && this.resources.spaces.data) this.publishMachines();
     });
+    this.offAccount = onAccountLeft(() => this.accountLeft());
   }
 
   private offHidden?: () => void;
+  private readonly offAccount: () => void;
 
   /* ---- usage events (telemetry.ts) ---- */
 
@@ -496,11 +515,14 @@ export class BridgeStore {
 
   private async load(name: ResourceName): Promise<void> {
     if (this.disposed) return;
+    const left = accountWatch();
     this.set(name, { isLoading: this.resources[name].data === undefined, error: null });
     try {
       switch (name) {
         case "spaces": {
           const rows = await this.adapter.call("spaces.list", {});
+          // Asked for the account that left: `accountLeft` reads again.
+          if (left()) return;
           this.listNoticeText = this.adapter.listNotice?.() ?? null;
           this.listStatusValue = this.adapter.listStatus?.() ?? LIST_COMPLETE;
           this.creatingElsewhereValue = this.adapter.creatingElsewhere?.() ?? [];
@@ -511,6 +533,7 @@ export class BridgeStore {
         case "machines": {
           if (!this.machinesPinned) {
             const rows = await this.adapter.call("machines.list", {});
+            if (left()) return;
             // Rows shown meanwhile (`showMachines`, parity) must not lose to a listing that was already in flight.
             if (!this.machinesPinned) this.machineRows = rows;
           }
@@ -520,6 +543,7 @@ export class BridgeStore {
             .call("clouds.status", {})
             .catch(() => null)
             .then((status) => {
+              if (left()) return;
               if (JSON.stringify(status) === JSON.stringify(this.cloudsStatus)) return;
               this.cloudsStatus = status;
               if (this.resources.machines.data !== undefined) this.publishMachines();
@@ -527,7 +551,7 @@ export class BridgeStore {
           break;
         }
         case "settings": {
-          this.settingsSnap = await this.adapter.call("settings.get", {});
+          await this.askSettings(() => this.adapter.call("settings.get", {}));
           this.publishSettings();
           break;
         }
@@ -555,13 +579,50 @@ export class BridgeStore {
           break;
         }
         case "agents": {
-          this.set("agents", { data: await this.loadAgents(), isLoading: false, error: null });
+          const data = await this.loadAgents();
+          if (left()) return;
+          this.set("agents", { data, isLoading: false, error: null });
           break;
         }
       }
     } catch (e) {
-      if (!this.disposed) this.set(name, { isLoading: false, error: toError(e) });
+      if (this.disposed || (left() && ACCOUNT_RESOURCES.includes(name))) return;
+      this.set(name, { isLoading: false, error: toError(e) });
     }
+  }
+
+  /**
+   * The account that was signed in is not any more (a sign-out here or in another window, or another account in its
+   * place): its Spaces, computers, agents and conversations leave the screen at once, whatever the next read says, and
+   * are read again for whoever is here now.
+   */
+  private accountLeft(): void {
+    if (this.disposed) return;
+    this.registry = [];
+    this.listNoticeText = null;
+    this.listStatusValue = { loaded: false, incomplete: false, reaching: 0, stale: false };
+    this.creatingElsewhereValue = [];
+    if (!this.machinesPinned) {
+      this.machineRows = [];
+      this.machinesViewSnap = null;
+    }
+    this.cloudsStatus = null;
+    for (const [key, t] of this.timelines) {
+      if (t.watchers === 0) this.timelines.delete(key);
+      else {
+        Object.assign(t, newTimeline());
+        clearTimeout(t.timer);
+        if (!t.busy) void this.pollTimeline(t);
+      }
+    }
+    const resources = { ...this.resources };
+    for (const name of ACCOUNT_RESOURCES) {
+      if (name === "machines" && this.machinesPinned) continue;
+      resources[name] = { data: undefined, isLoading: this.ensured.has(name), error: null };
+    }
+    this.resources = resources;
+    this.notify();
+    for (const name of ACCOUNT_RESOURCES) if (this.ensured.has(name)) void this.refresh(name);
   }
 
   /* ---- spaces ---- */
@@ -631,6 +692,8 @@ export class BridgeStore {
       // Why, in the words the failed row shows.
       // The warming home's failure is Home's to say (Try again there), not a notification.
       if (hiddenSpaceIdsNow(this.core).includes(p.id)) continue;
+      // Nor is a create of an account that left the next one's news.
+      if (this.createLeft.get(p.id)?.()) continue;
       this.extras.record({ kind: "error", title: `Couldn't create ${name}`, body: shown?.progress?.error ?? p.error });
     }
   }
@@ -649,6 +712,9 @@ export class BridgeStore {
   async createSpace(req: CreateSpaceRequest = {}, pendingId?: string): Promise<Space> {
     return this.beginCreate(req, pendingId).done;
   }
+
+  /** Whether the account that started each create has left since (by pending id). */
+  private readonly createLeft = new Map<string, () => boolean>();
 
   /** What each create asked for (by pending id), for Try again. */
   private readonly createRequests = new Map<string, CreateSpaceRequest>();
@@ -707,6 +773,8 @@ export class BridgeStore {
     const host = on.startsWith("host:") ? on.slice(5) : null;
     const machine = host ? (this.resources.machines.data as { id: string; name: string }[] | undefined)?.find((m) => m.id === host) : undefined;
     if (machine) this.pendingHosts.set(pendingId, machine.name);
+    const left = accountWatch();
+    this.createLeft.set(pendingId, left);
     this.dispatch({
       type: "start",
       id: pendingId,
@@ -731,7 +799,7 @@ export class BridgeStore {
       // The title names it; what a Space is was said once, in setup.
       const body = "Ready for your agent.";
       // Nor is the warming home "ready" news until a person wrote into it.
-      if (!hiddenSpaceIdsNow(this.core).some((h) => h === space.id || h === pendingId))
+      if (!left() && !hiddenSpaceIdsNow(this.core).some((h) => h === space.id || h === pendingId))
         this.extras.record({ kind: "message", title: `${spokenName(space.name)} is ready`, ...(!machine ? { body } : {}), space: space.id });
       return space;
     } catch (e) {
@@ -957,26 +1025,50 @@ export class BridgeStore {
     this.set("settings", { data, isLoading: false, error: null });
   }
 
+  /** Asks the host for the settings (or to change one) and takes its answer, unless a later one is already shown. */
+  private async askSettings(call: () => Promise<SettingsSnapshot>): Promise<void> {
+    const mine = ++this.settingsAsked;
+    const snap = await call();
+    if (mine < this.settingsShown) return;
+    this.settingsShown = mine;
+    this.settingsSaved = snap.values;
+    const values: SettingsValues = { ...snap.values };
+    for (const [key, p] of this.settingsPending) Object.assign(values, { [key]: p.value });
+    this.settingsSnap = { ...snap, values };
+  }
+
   /** Picks an option on one of the host's own rows (`settings.choose`). */
   async chooseSetting(row: string, option: string): Promise<void> {
-    this.settingsSnap = await this.adapter.call("settings.choose", { row, option });
+    await this.askSettings(() => this.adapter.call("settings.choose", { row, option }));
     this.publishSettings();
   }
 
   async updateSetting<K extends SettingKey>(key: K, value: SettingsValues[K]): Promise<void> {
-    const before = this.settingsSnap;
-    if (before) {
-      this.settingsSnap = { ...before, values: { ...before.values, [key]: value } };
+    const mine = { value };
+    this.settingsPending.set(key, mine);
+    const now = this.settingsSnap;
+    if (now) {
+      this.settingsSnap = { ...now, values: { ...now.values, [key]: value } };
       this.publishSettings();
     }
+    // Only the newest choice for a setting decides what it shows.
+    const answered = () => this.settingsPending.get(key) === mine && this.settingsPending.delete(key);
     try {
-      this.settingsSnap = await this.adapter.call("settings.set", { key, value });
+      await this.askSettings(async () => {
+        const snap = await this.adapter.call("settings.set", { key, value });
+        // What the host made of this choice is shown even when a later answer is already there and this one is not taken.
+        if (answered() && this.settingsSnap && this.settingsSaved) {
+          this.settingsSaved = { ...this.settingsSaved, [key]: snap.values[key] };
+          this.settingsSnap = { ...this.settingsSnap, values: { ...this.settingsSnap.values, [key]: snap.values[key] } };
+        }
+        return snap;
+      });
       this.publishSettings();
     } catch (e) {
-      // Only this setting goes back, and only while it still shows this choice: another one changed meanwhile stays.
-      const now = this.settingsSnap;
-      if (before && now && now.values[key] === value) {
-        this.settingsSnap = { ...now, values: { ...now.values, [key]: before.values[key] } };
+      // Only this setting goes back, to what the host last said: another one changed meanwhile stays.
+      const shown = this.settingsSnap;
+      if (answered() && shown && this.settingsSaved) {
+        this.settingsSnap = { ...shown, values: { ...shown.values, [key]: this.settingsSaved[key] } };
         this.publishSettings();
       }
       throw toError(e);
@@ -1367,9 +1459,9 @@ export class BridgeStore {
 
   /** Persistent agents, and the runs in every running Space. */
   private async loadAgents(): Promise<AgentsData> {
-    const spacesLoading = this.reads.current("spaces");
-    if (spacesLoading) await spacesLoading;
-    else if (this.resources.spaces.data === undefined) await this.refresh("spaces");
+    await this.reads.current("spaces");
+    // Not read yet, or that read was for an account that left.
+    if (this.resources.spaces.data === undefined) await this.refresh("spaces");
     const spaces = (this.resources.spaces.data as Space[] | undefined) ?? [];
     // A machine that does not share its desktop (a spare Mac that only
     // provides Spaces) refuses the processes a run list starts: not asked.
@@ -1535,7 +1627,7 @@ export class BridgeStore {
     this.agentsPending = [...this.agentsPending, id];
     this.publishSettings();
     try {
-      this.settingsSnap = await this.adapter.call("settings.choose", { row, option: "press" });
+      await this.askSettings(() => this.adapter.call("settings.choose", { row, option: "press" }));
       this.setAgentRows(await this.adapter.call("agents.setup", {}));
     } finally {
       this.agentsPending = this.agentsPending.filter((x) => x !== id);
@@ -1559,11 +1651,9 @@ export class BridgeStore {
     if (!entry) {
       entry = {
         ref,
-        transcript: new Transcript(),
-        cursor: 0,
         watchers: 0,
         busy: false,
-        view: { items: [], status: null, phase: "", caughtUp: false, isLoading: true, error: null, unsupported: false, lastEventMs: null },
+        ...newTimeline(),
       };
       this.timelines.set(key, entry);
     }
@@ -1586,12 +1676,18 @@ export class BridgeStore {
   private async pollTimeline(entry: TimelineEntry): Promise<void> {
     if (this.disposed || entry.watchers === 0) return;
     entry.busy = true;
+    const left = accountWatch();
     const before = entry.view.status;
     let next = this.eventsPollMs.idle;
     try {
       for (let page = 0; page < EVENTS_MAX_PAGES; page++) {
         const r = await this.adapter.call("agents.events", { ...entry.ref, cursor: entry.cursor });
         if (this.disposed) return;
+        // Asked for the account that left: read from the start for this one, on the next turn.
+        if (left()) {
+          next = this.eventsPollMs.live;
+          break;
+        }
         entry.cursor = r.cursor;
         const changed = entry.transcript.absorbAll(r.events);
         const last = r.events[r.events.length - 1];
@@ -1609,12 +1705,12 @@ export class BridgeStore {
       }
     } catch (e) {
       if (this.disposed) return;
-      if (isUnsupported(e)) {
+      if (left()) next = this.eventsPollMs.live;
+      else if (isUnsupported(e)) {
         this.publishTimeline(entry, { isLoading: false, unsupported: true, error: null });
         entry.busy = false;
         return;
-      }
-      this.publishTimeline(entry, { isLoading: false, error: toError(e) });
+      } else this.publishTimeline(entry, { isLoading: false, error: toError(e) });
     }
     entry.busy = false;
     // A turn started or ended: the lists show it too.
@@ -1680,6 +1776,7 @@ export class BridgeStore {
         reload("session");
         reload("spaces");
         reload("machines");
+        reload("agents");
         break;
       case "session.signInFailed":
         // A host that only has words (the Tauri app): the core reads them.
@@ -1704,6 +1801,7 @@ export class BridgeStore {
   dispose(): void {
     this.disposed = true;
     this.offHidden?.();
+    this.offAccount();
     this.extras.dispose();
     this.unsubscribe?.();
     this.details.dispose();

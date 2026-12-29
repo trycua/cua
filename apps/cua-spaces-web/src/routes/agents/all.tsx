@@ -12,7 +12,6 @@ import {
   useConnections,
   useAgentTimeline,
   useFeatureRecorded,
-  useSession,
   type AgentRunSummary,
   type AgentsData,
   type AgentSummary,
@@ -28,6 +27,7 @@ import { Timeline } from "@/components/agents/timeline";
 import { EmptyState, PageHeader } from "@/components/page";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
+import { useOpenLink } from "@/hooks/use-open-link";
 import {
   AGENT_STATE_LABEL,
   RUN_STATUS_LABEL,
@@ -347,7 +347,7 @@ function StatusDot({ tone, className }: { tone: Tone; className?: string }) {
 
 function AgentDetail({ agent, run, runRef }: { agent: AgentSummary | null; run: AgentRunSummary | null; runRef: { spaceId: string; runId: string } | null }) {
   const { pauseAgent, resumeAgent } = useAgents();
-  const { openExternal } = useSession();
+  const openLink = useOpenLink();
   const timeline = useAgentTimeline(runRef);
   const detail = useAgentDetail(agent?.record ?? null);
   const now = useNow();
@@ -423,7 +423,7 @@ function AgentDetail({ agent, run, runRef }: { agent: AgentSummary | null; run: 
       {pane !== "run" && detail.view ? (
         <AgentPanel tab={pane} detail={detail} />
       ) : (
-        <DetailBody agent={agent} run={run} hasRun={runRef !== null} timeline={timeline} onOpenLink={(url) => void openExternal(url)} />
+        <DetailBody agent={agent} run={run} hasRun={runRef !== null} timeline={timeline} onOpenLink={openLink} />
       )}
     </>
   );

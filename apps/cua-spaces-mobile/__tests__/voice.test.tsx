@@ -147,3 +147,18 @@ describe("dictation into the message box (the phone's own speech recognizer)", (
     await waitFor(() => expect(v.mod.start).toHaveBeenCalled());
   });
 });
+
+describe("sending what was dictated", () => {
+  it("ends the dictation: a last guess of the recognizer does not bring the sent text back", async () => {
+    const v = fakeVoice({ microphone: "granted", speech: "granted" });
+    const onSend = await composer();
+    await fireEvent(await screen.findByTestId("composer-mic"), "pressIn");
+    await waitFor(() => expect(screen.getByTestId("voice-status")).toBeTruthy());
+    await v.say("fix the login");
+    await fireEvent.press(screen.getByTestId("composer-send"));
+    expect(onSend).toHaveBeenCalledWith("fix the login", "send");
+    await v.say("fix the login test", true);
+    expect(screen.getByTestId("composer-input").props.value).toBe("");
+    expect(v.mod.stop).toHaveBeenCalled();
+  });
+});

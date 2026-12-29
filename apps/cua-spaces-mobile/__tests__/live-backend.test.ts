@@ -436,4 +436,20 @@ describe("what the phone needs beyond the thread, against a fake relay and a fak
       { allow: [], viewers: ["sam@example.test", "ada@example.test"] },
     ]);
   });
+
+  it("two shares made at once both stay", async () => {
+    const space = { ...machines[1]!, allow: ["ada@example.test"], viewers: [] as string[] };
+    const { backend, fake } = setup({
+      machines: [...machines],
+      rest: (method: string, path: string, body: unknown) => {
+        if (method !== "PATCH" || !path.startsWith("/v1/machines/")) return undefined;
+        fake.machines.splice(1, 1, { ...fake.machines[1]!, ...(body as object) });
+        return { status: 200, body: {} };
+      },
+    });
+    await backend.listSpaces();
+    fake.machines.splice(0, fake.machines.length, machines[0]!, space);
+    await Promise.all([backend.share(SPACE, "ben@example.test", "editor"), backend.share(SPACE, "cy@example.test", "viewer")]);
+    expect(fake.machines[1]).toMatchObject({ allow: ["ada@example.test", "ben@example.test"], viewers: ["cy@example.test"] });
+  });
 });

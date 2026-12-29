@@ -90,7 +90,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -126,9 +126,14 @@ const CLOSE_FLUSH: Duration = Duration::from_secs(2);
 const FORGET_AFTER_SECS: u64 = 30 * 86_400;
 /// Unpaired static-relay clients connected at once.
 const MAX_ANONYMOUS: usize = 1024;
-/// Queued messages per connection before relayed packets are dropped (at
-/// most about 1.5 MiB per node; UDP semantics, QUIC retransmits).
+/// Queued messages per connection before relayed packets are dropped (UDP
+/// semantics, QUIC retransmits).
 const QUEUE: usize = 1024;
+/// Bytes of relayed packets queued per connection before more are dropped:
+/// a full [`QUEUE`] of WireGuard packets fits. A packet may be up to
+/// [`proto::MAX_RELAY_PACKET`], so their number alone would let a node that
+/// stops reading hold 64 MiB.
+const QUEUE_BYTES: usize = 2 << 20;
 /// Most streams one usage report may hold open for one peer.
 const MAX_OPEN_PER_PEER: u32 = 64;
 /// How often a machine's metered mesh sessions are checked for relayed
@@ -484,6 +489,9 @@ struct Persisted {
 
 struct Conn {
     tx: mpsc::Sender<Message>,
+    /// Bytes of relayed packets in `tx` (see [`QUEUE_BYTES`]); the writer
+    /// takes them off once they are sent.
+    queued: Arc<AtomicUsize>,
     /// Who this connection authenticated as (its node may meanwhile be
     /// registered again by a newer one).
     owner: Owner,
@@ -516,6 +524,7 @@ impl Conn {
     ) -> Self {
         Self {
             tx,
+            queued: Arc::default(),
             owner,
             token_sha256: None,
             ended: CancellationToken::new(),
@@ -2852,6 +2861,7 @@ async fn session(
         ..Conn::new(tx.clone(), owner.clone(), generation, allowed.clone())
     };
     let ended = conn.ended.clone();
+    let queued = conn.queued.clone();
     let old = match go_live(&relay, &joining, node_key, conn) {
         Ok(old) => old,
         Err(refusal) => {
@@ -2880,9 +2890,14 @@ async fn session(
     let mut writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             let close = matches!(m, Message::Close(_));
+            let packet = match &m {
+                Message::Binary(b) => b.len(),
+                _ => 0,
+            };
             if sink.send(m).await.is_err() || close {
                 return;
             }
+            queued.fetch_sub(packet, Ordering::AcqRel);
         }
     });
 
@@ -2990,11 +3005,21 @@ fn relay_packet(
         .lock()
         .expect("conns")
         .get(&dst)
-        .map(|c| c.tx.clone());
+        .map(|c| (c.tx.clone(), c.queued.clone()));
     match target {
-        Some(t) => {
+        Some((t, queued)) => {
             let frame = proto::frame(proto::FRAME_RECV, src, packet);
-            if t.try_send(Message::Binary(frame.into())).is_ok() {
+            let bytes = frame.len();
+            let fits = queued
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                    held.checked_add(bytes).filter(|n| *n <= QUEUE_BYTES)
+                })
+                .is_ok();
+            let sent = fits && t.try_send(Message::Binary(frame.into())).is_ok();
+            if fits && !sent {
+                queued.fetch_sub(bytes, Ordering::AcqRel);
+            }
+            if sent {
                 mesh.relayed_bytes
                     .fetch_add(packet.len() as u64, Ordering::Relaxed);
                 // WireGuard traffic of the pair crossed the relay (disco
@@ -5209,5 +5234,34 @@ mod tests {
         // None of those used it up; the right answer does.
         assert!(mesh.take_pair(&id, "machine-0001", &machine, now).is_some());
         assert!(mesh.take_pair(&id, "machine-0001", &machine, now).is_none());
+    }
+
+    /// Packets may be 64 KiB, so a node that stops reading is bounded by the
+    /// bytes it makes the relay hold, not only by their number.
+    #[tokio::test]
+    async fn a_node_that_stops_reading_holds_a_bounded_number_of_bytes() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let src = SecretKey::generate().public();
+        let dst = SecretKey::generate().public();
+        let allowed = Arc::new(RwLock::new(HashSet::from([dst])));
+        let (tx, mut rx) = mpsc::channel(QUEUE);
+        relay
+            .mesh
+            .conns
+            .lock()
+            .unwrap()
+            .insert(dst, test_conn(tx, 1, allowed.clone()));
+        let packet = vec![0u8; proto::MAX_RELAY_PACKET];
+        let frame = proto::frame(proto::FRAME_SEND, &dst, &packet);
+        let mut marks = HashMap::new();
+        for _ in 0..QUEUE {
+            relay_packet(&relay, &src, &allowed, &mut marks, &frame);
+        }
+        let mut queued = 0;
+        while let Ok(Message::Binary(b)) = rx.try_recv() {
+            queued += b.len();
+        }
+        assert!(queued >= proto::MAX_RELAY_PACKET, "nothing was relayed");
+        assert!(queued <= 4 << 20, "{queued} bytes queued");
     }
 }

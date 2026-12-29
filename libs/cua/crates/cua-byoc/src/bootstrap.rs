@@ -31,10 +31,15 @@ pub const GUEST_UID: u32 = 1000;
 /// The Docker drop-in that keeps containers from the metadata service
 /// (169.254.169.254) but lets DNS through (Compute Engine's resolver is that
 /// address). `-I` inserts at the top, so the DNS exceptions go in last.
+///
+/// They go in before Docker starts (it keeps the chain it finds): after a
+/// reboot it starts the sandbox's container as it comes up. Only making the
+/// chain may fail (it is there already); without the rules Docker stays down.
 pub const METADATA_RULES: &str = "[Service]\n\
-     ExecStartPost=-/sbin/iptables -I DOCKER-USER -d 169.254.169.254 -j DROP\n\
-     ExecStartPost=-/sbin/iptables -I DOCKER-USER -d 169.254.169.254 -p udp --dport 53 -j RETURN\n\
-     ExecStartPost=-/sbin/iptables -I DOCKER-USER -d 169.254.169.254 -p tcp --dport 53 -j RETURN\n";
+     ExecStartPre=-/sbin/iptables -w -N DOCKER-USER\n\
+     ExecStartPre=/sbin/iptables -w -I DOCKER-USER -d 169.254.169.254 -j DROP\n\
+     ExecStartPre=/sbin/iptables -w -I DOCKER-USER -d 169.254.169.254 -p udp --dport 53 -j RETURN\n\
+     ExecStartPre=/sbin/iptables -w -I DOCKER-USER -d 169.254.169.254 -p tcp --dport 53 -j RETURN\n";
 
 /// The environment variables a Linux image's start script reads extra
 /// driver arguments from, newest spelling first.
@@ -308,7 +313,7 @@ pub fn cloud_init(boot: &VmBoot<'_>) -> String {
         service,
     ));
     y.push_str(&file("/etc/systemd/system/cua-expire.timer", "0644", timer));
-    // After every Docker start (reboots, stop and start): the sandbox cannot
+    // Before every Docker start (reboots, stop and start): the sandbox cannot
     // read the cloud's metadata service (the user data holds its tokens),
     // except DNS, which Compute Engine serves at the same address. (Under
     // Secure Spaces the computer's network guard does this, and more.)
@@ -409,6 +414,8 @@ mod tests {
         let run = script.find("docker run -d").unwrap();
         assert!(guard < run, "{script}");
         assert!(script.contains("systemctl enable --now cua-host-net.service"));
+        // And before Docker starts it again after a reboot.
+        assert!(script.contains("ExecStartPre=/usr/local/sbin/cua-host-net\n"));
         assert!(script.contains("PLATFORM_V4=\"169.254.169.254/32 169.254.170.2/32"));
         assert!(!y.contains("docker.service.d/cua-metadata.conf"));
         assert!(script.contains("shred -u /etc/cua/sandbox.env"));
@@ -437,6 +444,12 @@ mod tests {
         let drop = rules.find("-j DROP").unwrap();
         let dns = rules.find("--dport 53 -j RETURN").unwrap();
         assert!(dns > drop, "{rules}");
+        // Before Docker starts, so before the container it restarts after a
+        // reboot, and not optional.
+        let chain = rules.find("ExecStartPre=-/sbin/iptables -w -N DOCKER-USER");
+        assert!(chain.unwrap() < drop, "{rules}");
+        assert!(!rules.contains("ExecStartPost"), "{rules}");
+        assert_eq!(rules.matches("ExecStartPre=/sbin/iptables").count(), 3);
         let script = decode(&y, "/usr/local/sbin/cua-first-boot");
         assert!(!script.contains("cua-host-net"), "{script}");
         assert!(!script.contains("-p 26500-26515"), "{script}");

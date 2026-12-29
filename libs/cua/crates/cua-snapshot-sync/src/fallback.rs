@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 
 use crate::pull::BlobSource;
-use crate::store::Store;
+use crate::store::{Store, TempFile};
 use crate::{Error, Manifest, Progress, ProgressFn, Result, valid_sha};
 
 /// Bytes read per range request.
@@ -106,9 +106,9 @@ impl ObjectStore for DirStore {
         if let Some(d) = p.parent() {
             tokio::fs::create_dir_all(d).await?;
         }
-        let tmp = p.with_extension(format!("part-{:08x}", rand::random::<u32>()));
-        tokio::fs::write(&tmp, bytes).await?;
-        tokio::fs::rename(&tmp, &p).await?;
+        let tmp = TempFile::beside(&p, "part");
+        tokio::fs::write(tmp.path(), bytes).await?;
+        tmp.keep(&p)?;
         Ok(())
     }
 
@@ -117,9 +117,9 @@ impl ObjectStore for DirStore {
         if let Some(d) = p.parent() {
             tokio::fs::create_dir_all(d).await?;
         }
-        let tmp = p.with_extension(format!("part-{:08x}", rand::random::<u32>()));
-        tokio::fs::copy(file, &tmp).await?;
-        tokio::fs::rename(&tmp, &p).await?;
+        let tmp = TempFile::beside(&p, "part");
+        tokio::fs::copy(file, tmp.path()).await?;
+        tmp.keep(&p)?;
         Ok(())
     }
 }
@@ -288,7 +288,7 @@ impl ObjectStore for S3Store {
             .await
             .map_err(|e| s3err("upload", key, aws_sdk_s3::error::DisplayErrorContext(e)))?;
         let id = up.upload_id().unwrap_or_default().to_string();
-        let result: Result<Vec<CompletedPart>> = async {
+        let result: Result<()> = async {
             let mut parts = Vec::new();
             let mut offset = 0u64;
             let mut n = 1i32;
@@ -321,38 +321,40 @@ impl ObjectStore for S3Store {
                 offset += len;
                 n += 1;
             }
-            Ok(parts)
+            self.client
+                .complete_multipart_upload()
+                .bucket(&self.bucket)
+                .key(key)
+                .upload_id(&id)
+                .multipart_upload(
+                    CompletedMultipartUpload::builder()
+                        .set_parts(Some(parts))
+                        .build(),
+                )
+                .send()
+                .await
+                .map_err(|e| s3err("upload", key, aws_sdk_s3::error::DisplayErrorContext(e)))?;
+            Ok(())
         }
         .await;
-        match result {
-            Ok(parts) => {
-                self.client
-                    .complete_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .upload_id(&id)
-                    .multipart_upload(
-                        CompletedMultipartUpload::builder()
-                            .set_parts(Some(parts))
-                            .build(),
-                    )
-                    .send()
-                    .await
-                    .map_err(|e| s3err("upload", key, aws_sdk_s3::error::DisplayErrorContext(e)))?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = self
-                    .client
-                    .abort_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .upload_id(&id)
-                    .send()
-                    .await;
-                Err(e)
-            }
+        // Parts of an upload that is neither completed nor aborted stay in
+        // the bucket, unseen and billed.
+        if result.is_err()
+            && let Err(e) = self
+                .client
+                .abort_multipart_upload()
+                .bucket(&self.bucket)
+                .key(key)
+                .upload_id(&id)
+                .send()
+                .await
+        {
+            tracing::warn!(
+                "s3: the parts of a failed upload of {key} may be left in the bucket: {}",
+                aws_sdk_s3::error::DisplayErrorContext(e)
+            );
         }
+        result
     }
 }
 
@@ -613,6 +615,95 @@ mod tests {
         for f in &m.files {
             assert!(b.has_blob(&f.sha256, f.size));
         }
+    }
+
+    /// A copy that fails takes its (many gigabytes of) temporary file along.
+    #[tokio::test]
+    async fn a_failed_copy_leaves_nothing_in_the_shared_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let vol = dir.path().join("vol");
+        let d = DirStore::new(vol.to_str().unwrap());
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"bytes").unwrap();
+        // The destination is a directory: the last step, the move, fails.
+        std::fs::create_dir_all(vol.join("blobs/x/full")).unwrap();
+        assert!(d.put_file("blobs/x", &file).await.is_err());
+        assert!(d.put("blobs/x", b"bytes".to_vec()).await.is_err());
+        let left: Vec<_> = std::fs::read_dir(vol.join("blobs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["x"]);
+        // One that works still arrives.
+        d.put_file("blobs/y", &file).await.unwrap();
+        assert_eq!(d.get("blobs/y").await.unwrap(), b"bytes");
+    }
+
+    /// S3 keeps (and bills) the parts of an upload until it is completed or
+    /// aborted: one whose completion is refused is aborted.
+    #[tokio::test]
+    async fn an_upload_that_cannot_be_completed_is_aborted() {
+        use axum::response::IntoResponse as _;
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let log = log.clone();
+            async move {
+                let q = req.uri().query().unwrap_or_default().to_string();
+                let method = req.method().to_string();
+                let _ = axum::body::to_bytes(req.into_body(), usize::MAX).await;
+                let begins = method == "POST" && !q.contains("uploadId=");
+                let step = match method.as_str() {
+                    "POST" if begins => "create",
+                    "PUT" => "part",
+                    "POST" => "complete",
+                    "DELETE" if q.contains("uploadId=up-1") => "abort",
+                    _ => "other",
+                };
+                log.lock().unwrap().push(step.to_string());
+                match step {
+                    "create" => "<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key>\
+                                 <UploadId>up-1</UploadId></InitiateMultipartUploadResult>"
+                        .into_response(),
+                    "part" => [("etag", "\"e\"")].into_response(),
+                    "complete" => (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "<Error><Code>InvalidPart</Code><Message>no</Message></Error>",
+                    )
+                        .into_response(),
+                    _ => axum::http::StatusCode::NO_CONTENT.into_response(),
+                }
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let conf = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "id", "secret", None, None, "test",
+            ))
+            .endpoint_url(format!("http://{addr}"))
+            .force_path_style(true)
+            .build();
+        let s3 = S3Store {
+            client: aws_sdk_s3::Client::from_conf(conf),
+            bucket: "b".into(),
+        };
+        // Sparse, and one byte too large for a single request.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big");
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(PART + 1)
+            .unwrap();
+        let e = s3.put_file("k", &file).await.unwrap_err();
+        assert!(e.to_string().contains("InvalidPart"), "{e}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["create", "part", "part", "complete", "abort"]
+        );
     }
 
     #[tokio::test]

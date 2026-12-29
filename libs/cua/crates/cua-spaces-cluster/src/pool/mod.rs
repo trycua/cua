@@ -749,18 +749,26 @@ impl PoolAgent {
                     {
                         Ok(g) => {
                             last_ok = Instant::now();
-                            backoff = Duration::ZERO;
-                            self.wanted.store(false, Ordering::SeqCst);
-                            self.become_holder(relay, g.epoch).await;
+                            if self.become_holder(relay, g.epoch).await {
+                                backoff = Duration::ZERO;
+                                self.wanted.store(false, Ordering::SeqCst);
+                            } else {
+                                // It let go of the lease: other machines get
+                                // their turn before it takes it again.
+                                backoff = longer(backoff);
+                            }
                         }
                         Err(PoolError::Unsupported(_)) => {
                             self.set_no_pool(&relay);
                         }
-                        Err(PoolError::Refused { code, .. }) if code == "held" => {}
+                        // The relay answers again: ask at the usual pace, so
+                        // that this machine takes over soon once it is free.
+                        Err(PoolError::Refused { code, .. }) if code == "held" => {
+                            backoff = Duration::ZERO;
+                        }
                         Err(e) => {
                             tracing::debug!("pool lease: {e}");
-                            backoff = (backoff * 2)
-                                .clamp(Duration::from_secs(1), Duration::from_secs(30));
+                            backoff = longer(backoff);
                         }
                     }
                 }
@@ -824,16 +832,18 @@ impl PoolAgent {
         }
     }
 
-    async fn become_holder(self: &Arc<Self>, relay: RelayPool, epoch: u64) {
+    /// Starts coordinating under the granted `epoch`. `false`: it could not,
+    /// or this machine's daemon stopped meanwhile, and the lease is released.
+    async fn become_holder(self: &Arc<Self>, relay: RelayPool, epoch: u64) -> bool {
         let dir = self.dir.join("pool").join(relay_key(&relay.key()));
         let Some(keys) = self.keys_for(&relay).await else {
             let _ = relay.release(epoch).await;
-            return;
+            return false;
         };
         if let Err(e) = keys.sync().await {
             tracing::warn!("taking over the pool: its keys: {e}");
             let _ = relay.release(epoch).await;
-            return;
+            return false;
         }
         let log = SealedLog::new(relay.log(epoch), keys.clone());
         let started = Instant::now();
@@ -842,7 +852,7 @@ impl PoolAgent {
             Err(e) => {
                 tracing::error!("taking over the pool: rebuilding from the log failed: {e}");
                 let _ = relay.release(epoch).await;
-                return;
+                return false;
             }
         };
         let links: Links = Arc::default();
@@ -870,12 +880,30 @@ impl PoolAgent {
             Err(e) => {
                 tracing::error!("taking over the pool: {e}");
                 let _ = relay.release(epoch).await;
-                return;
+                return false;
             }
         };
         apply_machines(&coord, &links, machines, false).await;
         if let Some((row, _)) = elastic {
             let _ = coord.add_node(row).await;
+        }
+        let stop = self.stop.child_token();
+        {
+            let mut holding = self.holding.lock().await;
+            // `shutdown` cancels first and takes the holding after: it finds
+            // this one, or this finds it canceled.
+            if self.stop.is_cancelled() {
+                drop(holding);
+                coord.stop();
+                let _ = relay.release(epoch).await;
+                return false;
+            }
+            *holding = Some(Holding {
+                epoch,
+                relay: relay.clone(),
+                coord: coord.clone(),
+                stop: stop.clone(),
+            });
         }
         tracing::info!(
             epoch,
@@ -883,13 +911,6 @@ impl PoolAgent {
             took_ms = started.elapsed().as_millis() as u64,
             "this machine coordinates the pool"
         );
-        let stop = self.stop.child_token();
-        *self.holding.lock().await = Some(Holding {
-            epoch,
-            relay: relay.clone(),
-            coord: coord.clone(),
-            stop: stop.clone(),
-        });
         tokio::spawn(self.clone().serve_mailbox(
             relay.clone(),
             keys,
@@ -913,6 +934,7 @@ impl PoolAgent {
                 }
             }
         });
+        true
     }
 
     async fn drop_epoch(&self, epoch: u64, why: &str) {
@@ -999,6 +1021,7 @@ impl PoolAgent {
                     fails = 0;
                     for r in reqs {
                         let (relay, coord, keys) = (relay.clone(), coord.clone(), keys.clone());
+                        let stop = stop.clone();
                         tokio::spawn(async move {
                             let caller: Caller =
                                 serde_json::from_value(r["caller"].clone()).unwrap_or_default();
@@ -1027,7 +1050,7 @@ impl PoolAgent {
                                 // client to retry with the next holder.
                                 return;
                             }
-                            for _ in 0..3 {
+                            for n in 0..REPLY_TRIES {
                                 let sealed = match seal_reply(
                                     &keys,
                                     &method,
@@ -1054,7 +1077,19 @@ impl PoolAgent {
                                     Err(PoolError::Refused { code, .. }) if code == "rekey" => {
                                         let _ = keys.sync().await;
                                     }
-                                    _ => return,
+                                    Ok(()) | Err(PoolError::Unsupported(_)) => return,
+                                    Err(PoolError::Refused { code, .. }) if code == "fenced" => {
+                                        return;
+                                    }
+                                    // Down or busy. What was asked is done, and
+                                    // only this says so: the caller still waits.
+                                    Err(e) => {
+                                        tracing::debug!("answering a pool request: {e}");
+                                        tokio::select! {
+                                            _ = stop.cancelled() => return,
+                                            _ = tokio::time::sleep(REPLY_PAUSE * (1 << n)) => {}
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -1073,6 +1108,16 @@ impl PoolAgent {
             }
         }
     }
+}
+
+/// How often an answer the relay did not take is sent, and the first pause
+/// (each is twice the last): within the 75 s a caller waits.
+const REPLY_TRIES: u32 = 6;
+const REPLY_PAUSE: Duration = Duration::from_millis(250);
+
+/// The next pause of the lease loop after one of `pause` was not enough.
+fn longer(pause: Duration) -> Duration {
+    (pause * 2).clamp(Duration::from_secs(1), Duration::from_secs(30))
 }
 
 /// A request sealed for the coordinator, and the id its answer must name.

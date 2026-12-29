@@ -35,7 +35,9 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{Condition, MAX_OBJECT, ObjectMeta};
 use crate::cache::BlockCache;
-use crate::drive::{Change, ChangeSink, FOLDER_MARKER, is_internal, is_internal_name};
+use crate::drive::{
+    Change, ChangeSink, FOLDER_MARKER, is_internal, is_internal_name, is_placeholder,
+};
 use crate::feed::{Conflict, Feed, FeedEntry, RemoteListener, conflict_path};
 use crate::fs::Temp;
 use crate::path::{check_portable, fold_component};
@@ -1338,7 +1340,7 @@ impl Vfs {
         session: &Session,
         src: &str,
         dst: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(ObjectMeta, String)>> {
         let folder = format!("{src}/");
         // Files written here and not uploaded yet move with the rest.
         let unsaved: Vec<String> = {
@@ -1352,11 +1354,14 @@ impl Vfs {
             self.flush(&key).await?;
         }
         let objects = session.drive().backend().list(&folder).await?;
-        let moves: Vec<(String, String)> = objects
+        let moves: Vec<(ObjectMeta, String)> = objects
             .into_iter()
             .map(|m| {
-                let target = format!("{dst}/{}", &m.key[folder.len()..]);
-                (m.key, target)
+                let mut target = format!("{dst}/{}", &m.key[folder.len()..]);
+                if is_placeholder(&m.key) {
+                    target.push_str(FOLDER_MARKER);
+                }
+                (m, target)
             })
             .collect();
         if moves.is_empty() {
@@ -1365,12 +1370,13 @@ impl Vfs {
         // Before anything moves: a read-only folder inside, on either
         // side, or one of the drive's own files keeps it all in place.
         session.require_write_all(
-            moves.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]),
+            moves.iter().flat_map(|(a, b)| [a.key.as_str(), b.as_str()]),
             "move",
         )?;
-        if let Some((key, _)) = moves
+        if let Some(key) = moves
             .iter()
-            .find(|(key, _)| is_internal(key.strip_suffix(FOLDER_MARKER).unwrap_or(key)))
+            .map(|(m, _)| &m.key)
+            .find(|key| is_internal(key.strip_suffix(FOLDER_MARKER).unwrap_or(key)))
         {
             return Err(Error::Invalid(format!("{key}: reserved name")));
         }
@@ -1422,7 +1428,7 @@ impl Vfs {
                 return Err(Error::Precondition(format!("{dst} is a file")));
             }
             let marker = format!("{folder}{FOLDER_MARKER}");
-            if unsaved_inside || inside.iter().any(|k| *k != marker) {
+            if unsaved_inside || inside.iter().any(|k| *k != marker && *k != folder) {
                 return Err(Error::Precondition(format!("{folder} is not empty")));
             }
         }
@@ -1443,8 +1449,10 @@ impl Vfs {
         if mode == RenameMode::NoReplace && self.dirty.lock().unwrap().contains_key(dst) {
             return Err(exists(dst));
         }
+        let there = session.drive().backend().head(src).await?;
+        let there = there.ok_or_else(|| Error::NotFound(src.to_string()))?;
         let held = self.hold(dst)?;
-        let moves = [(src.to_string(), dst.to_string())];
+        let moves = [(there, dst.to_string())];
         let moved = self
             .move_objects(session, &moves, mode, replaces, None)
             .await;
@@ -1462,7 +1470,7 @@ impl Vfs {
         session: &Session,
         src: &str,
         dst: &str,
-        moves: &[(String, String)],
+        moves: &[(ObjectMeta, String)],
         mode: RenameMode,
     ) -> Result<()> {
         let claim = match mode {
@@ -1516,26 +1524,27 @@ impl Vfs {
         Err(free)
     }
 
-    /// Copies every object to its new key, then deletes the old ones. A
+    /// Copies every object to its new key, then deletes the old ones, but
+    /// not one that was written again meanwhile ([`Session::delete_moved`]). A
     /// failure before the first delete takes the copies back, unless they
     /// replaced something (`replaces`), and `claim`, the new folder's marker
     /// when it is there already (see [`Vfs::claim_target`]).
     async fn move_objects(
         &self,
         session: &Session,
-        moves: &[(String, String)],
+        moves: &[(ObjectMeta, String)],
         mode: RenameMode,
         replaces: bool,
         claim: Option<(String, Condition)>,
     ) -> Result<()> {
         let backend = session.drive().backend();
-        let is_marker = |key: &str| name_of(key) == FOLDER_MARKER;
+        let is_marker = |key: &str| name_of(key) == FOLDER_MARKER || is_placeholder(key);
         let mut made: Vec<(&str, Condition)> = vec![];
         if let Some((marker, cond)) = &claim {
             made.push((marker, cond.clone()));
         }
         let mut failed = None;
-        for (key, target) in moves {
+        for (ObjectMeta { key, .. }, target) in moves {
             if claim.as_ref().is_some_and(|(marker, _)| marker == target) {
                 continue;
             }
@@ -1571,7 +1580,7 @@ impl Vfs {
             }
         }
         if failed.is_none() {
-            for (i, (key, target)) in moves.iter().enumerate() {
+            for (i, (ObjectMeta { key, etag, .. }, target)) in moves.iter().enumerate() {
                 // Gone already where both names are one file.
                 if same_file(key, target) && backend.head(key).await?.is_none_or(|m| m.key != *key)
                 {
@@ -1581,10 +1590,10 @@ impl Vfs {
                     let _ = backend.delete(key, Condition::None).await;
                     Ok(())
                 } else {
-                    session.delete(key, Condition::None).await
+                    session.delete_moved(key, etag).await
                 };
                 match deleted {
-                    Ok(()) | Err(Error::NotFound(_)) => {}
+                    Ok(()) => {}
                     Err(e) if i == 0 => {
                         failed = Some(e);
                         break;
@@ -1616,12 +1625,13 @@ impl Vfs {
     /// that, so after a failure (a secret in the file, a full disk) `src` is
     /// in the store as it was and still pending with its content.
     async fn rename_spooled(&self, src: &str, dst: &str, mode: RenameMode) -> Result<bool> {
-        let (spool, generation, claim) = {
+        let (spool, base, generation, claim) = {
             let mut d = self.dirty.lock().unwrap();
             let Some(x) = d.get(src) else {
                 return Ok(false);
             };
-            let (spool, generation) = (x.spool.clone(), x.generation.load(Ordering::SeqCst));
+            let (spool, base) = (x.spool.clone(), x.base_etag.clone());
+            let generation = x.generation.load(Ordering::SeqCst);
             if mode == RenameMode::NoReplace && d.contains_key(dst) {
                 return Err(exists(dst));
             }
@@ -1637,13 +1647,14 @@ impl Vfs {
                     x.claim = Arc::downgrade(&claim);
                 }
             }
-            (spool, generation, claim)
+            (spool, base, generation, claim)
         };
         let session = self.session();
         let delete_src = || async {
-            match session.delete(src, Condition::None).await {
-                Ok(()) | Err(Error::NotFound(_)) => Ok(()),
-                Err(e) => Err(e),
+            match &base {
+                Some(etag) => session.delete_moved(src, etag).await,
+                // New here, so what the store has is another writer's.
+                None => Ok(()),
             }
         };
         if let Some(f) = &self.feed {
@@ -3260,6 +3271,104 @@ mod tests {
         let v = Vfs::new(&d, Context::user(), None, None, dir).unwrap();
         let a = find(&v, "public/a").await.unwrap().ino;
         (shelf, d, v, a)
+    }
+
+    /// A rename is a copy and a delete: what another device writes to the old
+    /// name between the two was deleted, though nobody had seen it.
+    #[tokio::test]
+    async fn a_rename_keeps_what_another_device_writes_to_the_old_name() {
+        let theirs = || b"theirs".to_vec();
+        for keeps_both in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (shelf, d, v, a) = shelved(dir.path(), b"old").await;
+            shelf.both.store(keeps_both, Ordering::SeqCst);
+            let s = d.session(Context::user());
+            let read = |key: &'static str| {
+                let s = &s;
+                async move { s.read(key, None).await.map(|(b, _)| b).ok() }
+            };
+            let public = find(&v, "public").await.unwrap().ino;
+            let put = |key: &'static str| shelf.put(key, b"old".to_vec(), Condition::None);
+            let after = |key: &str| *shelf.after.lock().unwrap() = Some((key.into(), theirs()));
+
+            // A file in the store.
+            after("public/a");
+            v.rename(public, "a", public, "b").await.unwrap();
+            assert_eq!(read("public/b").await.unwrap(), b"old");
+            assert_eq!(read("public/a").await, Some(theirs()));
+
+            // One in a folder; the others move as ever.
+            put("public/pack/1").await.unwrap();
+            put("public/pack/2").await.unwrap();
+            after("public/pack/1");
+            v.rename(public, "pack", public, "moved").await.unwrap();
+            assert_eq!(read("public/pack/1").await, Some(theirs()));
+            assert_eq!(read("public/pack/2").await, None);
+            assert_eq!(read("public/moved/1").await.unwrap(), b"old");
+            assert_eq!(read("public/moved/2").await.unwrap(), b"old");
+
+            // One with unsaved writes.
+            v.write(a, 0, b"new").await.unwrap();
+            after("public/b");
+            v.rename(public, "b", public, "c").await.unwrap();
+            assert_eq!(read("public/c").await.unwrap(), b"new");
+            assert_eq!(read("public/b").await, Some(theirs()));
+
+            // One made here, whose name another device took before the upload.
+            let n = v.create(public, "n").await.unwrap();
+            v.write(n.ino, 0, b"mine").await.unwrap();
+            shelf
+                .put("public/n", theirs(), Condition::None)
+                .await
+                .unwrap();
+            v.rename(public, "n", public, "m").await.unwrap();
+            assert_eq!(read("public/m").await.unwrap(), b"mine");
+            assert_eq!(read("public/n").await, Some(theirs()));
+        }
+    }
+
+    /// The object a cloud console makes for an empty folder (`docs/`) has no
+    /// name of its own: listed, it was a file called nothing.
+    #[tokio::test]
+    async fn a_folder_another_tool_made_in_the_bucket_is_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, d, v, _) = shelved(dir.path(), b"").await;
+        for key in ["public/docs/", "public/docs/sub/"] {
+            shelf.put(key, vec![], Condition::None).await.unwrap();
+        }
+        shelf
+            .put("public/docs/x", b"x".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let s = d.session(Context::user());
+        let names = |path: &'static str| {
+            let s = &s;
+            async move {
+                let found = s.ls(path).await.unwrap();
+                found.into_iter().map(|e| e.name).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(names("public/docs").await, ["sub", "x"]);
+        assert!(names("public/docs/sub").await.is_empty());
+        let walked = s.walk("public/docs").await.unwrap();
+        assert_eq!(walked.len(), 1);
+        assert_eq!(walked[0].key, "public/docs/x");
+        let to = dir.path().join("pulled");
+        crate::sync::pull_dir(&s, "public/docs/", &to)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(to.join("x")).unwrap(), b"x");
+
+        let public = find(&v, "public").await.unwrap().ino;
+        v.rename(public, "docs", public, "moved").await.unwrap();
+        assert!(keys(&d, "public/docs/").await.is_empty());
+        assert_eq!(names("public/moved").await, ["sub", "x"]);
+        shelf
+            .put("public/empty/", vec![], Condition::None)
+            .await
+            .unwrap();
+        s.rmdir("public/empty").await.unwrap();
+        assert!(keys(&d, "public/empty/").await.is_empty());
     }
 
     /// An upload that ends while another write is on its way into the file

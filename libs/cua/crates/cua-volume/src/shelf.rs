@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use crate::backend::{Backend, Condition, ObjectMeta, VersionInfo};
 use crate::{Error, Result, sha256_hex};
@@ -16,6 +16,11 @@ pub(crate) struct Shelf {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     /// The next write finds this content there, put by someone else.
     pub first: Mutex<Option<Vec<u8>>>,
+    /// The next write is followed by this one (a key and its content), by
+    /// someone else.
+    pub after: Mutex<Option<(String, Vec<u8>)>>,
+    /// Whether [`Backend::keeps_both`].
+    pub both: AtomicBool,
     /// Writes and deletes that fail from now on.
     pub refuse: AtomicU64,
     /// How long a write or a delete takes.
@@ -69,6 +74,9 @@ impl Backend for Shelf {
         }
         let meta = Shelf::meta(key, &bytes);
         objects.insert(key.into(), bytes);
+        if let Some((key, theirs)) = self.after.lock().unwrap().take() {
+            objects.insert(key, theirs);
+        }
         Ok(meta)
     }
 
@@ -89,12 +97,22 @@ impl Backend for Shelf {
         Ok(found.map(|(k, b)| Shelf::meta(k, b)).collect())
     }
 
-    async fn delete(&self, key: &str, _: Condition) -> Result<()> {
+    async fn delete(&self, key: &str, cond: Condition) -> Result<()> {
         self.work().await?;
-        match self.objects.lock().unwrap().remove(key) {
-            Some(_) => Ok(()),
-            None => Err(Error::NotFound(key.into())),
-        }
+        let mut objects = self.objects.lock().unwrap();
+        let there = objects.get(key).map(|b| sha256_hex(b));
+        match (cond, there) {
+            (_, None) => return Err(Error::NotFound(key.into())),
+            (Condition::IfMatch(etag), Some(there)) if etag != there => {
+                return Err(Error::Precondition(key.into()));
+            }
+            _ => objects.remove(key),
+        };
+        Ok(())
+    }
+
+    fn keeps_both(&self) -> bool {
+        self.both.load(SeqCst)
     }
 
     async fn versions(&self, _: &str) -> Result<Vec<VersionInfo>> {

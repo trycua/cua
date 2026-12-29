@@ -154,6 +154,12 @@ public final class LiveStreamSession: ObservableObject {
     /// Why the last open failed, while reconnecting (the status stays
     /// `.connecting` between tries).
     private var lastOpenFailure: String?
+    /// Why the transport a reopen brought up dropped again before that reopen
+    /// was over: the try failed, whatever the status says.
+    private var lostWhileReopening: String?
+    /// The streamed target closed. A frame of it still in the decoder is not
+    /// a sign that it is back.
+    private var targetClosed = false
     /// The wait before each reopen of a stream that dropped; after the last
     /// try fails, the stream fails (Try again). About half a minute in all:
     /// the app's supervisor starts a daemon that died again within seconds.
@@ -353,7 +359,13 @@ public final class LiveStreamSession: ObservableObject {
     /// `isReconnecting` set and the status `.connecting`; `.failed` only
     /// when every try fails.
     private func transportLost(_ why: String) {
-        guard reconnecting == nil else { return }
+        guard reconnecting == nil else {
+            // The reopen under way brought this one up: that try failed.
+            lostWhileReopening = why
+            status = .connecting
+            frame = nil
+            return
+        }
         guard !reconnectDelays.isEmpty else {
             status = .failed(why)
             return
@@ -377,8 +389,13 @@ public final class LiveStreamSession: ObservableObject {
             try? await Task.sleep(for: delay)
             if Task.isCancelled { return }
             lastOpenFailure = nil
+            lostWhileReopening = nil
             await begin()
             if Task.isCancelled { return }
+            if let lost = lostWhileReopening {
+                why = lost
+                continue
+            }
             if media != nil, status == .streaming {
                 // Open again; `isReconnecting` lasts until its first frame.
                 reconnecting = nil
@@ -387,7 +404,13 @@ public final class LiveStreamSession: ObservableObject {
             why = lastOpenFailure ?? why
         }
         reconnecting = nil
-        isReconnecting = false
+        fail(why)
+    }
+
+    /// The stream failed. Unless the reopen loop is still trying, nothing is
+    /// reconnecting any more.
+    private func fail(_ why: String) {
+        if reconnecting == nil { isReconnecting = false }
         status = .failed(why)
     }
 
@@ -427,6 +450,7 @@ public final class LiveStreamSession: ObservableObject {
         nextInputSequence = 1
         sentBatches = []
         inputFailure = nil
+        targetClosed = false
         decoder?.reset()
         decoder = nil
         // A frame still waiting for the main actor is let go now.
@@ -503,7 +527,7 @@ public final class LiveStreamSession: ObservableObject {
                 title = "Full desktop"
             }
             guard media.codec() == "h264" else {
-                status = .failed("the server selected \(media.codec()); this client decodes h264")
+                fail("the server selected \(media.codec()); this client decodes h264")
                 return
             }
             status = .streaming
@@ -514,11 +538,11 @@ public final class LiveStreamSession: ObservableObject {
         } catch {
             relay.detach()
             guard self.generation == generation else { return }
-            if isReconnecting {
+            if reconnecting != nil {
                 // The reopen loop tries again (or fails with this).
                 lastOpenFailure = "\(error)"
             } else {
-                status = .failed("\(error)")
+                fail("\(error)")
             }
         }
     }
@@ -542,7 +566,10 @@ public final class LiveStreamSession: ObservableObject {
             if let newTitle = body["title"] as? String, !newTitle.isEmpty { title = newTitle }
             if kind.contains("suspend") { status = .suspended(body["reason"] as? String ?? kind) }
             if kind.contains("resume") { status = .streaming }
-            if kind.contains("close") { status = .failed("the streamed target closed") }
+            if kind.contains("close") {
+                targetClosed = true
+                fail("the streamed target closed")
+            }
         case "interactive_input_acknowledgement", "interactive_input_ack", "input_ack":
             if let through = (body["through_sequence"] as? NSNumber)?.uint64Value {
                 inputEventsAcknowledged = through
@@ -563,7 +590,7 @@ public final class LiveStreamSession: ObservableObject {
                 inputFailure = nil
             }
         case "error":
-            status = .failed("stream \(body["code"] ?? "error"): \(body["message"] ?? "")")
+            fail("stream \(body["code"] ?? "error"): \(body["message"] ?? "")")
         case "closed":
             // The transport dropped under a stream that was up (the Space or
             // the local daemon went away): it opens again by itself.
@@ -758,6 +785,7 @@ public final class LiveStreamSession: ObservableObject {
 
     /// Publishes one decoded frame. Internal for tests.
     func ingest(_ buffer: CVPixelBuffer, descriptor: VideoFrameDescriptor, skipped: Int = 0) {
+        guard !targetClosed else { return }
         lastFrameReceivedAt = descriptor.receivedAt
         openClock.mark(.decoded)
         frame = buffer

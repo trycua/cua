@@ -337,7 +337,7 @@ public enum AgentOutputParser {
         return out
     }
 
-    /// Strip CSI escape sequences and carriage returns. A live terminal tail is
+    /// Strip terminal escape sequences and carriage returns. A live terminal tail is
     /// full of colour codes and progress redraws; left in, they render as
     /// mojibake inside a chat bubble.
     ///
@@ -345,31 +345,6 @@ public enum AgentOutputParser {
     /// single grapheme cluster, so a `Character`-level filter silently leaves
     /// every `\r\n` intact while looking like it worked.
     public static func strippingANSI(_ text: String) -> String {
-        var out = String.UnicodeScalarView()
-        var it = text.unicodeScalars.makeIterator()
-        var pending: Unicode.Scalar? = nil
-        while let c = pending ?? it.next() {
-            pending = nil
-            if c == "\u{1B}" {
-                // ESC [ … <final byte in @..~>, or ESC ] … BEL/ST.
-                guard let next = it.next() else { break }
-                if next == "[" {
-                    while let p = it.next() {
-                        if ("\u{40}"..."\u{7E}").contains(p) { break }
-                    }
-                } else if next == "]" {
-                    while let p = it.next() {
-                        if p == "\u{07}" { break }
-                        if p == "\u{1B}" { _ = it.next(); break }
-                    }
-                } else {
-                    pending = next
-                }
-                continue
-            }
-            if c == "\r" { continue }
-            out.append(c)
-        }
-        return String(out)
+        TranscriptWindow.stripANSI(text)
     }
 }

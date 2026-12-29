@@ -15,11 +15,14 @@ final class FakeTeleportHost: TeleportAppHost, @unchecked Sendable {
     var consents: [TeleportConsent] = []
     var planResult: TeleportPlan?
     var failCatalog = false
+    /// Runs while the catalog is on its way.
+    var duringCatalog: (@MainActor () -> Void)?
     var runError: Error?
 
     init(entries: [TeleportCatalogEntry]) { self.entries = entries }
 
     func catalog() async throws -> [TeleportCatalogEntry] {
+        await duringCatalog?()
         if failCatalog { throw CocoaError(.fileReadNoPermission) }
         return entries
     }
@@ -126,6 +129,25 @@ let safari = fixtureEntry("com.apple.Safari", "Safari", .unsupported, moves: [],
         #expect(InstallCuaPrompt.openURL(info: ["CuaUrlScheme": "cua-local"]) == URL(string: "cua-local://keyvault"))
         // The test bundle is no Local build.
         #expect(InstallCuaPrompt.openURL == URL(string: "cua://keyvault"))
+    }
+
+    /// An app that cannot move was dropped while the catalog loaded: the
+    /// reason stays on screen, whether or not the catalog arrives.
+    @Test(arguments: [false, true])
+    func theCatalogDoesNotHideWhyADroppedAppCannotMove(_ failCatalog: Bool) async {
+        let host = FakeTeleportHost(entries: [firefox, vscode, safari])
+        host.failCatalog = failCatalog
+        let m = TeleportPickerModel(host: host, spaceName: "Dev")
+        host.duringCatalog = { m.preselect(safari) }
+        await m.load()
+        #expect(m.step == .error)
+        #expect(m.error == "Safari cannot be teleported: no Linux build")
+        host.duringCatalog = nil
+        host.failCatalog = false
+        m.back()
+        // Never an empty picker: a catalog that failed is read again.
+        for _ in 0..<200 where m.step != .pick { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(m.step == .pick && m.entries.count == 3)
     }
 
     @Test func pickOptionsConsentRunDone() async throws {

@@ -115,7 +115,7 @@ public final class TeleportPickerModel: ObservableObject {
         do {
             let loaded = try await host.catalog()
             entries = loaded
-            if step == .loading || step == .error {
+            if awaitsCatalog {
                 step = .pick
                 error = nil
                 installPrompt = nil
@@ -128,9 +128,15 @@ public final class TeleportPickerModel: ObservableObject {
             icons = next
         } catch {
             // An app was opened meanwhile (a drop): it needs no catalog.
-            guard step == .loading || step == .error else { return }
+            guard awaitsCatalog else { return }
             fail(error, back: .loading)
         }
+    }
+
+    /// The picker shows that the catalog is loading or could not be loaded,
+    /// not an error about something else (a dropped app that cannot move).
+    private var awaitsCatalog: Bool {
+        step == .loading || (step == .error && errorBack == .loading)
     }
 
     public func select(_ id: String) {
@@ -245,7 +251,8 @@ public final class TeleportPickerModel: ObservableObject {
         case .error:
             error = nil
             installPrompt = nil
-            step = errorBack
+            // No catalog to pick from (it failed behind this error): read it.
+            step = errorBack == .pick && entries.isEmpty ? .loading : errorBack
             // Nothing else reads the catalog again once the view is up.
             if step == .loading { Task { await load() } }
         default:

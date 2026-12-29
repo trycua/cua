@@ -247,45 +247,54 @@ struct TranscriptWindow: Sendable {
         stripANSI(text).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
     }
 
-    /// ANSI stripped on unicode **scalars**. Doing it on `Character` merges
-    /// `\r\n` into one grapheme and eats a line boundary.
+    /// Terminal escape sequences and carriage returns removed, on unicode
+    /// **scalars**. Doing it on `Character` merges `\r\n` into one grapheme
+    /// and eats a line boundary.
+    ///
+    /// The sequences are ECMA-48's: `ESC [` to its final byte, a string
+    /// (`ESC ]`, `P`, `X`, `^`, `_`) to its terminator, and otherwise any
+    /// intermediate bytes and one final byte (`ESC ( B`, which `tput sgr0`
+    /// writes after every styled word).
     static func stripANSI(_ text: String) -> String {
         var out = String.UnicodeScalarView()
-        var scalars = Array(text.unicodeScalars)
+        let scalars = Array(text.unicodeScalars)
         var i = 0
+        func skip(_ range: ClosedRange<UInt32>) {
+            while i < scalars.count, range.contains(scalars[i].value) { i += 1 }
+        }
+        func skipOne(_ range: ClosedRange<UInt32>) {
+            if i < scalars.count, range.contains(scalars[i].value) { i += 1 }
+        }
         while i < scalars.count {
             let s = scalars[i]
-            if s == "\u{1B}" {
-                i += 1
-                if i < scalars.count, scalars[i] == "[" || scalars[i] == "]" {
-                    let isOSC = scalars[i] == "]"
-                    i += 1
-                    while i < scalars.count {
-                        let c = scalars[i]
-                        if isOSC {
-                            if c == "\u{07}" { i += 1; break }
-                            if c == "\u{1B}" { i += 2; break }
-                        } else if (0x40...0x7E).contains(Int(c.value)) {
-                            i += 1
-                            break
-                        }
-                        i += 1
-                    }
-                } else if i < scalars.count {
-                    i += 1
-                }
-                continue
-            }
-            if s == "\r" {
-                // A bare carriage return is a terminal redraw, not a line.
-                if i + 1 < scalars.count, scalars[i + 1] == "\n" { i += 1; continue }
-                i += 1
-                continue
-            }
-            out.append(s)
             i += 1
+            // A bare carriage return is a terminal redraw, not a line.
+            if s == "\r" { continue }
+            guard s == "\u{1B}" else {
+                out.append(s)
+                continue
+            }
+            guard i < scalars.count else { break }
+            switch scalars[i] {
+            case "[":
+                i += 1
+                skip(0x20...0x3F)
+                skipOne(0x40...0x7E)
+            case "]", "P", "X", "^", "_":
+                let isOSC = scalars[i] == "]"
+                i += 1
+                while i < scalars.count, scalars[i] != "\u{1B}" {
+                    i += 1
+                    if isOSC, scalars[i - 1] == "\u{07}" { break }
+                }
+                // ESC \ ends it. Any other ESC cuts it short and starts the
+                // next sequence.
+                if i + 1 < scalars.count, scalars[i] == "\u{1B}", scalars[i + 1] == "\\" { i += 2 }
+            default:
+                skip(0x20...0x2F)
+                skipOne(0x30...0x7E)
+            }
         }
-        scalars = []
         return String(out)
     }
 }

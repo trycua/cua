@@ -311,3 +311,21 @@ async fn a_recorded_request_holds_no_credential() {
         assert!(r.contains("alt=sse") && r.contains("/v1beta/models"), "{r}");
     }
 }
+
+#[tokio::test]
+async fn a_scripted_gemini_rate_limit_says_when_to_retry() {
+    let base = start().await;
+    let r = reqwest::Client::new()
+        .post(format!("{base}/v1beta/models/m:generateContent"))
+        .header("x-goog-api-key", "mock-key")
+        .json(
+            &json!({"contents": [{"role": "user", "parts": [{"text": "mock: fail429; say ok"}]}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 429);
+    assert_eq!(r.headers().get("retry-after").unwrap(), "1");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["status"], "RESOURCE_EXHAUSTED");
+}

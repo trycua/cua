@@ -82,7 +82,7 @@ async fn main() {
                 let (name, header) = value.split_once('=').unwrap_or_else(|| usage());
                 let (key, val) = header.split_once(':').unwrap_or_else(|| usage());
                 let upstream: &mut Upstream = sandboxes.get_mut(name).unwrap_or_else(|| usage());
-                upstream.headers.insert(
+                upstream.headers.append(
                     HeaderName::try_from(key.trim()).unwrap_or_else(|_| usage()),
                     HeaderValue::from_str(val.trim()).unwrap_or_else(|_| usage()),
                 );

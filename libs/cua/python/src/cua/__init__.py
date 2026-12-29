@@ -64,7 +64,7 @@ from ._redact import install as _redact_secrets
 
 _redact_secrets()
 
-__version__ = "0.36.8"  # x-release-please-version
+__version__ = "0.36.9"  # x-release-please-version
 
 # Usage telemetry (anonymous, content-free; https://cua.ai/docs/cua-sdk/concepts/telemetry)
 # attributes events to this binding; `cua.telemetry` has the switches. It

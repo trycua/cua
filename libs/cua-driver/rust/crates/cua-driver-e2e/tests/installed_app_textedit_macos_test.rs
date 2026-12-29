@@ -218,9 +218,14 @@ fn osascript(script: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// Empty while no app is in front, as after the background sentinel exits.
 fn frontmost_bundle_id() -> String {
     osascript(
-        r#"tell application "System Events" to bundle identifier of first application process whose frontmost is true"#,
+        r#"try
+    tell application "System Events" to bundle identifier of first application process whose frontmost is true
+on error number -1719
+    ""
+end try"#,
     )
 }
 

@@ -12918,5 +12918,3133 @@
         "now": 1800000000000
       }
     }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "resume",
+        "nowMs": 1010000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "online",
+        "nowMs": 1010000,
+        "online": true
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1080000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1150000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1220000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1290000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1360000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1430000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "send",
+        "nowMs": 1000000,
+        "id": "m1",
+        "space": "relay:a",
+        "kind": "answer",
+        "text": "",
+        "replyTo": null,
+        "mode": "send",
+        "extra": {
+          "approval": 8,
+          "approve": true
+        }
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "send",
+        "nowMs": 1000000,
+        "id": "m2",
+        "space": "relay:a",
+        "kind": "post",
+        "text": "next",
+        "replyTo": null,
+        "mode": "send",
+        "extra": null
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1800000000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": {
+              "approval": 8,
+              "approve": true,
+              "scope": "once"
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1800000000000,
+            "space": "relay:sample-checkout-api",
+            "state": "delivering",
+            "text": ""
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1800000000000,
+        "id": "m1",
+        "network": false,
+        "error": "You can watch this Space only."
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1010000,
+        "id": "m1",
+        "network": false,
+        "error": "You no longer have access to this Space."
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1010000,
+        "id": "m1",
+        "network": false,
+        "error": "The Space is starting."
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1010000,
+        "id": "m1",
+        "network": true,
+        "error": "Network request failed"
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "online",
+        "nowMs": 1010000,
+        "online": false
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": {
+              "approval": 8,
+              "approve": true
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": ""
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "send",
+        "nowMs": 1000000,
+        "id": "m2",
+        "space": "relay:a",
+        "kind": "post",
+        "text": "next",
+        "replyTo": null,
+        "mode": "send",
+        "extra": null
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": {
+              "approval": 8,
+              "approve": true
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": ""
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1000000,
+        "id": "m1",
+        "network": false,
+        "error": "approval #8 was already answered (declined)"
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1800000000000,
+            "deliveredMs": null,
+            "error": "You can watch this Space only.",
+            "extra": {
+              "approval": 8,
+              "approve": true,
+              "scope": "once"
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1800000002000,
+            "sentMs": 1800000000000,
+            "space": "relay:sample-checkout-api",
+            "state": "queued",
+            "text": ""
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:sample-checkout-api"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": {
+              "approval": 8,
+              "approve": true
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": ""
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1000000,
+        "id": "m1",
+        "network": false,
+        "error": "You can watch this Space only."
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": {
+              "approval": 8,
+              "approve": true
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": ""
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1080000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1150000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1220000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1290000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1360000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1430000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "The Space is starting.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1080000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "The Space is starting.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 1,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "online",
+        "nowMs": 1010000,
+        "online": false
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 1,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": {
+              "approval": 8,
+              "approve": true
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": ""
+          },
+          {
+            "attempts": 0,
+            "claimedMs": null,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m2",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "next"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1000000,
+        "id": "m1",
+        "network": false,
+        "error": "approval #8 was already answered (declined)"
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1800000000000,
+            "deliveredMs": null,
+            "error": "You can watch this Space only.",
+            "extra": {
+              "approval": 8,
+              "approve": true,
+              "scope": "once"
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1800000002000,
+            "sentMs": 1800000000000,
+            "space": "relay:sample-checkout-api",
+            "state": "queued",
+            "text": ""
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "discard",
+        "nowMs": 1800000000000,
+        "id": "m1"
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1800000000000,
+            "deliveredMs": null,
+            "error": "You can watch this Space only.",
+            "extra": {
+              "approval": 8,
+              "approve": true,
+              "scope": "once"
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1800000002000,
+            "sentMs": 1800000000000,
+            "space": "relay:sample-checkout-api",
+            "state": "queued",
+            "text": ""
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "send",
+        "nowMs": 1800000000000,
+        "id": "m2",
+        "space": "relay:sample-checkout-api",
+        "kind": "post",
+        "text": "@claude carry on",
+        "replyTo": null,
+        "mode": "send",
+        "extra": {}
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "You can watch this Space only.",
+            "extra": {
+              "approval": 8,
+              "approve": true
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1002000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": ""
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1080000,
+        "id": "m1",
+        "network": false,
+        "error": "You no longer have access to this Space."
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1150000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1220000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1290000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1360000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1430000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.found",
+    "args": {
+      "message": {
+        "attempts": 1,
+        "claimedMs": 1000000,
+        "deliveredMs": null,
+        "error": "The Space is starting.",
+        "extra": null,
+        "id": "m1",
+        "kind": "post",
+        "mode": "send",
+        "replyTo": null,
+        "retryAtMs": null,
+        "sentMs": 1000000,
+        "space": "relay:a",
+        "state": "delivering",
+        "text": "was posting"
+      },
+      "entries": [
+        {
+          "id": "e5",
+          "clientId": null,
+          "authorId": "acct:you",
+          "text": "was posting",
+          "tsMs": 1000000
+        }
+      ],
+      "me": "acct:you"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "The Space is starting.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "delivered",
+        "nowMs": 1080000,
+        "id": "m1"
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "The Space is starting.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 1,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": false,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "approval #8 was already answered (declined)",
+            "extra": {
+              "approval": 8,
+              "approve": true
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1002000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": ""
+          },
+          {
+            "attempts": 0,
+            "claimedMs": null,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m2",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "next"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "discard",
+        "nowMs": 1000000,
+        "id": "m1"
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "send",
+        "nowMs": 1800000000000,
+        "id": "m2",
+        "space": "relay:sample-checkout-api",
+        "kind": "post",
+        "text": "@claude carry on",
+        "replyTo": null,
+        "mode": "send",
+        "extra": {}
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": "You can watch this Space only.",
+            "extra": {
+              "approval": 8,
+              "approve": true
+            },
+            "id": "m1",
+            "kind": "answer",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1002000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": ""
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "discard",
+        "nowMs": 1000000,
+        "id": "m1"
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1084000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1150000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1084000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1220000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1084000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1290000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1084000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1360000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1084000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1430000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1084000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": null,
+            "error": "The Space is starting.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "threadHas",
+        "nowMs": 1080000,
+        "id": "m1",
+        "found": true
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 1,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1012000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": false,
+        "schema": 1
+      },
+      "action": {
+        "type": "online",
+        "nowMs": 1010000,
+        "online": true
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m2",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "next"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "delivered",
+        "nowMs": 1000000,
+        "id": "m2"
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m2",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "next"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1800000000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": {},
+            "id": "m2",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1800000000000,
+            "space": "relay:sample-checkout-api",
+            "state": "delivering",
+            "text": "@claude carry on"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:sample-checkout-api"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1800000000000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": {},
+            "id": "m2",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1800000000000,
+            "space": "relay:sample-checkout-api",
+            "state": "delivering",
+            "text": "@claude carry on"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "delivered",
+        "nowMs": 1800000000000,
+        "id": "m2"
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1150000,
+        "id": "m1",
+        "network": false,
+        "error": "You no longer have access to this Space."
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1220000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1290000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1360000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1430000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 2,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 1,
+            "claimedMs": 1080000,
+            "deliveredMs": 1080000,
+            "error": "The Space is starting.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivered",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.found",
+    "args": {
+      "message": {
+        "attempts": 0,
+        "claimedMs": 1000000,
+        "deliveredMs": null,
+        "error": null,
+        "extra": null,
+        "id": "m1",
+        "kind": "post",
+        "mode": "send",
+        "replyTo": null,
+        "retryAtMs": null,
+        "sentMs": 1000000,
+        "space": "relay:a",
+        "state": "delivering",
+        "text": "was posting"
+      },
+      "entries": [],
+      "me": "acct:you"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1010000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "delivered",
+        "nowMs": 1010000,
+        "id": "m1"
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1010000,
+            "deliveredMs": null,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1000000,
+            "deliveredMs": 1000000,
+            "error": null,
+            "extra": null,
+            "id": "m2",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivered",
+            "text": "next"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1800000000000,
+            "deliveredMs": 1800000000000,
+            "error": null,
+            "extra": {},
+            "id": "m2",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1800000000000,
+            "space": "relay:sample-checkout-api",
+            "state": "delivered",
+            "text": "@claude carry on"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:sample-checkout-api"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 3,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1158000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1220000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 3,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1158000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1290000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 3,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1158000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1360000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 3,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1158000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1430000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 3,
+            "claimedMs": 1150000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1158000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 0,
+            "claimedMs": 1010000,
+            "deliveredMs": 1010000,
+            "error": null,
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivered",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 3,
+            "claimedMs": 1220000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1220000,
+        "id": "m1",
+        "network": false,
+        "error": "You no longer have access to this Space."
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 3,
+            "claimedMs": 1220000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1290000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 3,
+            "claimedMs": 1220000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1360000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 3,
+            "claimedMs": 1220000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1430000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 3,
+            "claimedMs": 1220000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 4,
+            "claimedMs": 1220000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1236000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1290000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 4,
+            "claimedMs": 1220000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1236000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1360000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 4,
+            "claimedMs": 1220000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1236000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1430000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 4,
+            "claimedMs": 1220000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": 1236000,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "queued",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 4,
+            "claimedMs": 1290000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "deliveryFailed",
+        "nowMs": 1290000,
+        "id": "m1",
+        "network": false,
+        "error": "You no longer have access to this Space."
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 4,
+            "claimedMs": 1290000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1360000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 4,
+            "claimedMs": 1290000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1430000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 4,
+            "claimedMs": 1290000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "delivering",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 5,
+            "claimedMs": 1290000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "failed",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1360000
+      }
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 5,
+            "claimedMs": 1290000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "failed",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "tick",
+        "nowMs": 1430000
+      }
+    }
+  },
+  {
+    "method": "outbox.view",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 5,
+            "claimedMs": 1290000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "failed",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "space": "relay:a"
+    }
+  },
+  {
+    "method": "outbox.reduce",
+    "args": {
+      "state": {
+        "lost": 0,
+        "messages": [
+          {
+            "attempts": 5,
+            "claimedMs": 1290000,
+            "deliveredMs": null,
+            "error": "You no longer have access to this Space.",
+            "extra": null,
+            "id": "m1",
+            "kind": "post",
+            "mode": "send",
+            "replyTo": null,
+            "retryAtMs": null,
+            "sentMs": 1000000,
+            "space": "relay:a",
+            "state": "failed",
+            "text": "was posting"
+          }
+        ],
+        "online": true,
+        "schema": 1
+      },
+      "action": {
+        "type": "discard",
+        "nowMs": 1430000,
+        "id": "m1"
+      }
+    }
   }
 ]

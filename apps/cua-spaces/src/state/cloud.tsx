@@ -312,6 +312,33 @@ export function useSpacesSync(
     };
   }, [bridge]);
 
+  /** Who the shown Spaces belong to; `undefined` while signed out. */
+  const accountRef = useRef<string | undefined>(undefined);
+  /** The account left: its relay Spaces and creates go now, not when the next read answers (it may fail). What runs on
+   * this computer or was added by address stays: it works signed out. */
+  const showAccount = useCallback(
+    (who: string | undefined) => {
+      const left = accountRef.current !== undefined && accountRef.current !== who;
+      accountRef.current = who;
+      setIdentity(who);
+      if (!left) return;
+      // A read already asked may still answer for the account that left.
+      listAnswered.current = ++listAsked.current;
+      rowsRef.current = rowsRef.current.filter((row) => row.provider !== "relay");
+      const kept = new Set(rowsRef.current.map((row) => row.id));
+      const { pending, deleting, powering } = createsRef.current;
+      createsRef.current = {
+        pending: pending.filter((p) => p.provider !== "relay"),
+        deleting: deleting?.filter((d) => kept.has(d.id)),
+        powering: powering?.filter((p) => kept.has(p.id)),
+      };
+      setCreating(createsRunning(createsRef.current));
+      publish();
+      void refresh().catch(() => {});
+    },
+    [publish, refresh],
+  );
+
   // Only the latest read counts: one started before a sign-out may answer after it.
   const statusRead = useRef(0);
   const applyStatus = useCallback(() => {
@@ -319,10 +346,10 @@ export function useSpacesSync(
     return bridge
       .status()
       .then((status) => {
-        if (read === statusRead.current) setIdentity(status.identity);
+        if (read === statusRead.current) showAccount(status.identity);
       })
       .catch(() => {});
-  }, [bridge]);
+  }, [bridge, showAccount]);
 
   useEffect(() => {
     void applyStatus();
@@ -360,14 +387,14 @@ export function useSpacesSync(
     };
     track(
       bridge.onSignedIn?.((id) => {
-        if (id) setIdentity(id);
+        if (id) showAccount(id);
         void applyStatus();
         void refresh().catch(() => {});
       }),
     );
     track(
       bridge.onSignedOut?.(() => {
-        setIdentity(undefined);
+        showAccount(undefined);
         void applyStatus();
       }),
     );
@@ -377,7 +404,7 @@ export function useSpacesSync(
       cancelled = true;
       for (const unsub of unsubs) unsub();
     };
-  }, [bridge, applyStatus, refresh]);
+  }, [bridge, applyStatus, refresh, showAccount]);
 
   // Poll the registry while live.
   useEffect(() => {

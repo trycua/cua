@@ -12,6 +12,7 @@ import type { DevicesInput } from "../model/devices";
 import type { SpaceRow } from "../model/spaces";
 import type { Space } from "../model/types";
 import { createFakeDevicesBridge } from "../native/devices";
+import type { SpaceCreateConfig } from "../native/spacesBridge";
 import { fakeSpacesBridge } from "../test/fakeSpacesBridge";
 import { useSpacesSync } from "./cloud";
 import type { PortalAction } from "./portal";
@@ -72,6 +73,75 @@ describe("the list of Spaces", () => {
     await act(async () => list.waiting[2]!.resolve([row("b")]));
     await act(async () => list.waiting[1]!.reject(new Error("timed out")));
     expect(result.current.rosterError).toBeNull();
+  });
+});
+
+describe("the account's Spaces after a sign-out", () => {
+  const relayRow = (id: string): SpaceRow => ({ ...row(id), id: `relay:${id}`, provider: "relay" });
+  const setup = async () => {
+    let shown: Space[] = [];
+    const dispatch = (a: PortalAction) => {
+      if (a.type === "sync-spaces") shown = a.spaces;
+    };
+    const list = asks<SpaceRow[]>();
+    const creates = asks<SpaceRow>();
+    let signedIn: (who?: string) => void = () => {};
+    let signedOut: () => void = () => {};
+    let who: string | undefined = "ada@example.com";
+    const bridge = fakeSpacesBridge({
+      isNative: true,
+      listSpaces: list.ask,
+      createSpace: creates.ask,
+      status: async () => ({ configured: who !== undefined, authMode: who ? "user" : "none", identity: who }),
+      onSignedIn: async (h) => ((signedIn = h), () => {}),
+      onSignedOut: async (h) => ((signedOut = h), () => {}),
+    });
+    const { result } = renderHook(() => useSpacesSync(bridge, dispatch, now));
+    await act(async () => list.waiting[0]!.resolve([row("mine"), relayRow("ada-box")]));
+    const create = (on: "local" | "aws", name: string) =>
+      act(async () => void result.current.createSpace({ on, name } as SpaceCreateConfig).catch(() => {}));
+    return {
+      list,
+      creates,
+      create,
+      refresh: () => act(async () => void result.current.refresh()),
+      names: () => shown.map((s) => s.name).sort(),
+      signOut: () => act(async () => ((who = undefined), signedOut())),
+      signIn: (as: string) => act(async () => ((who = as), signedIn(as))),
+    };
+  };
+
+  it("go at once, though the registry cannot be read, and this computer's stay", async () => {
+    const { list, create, creates, names, signOut } = await setup();
+    await create("aws", "ada-new");
+    await create("aws", "ada-failed");
+    await create("local", "mine-new");
+    await act(async () => creates.waiting[1]!.reject(new Error("no quota")));
+    expect(names()).toEqual(["ada-box", "ada-failed", "ada-new", "mine", "mine-new"]);
+    await signOut();
+    expect(names()).toEqual(["mine", "mine-new"]);
+    expect(list.waiting).toHaveLength(2);
+    await act(async () => list.waiting[1]!.reject(new Error("offline")));
+    expect(names()).toEqual(["mine", "mine-new"]);
+    // Ada's create ends after Ada left.
+    await act(async () => creates.waiting[0]!.reject(new Error("no quota")));
+    expect(names()).toEqual(["mine", "mine-new"]);
+  });
+
+  it("do not come back from a list read before it", async () => {
+    const { list, names, refresh, signOut } = await setup();
+    await refresh();
+    await signOut();
+    await act(async () => list.waiting[1]!.resolve([row("mine"), relayRow("ada-box")]));
+    expect(names()).toEqual(["mine"]);
+  });
+
+  it("are not shown to another account that signs in", async () => {
+    const { names, signIn } = await setup();
+    await signIn("ada@example.com");
+    expect(names()).toEqual(["ada-box", "mine"]);
+    await signIn("sam@example.com");
+    expect(names()).toEqual(["mine"]);
   });
 });
 

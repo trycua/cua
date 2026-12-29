@@ -440,6 +440,11 @@ export function useThread(spaceId: string | null): ThreadState {
   const items = useMemo(() => foldThread(entries, { readSeq, me }), [entries, readSeq, me]);
   const view = outbox ? outbox.view(spaceId) : null;
   const pending = view?.rows ?? [];
+  // Somebody else answered first (or this phone's answer did get there): what still waits to answer it has nothing to do.
+  const answersWait = pending.some((p) => p.kind === "answer");
+  useEffect(() => {
+    if (answersWait && spaceId && shown === spaceId) outbox?.dropAnswered(spaceId, entries);
+  }, [answersWait, outbox, spaceId, shown, entries]);
   return {
     status,
     items,

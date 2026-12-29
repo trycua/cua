@@ -1731,3 +1731,50 @@ async fn a_child_made_in_the_background_stays_in_its_trees_budget() {
     }
     assert!(adopted, "a parent, a lifetime, a cost and no reservation");
 }
+
+/// Deleting a Space ends its spawn capability, and those of the children
+/// that go with it, before the delete answers, however the Space was named.
+#[tokio::test]
+async fn a_deleted_spaces_capability_ends_with_it() {
+    use cua_proto::daemon::v1::space_service_server::SpaceService as _;
+    let delete = |space: &str| {
+        Request::new(pb::DeleteSpaceRequest {
+            space: space.into(),
+            keep_children: false,
+        })
+    };
+    let engine = Engine::new(true);
+    let w = world_on(vec![], Some(engine));
+    let owner = crate::server::Svc(w.shared.clone());
+    let live = || w.shared.spawn_authority().unwrap().spaces();
+    for (space, root) in [
+        ("a", "root"),
+        ("a1", "root"),
+        ("b", "root"),
+        ("o1", "other"),
+    ] {
+        mint(
+            &w.shared,
+            &format!("local:{space}"),
+            &format!("local:{root}"),
+            1,
+        );
+    }
+    owner.delete_space(delete("a")).await.unwrap();
+    assert_eq!(live(), ["local:b", "local:o1"]);
+    let results = owner
+        .delete_spaces(Request::new(pb::DeleteSpacesRequest {
+            spaces: vec!["b".into()],
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .results;
+    assert!(results[0].ok, "{results:?}");
+    assert_eq!(live(), ["local:o1"]);
+    owner
+        .release_space(Request::new(pb::ReleaseSpaceRequest { space: "o1".into() }))
+        .await
+        .unwrap();
+    assert!(live().is_empty(), "{:?}", live());
+}

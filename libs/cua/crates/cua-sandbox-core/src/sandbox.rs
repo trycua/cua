@@ -4415,6 +4415,14 @@ impl Tunnel {
     ///   `/tunnel` WebSocket, when the driver advertises `tunnel.forward`;
     ///   without it: [`Error::Unsupported`].
     pub async fn forward(&self, port: u16) -> Result<Forward> {
+        self.forward_while(port, Arc::new(|| Box::pin(async { true })))
+            .await
+    }
+
+    /// [`Self::forward`] for as long as `gate` says the published port still
+    /// is this sandbox's: the host may give the port of a sandbox that ended
+    /// to another one.
+    pub async fn forward_while(&self, port: u16, gate: ForwardGate) -> Result<Forward> {
         if port == 0 {
             return Err(Error::InvalidArgument("guest port must be 1-65535".into()));
         }
@@ -4422,7 +4430,7 @@ impl Tunnel {
             Target::Local { endpoints, .. } if !endpoints.ports.contains_key(&port) => {
                 self.forward_unpublished(port).await
             }
-            Target::Local { .. } => self.forward_tcp(port).await,
+            Target::Local { .. } => self.forward_tcp(port, gate).await,
             Target::Direct { .. } => {
                 let env = self.sandbox.spacesd().await?;
                 self.forward_env(&env, port).await
@@ -4519,7 +4527,7 @@ impl Tunnel {
         }
     }
 
-    async fn forward_tcp(&self, port: u16) -> Result<Forward> {
+    async fn forward_tcp(&self, port: u16, gate: ForwardGate) -> Result<Forward> {
         match self.sandbox.port(port)? {
             PortTarget::Url(_) => Err(Error::Unsupported {
                 provider: self.sandbox.provider(),
@@ -4532,7 +4540,7 @@ impl Tunnel {
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
                 let local = listener.local_addr()?;
                 let target = host_port(&host, target_port);
-                let task = tokio::spawn(relay_tcp(listener, target));
+                let task = tokio::spawn(relay_tcp(listener, target, gate));
                 Ok(Forward {
                     guest_port: port,
                     local_addr: Some(local),
@@ -4547,14 +4555,25 @@ impl Tunnel {
     }
 }
 
+/// Whether a forward may still connect to its target, asked for every
+/// connection ([`Tunnel::forward_while`]).
+pub type ForwardGate =
+    Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, bool> + Send + Sync>;
+
 /// Splices each connection of `listener` to `target` until the task is
-/// aborted.
-async fn relay_tcp<L: Listener<Conn = TcpStream> + Sync>(listener: L, target: String) {
+/// aborted. One that `gate` does not let through is closed.
+async fn relay_tcp<L: Listener<Conn = TcpStream> + Sync>(
+    listener: L,
+    target: String,
+    gate: ForwardGate,
+) {
     loop {
         let mut inbound = accept(&listener, "local port forward").await;
-        let target = target.clone();
+        let (target, open) = (target.clone(), gate());
         tokio::spawn(async move {
-            if let Ok(mut outbound) = TcpStream::connect(&target).await {
+            if open.await
+                && let Ok(mut outbound) = TcpStream::connect(&target).await
+            {
                 let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
             }
         });
@@ -4723,7 +4742,11 @@ mod relay_tests {
             std::io::ErrorKind::ConnectionAborted.into(),
             std::io::Error::other("too many open files"),
         ];
-        let forward = tokio::spawn(relay_tcp(FailFirst::new(local, errors), target));
+        let forward = tokio::spawn(relay_tcp(
+            FailFirst::new(local, errors),
+            target,
+            Arc::new(|| Box::pin(async { true })),
+        ));
         for _ in 0..2 {
             let exchange = async {
                 let mut client = TcpStream::connect(addr).await.unwrap();

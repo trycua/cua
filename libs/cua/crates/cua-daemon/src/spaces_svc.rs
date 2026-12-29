@@ -424,6 +424,26 @@ pub(crate) mod imp {
                 None => server,
             }
         }
+
+        /// The id of `space`, asked before it is deleted: nothing knows its
+        /// name afterwards. A sandbox no record names keeps its own.
+        fn id_of(&self, space: &str) -> String {
+            match self.spaces().resolve(space) {
+                Ok(id) => id.to_string(),
+                Err(_) => space.to_owned(),
+            }
+        }
+
+        /// Ends what this daemon holds for a Space that was deleted: the
+        /// connection an exec or a call cached (a new Space of the same name
+        /// must not reach the deleted one), its port forwards and its spawn
+        /// capability.
+        async fn ended(&self, id: &str) {
+            self.rt().detach(id).await;
+            if let Some(a) = self.0.spawn_authority() {
+                a.revoke(id);
+            }
+        }
     }
 
     #[tonic::async_trait]
@@ -737,11 +757,14 @@ pub(crate) mod imp {
             &self,
             req: tonic::Request<pb::ReleaseSpaceRequest>,
         ) -> R<pb::ReleaseSpaceResponse> {
+            let space = req.into_inner().space;
+            let id = self.id_of(&space);
             let message = self
                 .spaces()
-                .delete(&req.into_inner().space)
+                .delete(&space)
                 .await
                 .map_err(|e| st(e.into()))?;
+            self.ended(&id).await;
             ok(pb::ReleaseSpaceResponse { message })
         }
 
@@ -1175,6 +1198,7 @@ pub(crate) mod imp {
         ) -> R<pb::DeleteSpaceResponse> {
             let req = req.into_inner();
             let space = req.space;
+            let id = self.id_of(&space);
             // Its child Spaces go first, unless it keeps them.
             let gone = if req.keep_children {
                 vec![]
@@ -1186,17 +1210,8 @@ pub(crate) mod imp {
                 .delete_tree(&space, req.keep_children)
                 .await
                 .map_err(|e| st(e.into()))?;
-            for child in &gone {
-                self.rt().detach(child).await;
-            }
-            // Drop the connection an exec or a call cached for it: a new
-            // Space of the same name must not reach the deleted one.
-            self.rt().detach(&space).await;
-            // Its capability ends with it (the channel loop also notices).
-            if let Ok(id) = self.spaces().resolve(&space)
-                && let Some(a) = self.0.spawn_authority()
-            {
-                a.revoke(&id.to_string());
+            for id in gone.iter().chain([&id]) {
+                self.ended(id).await;
             }
             ok(pb::DeleteSpaceResponse { message })
         }
@@ -1206,10 +1221,12 @@ pub(crate) mod imp {
             req: tonic::Request<pb::DeleteSpacesRequest>,
         ) -> R<pb::DeleteSpacesResponse> {
             let spaces = req.into_inner().spaces;
+            let ids: Vec<_> = spaces.iter().map(|s| self.id_of(s)).collect();
             let results = self.spaces().delete_many(&spaces).await;
-            // As one delete does: no cached connection reaches a deleted one.
-            for r in results.iter().filter(|r| r.ok) {
-                self.rt().detach(&r.id).await;
+            for (r, id) in results.iter().zip(ids) {
+                if r.ok {
+                    self.ended(&id).await;
+                }
             }
             ok(pb::DeleteSpacesResponse {
                 results: results.iter().map(Into::into).collect(),

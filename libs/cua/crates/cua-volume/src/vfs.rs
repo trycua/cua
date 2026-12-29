@@ -1309,7 +1309,9 @@ impl Vfs {
     }
 
     /// Keeps inode numbers over a rename: the moved node (and its children)
-    /// now name the new keys.
+    /// now name the new keys. The number of a file it replaced names nothing
+    /// from here on: through it, a program that still has that file open
+    /// would write into the new one.
     fn move_inodes(&self, src: &str, dst: &str) {
         let mut ix = self.inodes.lock().unwrap();
         let moves: Vec<(String, u64)> = ix
@@ -1321,7 +1323,9 @@ impl Vfs {
         for (old, ino) in moves {
             let new = format!("{dst}{}", &old[src.len()..]);
             ix.by_key.remove(&old);
-            ix.by_key.insert(new.clone(), ino);
+            if let Some(replaced) = ix.by_key.insert(new.clone(), ino) {
+                ix.by_ino.remove(&replaced);
+            }
             if let Some(n) = ix.by_ino.get_mut(&ino) {
                 n.key = new;
             }
@@ -2372,6 +2376,38 @@ mod tests {
 
     async fn read_key(d: &Drive, key: &str) -> Vec<u8> {
         d.backend().get(key, None).await.unwrap().0
+    }
+
+    /// A program that still has the old file open does not write into the one
+    /// that replaced it.
+    #[tokio::test]
+    async fn a_replaced_files_handle_does_not_reach_the_new_one() {
+        for unsaved in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, _, v) = home(dir.path(), "a", &dir.path().join("data"));
+            let public = find(&v, "public").await.unwrap().ino;
+            // The second is kept on this machine until its rename.
+            for (tmp, to) in [("config.new", "config"), ("._notes.x7", "notes")] {
+                let old = v.create(public, to).await.unwrap().ino;
+                v.write(old, 0, b"old content").await.unwrap();
+                let new = v.create(public, tmp).await.unwrap().ino;
+                v.write(new, 0, b"new").await.unwrap();
+                if !unsaved {
+                    v.flush_all().await.unwrap();
+                }
+                v.rename(public, tmp, public, to).await.unwrap();
+                let late = v.write(old, 3, b" and late").await;
+                v.flush_all().await.unwrap();
+                assert_eq!(read_key(&d, &format!("public/{to}")).await, b"new");
+                assert!(matches!(late, Err(Error::NotFound(_))), "{late:?}");
+                assert!(!v.knows(old));
+                // The new file keeps its own handle under the name.
+                assert_eq!(v.lookup(public, to).await.unwrap().ino, new);
+                v.write(new, 3, b"er").await.unwrap();
+                v.flush_all().await.unwrap();
+                assert_eq!(read_key(&d, &format!("public/{to}")).await, b"newer");
+            }
+        }
     }
 
     /// `public/` with `a.txt` and `b.txt`, each saved or still pending.

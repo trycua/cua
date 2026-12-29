@@ -388,6 +388,71 @@ async fn the_manifest_limits_are_checked_before_the_provider_is_asked() {
     assert_eq!(f.verbs(), ["info"]);
 }
 
+/// A provider is never told what network settings a Space has, so settings
+/// it would not keep refuse the start instead of being dropped.
+#[tokio::test]
+async fn network_settings_a_provider_cannot_keep_refuse_the_start() {
+    use cua_vmm::egress::EgressPolicy;
+    use cua_vmm::network::{EgressVia, NetworkPreset, NetworkSettings};
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::install(dir.path(), "acme", manifest("acme"));
+    let rt = runtime(dir.path(), "acme");
+    let with = |n: NetworkSettings| {
+        let mut s = spec("s1", Some("acme"));
+        s.network = Some(n);
+        s
+    };
+    let lists = EgressPolicy {
+        allow: vec!["10.1.2.3".into()],
+        deny: vec![],
+    };
+    for refused in [
+        // Nothing but one address.
+        NetworkSettings {
+            preset: NetworkPreset::Custom,
+            custom_base: NetworkPreset::None,
+            custom: lists.clone(),
+            ..Default::default()
+        },
+        // The same with an empty list: nothing at all.
+        NetworkSettings {
+            preset: NetworkPreset::Custom,
+            custom_base: NetworkPreset::None,
+            ..Default::default()
+        },
+        NetworkSettings {
+            preset: NetworkPreset::Lan,
+            custom: lists,
+            ..Default::default()
+        },
+        // One port of this computer, not all of them.
+        NetworkSettings {
+            preset: NetworkPreset::Localhost,
+            localhost_ports: vec![5432],
+            ..Default::default()
+        },
+        NetworkSettings {
+            via: Some(EgressVia::Socks5("socks5://127.0.0.1:1080".into())),
+            ..Default::default()
+        },
+    ] {
+        let got = rt.start(&with(refused.clone())).await;
+        assert!(
+            matches!(&got, Err(RuntimeError::Unsupported { backend, .. }) if backend == "acme"),
+            "{refused:?}: {got:?}"
+        );
+    }
+    assert_eq!(f.verbs(), ["info"], "the provider was never asked");
+
+    // What every create sends when nothing was asked, and No protection.
+    f.answer("start", running("s1", 7400, 41000));
+    for preset in [NetworkPreset::Internet, NetworkPreset::Unprotected] {
+        rt.start(&with(NetworkSettings::preset(preset)))
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn errors_map_to_runtime_errors_with_the_stderr_tail() {
     let dir = tempfile::tempdir().unwrap();

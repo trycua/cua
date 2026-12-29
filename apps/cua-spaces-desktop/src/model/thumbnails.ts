@@ -9,7 +9,7 @@
 // - `refresh(id, maxAgeSec)` asks the SDK for an image no older than that
 //   (the daemon answers from its cache, or captures).
 // - `warm(ids)` fills Spaces with no image yet from the daemon's cache (any
-//   age), once each per launch, so a preview exists right after launch.
+//   age), once each until it is removed, so a preview exists right after launch.
 // - `keepFresh` asks again for every running Space every background
 //   interval while the app is in use, which keeps the daemon's own
 //   background refresh going.
@@ -70,6 +70,11 @@ export class SpaceThumbnails {
     return entry;
   }
 
+  /** Whether an image is held (does not mark it as used). */
+  has(id: string): boolean {
+    return this.entries.has(id);
+  }
+
   get size(): number {
     return this.entries.size;
   }
@@ -86,7 +91,19 @@ export class SpaceThumbnails {
     this.changed(id);
   }
 
+  /**
+   * Forgets the Space: its image, an answer still on its way (it shows the
+   * desktop that is gone) and that it was warmed. Ids come from names, so a
+   * Space made later under the same name starts with nothing.
+   */
   remove(id: string): void {
+    this.inFlight.delete(id);
+    this.warmed.delete(id);
+    this.drop(id);
+  }
+
+  /** Lets go of the image held. */
+  private drop(id: string): void {
     const held = this.entries.get(id);
     if (!held) return;
     this.entries.delete(id);
@@ -96,14 +113,14 @@ export class SpaceThumbnails {
 
   /** Forgets the Spaces not in `ids` (deleted or forgotten). */
   retain(ids: ReadonlySet<string>): void {
-    for (const id of [...this.entries.keys()]) if (!ids.has(id)) this.remove(id);
+    for (const id of new Set([...this.entries.keys(), ...this.inFlight.keys(), ...this.warmed])) if (!ids.has(id)) this.remove(id);
   }
 
   /** Drops the least recently used images until the rest fit the cap (`keeping`'s own stays even alone over it). */
   private evict(keeping: string): void {
     for (const id of [...this.entries.keys()]) {
       if (this.totalBytes <= this.byteCap) return;
-      if (id !== keeping) this.remove(id);
+      if (id !== keeping) this.drop(id);
     }
   }
 
@@ -113,10 +130,12 @@ export class SpaceThumbnails {
     if (!fetch) return this.get(id);
     const running = this.inFlight.get(id);
     if (running) return running;
-    const task = (async () => {
+    let task!: Promise<ThumbnailEntry | null>;
+    task = (async () => {
       try {
         const t = await fetch(id, maxAgeSec === null ? null : Math.max(0, maxAgeSec) * 1000);
-        if (t) this.set(id, t);
+        // Only while this is still the Space's request: `remove` ends it.
+        if (t && this.inFlight.get(id) === task) this.set(id, t);
       } catch {
         // No image this time: keep what is held.
       }
@@ -126,11 +145,11 @@ export class SpaceThumbnails {
     try {
       return await task;
     } finally {
-      this.inFlight.delete(id);
+      if (this.inFlight.get(id) === task) this.inFlight.delete(id);
     }
   }
 
-  /** Fills each Space in `ids` that has no image yet from the daemon's cache (any age), once per launch. */
+  /** Fills each Space in `ids` that has no image yet from the daemon's cache (any age), once until it is removed. */
   async warm(ids: readonly string[]): Promise<void> {
     const missing = ids.filter((id) => !this.entries.has(id) && !this.warmed.has(id));
     for (const id of missing) this.warmed.add(id);

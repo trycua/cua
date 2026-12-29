@@ -30,7 +30,8 @@
   },
   "dependencies": {
     "@sentry/electron": "8.3.0",
-    "electron-updater": "6.8.9"
+    "electron-updater": "6.8.9",
+    "smol-toml": "1.9.1"
   },
   "devDependencies": {
     "@electron/fuses": "1.8.0",

@@ -158,6 +158,10 @@ impl Os for Native {
             && !is_winui3_target_window(window)
             && posted_input_reaches(window, event)
     }
+    fn window_turn(&self, window_id: u64) -> Option<u64> {
+        let window = ::windows::Win32::Foundation::HWND(window_id as *mut _);
+        Some(crate::input::mouse::root_of(window).0 as u64)
+    }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits = observe::WALK_LIMITS;
     const FRAME_ROUTE: ActionTransport = ActionTransport::WindowsSetWindowPos;
     type Window = observe::Window;

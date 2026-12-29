@@ -14,13 +14,15 @@ tokio::task_local! { static DESKTOP_LEASE: DesktopLease; }
 /// input call, so a waiting call never outlasts its own budget behind it.
 const STALE_LANE_WAIT: Duration = Duration::from_secs(12);
 
-/// What a call's input is serialized on: the process-wide desktop, or text
-/// input to one window of a process (window 0 is every window of it). Each
-/// refuses with `input_busy` and its own `lane`.
+/// What a call's input is serialized on: the process-wide desktop, text input
+/// to one window of a process (window 0 is every window of it), or one window
+/// by its [`Os::window_turn`](crate::os::Os::window_turn) key. Each refuses
+/// with `input_busy` and its own `lane`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     Desktop,
     Pid(i64, u64),
+    Window(u64),
 }
 
 impl Lane {
@@ -53,6 +55,10 @@ impl Lane {
                 format!("text input is already active for pid {pid} window {window}"),
                 serde_json::json!({"kind": "pid", "pid": pid, "window_id": window}),
             ),
+            Lane::Window(window) => (
+                format!("a previous call's input to window {window} is still finishing: its call ended, but its worker still holds the window; retry once it has stopped"),
+                serde_json::json!({"kind": "window", "window_id": window}),
+            ),
         };
         ToolResult::error(message.clone()).with_structured(serde_json::json!({
             "status": "refused",
@@ -74,8 +80,10 @@ impl Lane {
 /// 1. [`Lane::Pid`] first. Claiming it never waits for its holder: a busy
 ///    window (or whole-process claim) is refused at once.
 /// 2. [`Lane::Desktop`] next, when the action needs the shared desktop lane.
-/// 3. Per-window turn last, so physical actions in one window never interleave
-///    even when one of them bypassed the shared desktop lane.
+/// 3. [`Lane::Window`] last, on an OS whose background keyboard input can
+///    leave the desktop lane. Every physical action on a window takes it, so
+///    none interleaves with that input. A call that holds only a window never
+///    waits for the desktop.
 ///
 /// Browser tools take no desktop lane: they are not physical desktop actions,
 /// so [`requires_desktop_coordination`] is false for them. The browser
@@ -86,24 +94,27 @@ impl Lane {
 pub(crate) struct InputAdmission {
     pid: Option<PidLane>,
     pub(crate) desktop: Option<DesktopCall>,
-    window: Option<tokio::sync::OwnedMutexGuard<()>>,
+    window: Option<WindowCall>,
 }
 
 impl InputAdmission {
     /// Admit the call to `lane`. A pid lane refuses at once while other text
-    /// input to that window runs. The desktop lane waits its turn, and
-    /// refuses only behind a worker that outlived its call.
+    /// input to that window runs. The desktop and window lanes wait their turn,
+    /// and refuse only behind a worker that outlived its call.
     pub(crate) async fn admit(&mut self, lane: Lane) -> Result<(), ToolResult> {
         match lane {
             Lane::Pid(pid, window) => self.pid = Some(PidLane::claim(pid, window)?),
             Lane::Desktop => self.desktop = Some(DesktopCall::acquire().await?),
+            Lane::Window(window) => {
+                let held = window_lane(window).acquire().await?;
+                self.window = Some(WindowCall(Some(WindowLease(held))));
+            }
         }
         Ok(())
     }
 
-    /// Serialize physical actions targeting the same `window` handle.
-    pub(crate) async fn admit_window(&mut self, window: u64) {
-        self.window = Some(window_turn(window).await);
+    pub(crate) fn window_lease(&self) -> Option<WindowLease> {
+        self.window.as_ref()?.0.clone()
     }
 }
 
@@ -139,42 +150,18 @@ impl Drop for PidLane {
     }
 }
 
-async fn window_turn(window: u64) -> tokio::sync::OwnedMutexGuard<()> {
-    type Turns = HashMap<u64, Weak<tokio::sync::Mutex<()>>>;
-    static TURNS: OnceLock<Mutex<Turns>> = OnceLock::new();
-    let turn = {
-        let mut turns = TURNS
-            .get_or_init(Mutex::default)
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        turns.retain(|_, turn| turn.strong_count() > 0);
-        match turns.get(&window).and_then(Weak::upgrade) {
-            Some(turn) => turn,
-            None => {
-                let turn = Arc::default();
-                turns.insert(window, Arc::downgrade(&turn));
-                turn
-            }
-        }
-    };
-    match turn.clone().try_lock_owned() {
-        Ok(guard) => guard,
-        Err(_) => turn.lock_owned().await,
-    }
-}
-
-/// The process-wide physical input lane: one desktop action at a time.
-struct DesktopLane {
+/// One action at a time on what `lane` names.
+struct InputLane {
+    lane: Lane,
     lock: Arc<tokio::sync::Mutex<()>>,
-    state: Arc<Mutex<LaneState>>,
-    orphaned: Arc<tokio::sync::Notify>,
+    state: Mutex<LaneState>,
+    orphaned: tokio::sync::Notify,
     generations: AtomicU64,
     stale_wait: Duration,
 }
 
-/// Who holds the desktop lane. Only [`DesktopLane::acquire`], the drop of
-/// the call's [`DesktopCall`] and the drop of the hold's last
-/// [`DesktopLease`] change it.
+/// Who holds a lane. Only [`InputLane::acquire`], [`DesktopLease::try_claim`],
+/// the end of the holding call and the drop of the hold's last lease change it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LaneState {
     Free,
@@ -190,9 +177,25 @@ enum LaneState {
     },
 }
 
-fn desktop_lane() -> &'static DesktopLane {
-    static LANE: OnceLock<DesktopLane> = OnceLock::new();
-    LANE.get_or_init(|| DesktopLane::new(STALE_LANE_WAIT))
+fn desktop_lane() -> &'static Arc<InputLane> {
+    static LANE: OnceLock<Arc<InputLane>> = OnceLock::new();
+    LANE.get_or_init(|| Arc::new(InputLane::new(Lane::Desktop, STALE_LANE_WAIT)))
+}
+
+/// The lane of one window, shared for as long as a call holds or awaits it.
+fn window_lane(window: u64) -> Arc<InputLane> {
+    static LANES: OnceLock<Mutex<HashMap<u64, Weak<InputLane>>>> = OnceLock::new();
+    let mut lanes = LANES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    lanes.retain(|_, lane| lane.strong_count() > 0);
+    if let Some(lane) = lanes.get(&window).and_then(Weak::upgrade) {
+        return lane;
+    }
+    let lane = Arc::new(InputLane::new(Lane::Window(window), STALE_LANE_WAIT));
+    lanes.insert(window, Arc::downgrade(&lane));
+    lane
 }
 
 fn lock_state(state: &Mutex<LaneState>) -> std::sync::MutexGuard<'_, LaneState> {
@@ -201,12 +204,13 @@ fn lock_state(state: &Mutex<LaneState>) -> std::sync::MutexGuard<'_, LaneState> 
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-impl DesktopLane {
-    fn new(stale_wait: Duration) -> Self {
+impl InputLane {
+    fn new(lane: Lane, stale_wait: Duration) -> Self {
         Self {
+            lane,
             lock: Arc::new(tokio::sync::Mutex::new(())),
-            state: Arc::new(Mutex::new(LaneState::Free)),
-            orphaned: Arc::default(),
+            state: Mutex::new(LaneState::Free),
+            orphaned: tokio::sync::Notify::new(),
             generations: AtomicU64::new(0),
             stale_wait,
         }
@@ -215,12 +219,12 @@ impl DesktopLane {
     /// Wait for the lane. Waiting behind a call still running is ordinary
     /// serialization; waiting behind a worker that outlived its call gives
     /// up after `stale_wait` with an `input_busy` refusal.
-    async fn acquire(&self) -> Result<DesktopCall, ToolResult> {
-        // Avoid yielding the dispatch task when the process-wide input
-        // lane is uncontended. On Windows, that yield creates a window in
-        // which the foreground target can lose keyboard eligibility
-        // between the fixture's focus proof and SendInput. Contended
-        // runtimes still wait and serialize through the same mutex.
+    async fn acquire(self: &Arc<Self>) -> Result<Arc<HeldLane>, ToolResult> {
+        // Avoid yielding the dispatch task when the lane is uncontended. On
+        // Windows, that yield creates a window in which the foreground target
+        // can lose keyboard eligibility between the fixture's focus proof and
+        // SendInput. Contended runtimes still wait and serialize through the
+        // same mutex.
         let guard = match self.lock.clone().try_lock_owned() {
             Ok(guard) => guard,
             Err(_) => {
@@ -233,7 +237,7 @@ impl DesktopLane {
                     let state = *lock_state(&self.state);
                     if let LaneState::Orphaned { since, .. } = state {
                         if tokio::time::Instant::now() >= since + self.stale_wait {
-                            return Err(Lane::Desktop.busy_refusal());
+                            return Err(self.lane.busy_refusal());
                         }
                         tokio::select! {
                             guard = &mut wait => break guard,
@@ -248,37 +252,53 @@ impl DesktopLane {
                 }
             }
         };
-        let lease = self.hold(guard);
-        if std::ptr::eq(self, desktop_lane()) {
-            crate::desktop_state::acquired();
-        }
-        Ok(DesktopCall(Some(lease)))
+        Ok(self.hold(guard))
     }
 
-    fn hold(&self, guard: tokio::sync::OwnedMutexGuard<()>) -> DesktopLease {
+    fn hold(self: &Arc<Self>, guard: tokio::sync::OwnedMutexGuard<()>) -> Arc<HeldLane> {
         let gen = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         *lock_state(&self.state) = LaneState::Held { gen };
-        DesktopLease(Arc::new(HeldLane {
-            state: self.state.clone(),
-            orphaned: self.orphaned.clone(),
-            gen,
+        Arc::new(HeldLane {
             _guard: guard,
-        }))
+            lane: self.clone(),
+            gen,
+        })
     }
 }
 
+/// It owns its lane, so [`window_lane`] cannot replace one that is still held.
+/// The guard unlocks the lane before the lane is let go.
 struct HeldLane {
-    state: Arc<Mutex<LaneState>>,
-    orphaned: Arc<tokio::sync::Notify>,
-    gen: u64,
     _guard: tokio::sync::OwnedMutexGuard<()>,
+    lane: Arc<InputLane>,
+    gen: u64,
+}
+
+impl HeldLane {
+    /// The holding call ends. While a worker still has a lease, that orphans
+    /// the hold.
+    fn end_call(self: Arc<Self>) {
+        let (lane, gen) = (self.lane.clone(), self.gen);
+        // If this was the hold's last lease, the lane is free now, and a
+        // successor may already hold it. If it was not, a worker still holds
+        // the lane, unless it stopped since: then its drop freed it.
+        drop(self);
+        let mut state = lock_state(&lane.state);
+        if matches!(*state, LaneState::Held { gen: current } if current == gen) {
+            *state = LaneState::Orphaned {
+                gen,
+                since: tokio::time::Instant::now(),
+            };
+            lane.orphaned.notify_waiters();
+        }
+    }
 }
 
 impl Drop for HeldLane {
     fn drop(&mut self) {
         // Runs before `_guard` unlocks the lane for the next holder, so the
         // state is still this hold's.
-        let mut state = lock_state(&self.state);
+        let mut state = lock_state(&self.lane.state);
         debug_assert!(matches!(
             *state,
             LaneState::Held { gen } | LaneState::Orphaned { gen, .. } if gen == self.gen
@@ -303,7 +323,7 @@ impl DesktopLease {
             .clone()
             .try_lock_owned()
             .ok()
-            .map(|g| lane.hold(g))
+            .map(|g| Self(lane.hold(g)))
     }
 
     /// The lease of the desktop action this task runs, if it holds one.
@@ -320,7 +340,9 @@ impl DesktopCall {
     /// Wait for the process-wide input lane, or refuse with `input_busy`
     /// once a worker that outlived its call has held it too long.
     pub async fn acquire() -> Result<Self, ToolResult> {
-        desktop_lane().acquire().await
+        let held = desktop_lane().acquire().await?;
+        crate::desktop_state::acquired();
+        Ok(Self(Some(DesktopLease(held))))
     }
 
     /// Run `action` as the desktop action holding this lane, so that
@@ -336,24 +358,29 @@ impl DesktopCall {
 
 impl Drop for DesktopCall {
     fn drop(&mut self) {
-        let Some(DesktopLease(held)) = self.0.take() else {
-            return;
-        };
-        let (state, gen, orphaned) = (held.state.clone(), held.gen, held.orphaned.clone());
-        // If this was the hold's last lease, the lane is free now, and a
-        // successor may already hold it. If it was not, a worker still holds
-        // the lane, unless it stopped since: then its drop freed it.
-        drop(held);
-        let mut state = lock_state(&state);
-        if matches!(*state, LaneState::Held { gen: current } if current == gen) {
-            *state = LaneState::Orphaned {
-                gen,
-                since: tokio::time::Instant::now(),
-            };
-            orphaned.notify_waiters();
+        if let Some(DesktopLease(held)) = self.0.take() {
+            held.end_call()
         }
     }
 }
+
+/// One physical action's hold on its window. The call's
+/// [`Dispatch`](crate::desktop_state::Dispatch) hands a clone to each blocking
+/// worker, so the window stays busy until the last of them stops.
+#[derive(Clone)]
+pub(crate) struct WindowLease(Arc<HeldLane>);
+
+/// The dispatching call's own hold on its window, like [`DesktopCall`].
+struct WindowCall(Option<WindowLease>);
+
+impl Drop for WindowCall {
+    fn drop(&mut self) {
+        if let Some(WindowLease(held)) = self.0.take() {
+            held.end_call()
+        }
+    }
+}
+
 pub(crate) fn is_physical_desktop_action(tool: &str) -> bool {
     cua_driver_contract::is_desktop_action_result_tool(tool) || tool == "bring_to_front"
 }
@@ -377,7 +404,8 @@ pub(crate) fn requires_desktop_coordination(
 
 #[cfg(test)]
 mod tests {
-    use super::{window_turn, InputAdmission, Lane};
+    use super::{window_lane, InputAdmission, Lane, STALE_LANE_WAIT};
+    use crate::desktop_state::{spawn_blocking, Dispatch};
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -428,14 +456,58 @@ mod tests {
             .expect_err("a window overlaps a whole-process claim");
     }
 
+    async fn turn(window: u64) -> InputAdmission {
+        let mut admission = InputAdmission::default();
+        admission.admit(Lane::Window(window)).await.unwrap();
+        admission
+    }
+
     #[tokio::test]
     async fn actions_in_one_window_take_turns_and_other_windows_do_not_wait() {
         let (window, other) = (8_675_421, 8_675_422);
-        let held = window_turn(window).await;
+        let held = turn(window).await;
         let soon = Duration::from_millis(50);
-        assert!(timeout(soon, window_turn(window)).await.is_err());
-        assert!(timeout(soon, window_turn(other)).await.is_ok());
+        assert!(timeout(soon, turn(window)).await.is_err());
+        assert!(timeout(soon, turn(other)).await.is_ok());
         drop(held);
-        assert!(timeout(soon, window_turn(window)).await.is_ok());
+        assert!(timeout(soon, turn(window)).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_outlives_its_call_keeps_the_window_busy() {
+        let window = 8_675_423;
+        let call = turn(window).await;
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let worker = Dispatch::current()
+            .holding(call.window_lease())
+            .run(|| spawn_blocking(move || stopped.recv()));
+        let lane = std::sync::Arc::downgrade(&window_lane(window));
+        drop(call);
+        assert!(
+            std::ptr::eq(lane.as_ptr(), &*window_lane(window)),
+            "a lane still held is never replaced"
+        );
+
+        let mut next = InputAdmission::default();
+        {
+            let waiting = next.admit(Lane::Window(window));
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            tokio::time::advance(STALE_LANE_WAIT - Duration::from_millis(1)).await;
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let refusal = waiting.await.unwrap_err().structured_content.unwrap();
+            assert_eq!(refusal["refusal"]["code"], "input_busy");
+            assert_eq!(
+                refusal["refusal"]["lane"],
+                serde_json::json!({"kind": "window", "window_id": window})
+            );
+        }
+
+        stop.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        next.admit(Lane::Window(window)).await.unwrap();
+        drop(next);
+        assert!(lane.upgrade().is_none(), "an idle lane is forgotten");
     }
 }

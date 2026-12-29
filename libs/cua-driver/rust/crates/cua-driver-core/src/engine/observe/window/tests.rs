@@ -141,6 +141,12 @@ impl<const OS: char> Os for Fake<OS> {
         max_elements: 20,
         max_depth: None,
     };
+    fn independent_window_input(&self, _: crate::os::WindowInput) -> bool {
+        Self::PLATFORM == Platform::Windows
+    }
+    fn window_turn(&self, window_id: u64) -> Option<u64> {
+        (Self::PLATFORM == Platform::Windows).then_some(window_id)
+    }
     type Snapshot = Payload;
     fn bind(&self, store: Arc<Observations<Payload>>, captures: Arc<CaptureService>) -> Self {
         Self(self.0.clone(), store, captures)

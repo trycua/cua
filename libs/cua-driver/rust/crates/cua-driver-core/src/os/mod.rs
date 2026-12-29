@@ -217,8 +217,15 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     }
 
     /// Whether background keyboard input reaches its window without using the
-    /// shared desktop input queue.
+    /// shared desktop input queue. An OS that says yes also gives every window
+    /// a [`Self::window_turn`].
     fn independent_window_input(&self, _input: WindowInput) -> bool {
         false
+    }
+
+    /// What physical actions on this window take turns on: the same key for a
+    /// top-level window and its children.
+    fn window_turn(&self, _window_id: u64) -> Option<u64> {
+        None
     }
 }

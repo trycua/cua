@@ -668,7 +668,7 @@ impl<O: Os> Session<O> {
         let event = command
             .cursor
             .for_session(self.id(), self.life.label.as_deref());
-        let action = Box::pin(self.dispatch(command, click, process));
+        let action = Box::pin(self.dispatch(command, click, process, lanes.window_lease()));
         let result = match &lanes.desktop {
             Some(call) => call.scope(action).await,
             None => action.await,
@@ -684,8 +684,9 @@ impl<O: Os> Session<O> {
         use crate::lanes::*;
         let name = command.name.as_str();
         let target = &command.target;
+        let window = command.window();
         let mut lanes = InputAdmission::default();
-        if let Some(lane) = Lane::for_text_input(name, target.pid, target.window_id) {
+        if let Some(lane) = Lane::for_text_input(name, target.pid, window) {
             lanes.admit(lane).await?
         }
         if is_physical_desktop_action(name) {
@@ -709,12 +710,8 @@ impl<O: Os> Session<O> {
             if lanes.desktop.is_none() && requires_desktop_coordination(name, target, independent) {
                 lanes.admit(Lane::Desktop).await?
             }
-            if O::PLATFORM == cua_driver_contract::Platform::Windows
-                && crate::batch_tools::BATCHABLE_TOOLS.contains(&name)
-            {
-                if let Some(window) = target.window_id.filter(|&w| w > 0) {
-                    lanes.admit_window(window).await;
-                }
+            if let Some(turn) = window.and_then(|w| self.os.window_turn(w)) {
+                lanes.admit(Lane::Window(turn)).await?
             }
         }
         Ok(lanes)
@@ -724,6 +721,7 @@ impl<O: Os> Session<O> {
         cmd: Command<O>,
         click: Option<Arc<DispatchClick>>,
         process: Option<ProcessFingerprint>,
+        window: Option<crate::lanes::WindowLease>,
     ) -> Result<Outcome, Refusal> {
         let d = &self.driver.services;
         let target = cmd.target.window();
@@ -840,7 +838,8 @@ impl<O: Os> Session<O> {
             };
             Ok(Outcome::Reply(result))
         };
-        dispatch.for_target(target).scope(work).await
+        let dispatch = dispatch.for_target(target).holding(window);
+        dispatch.scope(work).await
     }
 }
 impl<A> Source<A> {
@@ -854,6 +853,24 @@ impl<A> Source<A> {
     }
 }
 impl<O: Os> Command<O> {
+    /// The window this command acts on. A token names its element's window
+    /// even when the call leaves `window_id` out.
+    fn window(&self) -> Option<u64> {
+        use NativeCommand as N;
+        let decoded = match &self.body {
+            Body::Native(N::Click(input)) => input.window_id,
+            Body::Native(N::Hover(input)) => input.window_id,
+            Body::Native(N::Drag(input)) => input.window_id,
+            Body::Native(N::Scroll(input)) => input.window_id,
+            Body::Native(N::Key(input)) => input.window_id,
+            Body::Native(N::Text(input)) => input.window_id,
+            Body::Native(N::Value(input)) => input.window_id,
+            Body::Native(N::Menu(menu)) => Some(menu.window_id),
+            _ => None,
+        };
+        decoded.or(self.target.window_id).filter(|&w| w > 0)
+    }
+
     fn window_input(&self) -> Option<crate::os::WindowInput> {
         use crate::{element_token::ResolvedElement, os::WindowInput};
         fn plain<O: Os, T>(input: &Input<O, T>) -> bool {
@@ -862,7 +879,7 @@ impl<O: Os> Command<O> {
                 && input.point.is_none()
                 && matches!(input.element, ResolvedElement::None)
         }
-        let window_id = self.target.window_id.filter(|&w| w > 0)?;
+        let window_id = self.window()?;
         match &self.body {
             Body::Native(NativeCommand::Key(input))
                 if plain(input) && input.action.modifiers.is_empty() =>
@@ -1317,5 +1334,85 @@ resources:
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn only_plain_background_keyboard_input_leaves_the_desktop_lane() {
+        use crate::lanes::{InputAdmission, Lane};
+        // Lanes are process-wide, so this test has windows of its own.
+        const WINDOW: u64 = 8_675_431;
+        type Windows = crate::engine::observe::window::tests::Fake<'w'>;
+        let driver = Arc::new(Driver::new(Windows::default(), Default::default()));
+        let session = driver.session(Default::default());
+        let snapshot = session.snapshots.rows.publish(
+            7,
+            WINDOW,
+            crate::snapshot_test_support::Payload(vec![1]),
+        );
+        let token = json!({"element_token": crate::element_token::token_for(snapshot, 0)});
+        let background = [
+            (Operation::TypeText, json!({"text": "hello"})),
+            (Operation::PressKey, json!({"key": "return"})),
+        ];
+        let desktop = [
+            (Operation::Click, json!({"x": 10, "y": 20})),
+            (Operation::PressKey, json!({"key": "ctrl+s"})),
+            (
+                Operation::PressKey,
+                json!({"key": "s", "modifiers": ["ctrl"]}),
+            ),
+            (
+                Operation::PressKey,
+                json!({"key": "return", "x": 10, "y": 20}),
+            ),
+            (
+                Operation::PressKey,
+                json!({"key": "return", "delivery_mode": "foreground"}),
+            ),
+            (Operation::TypeText, json!({"text": "a", "x": 10, "y": 20})),
+            (
+                Operation::TypeText,
+                json!({"text": "a", "delivery_mode": "foreground"}),
+            ),
+            (Operation::Menu, json!({"path": ["File", "Save"]})),
+            (Operation::Activate, json!({})),
+            (
+                Operation::SetFrame,
+                json!({"x": 0, "y": 0, "width": 9, "height": 9}),
+            ),
+        ];
+        let with = |mut args: Value, more: &Value| {
+            let more = more.as_object().unwrap().clone();
+            args.as_object_mut().unwrap().extend(more);
+            args
+        };
+        let in_window = json!({"pid": 7, "window_id": WINDOW});
+        let on_element = with(json!({"pid": 7}), &token);
+        let mut cases = Vec::new();
+        for (op, args) in background {
+            cases.push((op, with(args.clone(), &in_window), false));
+            // The call names no window: the token does.
+            cases.push((op, with(args, &on_element), true));
+        }
+        for (op, args) in desktop {
+            cases.push((op, with(args, &in_window), true));
+        }
+        for (op, args) in [
+            (Operation::Click, json!({})),
+            (Operation::SetValue, json!({"value": "a"})),
+        ] {
+            cases.push((op, with(args, &on_element), true));
+        }
+        for (op, args, takes_desktop) in cases {
+            let shown = format!("{} {args}", op.name());
+            let command = decoded(&session.os, op, args);
+            let lanes = session.lanes(&command).await.unwrap();
+            assert_eq!(lanes.desktop.is_some(), takes_desktop, "{shown}");
+            let mut next = InputAdmission::default();
+            let mut turn = std::pin::pin!(next.admit(Lane::Window(WINDOW)));
+            assert!(futures_util::poll!(turn.as_mut()).is_pending(), "{shown}");
+            drop(lanes);
+            turn.await.unwrap();
+        }
     }
 }

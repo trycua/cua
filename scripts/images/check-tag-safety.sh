@@ -97,20 +97,27 @@ normalize_repo() {
     echo "$r"
 }
 
+# Whether a failed lookup says that REF does not exist. Only the registry's own
+# answer counts: a credential helper that is "not found in $PATH", a DNS "host
+# not found" or a 404 inside a tag name says nothing about the tag, and taking
+# one for "absent" would let a push overwrite it.
+ref_is_missing() {
+    grep -Eq '(^|[^A-Z_])(MANIFEST_UNKNOWN|NAME_UNKNOWN)([^A-Z_]|$)|unexpected status code 404( |:|$)' <<<"$2" ||
+        grep -Fxq -e "ERROR: $1: not found" -e "ERROR: docker.io/$1: not found" -e "ERROR: docker.io/library/$1: not found" <<<"$2"
+}
+
 # Prints the digest of REF, or nothing when the tag does not exist.
 remote_digest() {
     local ref="$1" out
     if [ -n "${CRANE:-}" ] || command -v crane >/dev/null; then
         if out="$("${CRANE:-crane}" digest "$ref" 2>&1)"; then echo "$out"; return 0; fi
-        case "$out" in
-            *MANIFEST_UNKNOWN*|*NAME_UNKNOWN*|*"not found"*|*"404"*) return 0 ;;
-        esac
+        if ref_is_missing "$ref" "$out"; then return 0; fi
         echo "cannot look up $ref: $out" >&2; return 2
     fi
     if out="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' 2>&1)"; then
         echo "$out" | sed -n 's/.*"digest":"\(sha256:[0-9a-f]*\)".*/\1/p' | head -1; return 0
     fi
-    case "$out" in *"not found"*|*MANIFEST_UNKNOWN*|*NAME_UNKNOWN*) return 0 ;; esac
+    if ref_is_missing "$ref" "$out"; then return 0; fi
     echo "cannot look up $ref: $out" >&2; return 2
 }
 

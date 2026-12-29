@@ -47,6 +47,9 @@ SPACESD="$REPO/libs/images/linux/dist/$ARCH/cua-spacesd"
 [ -x "$SPACESD" ] || { echo "missing $SPACESD; run libs/images/linux/build-spacesd-linux.sh $ARCH" >&2; exit 1; }
 BUILD="$WORK/build"
 mkdir -p "$BUILD/spacesd"
+# build-info.json describes this binary: a rebuilt one invalidates it, or the
+# image manifest would name the version of the binary it replaced.
+cmp -s "$SPACESD" "$BUILD/spacesd/cua-spacesd" || rm -f "$BUILD/spacesd/build-info.json"
 cp "$SPACESD" "$BUILD/spacesd/cua-spacesd"
 HELPER="cua-e2e-local/bench-guestfs:1"
 KVM=()

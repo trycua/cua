@@ -31,6 +31,8 @@ done
 [ -n "$ROOTFS" ] && [ -f "$DISK" ] && [ -x "$CUA" ] || { echo "--rootfs, --disk and --cua are required" >&2; exit 2; }
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
+# An earlier run's verdict must never stand in for this run's.
+rm -f "$OUT/parity.json" "$OUT/parity.md"
 NAME="cua-e2e-parity-$$"
 TOKEN_A="cua-e2e-parity-a-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 TOKEN_B="cua-e2e-parity-b-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"

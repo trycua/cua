@@ -38,7 +38,15 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -n "$promoted" ]; then
-    manifest="$("${CRANE:-crane}" manifest "$promoted" 2>/dev/null)" || exit 0
+    # Only the registry's own "no such ref" means "never promoted". Any other
+    # failure (credentials, network) is an error, or every scheduled run during
+    # an outage would look like a content change.
+    err="$(mktemp)"; trap 'rm -f "$err"' EXIT
+    if ! manifest="$("${CRANE:-crane}" manifest "$promoted" 2>"$err")"; then
+        if grep -Eq '(^|[^A-Z_])(MANIFEST_UNKNOWN|NAME_UNKNOWN)([^A-Z_]|$)|unexpected status code 404( |:|$)' "$err"; then exit 0; fi
+        echo "cannot look up $promoted: $(cat "$err")" >&2
+        exit 2
+    fi
     printf '%s' "$manifest" | python3 -c '
 import json, sys
 print(json.load(sys.stdin).get("annotations", {}).get("ai.cua.image.content-digest", ""))'

@@ -28,7 +28,7 @@ use std::{
         mpsc::{self, SyncSender},
         Mutex, Once, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// `Ok` while `pid` names a process. An app LaunchServices reports as already
@@ -453,13 +453,18 @@ impl OpenRequest {
 /// activated. With URLs the hand-off sends its own `aevt/odoc`, and `oapp` on
 /// top of it makes
 /// `openURLs:withApplicationAtURL:` fail for apps in a Cryptex (Safari).
-pub(crate) fn open(app: AppLocator, request: &OpenRequest) -> anyhow::Result<i32> {
+pub(crate) fn open(
+    app: AppLocator,
+    request: &OpenRequest,
+    deadline: Instant,
+) -> anyhow::Result<i32> {
+    let deadline = deadline.min(nsworkspace::launch_deadline(Instant::now(), None));
     // A bundle id is passed on as it is: a path would lose the Cryptex
     // metadata that Safari needs to start.
     let (app, bundle_id) = app.app_ref_and_bundle_id();
     let finder = bundle_id.as_deref();
     if finder.is_some_and(|id| request.opens_folders_in_finder(id)) {
-        return open_finder_folders(&request.urls);
+        return open_finder_folders(&request.urls, deadline);
     }
     let config = nsworkspace::OpenConfig {
         arguments: request.arguments.clone(),
@@ -468,15 +473,18 @@ pub(crate) fn open(app: AppLocator, request: &OpenRequest) -> anyhow::Result<i32
         apple_event_bundle_id: bundle_id.filter(|_| request.urls.is_empty()),
     };
     let launched = match request.urls.as_slice() {
-        [] => nsworkspace::open_application(&app, &config),
-        urls => nsworkspace::open_urls_with_application(urls, &app, &config),
+        [] => nsworkspace::open_application_until(&app, &config, deadline),
+        urls => nsworkspace::open_urls_with_application_until(urls, &app, &config, deadline),
     };
     launched.with_context(|| format!("Failed to launch '{app}'"))
 }
 
-fn open_finder_folders(urls: &[String]) -> anyhow::Result<i32> {
+fn open_finder_folders(urls: &[String], deadline: Instant) -> anyhow::Result<i32> {
     const MAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
+    if nsworkspace::remaining_budget(deadline, Instant::now()).is_zero() {
+        return Err(nsworkspace::LaunchError::Timeout.into());
+    }
     if objc2_foundation::MainThreadMarker::new().is_some() {
         select_finder_folders(urls)?;
     } else {
@@ -493,7 +501,8 @@ fn open_finder_folders(urls: &[String]) -> anyhow::Result<i32> {
                 open_finder_folders_on_main,
             );
         }
-        rx.recv_timeout(MAIN_QUEUE_TIMEOUT)
+        let wait = MAIN_QUEUE_TIMEOUT.min(nsworkspace::remaining_budget(deadline, Instant::now()));
+        rx.recv_timeout(wait)
             .context("Timed out waiting for Finder folder handoff on the AppKit main queue")?
             .map_err(anyhow::Error::msg)?;
     }

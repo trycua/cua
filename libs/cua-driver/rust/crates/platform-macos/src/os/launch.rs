@@ -15,7 +15,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+const WINDOW_WAIT_TIMEOUT: Duration = Duration::from_millis(400);
+const WINDOW_WAIT_POLL: Duration = Duration::from_millis(100);
+
 pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
+    let deadline = apps::nsworkspace::launch_deadline(Instant::now(), None);
     // Every lease and demotion below belongs to this launch: a driver
     // activation after this point is not undone.
     let watch = UndoWatch::arm();
@@ -35,13 +39,16 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
     let finder = bundle_id
         .as_deref()
         .is_some_and(|id| request.opens_folders_in_finder(id));
+    if apps::nsworkspace::remaining_budget(deadline, Instant::now()).is_zero() {
+        return Err(failed(&anyhow::Error::new(LaunchError::Timeout)));
+    }
     let early = prior
         .filter(|_| !finder)
         .and_then(|prior| KEY_FOCUS.suppress(None, None, prior, "launch_app.pre", watch.clone()));
 
     let (pid, app, windows) = spawn_blocking(move || {
-        let pid = apps::open(app, &request)?;
-        let windows = await_windows(pid);
+        let pid = apps::open(app, &request, deadline)?;
+        let windows = await_windows(pid, deadline);
         let app = apps::list_running_apps().into_iter().find(|a| a.pid == pid);
         Ok::<_, anyhow::Error>((pid, app, windows))
     })
@@ -50,7 +57,7 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
     .map_err(|error| failed(&error))?;
 
     if let Some(prior) = prior.filter(|prior| pid != *prior && watch.is_armed()) {
-        keep_in_background(pid, prior, watch, early, slow).await;
+        keep_in_background(pid, prior, watch, early, slow, deadline).await;
     }
     let inspector = |port| format!("WebKit inspector available on port {port}.");
     let (name, bundle_id) = identity(app.as_ref(), bundle_id.as_deref(), launch.name.as_deref());
@@ -150,6 +157,11 @@ fn open_request(launch: &Launch) -> OpenRequest {
     }
 }
 
+fn background_settle_budget(deadline: Instant, now: Instant, slow: bool) -> Duration {
+    let limit = Duration::from_millis(if slow { 2500 } else { 500 });
+    apps::nsworkspace::remaining_budget(deadline, now).min(limit)
+}
+
 /// Keep the app behind `prior`, whose front it is, while it starts.
 async fn keep_in_background(
     pid: i32,
@@ -157,14 +169,18 @@ async fn keep_in_background(
     watch: UndoWatch,
     early: Option<SuppressionLease>,
     slow: bool,
+    deadline: Instant,
 ) {
     let lease = |why| KEY_FOCUS.suppress(Some(pid), None, prior, why, watch.clone());
     let in_front = || apps::frontmost_pid_fresh() == Some(pid);
     // Overlap the leases so no notification slips between them.
     let held = lease("launch_app.post");
     drop(early);
-    // Electron may raise again 700–2000 ms after an open-file event.
-    tokio::time::sleep(Duration::from_millis(if slow { 2500 } else { 500 })).await;
+    // Electron may raise again 700-2000 ms after an open-file event.
+    let settle = background_settle_budget(deadline, Instant::now(), slow);
+    if !settle.is_zero() {
+        tokio::time::sleep(settle).await;
+    }
     drop(held);
     for _ in 0..5 {
         if !watch.is_armed()
@@ -174,11 +190,16 @@ async fn keep_in_background(
             break;
         }
         apps::reactivate_app(prior);
+        let step_budget = apps::nsworkspace::remaining_budget(deadline, Instant::now())
+            .min(Duration::from_millis(200));
+        if step_budget.is_zero() {
+            break;
+        }
         // Until the front moved back; the focus change wakes the read.
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let step_deadline = tokio::time::Instant::now() + step_budget;
         loop {
             let before = desktop().snapshot();
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let left = step_deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() || !in_front() {
                 break;
             }
@@ -210,17 +231,31 @@ async fn keep_in_background(
 
 /// LaunchServices answers before WindowServer has the new windows. Those with
 /// a title come first: the others are chrome strips more often than not.
-fn await_windows(pid: i32) -> Vec<WindowRecord> {
-    let deadline = Instant::now() + Duration::from_millis(400);
-    let listed = desktop().poll(deadline, Duration::from_millis(100), || {
+fn await_windows(pid: i32, deadline: Instant) -> Vec<WindowRecord> {
+    let mut windows = await_windows_with(deadline, WINDOW_WAIT_TIMEOUT, WINDOW_WAIT_POLL, || {
         let mut found = crate::windows::listed_windows(Some(pid), false).windows;
         found.retain(|w| w.bounds.width > 1.0 && w.bounds.height > 1.0);
         crate::windows::prefer_layer0(&mut found);
         (!found.is_empty()).then_some(found)
     });
-    let mut windows = listed.unwrap_or_default();
     windows.sort_by_key(|window| window.title.trim().is_empty());
     windows.iter().map(Into::into).collect()
+}
+
+fn await_windows_with<T>(
+    deadline: Instant,
+    wait_limit: Duration,
+    poll_interval: Duration,
+    read: impl FnMut() -> Option<Vec<T>>,
+) -> Vec<T> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Vec::new();
+    }
+    let poll_deadline = apps::nsworkspace::clamped_phase_deadline(now, wait_limit, deadline);
+    desktop()
+        .poll(poll_deadline, poll_interval, read)
+        .unwrap_or_default()
 }
 
 /// The app's name and bundle id, as it says itself or as the call named it.
@@ -348,5 +383,73 @@ mod tests {
         let fault = refusal.fault().unwrap();
         assert_eq!(fault.reason, Some("launch_callback_timeout"));
         assert!(fault.detail.contains("Failed to launch a.b: "), "{refusal}");
+    }
+
+    #[test]
+    fn await_windows_skips_when_deadline_exhausted_and_clamps_remaining_budget() {
+        let mut calls = 0;
+        let skipped = await_windows_with(
+            Instant::now(),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            || {
+                calls += 1;
+                Some(vec![1])
+            },
+        );
+        assert!(skipped.is_empty());
+        assert_eq!(calls, 0);
+
+        let started = Instant::now();
+        let budget = Duration::from_millis(60);
+        let clamped: Vec<u32> = await_windows_with(
+            started + budget,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || None,
+        );
+        let elapsed = started.elapsed();
+        assert!(clamped.is_empty());
+        assert!(elapsed >= budget);
+        assert!(elapsed < Duration::from_secs(2));
+
+        let mut ready_calls = 0;
+        let found = await_windows_with(
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            || {
+                ready_calls += 1;
+                (ready_calls >= 2).then_some(vec![7])
+            },
+        );
+        assert_eq!(found, vec![7]);
+        assert_eq!(ready_calls, 2);
+    }
+
+    #[test]
+    fn background_settle_budget_clamps_to_shared_deadline() {
+        let now = Instant::now();
+        let ample = now + Duration::from_secs(10);
+        assert_eq!(
+            background_settle_budget(ample, now, false),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            background_settle_budget(ample, now, true),
+            Duration::from_millis(2500)
+        );
+
+        let tight = now + Duration::from_millis(120);
+        assert_eq!(
+            background_settle_budget(tight, now, false),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            background_settle_budget(tight, now, true),
+            Duration::from_millis(120)
+        );
+
+        assert_eq!(background_settle_budget(now, now, true), Duration::ZERO);
     }
 }

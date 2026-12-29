@@ -141,36 +141,38 @@ impl Persistent {
                 next.push((w.clone(), Some(w)));
                 continue;
             }
-            let after =
-                match tokio::time::timeout(AGENT_TICK_BUDGET, self.tick_watched_job(&w, report))
-                    .await
-                {
-                    Ok(Ok(done)) => (!done).then(|| WatchedJob {
-                        misses: 0,
-                        ..w.clone()
-                    }),
-                    Ok(Err(e)) => {
-                        if matches!(e, Error::NotFound(_)) {
-                            // The job's record is gone (pruned, or the Space
-                            // was recreated): say so once and stop.
-                            self.post_job_lost(&w, report);
-                            None
-                        } else {
-                            self.forget_space(&w.space).await;
-                            report.errors.push(format!("{}: {e}", w.job));
-                            Some(WatchedJob {
-                                misses: w.misses + 1,
-                                ..w.clone()
-                            })
-                        }
+            let after = match tokio::time::timeout(
+                AGENT_TICK_BUDGET,
+                Box::pin(self.tick_watched_job(&w, report)),
+            )
+            .await
+            {
+                Ok(Ok(done)) => (!done).then(|| WatchedJob {
+                    misses: 0,
+                    ..w.clone()
+                }),
+                Ok(Err(e)) => {
+                    if matches!(e, Error::NotFound(_)) {
+                        // The job's record is gone (pruned, or the Space
+                        // was recreated): say so once and stop.
+                        self.post_job_lost(&w, report);
+                        None
+                    } else {
+                        self.forget_space(&w.space).await;
+                        report.errors.push(format!("{}: {e}", w.job));
+                        Some(WatchedJob {
+                            misses: w.misses + 1,
+                            ..w.clone()
+                        })
                     }
-                    Err(_) => {
-                        report
-                            .errors
-                            .push(format!("{}: job check timed out", w.job));
-                        Some(w.clone())
-                    }
-                };
+                }
+                Err(_) => {
+                    report
+                        .errors
+                        .push(format!("{}: job check timed out", w.job));
+                    Some(w.clone())
+                }
+            };
             next.push((w, after));
         }
         let saved = locked_json(&self.watched_jobs_path(), |all: &mut Vec<WatchedJob>| {

@@ -4,8 +4,7 @@ name: "CI: openkoalabot-example (Tauri)"
 # (libs/cua), so an SDK change can break it without touching the sample.
 # This compiles the whole workspace (core + the Tauri shell), runs the
 # headless core tests (in-process spacesd through spaces-e2e; nothing touches
-# host apps) and the UI unit tests. apps/cua-spaces has its own workflow
-# (ci-cua-spaces.yml).
+# host apps) and the UI unit tests.
 
 on:
   pull_request:

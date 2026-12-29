@@ -59,7 +59,7 @@ def test_nested_release_please_packages_are_excluded_from_their_parent():
     "tag",
     [
         "cua-spaces-v0.8.0-beta.6",  # betas keep the notes their CD workflow writes
-        "docker-lumier-v0.1.3",  # Docker images stay on the legacy bump
+        "docker-lumier-v0.1.3",  # Docker images are not on Release Please
         "nightly-lume-v0.6.2-nightly.20261009.1",
         "fleet-v0.1.18",
         "cua-spaces-latest",
@@ -93,19 +93,6 @@ def test_enrolled_packages_keep_their_legacy_tag_and_current_version():
             current = json.loads((ROOT / path / "package.json").read_text())["version"]
         assert MANIFEST[path] == current
         assert not (ROOT / path / ".bumpversion.cfg").exists()
-
-
-def test_legacy_bump_workflows_no_longer_release_enrolled_packages():
-    services = ["pypi/agent", "pypi/bench", "pypi/bench-ui", "pypi/core", "pypi/sandbox-apps",
-                "pypi/som", "npm/core", "npm/playground", "npm/cuabot", "docker/cuabot"]
-    for workflow in ("release-bump-version.yml", "release-on-merge.yml",
-                     "ci-release-reminder.yml", "release-unreleased-digest.yml"):
-        text = (WORKFLOWS / workflow).read_text()
-        for service in services:
-            assert f'"{service}"' not in text and f"- {service}\n" not in text, (workflow, service)
-    # The lumier Docker image stays on the legacy bump.
-    assert "          - docker/lumier\n" in (WORKFLOWS / "release-bump-version.yml").read_text()
-    assert (ROOT / "libs/lumier/.bumpversion.cfg").exists()
 
 
 def test_targeted_release_requests_cover_every_component():

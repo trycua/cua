@@ -33,7 +33,6 @@ def test_required_workflow_queue_wiring(filename):
     ('ci-check-docs-links.yml', 'check-code-blocks'),
     ('ci-check-docs-links.yml', 'check-internal-links'),
     ('ci-check-docs-links.yml', 'check-external-links'),
-    ('ci-cua-spaces.yml', 'frontend'),
 ])
 def test_stalled_checkout_fails_before_the_job_deadline(filename, name):
     job = yaml.safe_load((WORKFLOWS / filename).read_text())['jobs'][name]

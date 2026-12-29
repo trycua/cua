@@ -436,3 +436,23 @@ def test_hosted_macos_minimum_cell_gate_rejects_unknown_or_empty_hosts(harness_f
     assert completed.returncode != 0
     assert completed.stdout == ""
     assert "CUA_E2E_HARNESS_FILTER" in completed.stderr
+
+
+def test_direct_lume_registration_is_manual_and_not_pr_event_chained() -> None:
+    text = read(".github/workflows/e2e-rust-macos.yml")
+    workflow = yaml.safe_load(text)
+    triggers = workflow[True]
+    assert set(triggers) == {"workflow_dispatch", "workflow_call"}
+    # The release-gate call exposes only the hosted source SHA and the rebuild flag; direct Lume
+    # registration stays a manual dispatch.
+    assert set(triggers["workflow_call"]["inputs"]) == {"source_sha", "rebuild_of_released_source"}
+    assert workflow["jobs"]["register-lume"]["if"] == "inputs.mode == 'lume'"
+    callers = sorted(
+        path.name
+        for path in (REPO_ROOT / ".github/workflows").glob("*.yml")
+        if "uses: ./.github/workflows/e2e-rust-macos.yml" in path.read_text(encoding="utf-8")
+    )
+    assert callers == ["cd-rust-cua-driver.yml", "e2e-cua-driver-release-gate.yml"]
+    assert "pull_request:" not in text and "pull_request_target" not in text
+    assert "live-jev-perception" not in workflow["jobs"]
+    assert "authorized-live-jev-macos-evidence.yml" not in text

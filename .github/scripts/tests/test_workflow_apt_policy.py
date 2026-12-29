@@ -42,7 +42,6 @@ ALLOWED = {
     ".github/workflows/nightly-qemu-ready.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/nightly-qemu-vmm.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/perf-cua-channel.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
-    ".github/workflows/release-rollout.yml": (1, "installed only when xmllint is missing"),
     ".github/workflows/space-egress-nightly.yml": (2, "step also runs other commands; split the step and use the action (follow-up)"),
 }
 

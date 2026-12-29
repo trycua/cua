@@ -146,7 +146,6 @@
     "ci-cua-sdk.yml",
     "ci-cua-spaces-macos.yml",
     "ci-cua-spaces-web.yml",
-    "ci-cua-spaces.yml",
     "ci-cua-spacesd-html5.yml",
     "ci-cua-spacesd.yml",
     "ci-elastic.yml",
@@ -219,7 +218,6 @@
     "ci-check-docs-links.yml",
     "ci-cua-spaces-macos.yml",
     "ci-cua-spaces-web.yml",
-    "ci-cua-spaces.yml",
     "ci-installers.yml",
     "ci-test-scripts.yml",
     "license-check.yml"

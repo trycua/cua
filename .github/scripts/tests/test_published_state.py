@@ -109,72 +109,6 @@ def test_no_step_reads_a_failed_release_download_as_no_asset() -> None:
     assert found <= allowed, found
 
 
-# --- release-rollout.yml ---
-
-def test_rollout_stops_when_the_paused_appcast_cannot_be_read(tmp_path, run) -> None:
-    fetch = step("release-rollout.yml", "rollout", "Fetch the feeds")
-    release = publish(tmp_path, "cua-spaces-latest", {"latest.yml": "a"})
-    assert run(fetch, TAG="cua-spaces-latest")[0].returncode == 0
-    (release / "cua-spaces-appcast-paused.xml").write_text("held")
-    result, _ = run(fetch, TAG="cua-spaces-latest", FAIL="download.*paused")
-    assert result.returncode != 0
-
-
-@pytest.mark.parametrize("stage,first,second", [
-    ("pause", "cua-spaces-appcast-paused.xml", "cua-spaces-appcast.xml"),
-    ("100", "cua-spaces-appcast.xml", "cua-spaces-appcast-paused.xml"),
-])
-def test_rollout_saves_a_moved_item_before_it_removes_it(tmp_path, run, stage, first, second) -> None:
-    upload = step("release-rollout.yml", "rollout", "Upload the feeds")
-    release = publish(tmp_path, "cua-spaces-latest", {first: "old", second: "old"})
-    out = tmp_path / "out"
-    out.mkdir()
-    for name in (first, second):
-        (out / name).write_text("new")
-    (out / "deletions.txt").write_text("")
-    values = {"inputs.stage": stage}
-
-    result, _ = run(upload, values, TAG="cua-spaces-latest", FAIL=f"upload .*{re.escape(first)}")
-    assert result.returncode != 0
-    assert (release / second).read_text() == "old", "removed from one appcast before the other had it"
-
-    result, _ = run(upload, values, TAG="cua-spaces-latest")
-    assert result.returncode == 0, result.stderr
-    assert (release / first).read_text() == (release / second).read_text() == "new"
-    uploads = [c for c in (tmp_path / "log").read_text().splitlines() if c.startswith("release upload")]
-    assert [first in uploads[0], second in uploads[1], len(uploads)] == [True, True, 2]
-
-
-def test_rollout_deletes_only_after_the_uploads(tmp_path, run) -> None:
-    upload = step("release-rollout.yml", "rollout", "Upload the feeds")
-    release = publish(tmp_path, "cua-spaces-latest", {"cua-spaces-appcast-paused.xml": "held"})
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "cua-spaces-appcast.xml").write_text("resumed")
-    (out / "deletions.txt").write_text("cua-spaces-appcast-paused.xml\n")
-    values = {"inputs.stage": "10"}
-    assert run(upload, values, TAG="cua-spaces-latest", FAIL="release upload")[0].returncode != 0
-    assert (release / "cua-spaces-appcast-paused.xml").exists()
-    result, _ = run(upload, values, TAG="cua-spaces-latest")
-    assert result.returncode == 0, result.stderr
-    assert [p.name for p in release.iterdir()] == ["cua-spaces-appcast.xml"]
-
-
-def test_a_hold_reason_is_text(tmp_path, run) -> None:
-    hold = 'waiting for "0.40" $(touch owned)'
-    python = """
-while [ $# -gt 0 ]; do [ "$1" != --hold ] || printf %s "$2" > seen; shift; done
-echo '{"action":"hold"}'
-"""
-    result, output = run(
-        step("release-rollout-auto.yml", "decide", "decide"),
-        {"steps.hold.outputs.hold": hold}, {"python3": python},
-    )
-    assert result.returncode == 0, result.stderr
-    assert (tmp_path / "seen").read_text() == hold and not (tmp_path / "owned").exists()
-    assert "action=hold" in output
-
-
 # --- cd-cua-sdk.yml, cd-cua-spaces.yml ---
 
 SELECT_MANIFEST = r"""
@@ -241,17 +175,6 @@ def test_spaces_does_not_take_latest_when_the_releases_cannot_be_listed(run) -> 
 
 
 # --- other release workflows ---
-
-def test_a_labelled_release_is_not_skipped_when_the_files_cannot_be_listed(run) -> None:
-    script = next(s for label, _, s in run_steps() if label.startswith("release-on-merge.yml") and "CHANGED_FILES=" in s)
-    start = script.index("CHANGED_FILES=")
-    block = script[start:script.index("\nfi\n", start) + 4]
-    env = {"PR_NUMBER": "1", "REPO": "trycua/cua"}
-    result, _ = run({"run": block}, tools={"gh": "echo libs/a"}, **env)
-    assert result.returncode == 0 and "No changed files" not in result.stdout
-    result, _ = run({"run": block}, tools={"gh": "exit 1"}, **env)
-    assert result.returncode != 0 and "No changed files" not in result.stdout
-
 
 def test_no_step_counts_with_a_second_zero() -> None:
     """`grep -c` prints 0 and exits 1, so `|| echo 0` yields two lines and the

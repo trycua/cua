@@ -1177,3 +1177,65 @@ async fn a_long_download_does_not_make_a_mirror_look_fresher_than_it_is() {
         assert!(c.entries()[0].refreshed_ms / 1000 <= seen);
     }
 }
+
+/// A public repository that cannot be cached is not downloaded again for
+/// every clone of it, and says why each time. More room is a reason to try.
+#[tokio::test]
+async fn a_repository_that_cannot_be_cached_is_not_downloaded_for_every_clone() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_t, src, root) = dirs();
+    source(&src, "a", 3, 200);
+    git(&src, &["clone", "-q", "--bare", "a", "bare.git"]);
+    let bare = src.join("bare.git");
+    git(&bare, &["repack", "-a", "-d", "-q"]);
+    git(&bare, &["update-server-info"]);
+    let packs = Arc::new(AtomicUsize::new(0));
+    let (count, served) = (packs.clone(), bare.clone());
+    let host = http_server(move |path| {
+        let path = path.split('?').next().unwrap_or("");
+        if path.ends_with(".pack") {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        let file = path
+            .strip_prefix("/o/")
+            .and_then(|p| p.split_once('/'))
+            .and_then(|(_, p)| std::fs::read(served.join(p)).ok());
+        file.map_or((404, None, vec![]), |body| (200, None, body))
+    });
+    let small = |cap: u64| {
+        let mut c = cache(&root, Some(cap));
+        c.policy = crate::Policy {
+            allow: "http",
+            check_host: false,
+            ..crate::STRICT
+        };
+        c
+    };
+    let repo = |name: &str| {
+        let mut r = repo_url(Path::new(name));
+        r.url = format!("http://{host}/o/{name}");
+        r
+    };
+
+    let big = repo("big");
+    let c = small(100 * 1024);
+    let too_big = Outcome::Skipped(Reason::TooBig);
+    assert_eq!(c.ensure(&big).await, too_big);
+    assert_eq!(packs.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(c.ensure(&big).await, too_big);
+    assert_eq!(packs.load(Ordering::SeqCst), 0, "downloaded again");
+    let roomy = small(1 << 30);
+    let out = roomy.ensure(&big).await;
+    assert!(matches!(out, Outcome::Filled { .. }), "{out:?}");
+
+    // `HEAD` names a branch that is not there: nothing to serve.
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/gone\n").unwrap();
+    packs.store(0, Ordering::SeqCst);
+    let headless = repo("headless");
+    let bad = Outcome::Skipped(Reason::VerifyFailed);
+    assert_eq!(roomy.ensure(&headless).await, bad);
+    assert_eq!(packs.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(roomy.ensure(&headless).await, bad);
+    assert_eq!(packs.load(Ordering::SeqCst), 0, "downloaded again");
+}

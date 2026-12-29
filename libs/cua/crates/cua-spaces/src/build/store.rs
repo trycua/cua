@@ -56,13 +56,7 @@ fn key12(key: &str) -> &str {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(cua_home::write_private(path, data)?)
 }
 
 /// Whether `tag` is a usable tag: 1-63 of `[A-Za-z0-9._-]`, starting with a
@@ -116,10 +110,32 @@ pub(super) fn remove_record(home: &Path, key: &str) {
 }
 
 pub(super) fn tags(home: &Path) -> BTreeMap<String, String> {
-    std::fs::read(dir(home).join("tags.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    try_tags(home).unwrap_or_default()
+}
+
+fn try_tags(home: &Path) -> Result<BTreeMap<String, String>> {
+    match std::fs::read(dir(home).join("tags.json")) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Changes the tags under a lock, so builds that end together keep each
+/// other's. Tags that can't be read are left as they are.
+fn update_tags<T>(home: &Path, f: impl FnOnce(&mut BTreeMap<String, String>) -> T) -> Result<T> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = try_tags(home)?;
+    let mut t = before.clone();
+    let out = f(&mut t);
+    if t != before {
+        write_atomic(
+            &dir(home).join("tags.json"),
+            &serde_json::to_vec_pretty(&t)?,
+        )?;
+    }
+    Ok(out)
 }
 
 /// Points `tag` at the build with `key` (replacing what it named).
@@ -129,31 +145,23 @@ pub(super) fn set_tag(home: &Path, tag: &str, key: &str) -> Result<()> {
             "invalid tag {tag:?}: 1-63 characters of [A-Za-z0-9._-], starting with a letter or digit"
         )));
     }
-    let mut t = tags(home);
-    t.insert(tag.to_string(), key.to_string());
-    write_atomic(
-        &dir(home).join("tags.json"),
-        &serde_json::to_vec_pretty(&t)?,
-    )
+    update_tags(home, |t| {
+        t.insert(tag.to_string(), key.to_string());
+    })
 }
 
 pub(super) fn remove_tags_of(home: &Path, key: &str) -> Result<Vec<String>> {
-    let mut t = tags(home);
-    let gone: Vec<String> = t
-        .iter()
-        .filter(|(_, k)| key12(k) == key12(key))
-        .map(|(n, _)| n.clone())
-        .collect();
-    for n in &gone {
-        t.remove(n);
-    }
-    if !gone.is_empty() {
-        write_atomic(
-            &dir(home).join("tags.json"),
-            &serde_json::to_vec_pretty(&t)?,
-        )?;
-    }
-    Ok(gone)
+    update_tags(home, |t| {
+        let gone: Vec<String> = t
+            .iter()
+            .filter(|(_, k)| key12(k) == key12(key))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in &gone {
+            t.remove(n);
+        }
+        gone
+    })
 }
 
 /// What is known of a base layer: the user cua-spacesd runs as in it and
@@ -260,6 +268,23 @@ mod tests {
             config: ImageConfig::default(),
             created_at: "2026-01-01T00:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn builds_that_end_together_keep_each_others_tags() {
+        let d = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for i in 0..32 {
+                let home = d.path();
+                s.spawn(move || set_tag(home, &format!("t{i}"), "aaaaaaaaaaaa").unwrap());
+            }
+        });
+        assert_eq!(tags(d.path()).len(), 32);
+        // Damaged tags are not taken for none.
+        let file = dir(d.path()).join("tags.json");
+        std::fs::write(&file, "{\"t0\": ").unwrap();
+        assert!(set_tag(d.path(), "new", "bbbbbbbbbbbb").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{\"t0\": ");
     }
 
     #[test]

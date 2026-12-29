@@ -68,14 +68,20 @@ impl CopyEntry {
 pub(super) struct DockerIgnore(Option<Gitignore>);
 
 impl DockerIgnore {
-    pub fn load(context: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(context.join(".dockerignore")) else {
-            return Self(None);
-        };
-        Self(Self::parse(context, &text))
+    /// An error when the file is there but can't be read or understood:
+    /// going on would copy what it keeps out (keys, `.env`) into the image.
+    pub fn load(context: &Path) -> Result<Self> {
+        match std::fs::read_to_string(context.join(".dockerignore")) {
+            Ok(text) => Ok(Self(Self::parse(context, &text)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self(None)),
+            Err(e) => Err(Error::invalid(format!(".dockerignore can't be read: {e}"))),
+        }
     }
 
-    pub fn parse(context: &Path, text: &str) -> Option<Gitignore> {
+    pub fn parse(context: &Path, text: &str) -> Result<Option<Gitignore>> {
+        let bad = |line: &str, e: ignore::Error| {
+            Error::invalid(format!(".dockerignore: {line:?} is not a pattern: {e}"))
+        };
         let mut b = GitignoreBuilder::new(context);
         let mut any = false;
         for raw in text.lines() {
@@ -94,14 +100,13 @@ impl DockerIgnore {
                 continue;
             }
             let line = format!("{}/{pat}", if neg { "!" } else { "" });
-            if b.add_line(None, &line).is_ok() {
-                any = true;
-            }
+            b.add_line(None, &line).map_err(|e| bad(raw, e))?;
+            any = true;
         }
         if !any {
-            return None;
+            return Ok(None);
         }
-        b.build().ok()
+        b.build().map(Some).map_err(|e| bad("the file", e))
     }
 
     /// Whether `rel` (a context-relative path) is excluded, itself or by
@@ -288,7 +293,7 @@ pub(super) fn plan_copy(
             sources.join(" ")
         ))
     })?;
-    let ignore = DockerIgnore::load(context);
+    let ignore = DockerIgnore::load(context)?;
     // Everything in the context, for globs.
     let mut universe: Option<Vec<String>> = None;
     // (matched relative path, is it a literal source)
@@ -549,6 +554,21 @@ mod tests {
             err.to_string().contains("excluded by .dockerignore"),
             "{err}"
         );
+    }
+
+    /// What a `.dockerignore` keeps out never gets in because the file could
+    /// not be read or a line of it was not understood.
+    #[test]
+    fn a_dockerignore_that_cannot_be_applied_stops_the_copy() {
+        let d = tree();
+        let file = d.path().join(".dockerignore");
+        for damaged in [&b"app/lib\n# caf\xe9\n"[..], b"app/lib\nsecret[z-a]\n"] {
+            std::fs::write(&file, damaged).unwrap();
+            let e = plan_copy(Some(d.path()), &[".".into()], "/w", false).unwrap_err();
+            assert!(e.to_string().contains(".dockerignore"), "{e}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(plan_copy(Some(d.path()), &[".".into()], "/w", false).is_ok());
     }
 
     #[test]

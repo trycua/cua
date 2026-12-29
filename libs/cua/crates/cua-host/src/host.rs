@@ -2628,20 +2628,24 @@ impl Host {
     /// stops the service.
     pub async fn stop_sharing(&self) -> Result<HostStatus> {
         let mut config = self.require_config()?;
-        match (&config.relay_url, &config.machine_id) {
+        match (config.relay_url.clone(), config.machine_id.clone()) {
             (Some(url), Some(id)) => {
                 // The local policy first: even if the relay is unreachable the
                 // driver refuses relayed clients from now on.
                 self.set_policy_sharing(false)?;
+                // And the owner's choice, which a later sign-in brings
+                // sharing back from: a stop the relay missed is still a stop.
+                config.sharing = false;
+                write_json(&self.paths.config(), &config)?;
                 let token = read_secret(&self.paths.machine_token())?;
-                RelayClient::new(url)?.stop_sharing(&token, id).await?;
+                RelayClient::new(&url)?.stop_sharing(&token, &id).await?;
             }
             _ => {
                 self.manager_for_config(&config).stop()?;
+                config.sharing = false;
+                write_json(&self.paths.config(), &config)?;
             }
         }
-        config.sharing = false;
-        write_json(&self.paths.config(), &config)?;
         self.status().await
     }
 
@@ -2885,7 +2889,7 @@ impl Host {
         }
         let relay = RelayClient::new(&url)?;
         let token = tokens.access_token().await?;
-        let mut kept = self.registrations();
+        let mut kept = self.registrations()?;
         // The registration being left, kept for its account.
         if !policy.owner.is_empty()
             && let (Some(id), Ok(machine_token)) = (
@@ -2989,9 +2993,15 @@ impl Host {
         policy.owner_email = reg.machine.owner.email.clone();
         policy.allow = vec![];
         policy.viewers = vec![];
+        // The share edges are in the previous owner's cloud, joined with
+        // their tokens.
+        let edges = std::mem::take(&mut policy.edges);
         // Still paused (not sharing) until the service is up.
         policy.sharing = false;
         write_json(&self.paths.policy(), &policy)?;
+        for old in &edges {
+            let _ = std::fs::remove_file(&old.token_file);
+        }
         config.machine_id = Some(reg.machine.id.clone());
         write_json(&self.paths.config(), &config)?;
         // Committed: the active registration is not kept; the others are
@@ -3009,12 +3019,11 @@ impl Host {
     }
 
     /// The registrations of this computer under accounts that are not the
-    /// signed-in one (`<home>/host/registrations.json`, 0600).
-    fn registrations(&self) -> Registrations {
-        read_secret(&self.paths.dir.join(REGISTRATIONS_FILE))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    /// signed-in one (`<home>/host/registrations.json`, 0600). A file that
+    /// can't be read is an error, never none: saving over it would lose the
+    /// only tokens that can retire those computers.
+    fn registrations(&self) -> Result<Registrations> {
+        Ok(read_json(&self.paths.dir.join(REGISTRATIONS_FILE))?.unwrap_or_default())
     }
 
     fn save_registrations(&self, kept: &Registrations) -> Result<()> {
@@ -3559,7 +3568,15 @@ impl Host {
         // Its registrations under other accounts go too: nothing of this
         // computer stays listed anywhere.
         if let Some(url) = &config.relay_url {
-            for r in self.registrations().values() {
+            let kept = match self.registrations() {
+                // Uninstalling goes on without them.
+                Err(e) if uninstalling => {
+                    tracing::warn!("this computer's other registrations stay listed: {e}");
+                    Registrations::default()
+                }
+                kept => kept?,
+            };
+            for r in kept.values() {
                 want(url, &r.machine_id, r.machine_token.clone());
             }
         }
@@ -3598,11 +3615,15 @@ impl Host {
         self.paths.driver_data.join(PENDING_REMOVALS_FILE)
     }
 
+    fn try_pending_removals(&self) -> Result<Vec<PendingRemoval>> {
+        Ok(read_json(&self.pending_removals_path())?.unwrap_or_default())
+    }
+
     fn read_pending_removals(&self) -> Vec<PendingRemoval> {
-        read_json(&self.pending_removals_path())
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        self.try_pending_removals().unwrap_or_else(|e| {
+            tracing::warn!("the pending relay removals can't be read: {e}");
+            Vec::new()
+        })
     }
 
     fn save_pending_removals(&self, pending: &[PendingRemoval]) -> Result<()> {
@@ -3619,11 +3640,11 @@ impl Host {
 
     /// Reads, changes with `f` and saves the pending removals as one step in
     /// this process, so a removal queued while others are being finished is
-    /// never written over.
+    /// never written over. Neither is a file that can't be read.
     fn update_pending_removals(&self, f: impl FnOnce(&mut Vec<PendingRemoval>)) -> Result<()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pending = self.read_pending_removals();
+        let mut pending = self.try_pending_removals()?;
         f(&mut pending);
         self.save_pending_removals(&pending)
     }

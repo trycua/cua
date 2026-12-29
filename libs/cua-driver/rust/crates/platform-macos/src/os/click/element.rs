@@ -877,8 +877,7 @@ pub(super) fn gate_covers_pointer(
             .is_execute()
 }
 
-/// Click an element that does not advertise AXPress by what it can take instead; `None` when
-/// nothing fits. A label or row of an AppKit collection is one: a verified AXSelected write beats a
+/// Click an element with no working AXPress by what it can take instead; `None` when nothing fits. A label or row of an AppKit collection is one: a verified AXSelected write beats a
 /// hollow press.
 pub(super) fn click_without_press(
     click: &ElementClick,
@@ -1135,7 +1134,9 @@ pub(super) fn perform_ax_click(
     let unadvertised = !advertised.iter().any(|action| action == ax_action);
     let press = ax_action == "AXPress";
     let desktop_changed = || target.epoch != desktop().snapshot().epoch;
-    if press && unadvertised {
+    // Chromium in screen-reader mode advertises a press on a date segment that does nothing.
+    let segment = press && role == "AXIncrementor" && text::is_date_or_time_segment(element);
+    if press && (unadvertised || segment) {
         ensure_sheet_target(&click.element)?;
         if desktop_changed() {
             ensure_observed_identity(&click.element)?;

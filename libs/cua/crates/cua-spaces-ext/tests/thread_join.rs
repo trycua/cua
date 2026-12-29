@@ -292,6 +292,81 @@ async fn ttl_bounds_cancel_and_expiry() {
     );
 }
 
+/// `file`'s lock in the persistent folder, as another process holds it.
+fn hold(fx: &Fx, file: &str) -> std::fs::File {
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(fx.home.path().join("persistent").join(file))
+        .unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_redeemed_while_it_is_being_cancelled_is_not_called_cancelled() {
+    let fx = setup().await;
+    let c = create_code(&fx, json!({})).await;
+    let lock = hold(&fx, "join-codes.lock");
+    let file = codes_file(&fx);
+    // Another process redeems the code once the cancel is under way.
+    let redeemer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        let mut all: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        all[0]["state"] = json!("redeemed");
+        all[0]["member_id"] = json!("mem_0123456789abcdef");
+        std::fs::write(&file, serde_json::to_vec(&all).unwrap()).unwrap();
+        drop(lock);
+    });
+    let out = owner_call(
+        &fx,
+        "thread_join_code_cancel",
+        json!({"space": fx.space, "id": c["id"]}),
+    )
+    .await;
+    redeemer.join().unwrap();
+    let e = out.expect_err("an agent joined with it");
+    assert!(e.1.contains("remove the agent instead"), "{}", e.1);
+    assert_eq!(codes(&fx).await[0]["state"], "redeemed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_cancelled_while_it_is_being_redeemed_lets_nobody_in() {
+    let fx = setup().await;
+    let c = create_code(&fx, json!({"ask_before_join": true})).await;
+    // The redeem claims the code, then waits to write its member.
+    let lock = hold(&fx, "agents.lock");
+    let mcp = McpServer::new(fx.spaces.clone());
+    let code = c["code"].clone();
+    let redeemed = tokio::spawn(async move {
+        let args = json!({"code": code, "device": device()});
+        let call = Box::pin(async move { mcp.call("thread_join_redeem", args).await });
+        cua_spaces::extension::outcome_json(Caller::Owner.scope(call).await)
+            .map_err(|e| (e.tag().to_string(), e.to_string()))
+    });
+    for _ in 0..100 {
+        if codes(&fx).await[0]["state"] == "pending_approval" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(codes(&fx).await[0]["state"], "pending_approval");
+    let out = owner_call(
+        &fx,
+        "thread_join_code_cancel",
+        json!({"space": fx.space, "id": c["id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["state"], "cancelled");
+    drop(lock);
+    let e = redeemed.await.unwrap().expect_err("the code was cancelled");
+    assert_eq!(e, ("join_code_refused".into(), CODE_REFUSED.into()));
+    assert!(members(&fx).await.is_empty());
+    assert_eq!(codes(&fx).await[0]["state"], "cancelled");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redeeming_needs_a_sign_in_and_the_same_account() {
     let fx = setup_as(None).await;

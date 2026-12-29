@@ -415,14 +415,26 @@ impl Persistent {
                 "only who made a code, the owner or an admin cancels it",
             ));
         }
+        // What the code is when it is changed decides, not what it was above:
+        // a computer may redeem it in between.
+        let now = cua_volume::now_ms();
+        let was = locked_json(&self.codes_path(), |all: &mut Vec<JoinCode>| {
+            let c = all.iter_mut().find(|c| c.id == id)?;
+            let was = c.clone();
+            if matches!(c.state, CodeState::Open | CodeState::PendingApproval) {
+                c.state = CodeState::Cancelled;
+                c.ended_ms = Some(now);
+            }
+            Some(was)
+        })?;
+        let code = was.ok_or_else(|| Error::NotFound(format!("join code {id} in this Space")))?;
         match code.state {
-            CodeState::Open => {}
+            CodeState::Open | CodeState::Cancelled => {}
             CodeState::PendingApproval => {
                 if let Some(rec) = self.external_by_member(code.member_id.as_deref()) {
                     self.close_join_request(&rec, &me, "the code was cancelled")?;
                 }
             }
-            CodeState::Cancelled => return Ok(json!({"id": id, "state": "cancelled"})),
             other => {
                 return Err(Error::invalid(format!(
                     "join code {id} was already {}",
@@ -435,7 +447,6 @@ impl Persistent {
                 )));
             }
         }
-        self.set_code_state(id, CodeState::Cancelled)?;
         Ok(json!({"id": id, "state": "cancelled"}))
     }
 
@@ -657,11 +668,19 @@ impl Persistent {
             all.push(rec.clone());
             rec
         })?;
-        locked_json(&self.codes_path(), |all: &mut Vec<JoinCode>| {
-            if let Some(c) = all.iter_mut().find(|c| c.id == code.id) {
+        // Cancelled while the member was being made: whoever cancelled it
+        // found no member to drop.
+        let cancelled = locked_json(&self.codes_path(), |all: &mut Vec<JoinCode>| {
+            let c = all.iter_mut().find(|c| c.id == code.id);
+            c.is_none_or(|c| {
                 c.member_id = Some(member_id.clone());
-            }
+                c.state == CodeState::Cancelled
+            })
         })?;
+        if cancelled {
+            self.drop_external(&rec)?;
+            return Err(Error::extension("join_code_refused", CODE_REFUSED));
+        }
         let store = self.thread_store(&code.space);
         self.rebuild_once(&store).await;
         let ident = identity::identity_of(&rec, &machine_owner);

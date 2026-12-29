@@ -87,6 +87,45 @@ async fn a_space_that_cannot_be_turned_off_is_tried_again() {
     assert_eq!(spaces.list().unwrap().len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lifetime_made_longer_while_others_end_is_kept() {
+    let server = McpTestServer::start("").await.unwrap();
+    let other = McpTestServer::start("").await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let spaces = Spaces::builder().home(home.path()).build();
+    let mut ids = [
+        registered(&spaces, &server.url, "one").await,
+        registered(&spaces, &other.url, "two").await,
+    ];
+    ids.sort();
+    let [first, second] = ids;
+    for id in [&first, &second] {
+        spaces.set_lifetime(id, Duration::ZERO, None).unwrap();
+    }
+    // Ending the first one waits for the registry, which this test holds.
+    let registry = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(spaces.registry().lock_path())
+        .unwrap();
+    registry.lock().unwrap();
+    let reaper = spaces.clone();
+    let reaped = tokio::spawn(async move { reaper.reap_expired().await });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    // Meanwhile another process gives the second one an hour more.
+    let app = Spaces::builder().home(home.path()).build();
+    app.set_lifetime(&second, Duration::from_secs(3600), None)
+        .unwrap();
+    drop(registry);
+
+    assert_eq!(reaped.await.unwrap(), [first]);
+    let left = app.list().unwrap();
+    assert_eq!(left.len(), 1, "the second Space is still there");
+    assert_eq!(left[0].id, second);
+    assert!(app.lifetime(&second).unwrap().expires_at() > SystemTime::now());
+}
+
 #[tokio::test]
 async fn unknown_spaces_have_no_lifetime() {
     let home = tempfile::tempdir().unwrap();

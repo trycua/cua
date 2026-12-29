@@ -43,6 +43,7 @@ import workflow_alerts  # noqa: E402
 import cua_driver_certification as certification  # noqa: E402
 import cua_driver_release_pr_skip as release  # noqa: E402
 from cua_driver_release_pr_skip import RELEASE_BRANCH as DRIVER_BRANCH  # noqa: E402
+from release_branch_needs_rebase import SHARED_PATHS as RELEASE_SHARED_PATHS  # noqa: E402
 
 BRANCH_PREFIX = "release-please--branches--"
 DRIVER_HOUR_UTC = 16
@@ -292,7 +293,7 @@ def _under(file: str, prefixes: list[str]) -> bool:
 
 def stale_files(files: list[str], paths: list[str], excluded: list[str]) -> list[str]:
     """Files that landed on main after the release branch was built and that change its release."""
-    watched = [*paths, ".github/scripts", "release-please-config.json"]
+    watched = [*paths, *RELEASE_SHARED_PATHS]
     return [f for f in files if _under(f, watched) and not _under(f, excluded)]
 
 

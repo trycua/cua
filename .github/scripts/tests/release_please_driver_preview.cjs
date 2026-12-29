@@ -122,6 +122,49 @@ async function main() {
   assert.equal(Object.keys(automatic.repositoryConfig).length, Object.keys(config.packages).length - 1);
   assert.deepEqual((await automatic.buildPullRequests()).map(pr => pr.headRefName),
     ['release-please--branches--main--components--lume']);
+
+  // RELEASE_PLEASE_INCLUDE_PATHS scopes automatic runs to the selected paths
+  // while keeping RELEASE_PLEASE_EXCLUDE_PATH enforced.
+  process.env.RELEASE_PLEASE_INCLUDE_PATHS = 'libs/cua-bench, libs/cua-spacesd';
+  const scopedGithub = {
+    repository: { owner: 'trycua', repo: 'cua', defaultBranch: 'main' },
+    async getFileJson(file) { return JSON.parse(fs.readFileSync(path.join(root, file))); },
+    async *releaseIterator() {
+      for (const [pkg, version] of Object.entries(versions)) {
+        yield { tagName: `${config.packages[pkg].component}-v${version}`, sha: baseline };
+      }
+    },
+    async *mergeCommitIterator() {
+      yield { sha: 'd'.repeat(40), message: 'fix(bench): updated', files: ['libs/cua-bench/a.py'] };
+      yield { sha: 'e'.repeat(40), message: 'fix(sdk): ignored', files: ['libs/cua/src/lib.rs'] };
+      yield { sha: baseline, message: 'chore(main): release', files: [] };
+    },
+  };
+  const scoped = await Manifest.fromManifest(scopedGithub, 'main');
+  assert.deepEqual(Object.keys(scoped.repositoryConfig).sort(), ['libs/cua-bench', 'libs/cua-spacesd']);
+  assert.deepEqual((await scoped.buildPullRequests()).map(pr => pr.headRefName),
+    ['release-please--branches--main--components--bench']);
+
+  // Exclude wins even if listed inside RELEASE_PLEASE_INCLUDE_PATHS.
+  process.env.RELEASE_PLEASE_INCLUDE_PATHS = `${driver},libs/cua-bench`;
+  const exclWins = await Manifest.fromManifest(scopedGithub, 'main');
+  assert.deepEqual(Object.keys(exclWins.repositoryConfig), ['libs/cua-bench']);
+
+  // Empty include list short-circuits without querying releases or commits.
+  process.env.RELEASE_PLEASE_INCLUDE_PATHS = '';
+  let releaseCalls = 0;
+  const emptyScoped = await Manifest.fromManifest({
+    ...scopedGithub,
+    async *releaseIterator() { releaseCalls += 1; },
+    async *mergeCommitIterator() { throw new Error('must not iterate commits'); },
+  }, 'main');
+  assert.deepEqual(await emptyScoped.buildPullRequests(), []);
+  assert.equal(releaseCalls, 0);
+
+  // Unknown include path fails closed.
+  process.env.RELEASE_PLEASE_INCLUDE_PATHS = 'libs/does-not-exist';
+  await assert.rejects(Manifest.fromManifest(scopedGithub, 'main'), /Unknown release path: libs\/does-not-exist/);
+  delete process.env.RELEASE_PLEASE_INCLUDE_PATHS;
   console.log('Driver releases use exactly the certified range and leave later commits for the next release');
 }
 

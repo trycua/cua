@@ -1,5 +1,5 @@
-// Extend the pinned Release Please engine with additional paths and a
-// bounded history for Driver's certified release PR.
+// Extend the pinned Release Please engine with additional paths, optional
+// package-list scoping, and a bounded history for Driver's certified release PR.
 //
 // Release Please 17.3.0 (and every later 17.x) has no `additional-paths`: the
 // key is dropped while the config is parsed, so each commit counts only for
@@ -44,10 +44,30 @@ const fromManifest = Manifest.fromManifest;
 Manifest.fromManifest = async function fromManifestWithAdditionalPaths(github, targetBranch, configFile, ...rest) {
   additional = additionalPaths(await github.getFileJson(configFile || DEFAULT_RELEASE_PLEASE_CONFIG, targetBranch));
   const manifest = await fromManifest.call(this, github, targetBranch, configFile, ...rest);
-  const { RELEASE_PLEASE_EXCLUDE_PATH: exclude, RELEASE_PLEASE_FROM: from, RELEASE_PLEASE_TO: to } = process.env;
+  const {
+    RELEASE_PLEASE_EXCLUDE_PATH: exclude,
+    RELEASE_PLEASE_INCLUDE_PATHS: include,
+    RELEASE_PLEASE_FROM: from,
+    RELEASE_PLEASE_TO: to,
+  } = process.env;
+  const configuredPaths = new Set(Object.keys(manifest.repositoryConfig));
+  if (include !== undefined) {
+    const wanted = new Set(include.split(',').map(p => p.trim()).filter(Boolean));
+    for (const pkgPath of wanted) {
+      if (!configuredPaths.has(pkgPath)) throw new Error(`Unknown release path: ${pkgPath}`);
+    }
+    for (const pkgPath of Object.keys(manifest.repositoryConfig)) {
+      if (!wanted.has(pkgPath)) delete manifest.repositoryConfig[pkgPath];
+    }
+  }
   if (exclude) {
-    if (!Object.hasOwn(manifest.repositoryConfig, exclude)) throw new Error(`Unknown release path: ${exclude}`);
+    if (!configuredPaths.has(exclude)) throw new Error(`Unknown release path: ${exclude}`);
     delete manifest.repositoryConfig[exclude];
+  }
+  if (Object.keys(manifest.repositoryConfig).length === 0) {
+    // Release Please still fetches one page of releases/commits when
+    // repositoryConfig is empty; short-circuit to avoid unnecessary API calls.
+    manifest.buildPullRequests = async () => [];
   }
   // Driver tags point one commit off main. Stop at the tag's merge base,
   // including changes between that base and the release's squash merge.

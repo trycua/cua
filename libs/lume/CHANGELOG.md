@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.11.19](https://github.com/trycua/cua/compare/lume-v0.11.18...lume-v0.11.19) (2026-12-29)
+
+
+### Bug Fixes
+
+* **docs:** serve one hardened docs MCP, keep crawled code intact and catch dead links ([#11121](https://github.com/trycua/cua/issues/11121)) ([5daffc2](https://github.com/trycua/cua/commit/5daffc2ad27a8891ebbeb8b58c268f41fcf827f9))
+* **lume, cua-spaces:** keep guest names out of ssh options and suspended disks intact ([#11129](https://github.com/trycua/cua/issues/11129)) ([6a68319](https://github.com/trycua/cua/commit/6a683194793093f58fe4271c7c79c99bf61a764b))
+* **lume, installers:** keep running VMs' disks, refuse plain-HTTP downloads and stop false passes ([#11163](https://github.com/trycua/cua/issues/11163)) ([778cf21](https://github.com/trycua/cua/commit/778cf21b8f0aeb7d28a0fd8490c8470837d0fa02))
+
 ## [0.11.18](https://github.com/trycua/cua/compare/lume-v0.11.17...lume-v0.11.18) (2026-12-29)
 
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.46.41](https://github.com/trycua/cua/compare/cua-spaces-v0.46.40...cua-spaces-v0.46.41) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-ci, cua-spaces:** keep fork jobs under egress policy and clean up after failures ([#11296](https://github.com/trycua/cua/issues/11296)) ([13f6c81](https://github.com/trycua/cua/commit/13f6c81b486da9fde5a8df21cf055dd6aeb0ea50))
+* **cua-sdk:** keep files and images in use through renames and cache cleanup ([#11289](https://github.com/trycua/cua/issues/11289)) ([76722a1](https://github.com/trycua/cua/commit/76722a111250cc8d6a34efa227a92fe1e47055b7))
+* **cua:** correct child budgets, share stops and session exports ([#11284](https://github.com/trycua/cua/issues/11284)) ([b12b5d6](https://github.com/trycua/cua/commit/b12b5d6d4c593f0c137fa2ea4c4194cb2b02dd54))
+* **cua:** harden sign-in, Keyvault prompts, and share sockets ([#11285](https://github.com/trycua/cua/issues/11285)) ([83778b5](https://github.com/trycua/cua/commit/83778b5f74ee751d967bc23be49b241171593ba4))
+* **cua:** keep cloud tokens, config secrets and agent words apart ([#11290](https://github.com/trycua/cua/issues/11290)) ([c282d55](https://github.com/trycua/cua/commit/c282d5506560e80039685a7e95b82de9fd7a83c8))
+* **cua:** report cut tunnels as cut, keep tickets out of logs, finish long downloads ([#11288](https://github.com/trycua/cua/issues/11288)) ([65ae03e](https://github.com/trycua/cua/commit/65ae03e670cd5a4edb1a887497fc30181c2e136c))
+* **deps:** bump tar override to 8.2.3 ([#11297](https://github.com/trycua/cua/issues/11297)) ([1ed4fea](https://github.com/trycua/cua/commit/1ed4feaa668f605459817478abd890758bc98ce1))
+* **spaces-macos:** bundle cua 0.36.17 in Cua Spaces ([#11292](https://github.com/trycua/cua/issues/11292)) ([7a7f1df](https://github.com/trycua/cua/commit/7a7f1df0eebc6481377b061ddaf469b9806a0c3f))
+
 ## [0.46.40](https://github.com/trycua/cua/compare/cua-spaces-v0.46.39...cua-spaces-v0.46.40) (2026-12-29)
 
 

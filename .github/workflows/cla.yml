@@ -51,6 +51,7 @@ jobs:
   cla:
     name: cla
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: write
       contents: write

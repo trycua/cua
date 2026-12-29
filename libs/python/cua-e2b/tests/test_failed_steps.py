@@ -4,13 +4,14 @@ was taken for success."""
 
 from __future__ import annotations
 
+import subprocess
 import types
 
 import pytest
 from e2b import AsyncSandbox, AsyncVolume, SandboxNotFoundException, _backend
 from e2b._backend import set_backend
 from e2b.api import SandboxCreateResponse
-from e2b.exceptions import VolumeException
+from e2b.exceptions import InvalidArgumentException, VolumeException
 from e2b.template import _engine
 from fake_backend import CuaError, FakeBackend, NotFound, Transport
 
@@ -209,6 +210,68 @@ async def test_a_volume_that_could_not_be_created_is_an_error(backend, monkeypat
     monkeypatch.setattr(backend.volume, "volume_write", refuse)
     with pytest.raises(VolumeException, match="does not exist"):
         await AsyncVolume.create("data")
+
+
+@pytest.mark.parametrize("name", ["..", ".", "", "../data", "data/sub", "data/", ".hidden"])
+async def test_a_volume_id_cannot_lead_out_of_the_volume_folder(backend, name):
+    # What a marker outside of `e2b-volumes` would open.
+    backend.volume.files[f"e2b-volumes/{name}/.e2b-volume.json"] = b"{}"
+    for call in (AsyncVolume.connect, AsyncVolume.get_info, AsyncVolume.destroy):
+        with pytest.raises(InvalidArgumentException, match="one folder name"):
+            await call(name)
+    backend.volume_mounted = True
+    with pytest.raises(InvalidArgumentException, match="one folder name"):
+        await AsyncSandbox.create(volume_mounts={"/data": name})
+    assert all(m.deleted for m in backend.machines.values())
+
+
+async def _mount_command(backend, monkeypatch, tmp_path, path):
+    """The guest command of `volume_mounts={path: "data"}`, for the shell of this
+    machine; the volume is in `tmp_path`."""
+    monkeypatch.setattr("e2b.volume.mount_source", lambda name: str(tmp_path / "vol" / name))
+    backend.volume_mounted = True
+    sb = await AsyncSandbox.create(volume_mounts={str(path): "data"})
+    commands = [s["argv"][-1] for s in backend.machines[sb.sandbox_id].spawned]
+    return next(c for c in commands if "ln -sfn" in c)
+
+
+@pytest.mark.parametrize("existing", ["nothing", "empty directory", "old link"])
+async def test_a_mounted_path_is_the_volume(backend, monkeypatch, tmp_path, existing):
+    path = tmp_path / "my work" / "data dir"
+    if existing != "nothing":
+        path.parent.mkdir()
+    if existing == "empty directory":
+        path.mkdir()
+    elif existing == "old link":
+        path.symlink_to(tmp_path)
+    command = await _mount_command(backend, monkeypatch, tmp_path, path)
+    subprocess.run(["sh", "-c", command], check=True, cwd=tmp_path)
+    (path / "f").write_text("kept")
+    assert (tmp_path / "vol" / "data" / "f").read_text() == "kept"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["my work", "vol"]
+
+
+async def test_a_mount_over_a_directory_with_files_fails(backend, monkeypatch, tmp_path):
+    path = tmp_path / "work"
+    path.mkdir()
+    (path / "f").write_text("guest file")
+    command = await _mount_command(backend, monkeypatch, tmp_path, path)
+    result = subprocess.run(["sh", "-c", command], capture_output=True)
+    assert result.returncode != 0 and b"not empty" in result.stderr
+    assert [p.name for p in path.iterdir()] == ["f"]
+
+
+async def test_a_fork_whose_record_cannot_be_saved_is_deleted(backend, monkeypatch):
+    sb = await AsyncSandbox.create()
+
+    def refuse(sandbox_id, **fields):
+        raise _backend.StateFileError("the state file is damaged")
+
+    monkeypatch.setattr(backend, "annotate", refuse)
+    [error] = await sb.fork()
+    assert isinstance(error, _backend.StateFileError)
+    [fork] = [m for name, m in backend.machines.items() if name != sb.sandbox_id]
+    assert fork.deleted and not backend.machines[sb.sandbox_id].deleted
 
 
 async def test_creating_an_existing_volume_returns_it(backend):

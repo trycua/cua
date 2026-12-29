@@ -107,6 +107,9 @@ Attaching to an existing logged-in Chromium profile remains explicit:
 cua-driver mcp --grant existing-profile
 ```
 
+To grant it on a running standard-mode daemon instead, run
+`cua-driver grant existing-profile` in an interactive terminal and confirm.
+
 An embedding application can instead provide `DriverAuthorizationHost`, and a
 bounded runtime can declare `kind: existing_profile` in its manifest. Cua
 Driver does not render its own authorization modal or banner.

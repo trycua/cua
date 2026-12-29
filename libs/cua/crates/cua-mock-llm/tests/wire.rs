@@ -269,3 +269,45 @@ async fn responses_call_namespaced_mcp_tools() {
     assert_eq!(call["name"], "list_windows");
     assert_eq!(call["namespace"], "mcp__cua_driver");
 }
+
+#[tokio::test]
+async fn a_recorded_request_holds_no_credential() {
+    let dir = std::env::temp_dir().join(format!(
+        "cua-mock-llm-capture-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = cua_mock_llm::router(cua_mock_llm::Mock::new(cua_mock_llm::Config {
+        capture_dir: Some(dir.clone()),
+        ..Default::default()
+    }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let c = reqwest::Client::new();
+    for query in [
+        "alt=sse&key=SECRET-VALUE",
+        "k%65y=SECRET-VALUE&alt=sse",
+        "alt=sse&access_token=SECRET-VALUE",
+    ] {
+        c.get(format!("http://{addr}/v1beta/models?{query}"))
+            .header("proxy-authorization", "Basic SECRET-VALUE")
+            .send()
+            .await
+            .unwrap();
+    }
+    let records: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(records.len(), 3);
+    for r in records {
+        assert!(!r.contains("SECRET-VALUE"), "{r}");
+        // What is not a credential is still recorded.
+        assert!(r.contains("alt=sse") && r.contains("/v1beta/models"), "{r}");
+    }
+}

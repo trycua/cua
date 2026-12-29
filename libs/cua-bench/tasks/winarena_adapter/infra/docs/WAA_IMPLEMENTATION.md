@@ -292,8 +292,8 @@ pool = batchmodels.PoolAddParameter(
 Each node runs a start task that reconfigures Docker to use the OS disk (not
 the temp disk). Batch then pulls the ~40GB container image when the first task
 starts on the node, with the credentials of the pool's `container_registries`.
-Never put credentials in a start task or task command line: anyone who can read
-the pool or job can read them.
+Never put credentials in a start task or in a task, neither in the command line
+nor in the environment settings: anyone who can read the pool or job can read them.
 
 ```bash
 # Configure Docker to use OS disk
@@ -321,6 +321,24 @@ command_line = '''
     cd /client && python run.py --agent_name navi --model gpt-4o --emulator_ip 172.30.0.2
 '''
 ```
+
+### Secrets
+
+The API key and `AZURE_STORAGE_SAS` from `.env.local` are not part of the task.
+The script uploads them to the input container as `.cua-secrets/<job id>.env`, the
+task reads that file from its mount, and the script deletes it when the run ends.
+Give access to the input container only to people who may use those keys.
+
+### Cleanup and Results
+
+When the run ends, fails or is interrupted, the script deletes the pool, the job
+and the secrets, each with retries. If one of them cannot be deleted it says so
+and exits with an error: **a pool is billed until it is gone.** Check the Azure
+portal if the machine that runs the script goes down, because nothing else
+deletes the pool then.
+
+The script exits with 0 only if every worker succeeded. An experiment that failed
+is marked `"_done": false` in the experiments file and runs again next time.
 
 ### Storage Integration
 

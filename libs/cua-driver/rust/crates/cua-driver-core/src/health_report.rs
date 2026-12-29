@@ -867,7 +867,7 @@ mod tests {
     /// sequential loop fails this: its high-water mark is 1), complete
     /// them in delay order rather than declaration order, and still
     /// report entries in canonical `check_names()` order.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn yielding_checks_overlap_and_report_in_canonical_order() {
         let provider = DelayedProvider::new(&["slow", "mid", "fast"], &[120, 60, 10]);
         let max_active = provider.max_active.clone();
@@ -919,7 +919,7 @@ mod tests {
     /// Cancelling the report mid-flight must drop every started check
     /// cleanly: the RAII guards release the active counter, nothing
     /// panics, and only the checks whose delays elapsed completed.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancellation_releases_started_checks() {
         let provider = DelayedProvider::new(&["fast", "slow_a", "slow_b"], &[5, 30_000, 30_000]);
         let active = provider.active.clone();

@@ -10,6 +10,7 @@ import asyncio
 import logging
 from typing import Any, Dict, Optional
 
+from cua_sandbox._threads import acquire
 from cua_sandbox.transport import _vnc
 from cua_sandbox.transport.base import Transport, convert_screenshot
 
@@ -33,7 +34,9 @@ class VNCTransport(Transport):
         self._client: Any = None
 
     async def connect(self) -> None:
-        self._client = await asyncio.to_thread(_vnc.connect, self._host, self._port, self._password)
+        self._client = await acquire(
+            _vnc.connect, self._host, self._port, self._password, discard=_vnc.close
+        )
         logger.info(f"VNC connected to {self._host}:{self._port}")
 
     async def get_display_url(self, *, share: bool = False) -> str:

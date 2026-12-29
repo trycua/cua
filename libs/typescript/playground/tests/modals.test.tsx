@@ -133,6 +133,21 @@ describe('ReplayTrajectoryModal', () => {
     expect(container.textContent).toContain('second chat');
     expect(container.textContent).not.toContain('first chat');
   });
+
+  it('says that the runs could not be loaded instead of that there are none', async () => {
+    await render(<ReplayTrajectoryModal isOpen onClose={() => {}} sessionId={1} />);
+    await answer(pending[0], new Response('', { status: 500 }));
+    expect(container.textContent).toContain('Failed to fetch run information');
+    expect(container.textContent).not.toContain('No trajectory runs found');
+  });
+
+  it('says that the replay could not be prepared instead of staying empty', async () => {
+    await render(
+      <ReplayTrajectoryModal isOpen onClose={() => {}} sessionId={1} messages={messages} />
+    );
+    await answer(pending[0], new Response('', { status: 500 }));
+    expect(container.textContent).toContain('Failed to generate trajectory');
+  });
 });
 
 describe('AddSandboxModal', () => {
@@ -250,6 +265,61 @@ describe('TrajectoryViewer', () => {
     const polluted = 'agentResponse' in {};
     delete (Object.prototype as { agentResponse?: unknown }).agentResponse;
     expect(polluted).toBe(false);
+  });
+
+  it('shows a trajectory after one that could not be loaded', async () => {
+    await render(<TrajectoryViewer zipUrl="https://x.example.com/t.zip" />);
+    await answer(pending[0], new Response('', { status: 404 }));
+    expect(container.textContent).toContain('Could not load this trajectory');
+    await render(<TrajectoryViewer files={trajectory('two')} />);
+    await settle();
+    expect(container.textContent).toContain('two');
+    expect(container.textContent).not.toContain('Could not load this trajectory');
+  });
+
+  it('says why files or a recording cannot be shown', async () => {
+    await render(<TrajectoryViewer files={[file('run/notes.txt', 'x')]} />);
+    expect(container.textContent).toContain('Could not find a valid trajectory folder');
+    await render(
+      <TrajectoryViewer
+        mp4Url="https://x.example.com/v.mp4"
+        jsonUrl="https://x.example.com/v.json"
+      />
+    );
+    await answer(pending[0], new Response('video'));
+    await answer(pending[1], new Response('', { status: 404 }));
+    expect(container.textContent).toContain('Failed to fetch MP4 or JSON file');
+  });
+
+  it('keeps loading frames after the video failed at one of them', async () => {
+    const seeks: number[] = [];
+    let video!: HTMLVideoElement;
+    const createElement = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+      const element = createElement(tag);
+      if (tag === 'video') {
+        video = element as HTMLVideoElement;
+        Object.defineProperty(video, 'currentTime', { set: (time) => seeks.push(time) });
+      }
+      return element;
+    });
+    const emit = (type: string) => act(async () => void video.dispatchEvent(new Event(type)));
+
+    await render(
+      <TrajectoryViewer
+        mp4Url="https://x.example.com/v.mp4"
+        jsonUrl="https://x.example.com/v.json"
+      />
+    );
+    const screenshots = [0, 1, 2].map((i) => ({ turn_name: `turn_00${i + 1}`, frame_index: i }));
+    await answer(pending[0], new Response('video'));
+    await answer(pending[1], json({ screenshots }));
+    await emit('loadedmetadata');
+    await emit('seeked');
+    // Showing the first turn loads its frame and then the ones after it
+    await emit('error');
+    await click('Turn 003');
+    expect(seeks).toContain(2);
   });
 
   it('stops downloading an archive when it closes', async () => {

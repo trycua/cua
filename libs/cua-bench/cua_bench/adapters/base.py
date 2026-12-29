@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Optional
 
@@ -81,6 +82,7 @@ class Endpoints:
         self.session = session
         self.server = server
         self._bridges: dict = {}
+        self._scratch: Optional[tempfile.TemporaryDirectory] = None
 
     @property
     def sandbox(self) -> Any:
@@ -126,8 +128,21 @@ class Endpoints:
             bridge = self._bridges[target] = PathBridge(url)
         return await bridge.start()
 
+    def scratch_dir(self) -> str:
+        """A private host directory of this episode, the same from setup to
+        evaluate, for upstream code that caches files. Removed by
+        :meth:`aclose`, or with the session when evaluate never ran."""
+        if self._scratch is None:
+            self._scratch = tempfile.TemporaryDirectory(
+                prefix="cua-bench-", ignore_cleanup_errors=True
+            )
+        return self._scratch.name
+
     async def aclose(self) -> None:
-        """Stop the bridges :meth:`host_port` started."""
+        """Stop the bridges :meth:`host_port` started and remove the scratch directory."""
+        scratch, self._scratch = self._scratch, None
+        if scratch is not None:
+            scratch.cleanup()
         bridges, self._bridges = list(self._bridges.values()), {}
         for bridge in bridges:
             await bridge.aclose()
@@ -270,9 +285,15 @@ class BenchAdapter:
         sandbox = getattr(ep, "sandbox", None)
         # Only sandboxes with the service API (cua-sandbox); attached legacy
         # sessions and test fakes have none to probe.
-        if server is None or server.protocol == "tcp" or not callable(getattr(sandbox, "service", None)):
+        if (
+            server is None
+            or server.protocol == "tcp"
+            or not callable(getattr(sandbox, "service", None))
+        ):
             return
-        method, _, path = server.health.partition(" ") if " " in server.health else ("GET", "", server.health)
+        method, _, path = (
+            server.health.partition(" ") if " " in server.health else ("GET", "", server.health)
+        )
         deadline = asyncio.get_running_loop().time() + self.health_timeout
         last: Any = None
         while True:
@@ -304,8 +325,12 @@ class BenchAdapter:
         @cb.setup_task(split=split)
         async def start(task_cfg, session):
             ep = adapter.endpoints(session)
-            await adapter._bounded("setup", adapter._wait_healthy(ep))
-            await adapter._bounded("setup", adapter.setup(task_cfg, session, ep))
+            try:
+                await adapter._bounded("setup", adapter._wait_healthy(ep))
+                await adapter._bounded("setup", adapter.setup(task_cfg, session, ep))
+            except BaseException:
+                await ep.aclose()  # evaluate, which closes it otherwise, will not run
+                raise
 
         @cb.evaluate_task(split=split)
         async def evaluate(task_cfg, session):

@@ -1,5 +1,17 @@
 #!/usr/bin/env bash
 
+# The timeout covers a VM that has an address but does not answer yet.
+SSH_OPTIONS=(-q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
+    -o ConnectTimeout=10)
+
+# Run a command that can take long. bash runs traps only between foreground
+# commands or during `wait`, so without this `docker stop` would kill the
+# container before cleanup could stop the VM.
+interruptible() {
+    "$@" <&0 &
+    wait $!
+}
+
 # Function to wait for SSH to become available
 wait_for_ssh() {
     local host_ip=$1
@@ -17,7 +29,7 @@ wait_for_ssh() {
     while true; do
         # Try to connect via SSH
         # Add -q for completely silent operation, redirect stderr to /dev/null
-        sshpass -p "$password" ssh -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$user@$host_ip" "exit" 2>/dev/null
+        SSHPASS="$password" interruptible sshpass -e ssh "${SSH_OPTIONS[@]}" "$user@$host_ip" "exit" 2>/dev/null
 
         # Check the exit status of the SSH command
         if [ $? -eq 0 ]; then
@@ -38,7 +50,7 @@ wait_for_ssh() {
         if [ "${LUMIER_DEBUG:-0}" == "1" ]; then
             echo "SSH not ready. Retrying in $retry_interval seconds... (Attempt $retry_count)"
         fi
-        sleep $retry_interval
+        interruptible sleep "$retry_interval"
     done
 }
 
@@ -57,112 +69,49 @@ execute_remote_script() {
         return 1
     fi
 
-    # Only show VNC info in debug mode
-    if [ "${LUMIER_DEBUG:-0}" == "1" ]; then
-        echo "VNC password exported to VM: $vnc_password"
-    fi
-
-    # Set the shared folder path for the VM
+    # The VM always sees shared folders at this path, regardless of container path
+    local shared_folder_path=""
     if [ -n "$data_folder" ]; then
-        # VM always sees shared folders at this path, regardless of container path
         shared_folder_path="/Volumes/My Shared Files"
-        
-        # Only show path in debug mode
-        if [ "${LUMIER_DEBUG:-0}" == "1" ]; then
-            echo "Data folder path in VM: $shared_folder_path"
+    fi
+
+    # Everything goes over stdin: values quoted for bash, and nothing in the
+    # VM's process list.
+    local script_content
+    script_content=$(
+        printf 'set -- %q %q\n' "$vnc_password" "$data_folder"
+        printf 'export VNC_PASSWORD=%q\n' "$vnc_password"
+        if [ -n "$shared_folder_path" ]; then
+            printf 'export SHARED_FOLDER_PATH=%q\n' "$shared_folder_path"
         fi
-    else
-        shared_folder_path=""
+        printf 'export VNC_DEBUG=%q\n' "${LUMIER_DEBUG:-0}"
+        cat "$script_path"
+    ) || return 1
+
+    local errors=/dev/null
+    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
+        errors=/dev/stderr
+        echo "[DEBUG] Executing $script_path on $user@$host"
     fi
 
-    # Read the script content and prepend the shebang
-    script_content="#!/usr/bin/env bash\n"
-    # Always export VNC_PASSWORD
-    script_content+="export VNC_PASSWORD='$vnc_password'\n"
-    # Export SHARED_FOLDER_PATH only if we have a data folder path
-    if [ -n "$shared_folder_path" ]; then
-        script_content+="export SHARED_FOLDER_PATH='$shared_folder_path'\n"
-    fi
-    # Pass debug setting to the VM
-    script_content+="export VNC_DEBUG='${LUMIER_DEBUG:-0}'\n"
-    
-    # Add debug messages only if debug mode is enabled
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        script_content+="echo \"[DEBUG] Starting on-logon script execution...\"\n"
-    fi
-    
-    # Add the original script content
-    script_content+="$(<"$script_path")"
-    
-    # Add debug messages only if debug mode is enabled
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        script_content+="\necho \"[DEBUG] Finished executing on-logon script.\"\n"
-    fi
-    
-    # Print debug info only when debug mode is enabled
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        echo "[DEBUG] Executing remote script with content length: $(echo -n "$script_content" | wc -c) bytes"
-        echo "[DEBUG] Script path: $script_path"
-    fi
-    
-    # Use a here-document to send the script content
-    # We'll capture both stdout and stderr when debug is enabled
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        echo "[DEBUG] Connecting to $user@$host to execute script..."
-        sshpass -p "$password" ssh -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$user@$host" "bash -s -- '$vnc_password' '$data_folder'" 2>&1 <<EOF
-$script_content
-EOF
-    else
-        # Otherwise run quietly
-        sshpass -p "$password" ssh -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$user@$host" "bash -s -- '$vnc_password' '$data_folder'" 2>/dev/null <<EOF
-$script_content
-EOF
-    fi
-
-    # Print completion message only in debug mode
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        echo "[DEBUG] Script execution completed."
-    fi
-
-    # Check the exit status of the sshpass command
-    if [ $? -ne 0 ]; then
-        echo "Failed to execute script on remote host $host."
+    if ! SSHPASS="$password" interruptible sshpass -e ssh "${SSH_OPTIONS[@]}" "$user@$host" "bash -s" 2>"$errors" <<<"$script_content"; then
+        echo "Failed to execute script on remote host $host." >&2
         return 1
     fi
 }
 
+# Print a top-level field of a JSON object: nothing if it is missing or null, or
+# if the input is not a JSON object.
 extract_json_field() {
-    local field_name=$1
-    local input=$2
-    local result=""
-    
-    # First attempt with jq if available (most reliable JSON parsing)
-    if command -v jq &> /dev/null; then
-        # Use jq for reliable JSON parsing
-        result=$(echo "$input" | jq -r ".$field_name // empty" 2>/dev/null)
-        if [[ -n "$result" ]]; then
-            echo "$result"
-            return 0
-        fi
-    fi
-    
-    # Fallback to grep-based approach with improvements
-    # First try for quoted string values
-    result=$(echo "$input" | tr -d '\n' | grep -o "\"$field_name\"\s*:\s*\"[^\"]*\"" | sed -E 's/.*":\s*"(.*)"$/\1/')
-    if [[ -n "$result" ]]; then
-        echo "$result"
-        return 0
-    fi
-    
-    # Try for non-quoted values (numbers, true, false, null)
-    result=$(echo "$input" | tr -d '\n' | grep -o "\"$field_name\"\s*:\s*[^,}]*" | sed -E 's/.*":\s*(.*)$/\1/')
-    if [[ -n "$result" ]]; then
-        echo "$result"
-        return 0
-    fi
-    
-    # Return empty string if field not found
-    echo ""
+    printf '%s' "$2" | python3 -c '
+import json, sys
+try:
+    value = json.load(sys.stdin).get(sys.argv[1])
+except (ValueError, AttributeError):
+    value = None
+if value is not None:
+    print(value if isinstance(value, str) else json.dumps(value))
+' "$1"
 }
 
 extract_json_field_from_file() {

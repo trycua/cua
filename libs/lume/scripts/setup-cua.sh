@@ -71,6 +71,9 @@ CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION:-${CUA_GUESTD_VERSION:-${CUA_ENV_DRIV
 VM_PASSWORD="${VM_PASSWORD:-lume}"
 CUA_DIR="$HOME/.cua-env"
 NOVNC_PORT=6080
+# noVNC has no releases of its own; git checks the commit against its content.
+NOVNC_COMMIT=ad7012fc021ee785a2877067f5b69ee94c3948c6
+WEBSOCKIFY_VERSION=0.13.0
 HOST_VNC_PORT="${HOST_VNC_PORT:-}"
 VNC_PASSWORD="${VNC_PASSWORD:-}"
 
@@ -160,23 +163,37 @@ ensure_brew() {
     fi
 }
 
-# Create an askpass helper for non-interactive sudo
+# Create an askpass helper for non-interactive sudo. It holds the password, so
+# there is only one, which the exit trap removes.
 setup_sudo() {
     if [ "$AUTO_YES" = true ]; then
-        ASKPASS_SCRIPT=$(mktemp)
-        printf '#!/bin/bash\necho "%s"\n' "$VM_PASSWORD" > "$ASKPASS_SCRIPT"
-        chmod +x "$ASKPASS_SCRIPT"
+        if [ -z "${ASKPASS_SCRIPT:-}" ]; then
+            ASKPASS_SCRIPT=$(mktemp)
+            printf '#!/bin/bash\nprintf "%%s\\n" %q\n' "$VM_PASSWORD" > "$ASKPASS_SCRIPT"
+            chmod 700 "$ASKPASS_SCRIPT"
+        fi
         export SUDO_ASKPASS="$ASKPASS_SCRIPT"
         sudo -A -v 2>/dev/null || true
     fi
 }
 
-cleanup_sudo() {
-    if [ -n "${ASKPASS_SCRIPT:-}" ] && [ -f "$ASKPASS_SCRIPT" ]; then
-        rm -f "$ASKPASS_SCRIPT"
+# Runs a command as root, with the askpass helper when there is one.
+as_root() {
+    if [ "$AUTO_YES" = true ]; then
+        sudo -A "$@"
+    else
+        sudo "$@"
     fi
 }
-trap cleanup_sudo EXIT
+
+cleanup() {
+    if [ -n "${ASKPASS_SCRIPT:-}" ]; then rm -f "$ASKPASS_SCRIPT"; fi
+    if [ -n "${WORK_DIR:-}" ]; then rm -rf "$WORK_DIR"; fi
+}
+trap cleanup EXIT
+
+# Private to this user, unlike fixed names in /tmp.
+WORK_DIR=$(mktemp -d)
 
 # ============================================
 # Phase 1: Prerequisites (Homebrew + Python)
@@ -282,7 +299,17 @@ setup_spacesd() {
     esac
     local url="https://github.com/trycua/cua/releases/download/cua-spacesd-v${CUA_SPACESD_VERSION}/cua-spacesd-${arch}-apple-darwin.tar.gz"
     echo "Downloading $url..."
-    curl -fsSL "$url" | tar -xz -C "$CUA_DIR/bin" cua-spacesd
+    # The published <asset>.sha256 must match before anything is unpacked.
+    local archive="$WORK_DIR/cua-spacesd.tar.gz" expected actual
+    curl --proto '=https' --proto-redir '=https' -fsSL "$url" -o "$archive"
+    curl --proto '=https' --proto-redir '=https' -fsSL "$url.sha256" -o "$archive.sha256"
+    expected=$(awk '{ print $1; exit }' "$archive.sha256")
+    actual=$(shasum -a 256 "$archive" | awk '{ print $1 }')
+    if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+        echo -e "${RED}Checksum mismatch for $url (expected ${expected:-none}, got $actual)${NC}" >&2
+        exit 1
+    fi
+    tar -xzf "$archive" -C "$CUA_DIR/bin" cua-spacesd
     chmod 755 "$CUA_DIR/bin/cua-spacesd"
     # The older binary names, kept for one release.
     ln -sfn cua-spacesd "$CUA_DIR/bin/cua-guestd"
@@ -301,7 +328,7 @@ setup_spacesd() {
         echo "Creating Python 3.13 virtual environment for websockify..."
         /opt/homebrew/opt/python@3.13/bin/python3.13 -m venv "$CUA_DIR/venv"
     fi
-    "$CUA_DIR/venv/bin/pip" install --upgrade pip websockify
+    "$CUA_DIR/venv/bin/pip" install --upgrade pip "websockify==$WEBSOCKIFY_VERSION"
 
     echo -e "${GREEN}cua-spacesd installed at $CUA_DIR/bin/cua-spacesd${NC}"
     echo "  Token: $token_file"
@@ -327,26 +354,17 @@ setup_novnc() {
 
     # Download noVNC
     echo "Installing noVNC..."
-    cd /tmp
-    rm -rf noVNC-master noVNC-master.zip
-    wget -q https://github.com/trycua/noVNC/archive/refs/heads/master.zip -O noVNC-master.zip
-    unzip -q noVNC-master.zip
+    local novnc_src="$WORK_DIR/noVNC"
+    git init -q "$novnc_src"
+    git -C "$novnc_src" fetch -q --depth 1 https://github.com/trycua/noVNC.git "$NOVNC_COMMIT"
+    git -C "$novnc_src" checkout -q --detach FETCH_HEAD
+    rm -rf "$novnc_src/.git"
 
-    if [ "$AUTO_YES" = true ]; then
-        sudo -A rm -rf "$NOVNC_DIR"
-        sudo -A mkdir -p "$NOVNC_DIR"
-        sudo -A mv noVNC-master/* "$NOVNC_DIR/"
-        sudo -A ln -sf "$NOVNC_DIR/vnc.html" "$NOVNC_DIR/index.html"
-        sudo -A chmod -R 755 "$NOVNC_DIR"
-    else
-        sudo rm -rf "$NOVNC_DIR"
-        sudo mkdir -p "$NOVNC_DIR"
-        sudo mv noVNC-master/* "$NOVNC_DIR/"
-        sudo ln -sf "$NOVNC_DIR/vnc.html" "$NOVNC_DIR/index.html"
-        sudo chmod -R 755 "$NOVNC_DIR"
-    fi
-
-    rm -rf noVNC-master noVNC-master.zip
+    as_root rm -rf "$NOVNC_DIR"
+    as_root mkdir -p "$NOVNC_DIR"
+    as_root cp -R "$novnc_src/." "$NOVNC_DIR/"
+    as_root ln -sf "$NOVNC_DIR/vnc.html" "$NOVNC_DIR/index.html"
+    as_root chmod -R 755 "$NOVNC_DIR"
 
     # Configure supervisor for websockify
     # Proxies to lume's built-in VNC on the host via the gateway IP.
@@ -559,31 +577,23 @@ configure_system() {
         sudo defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser "$CURRENT_USER"
     fi
 
-    # Create kcpassword file (XOR-encrypted password for auto-login)
-    python3 << PYEOF
-password = "$VM_PASSWORD"
+    # Create kcpassword file (XOR-encrypted password for auto-login). The XOR
+    # hides nothing, so no other user may ever read it.
+    local kcpassword="$WORK_DIR/kcpassword"
+    KCPASSWORD="$VM_PASSWORD" python3 - "$kcpassword" << 'PYEOF'
+import os, sys
+
+password = os.environb[b"KCPASSWORD"]
 key = bytes.fromhex("7d895223d2bcddeaa3b91f")
 # Pad the PLAINTEXT with NULs, then XOR the whole buffer: the padding must
 # become key bytes on the wire so loginwindow's decoder terminates there.
 # Always pad by at least one byte — a password whose length is already a
 # multiple of 12 still needs a terminator, so it gets a full extra block.
-padded = password + "\x00" * (12 - len(password) % 12)
-result = bytearray()
-for i, char in enumerate(padded.encode("utf-8")):
-    result.append(char ^ key[i % len(key)])
-with open("/tmp/kcpassword", "wb") as f:
-    f.write(result)
+padded = password + b"\x00" * (12 - len(password) % 12)
+with open(sys.argv[1], "wb") as f:
+    f.write(bytes(byte ^ key[i % len(key)] for i, byte in enumerate(padded)))
 PYEOF
-
-    if [ "$AUTO_YES" = true ]; then
-        sudo -A mv /tmp/kcpassword /etc/kcpassword
-        sudo -A chown root:wheel /etc/kcpassword
-        sudo -A chmod 600 /etc/kcpassword
-    else
-        sudo mv /tmp/kcpassword /etc/kcpassword
-        sudo chown root:wheel /etc/kcpassword
-        sudo chmod 600 /etc/kcpassword
-    fi
+    as_root install -m 600 -o root -g wheel "$kcpassword" /etc/kcpassword
 
     echo -e "${GREEN}System configured (no sleep, no screensaver, full keyboard nav, auto-login)${NC}"
 }

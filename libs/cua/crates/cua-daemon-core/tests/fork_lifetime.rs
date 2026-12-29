@@ -16,6 +16,8 @@ use std::time::Duration;
 #[derive(Default)]
 struct Engine {
     instances: Mutex<BTreeSet<String>>,
+    /// Runs once, while the first delete does.
+    during_delete: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Engine {
@@ -73,6 +75,10 @@ impl LocalRuntime for Engine {
         }
     }
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
+        let during = self.during_delete.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
         self.instances.lock().unwrap().remove(name);
         Ok(())
     }
@@ -179,4 +185,56 @@ async fn a_deleted_sandbox_leaves_no_forward_open() {
     rt.delete("src").await.unwrap();
     assert!(rt.close_forward(&gone.id).is_err(), "closed already");
     rt.close_forward(&kept.id).unwrap();
+}
+
+/// Ending one sandbox takes a while. Another one of the same pass whose owner
+/// extends it meanwhile, or whose name is a new sandbox's by then, is kept.
+#[tokio::test]
+async fn a_sandbox_extended_while_another_one_ends_is_kept() {
+    for replaced in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let rt = Runtime::new(RuntimeConfig {
+            state_dir: Some(dir.path().join("sandboxes")),
+            spaces_home: Some(dir.path().to_path_buf()),
+            local: Some(engine.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let state = rt.sandboxes().state().clone();
+        let save = |state: &cua_sandbox_core::StateStore, name: &str| {
+            state
+                .save(&SandboxState::Local(LocalState {
+                    name: name.into(),
+                    runtime_type: "qemu".into(),
+                    host: "127.0.0.1".into(),
+                    api_port: 1,
+                    status: "running".into(),
+                    created_at: "2026-01-01T00:00:00+00:00".into(),
+                    extra: [("services".to_string(), json!({}))].into_iter().collect(),
+                    ..Default::default()
+                }))
+                .unwrap();
+        };
+        for name in ["first", "second"] {
+            engine.instance(name);
+            save(&state, name);
+            rt.set_lifetime(name, Duration::ZERO, LocalExpiry::Delete)
+                .await
+                .unwrap();
+        }
+        let sandboxes = rt.sandboxes().clone();
+        *engine.during_delete.lock().unwrap() = Some(Box::new(move || {
+            if replaced {
+                save(sandboxes.state(), "second");
+            } else {
+                sandboxes
+                    .set_local_expiry("second", Duration::from_secs(3600), None)
+                    .unwrap();
+            }
+        }));
+        assert_eq!(rt.reap_expired().await, ["first"], "replaced: {replaced}");
+        assert_eq!(engine.names(), ["second"], "replaced: {replaced}");
+        assert!(state.load("second").is_some());
+    }
 }

@@ -20,9 +20,9 @@
 
 import {
   CommandSides,
+  HeldButtons,
   modifiersOf,
   normalizePoint,
-  pointerButton,
   type InputModifier,
   type InteractiveInputEvent,
 } from "./core/mediaWire";
@@ -181,15 +181,6 @@ const LONG_PRESS_MS = 550;
 const TAP_SLOP_PX = 10;
 const MOVE_INTERVAL_MS = 16;
 
-/** `PointerEvent.buttons` bits of the buttons the wire has. */
-const BUTTON_BITS: ReadonlyArray<readonly [number, PointerButton]> = [
-  [1, "left"],
-  [2, "right"],
-  [4, "middle"],
-];
-
-type PointerButton = ReturnType<typeof pointerButton>;
-
 interface Touch {
   id: number;
   x: number;
@@ -234,8 +225,8 @@ export class InputController {
   private pasteEpoch = 0;
   private readonly heldKeys = new Map<string, InteractiveInputEvent>();
   private readonly commandSides = new CommandSides();
-  /** Mouse and pen buttons the guest holds down, and where they last were. */
-  private readonly heldButtons = new Set<PointerButton>();
+  /** Mouse and pen buttons; touches are tracked by `touchMode`. */
+  private readonly heldButtons = new HeldButtons((event) => this.point(event));
   private lastPoint = { x_normalized: 0, y_normalized: 0 };
   enabled = true;
 
@@ -259,8 +250,10 @@ export class InputController {
   dispose(): void {
     this.releaseAll();
     this.cancelLongPress();
-    if (this.touchMode === "pointer") this.heldButtons.add("left");
-    this.cancelButtons();
+    if (this.touchMode === "pointer") {
+      this.send({ kind: "pointer", phase: "cancel", button: "left", ...this.lastPoint, modifiers: [] });
+    }
+    this.sendAll(this.heldButtons.cancel());
     for (const off of this.off.splice(0)) off();
     this.textarea.remove();
   }
@@ -286,29 +279,8 @@ export class InputController {
     }
   }
 
-  /** Lets go of every button (the pointer was taken away mid-press). */
-  private cancelButtons(): void {
-    for (const button of this.heldButtons) {
-      this.send({ kind: "pointer", phase: "cancel", button, ...this.lastPoint, modifiers: [] });
-    }
-    this.heldButtons.clear();
-  }
-
-  /**
-   * Brings the guest's buttons in line with `event.buttons`. The browser fires
-   * `pointerdown` for the first button and `pointerup` for the last one only;
-   * those pressed or let go in between arrive as `pointermove`.
-   */
-  private syncButtons(event: PointerEvent): void {
-    // Pressed outside the viewer, then moved over it: not ours.
-    if (this.heldButtons.size === 0) return;
-    for (const [bit, button] of BUTTON_BITS) {
-      const down = (event.buttons & bit) !== 0;
-      if (down === this.heldButtons.has(button)) continue;
-      if (down) this.heldButtons.add(button);
-      else this.heldButtons.delete(button);
-      this.send({ kind: "pointer", phase: down ? "down" : "up", button, ...this.point(event), modifiers: modifiersOf(event) });
-    }
+  private sendAll(events: InteractiveInputEvent[]): void {
+    for (const event of events) this.send(event);
   }
 
   private send(event: InteractiveInputEvent): void {
@@ -418,22 +390,14 @@ export class InputController {
         return;
       }
       surface.setPointerCapture?.(event.pointerId);
-      const button = pointerButton(event.button);
-      this.heldButtons.add(button);
-      this.send({
-        kind: "pointer",
-        phase: "down",
-        button,
-        ...this.point(event),
-        modifiers: modifiersOf(event),
-      });
+      this.sendAll(this.heldButtons.down(event));
     });
     this.on(surface, "pointermove", (event) => {
       if (event.pointerType === "touch") {
         this.touchMove(event);
         return;
       }
-      this.syncButtons(event);
+      this.sendAll(this.heldButtons.move(event));
       const now = performance.now();
       if (now - this.lastMove < MOVE_INTERVAL_MS) return;
       this.lastMove = now;
@@ -444,11 +408,7 @@ export class InputController {
         this.touchUp(event);
         return;
       }
-      const button = pointerButton(event.button);
-      if (this.heldButtons.delete(button)) {
-        this.send({ kind: "pointer", phase: "up", button, ...this.point(event), modifiers: modifiersOf(event) });
-      }
-      this.syncButtons(event);
+      this.sendAll(this.heldButtons.up(event));
     });
     this.on(surface, "pointercancel", (event) => {
       if (event.pointerType === "touch") {
@@ -460,7 +420,7 @@ export class InputController {
         this.touchMode = "none";
         return;
       }
-      this.cancelButtons();
+      this.sendAll(this.heldButtons.cancel());
     });
     this.on(surface, "contextmenu", (event) => event.preventDefault());
     this.on(

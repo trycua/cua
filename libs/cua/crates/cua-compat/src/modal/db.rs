@@ -249,13 +249,17 @@ struct Flush {
     saving: Mutex<()>,
 }
 
-fn save(path: &std::path::Path, data: &Mutex<Data>, flush: &Flush, only_if_dirty: bool) {
+/// How long the saver waits to try a failed save again.
+const SAVE_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the state is saved; when not, it still counts as unsaved.
+fn save(path: &std::path::Path, data: &Mutex<Data>, flush: &Flush, only_if_dirty: bool) -> bool {
     let _saving = flush.saving.lock().unwrap_or_else(|e| e.into_inner());
     // Cleared under `saving`: whoever holds that lock and finds the state
     // clean knows that no save is still to come.
     let dirty = std::mem::take(&mut flush.state.lock().expect("flush").0);
     if only_if_dirty && !dirty {
-        return;
+        return true;
     }
     let body = serde_json::to_vec(&*data.lock().expect("db lock")).expect("objects");
     if let Some(dir) = path.parent() {
@@ -263,7 +267,11 @@ fn save(path: &std::path::Path, data: &Mutex<Data>, flush: &Flush, only_if_dirty
     }
     if let Err(e) = crate::tls::write_file(path, &body, 0o600) {
         tracing::warn!("compat: saving {}: {e}", path.display());
+        flush.state.lock().expect("flush").0 = true;
+        flush.cv.notify_one();
+        return false;
     }
+    true
 }
 
 impl Db {
@@ -290,9 +298,13 @@ impl Db {
                         // Let a burst of writes land before saving.
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    save(&p, &data, &flush, true);
+                    let saved = save(&p, &data, &flush, true);
                     if stop {
                         return;
+                    }
+                    if !saved {
+                        let st = flush.state.lock().expect("flush");
+                        let _ = flush.cv.wait_timeout_while(st, SAVE_RETRY, |st| !st.1);
                     }
                 }
             })
@@ -411,6 +423,28 @@ mod tests {
         db.settle();
         drop(db); // the saver ends, after any save it still had to make
         assert!(!path.exists(), "saved again without a write");
+    }
+
+    #[test]
+    fn a_failed_save_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("modal");
+        let path = sub.join("objects.json");
+        let db = Db::open(Some(path.clone())).unwrap();
+        // A file where the directory should be: nothing can be written.
+        std::fs::write(&sub, b"").unwrap();
+        db.write(|d| {
+            d.environments.insert("k/x".into(), env("x"));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::remove_file(&sub).unwrap();
+        for _ in 0..100 {
+            if path.is_file() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the change was never saved");
     }
 
     #[test]

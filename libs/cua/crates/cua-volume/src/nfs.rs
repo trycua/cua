@@ -99,6 +99,17 @@ fn same_key(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
+/// The entry `n` of the folder `dirid`, if there is one. A store that cannot
+/// say is an error, not an absent file: [`Vfs::create`] empties a file that
+/// is there.
+async fn existing(v: &Vfs, dirid: fileid3, n: &str) -> Result<Option<Attr>> {
+    match v.lookup(dirid, n).await {
+        Ok(a) => Ok(Some(a)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 struct NfsFs {
     vfs: Arc<Vfs>,
     uid: u32,
@@ -362,9 +373,13 @@ impl NFSFileSystem for NfsFs {
         offset: u64,
         count: u32,
     ) -> std::result::Result<(Vec<u8>, bool), nfsstat3> {
-        self.op("read", move |v| async move {
-            v.read(id, offset, count as u64).await
-        })
+        // A client may ask for 4 GiB in one call; a short answer is a valid
+        // one, and it asks again for the rest.
+        let count = u64::from(count.min(IO_SIZE));
+        self.op(
+            "read",
+            move |v| async move { v.read(id, offset, count).await },
+        )
         .await
     }
 
@@ -399,7 +414,7 @@ impl NFSFileSystem for NfsFs {
                 // Without a size, a file that is there keeps its content: the
                 // client asked for the file, not for an empty one.
                 if size.is_none()
-                    && let Ok(a) = v.lookup(dirid, &n).await
+                    && let Some(a) = existing(&v, dirid, &n).await?
                     && !a.is_dir
                 {
                     return Ok(a);
@@ -421,7 +436,7 @@ impl NFSFileSystem for NfsFs {
     ) -> std::result::Result<fileid3, nfsstat3> {
         let n = name(filename)?;
         self.op("create", move |v| async move {
-            if v.lookup(dirid, &n).await.is_ok() {
+            if existing(&v, dirid, &n).await?.is_some() {
                 return Err(Error::Precondition(format!("{n} exists")));
             }
             v.create(dirid, &n).await
@@ -482,23 +497,17 @@ impl NFSFileSystem for NfsFs {
         let all = self
             .op("readdir", move |v| async move { v.readdir(dirid).await })
             .await?;
-        let start = if start_after == 0 {
-            0
-        } else {
-            match all.iter().position(|(_, a)| a.ino == start_after) {
-                Some(i) => i + 1,
-                None => return Err(nfsstat3::NFS3ERR_BAD_COOKIE),
-            }
-        };
-        let mut entries = vec![];
-        for (n, a) in all.iter().skip(start).take(max_entries) {
-            entries.push(DirEntry {
+        let rest = crate::listing::after(all, start_after);
+        let end = rest.len() <= max_entries;
+        let entries = rest
+            .iter()
+            .take(max_entries)
+            .map(|(n, a)| DirEntry {
                 fileid: a.ino,
                 name: n.as_bytes().into(),
                 attr: self.fattr(a),
-            });
-        }
-        let end = start + entries.len() >= all.len();
+            })
+            .collect();
         Ok(ReadDirResult { entries, end })
     }
 
@@ -1357,5 +1366,116 @@ mod tests {
         assert_eq!(made(set_size3::Void).await, 4);
         assert_eq!(user.vfs.read(f.ino, 0, 10).await.unwrap().0, b"kept");
         assert_eq!(made(set_size3::size(0)).await, 0);
+    }
+
+    /// A store whose listings fail while `down` is set; everything else
+    /// answers.
+    #[derive(Default)]
+    struct Unlisted {
+        store: crate::shelf::Shelf,
+        down: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Backend for Unlisted {
+        fn kind(&self) -> &'static str {
+            "unlisted"
+        }
+        async fn put(&self, k: &str, b: Vec<u8>, c: crate::Condition) -> Result<crate::ObjectMeta> {
+            self.store.put(k, b, c).await
+        }
+        async fn get(&self, k: &str, v: Option<&str>) -> Result<(Vec<u8>, crate::ObjectMeta)> {
+            self.store.get(k, v).await
+        }
+        async fn head(&self, k: &str) -> Result<Option<crate::ObjectMeta>> {
+            self.store.head(k).await
+        }
+        async fn list(&self, p: &str) -> Result<Vec<crate::ObjectMeta>> {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Backend("503 slow down".into()));
+            }
+            self.store.list(p).await
+        }
+        async fn delete(&self, k: &str, c: crate::Condition) -> Result<()> {
+            self.store.delete(k, c).await
+        }
+        async fn versions(&self, k: &str) -> Result<Vec<crate::VersionInfo>> {
+            self.store.versions(k).await
+        }
+    }
+
+    /// A store that cannot say whether a file is there has not said that it
+    /// is not: neither kind of CREATE empties the file then.
+    #[tokio::test]
+    async fn a_create_while_the_store_cannot_list_keeps_the_file() {
+        use crate::Backend as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Unlisted::default());
+        let key = "public/a.txt";
+        let put = store.put(key, b"kept".to_vec(), crate::Condition::None);
+        put.await.unwrap();
+        let drive = Drive::new(store.clone(), dir.path().join("state"));
+        let mut user = fs(dir.path(), Context::user(), "u");
+        user.vfs = Vfs::new(&drive, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        // A folder nobody has listed yet.
+        let public = user.vfs.lookup(ROOT, "public").await.unwrap().ino;
+        store.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let name = filename3::from(&b"a.txt"[..]);
+        let opened = user.create(public, &name, sattr3::default()).await;
+        let made = user.create_exclusive(public, &name).await;
+        user.vfs.flush_all().await.unwrap();
+        assert_eq!(store.get(key, None).await.unwrap().0, b"kept");
+        let io = Err(nfsstat3::NFS3ERR_IO as u32);
+        assert_eq!(opened.map(|_| ()).map_err(|e| e as u32), io);
+        assert_eq!(made.map(|_| ()).map_err(|e| e as u32), io);
+    }
+
+    /// `rm -r` and `find -delete` remove what they have read before they
+    /// read on: the next page has every file that is left.
+    #[tokio::test]
+    async fn a_listing_goes_on_after_the_files_it_gave_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = fs(dir.path(), Context::user(), "u");
+        let public = user.vfs.lookup(ROOT, "public").await.unwrap().ino;
+        for i in 0..9 {
+            user.vfs.create(public, &format!("f{i}")).await.unwrap();
+        }
+        let (mut last, mut removed) = (0, 0);
+        loop {
+            let page = user.readdir(public, last, 3).await;
+            let page = page.map_err(|e| e as u32).unwrap();
+            for e in &page.entries {
+                last = e.fileid;
+                let gone = user.remove(public, &e.name).await;
+                gone.map_err(|e| e as u32).unwrap();
+                removed += 1;
+            }
+            if page.end {
+                break;
+            }
+        }
+        assert_eq!(removed, 9);
+        assert!(user.vfs.readdir(public).await.unwrap().is_empty());
+    }
+
+    /// The client's count is a request, not a size this process has to hold
+    /// in memory: a guest could ask for 4 GiB at a time.
+    #[tokio::test]
+    async fn a_read_is_bounded_whatever_the_client_asks_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = fs(dir.path(), Context::user(), "u");
+        let public = user.vfs.lookup(ROOT, "public").await.unwrap().ino;
+        let f = user.vfs.create(public, "big").await.unwrap().ino;
+        let size = 2 * u64::from(IO_SIZE) + 1;
+        user.vfs.truncate(f, size).await.unwrap();
+        let (mut at, mut ended) = (0, false);
+        while !ended {
+            let read = user.read(f, at, u32::MAX).await;
+            let (bytes, eof) = read.map_err(|e| e as u32).unwrap();
+            assert!(bytes.len() <= IO_SIZE as usize, "{}", bytes.len());
+            at += bytes.len() as u64;
+            ended = eof;
+        }
+        assert_eq!(at, size);
     }
 }

@@ -154,13 +154,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const recheckEnrollment = useCallback(async () => {
     if (enroll?.state === "pending") {
       const c = await device.check();
+      // The account left while the relay was asked: the answer says nothing about whoever is signed in now.
+      if (store.closed) return;
       // The relay says the code once: while the phone still waits (or cannot ask) the code stays on screen.
       if (c.state === "pending" || (c.state === "refused" && c.offline)) return;
     }
     // Approved, or never registered because the relay was out of reach: the whole check runs again.
     const s = await settle();
-    if (!leaving.current) setEnroll((was) => (was === null ? was : s));
-  }, [device, enroll, settle]);
+    if (!store.closed) setEnroll((was) => (was === null ? was : s));
+  }, [device, enroll, settle, store]);
 
   let stage: Stage = "booting";
   let backend: Backend | null = null;

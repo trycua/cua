@@ -332,6 +332,14 @@ def git(*args: str) -> str:
     return sh(["git", *args])
 
 
+def git_checked(*args: str) -> str:
+    """git, for answers a check or a sign-off rests on: a failure must stop the run, not read as "nothing"."""
+    try:
+        return sh(["git", *args], check=True)
+    except RuntimeError as e:
+        sys.exit(f"bin/ci: {e}")
+
+
 def have(tool: str) -> bool:
     return shutil.which(tool) is not None
 
@@ -528,8 +536,11 @@ def find_base(explicit: Optional[str]) -> Tuple[str, str]:
 
 def changed_files(base: str) -> List[str]:
     out = set()
-    for args in (("diff", "--name-only", f"{base}...HEAD"), ("diff", "--name-only", "HEAD"), ("ls-files", "--others", "--exclude-standard")):
-        out.update(line for line in git(*args).splitlines() if line)
+    # -z: git quotes names with non-ASCII characters otherwise, and no check would match them.
+    # --no-renames: a moved file also changed the place it left.
+    diff = ("diff", "--name-only", "--no-renames", "-z")
+    for args in ((*diff, f"{base}...HEAD"), (*diff, "HEAD"), ("ls-files", "--others", "--exclude-standard", "-z")):
+        out.update(name for name in git_checked(*args).split("\0") if name)
     return sorted(out)
 
 
@@ -1389,12 +1400,23 @@ def new_run_logdir(root: Path, max_age: float = 6 * 3600) -> Path:
 
 
 def worktree_clean() -> bool:
-    return not git("status", "--porcelain", "--untracked-files=normal").strip()
+    return not git_checked("status", "--porcelain", "--untracked-files=normal").strip()
 
 
-def save_state(results: List[Result], mode: str, seconds: float, *, base: Optional[str] = None) -> dict:
+def tree_state() -> Tuple[str, bool]:
+    """(commit, whether the worktree holds exactly that commit)."""
+    return git_checked("rev-parse", "HEAD").strip(), worktree_clean()
+
+
+def save_state(results: List[Result], mode: str, seconds: float, *, start: Optional[Tuple[str, bool]] = None, base: Optional[str] = None) -> dict:
+    # `start` is the tree the checks began on. A commit made while they ran was not tested.
+    if start is None:
+        head, clean = tree_state()
+    else:
+        head, _ = start
+        clean = start == (head, True) == tree_state()
     data = {
-        "head": git("rev-parse", "HEAD").strip(), "clean": worktree_clean(), "mode": mode,
+        "head": head, "clean": clean, "mode": mode,
         "base": base, "seconds": round(seconds, 1),
         "passed": [r.check.id for r in results if r.status in ("pass", "fixed")],
         "failed": [r.check.id for r in results if r.status == "FAIL"],
@@ -1421,7 +1443,7 @@ def signoff(state: dict) -> int:
         print("bin/ci: not signing off: the run is not green")
         return 1
     if not state["clean"]:
-        print("bin/ci: not signing off: uncommitted changes; commit them and run again")
+        print("bin/ci: not signing off: uncommitted changes, or the commit changed during the run; commit and run again")
         return 1
     if state["skipped"]:
         print(f"bin/ci: not signing off: {len(state['skipped'])} check(s) skipped ({', '.join(state['skipped'])}); install what they need")
@@ -1656,6 +1678,7 @@ def main(argv: Sequence[str]) -> int:
         args.quick = True
 
     mode = "full" if args.full else ("quick" if args.quick else "affected")
+    start = tree_state()
     changes = Changes(base, base_desc, changed_files(base), full=args.full)
     if not changes.files and not args.full:
         print(f"bin/ci: nothing changed against {base[:10]} ({base_desc})")
@@ -1699,7 +1722,7 @@ def main(argv: Sequence[str]) -> int:
         results = apply_fixes(results, ctx, logdir)
     elapsed = time.monotonic() - started
     # A filtered run cannot be reused to sign off all of the affected checks.
-    state = save_state(results, mode, elapsed, base=None if args.only else base)
+    state = save_state(results, mode, elapsed, start=start, base=None if args.only else base)
 
     failed = [r for r in results if r.status == "FAIL"]
     counts = {s: sum(1 for r in results if r.status == s) for s in ("pass", "fixed", "FAIL", "skip", "warn")}

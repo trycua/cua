@@ -23,7 +23,7 @@
       "version": "1.0",
       "description": "Multi-step app workflows (OpenShot, Unity)",
       "git_url": "https://github.com/trycua/cua.git",
-      "git_commit_id": "6762bcf63b616c6de86ab7b2309686150913105b",
+      "git_commit_id": "6bce5d555d964219e1c74d4f7855a3eb521dfd1f",
       "path": "libs/cua-bench/datasets/cua-bench-workflows"
     }
   ]

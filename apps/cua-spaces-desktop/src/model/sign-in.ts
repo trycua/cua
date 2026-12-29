@@ -8,6 +8,7 @@
 // finished after all, or another sign-in on this machine (`cua auth login`).
 // The account's session is read again while a sign-in waits, so a session
 // that appears ends the wait even when no attempt's wait returns.
+import { words } from "./errors";
 import type { AccountRunning, SignInAttempt, SignInOptions } from "./services";
 
 /** Why a run ended without a session: the error it caught (the core reads
@@ -20,6 +21,8 @@ export interface SignInView {
   waiting(attempt: SignInAttempt): void;
   signedIn(who: string | null): Promise<void>;
   failed(end: SignInEnd): void;
+  /** Nobody is signed in, and no sign-in is on screen. */
+  signedOut(): boolean;
 }
 
 export class SignInRuns {
@@ -31,6 +34,8 @@ export class SignInRuns {
   private attempt = 0;
   /** The attempt a sign-in last finished on: a later finish of an older attempt is the same session. */
   private finishedAt = 0;
+  /** The attempt count at the last sign-out: an attempt from before it no longer signs the app in. */
+  private signedOutAt = 0;
   private watch: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -69,6 +74,12 @@ export class SignInRuns {
     } finally {
       clearTimeout(timeout);
     }
+    if (current <= this.signedOutAt) {
+      // Signed out since. The browser stored this session all the same:
+      // signed out must stay signed out, at the next launch too.
+      if (this.view.signedOut()) await account.signOut().catch((error: unknown) => console.warn("[cua-spaces] could not drop a late sign-in:", words(error)));
+      return;
+    }
     // Whichever attempt the browser finished stored the session: take it,
     // even when a retry superseded this attempt.
     await this.finish(current, who ?? account.identity());
@@ -78,6 +89,14 @@ export class SignInRuns {
   cancel(): void {
     this.attempt += 1;
     this.stopWatch();
+  }
+
+  /** The user signs out: every attempt until now is over, one still open in a browser tab too. Returns whether a sign-in finished since. */
+  signOut(): () => boolean {
+    this.signedOutAt = this.attempt;
+    this.cancel();
+    const from = this.attempt;
+    return () => this.finishedAt > from;
   }
 
   private async finish(started: number, who: string | null): Promise<void> {

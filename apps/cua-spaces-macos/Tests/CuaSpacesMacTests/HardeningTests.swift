@@ -415,4 +415,18 @@ struct ControlFileOwnershipTests {
         let left = try #require(try? String(contentsOf: file, encoding: .utf8))
         #expect(left.contains("new"))
     }
+
+    /// The bearer token is never readable by others, whatever permissions
+    /// the file it replaces had.
+    @Test func aReadableOlderFileDoesNotMakeTheTokenReadable() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("spaces-control.json")
+        try Data("{}".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        try SpacesControlServer.writeControlFile(at: file, port: 4242, token: "secret")
+        #expect(SpacesControlServer.controlFileToken(at: file) == "secret")
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int == 0o600)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["spaces-control.json"])
+    }
 }

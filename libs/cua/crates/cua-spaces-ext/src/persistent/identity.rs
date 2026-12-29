@@ -224,7 +224,7 @@ pub fn is_external(rec: &AgentRecord) -> bool {
 }
 
 /// Sets `collides` on each identity: true when another one shows the same
-/// display name (case-insensitive).
+/// display name (as [`fold`] compares them).
 pub fn with_collisions(ids: &mut [Identity]) {
     let names: Vec<String> = ids.iter().map(|i| fold(&i.display_name)).collect();
     for (i, id) in ids.iter_mut().enumerate() {
@@ -233,26 +233,53 @@ pub fn with_collisions(ids: &mut [Identity]) {
     }
 }
 
+/// `s` as a reader sees it, for comparing names: no characters that draw
+/// nothing, one space for any run of blanks, lowercase.
 fn fold(s: &str) -> String {
-    s.trim().to_lowercase()
+    let shown: String = s.chars().filter(|c| !draws_nothing(*c)).collect();
+    shown
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Unicode's default-ignorable characters (joiners, zero-width spaces,
+/// direction marks, fillers, variation selectors, tags): a name with one
+/// looks the same as the name without it.
+fn draws_nothing(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Characters that change the direction of the text around them, so a name
+/// could rewrite how its own row reads.
+fn turns_text(c: char) -> bool {
+    matches!(c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// A display name the agent asked for, checked: refused when empty, longer
-/// than [`MAX_NAME`], holding control characters, "Cua", a person's name
-/// in the Space (`people`) or another member's handle (`handles`). Returns
-/// the trimmed name, or the one-line reason.
+/// than [`MAX_NAME`], holding control characters (text direction marks
+/// too), or reading as "Cua", a person's name in the Space (`people`) or
+/// another member's handle (`handles`). Returns the trimmed name, or the
+/// one-line reason.
 pub fn check_name(name: &str, people: &[String], handles: &[String]) -> Result<String, String> {
     let n = name.trim();
-    if n.is_empty() {
+    let f = fold(n);
+    if f.is_empty() {
         return Err("a name is required".into());
     }
     if n.chars().count() > MAX_NAME {
         return Err(format!("names are at most {MAX_NAME} characters"));
     }
-    if n.chars().any(char::is_control) {
+    if n.chars().any(|c| c.is_control() || turns_text(c)) {
         return Err("names can't hold control characters".into());
     }
-    let f = fold(n);
     if f == "cua" {
         return Err("\"Cua\" is the app's own name; pick another".into());
     }
@@ -354,9 +381,25 @@ mod tests {
             "tab\there",
             "a\u{7}",
             &"x".repeat(33),
+            // The same names to a reader, with characters that draw nothing.
+            "\u{200b}",
+            "Ada\u{200b}",
+            "A\u{2060}da",
+            "C\u{200d}ua",
+            "\u{feff}Cua",
+            "Co\u{ad}dex",
+            "@\u{200b}codex",
+            // Text that runs the other way.
+            "\u{202e}adA",
+            "x\u{2066}y",
         ] {
             assert!(ok(bad).is_err(), "{bad:?} should be refused");
         }
+        let spaced = vec!["Ada Lovelace".to_string()];
+        assert!(check_name("Ada  Lovelace", &spaced, &[]).is_err());
+        assert!(check_name("Ada\u{a0}Lovelace", &spaced, &[]).is_err());
+        // An emoji made with a joiner is a name like any other.
+        assert!(ok("\u{1f469}\u{200d}\u{1f4bb} Coder").is_ok());
         assert!(ok(&"x".repeat(32)).is_ok());
     }
 
@@ -405,6 +448,9 @@ mod tests {
             state: "active".into(),
             last_seen_ms: None,
         };
+        let mut ids = vec![mk("Hermes"), mk("Her\u{200b}mes")];
+        with_collisions(&mut ids);
+        assert!(ids.iter().all(|i| i.collides == Some(true)));
         let mut ids = vec![mk("Claude Code"), mk("claude code"), mk("Hermes")];
         with_collisions(&mut ids);
         assert_eq!(

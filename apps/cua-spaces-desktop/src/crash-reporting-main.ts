@@ -12,7 +12,7 @@
 // (crash-reporting.ts). Reports stop when the switch goes off (the SDK is
 // closed, and every event is checked again); a switch turned on takes effect
 // at the next launch.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import * as Sentry from "@sentry/electron/main";
 import { app } from "electron";
@@ -23,6 +23,7 @@ import {
   environmentFor,
   onConsentMayHaveChanged,
   parseCrashConfig,
+  readIfPresent,
   releaseFor,
   scrubEvent,
   setCrashSettings,
@@ -52,13 +53,7 @@ const DROPPED = new Set([
 function machine(): ConsentSource {
   return {
     env: process.env,
-    read: (file) => {
-      try {
-        return readFileSync(file, "utf8");
-      } catch {
-        return null;
-      }
-    },
+    read: readIfPresent,
     exists: (file) => existsSync(file),
     home: homedir(),
   };

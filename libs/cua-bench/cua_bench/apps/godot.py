@@ -7,6 +7,7 @@ import re
 from typing import TYPE_CHECKING, Optional
 
 from ._download import posix_install, run_install, windows_install
+from ._shell import posix_path, windows_arg
 from .registry import App, install, launch, uninstall
 
 if TYPE_CHECKING:
@@ -120,9 +121,9 @@ class Godot(App):
         if editor:
             cmd += " --editor"
         if project_path:
-            cmd += f" --path {project_path}"
+            cmd += f" --path {posix_path(project_path)}"
         if scene:
-            cmd += f" {scene}"
+            cmd += f" {posix_path(scene)}"
 
         await self.session.run_command(f"{cmd} &", check=False)
         await asyncio.sleep(3)  # Wait for Godot to start
@@ -187,9 +188,9 @@ class Godot(App):
         if editor:
             cmd += " --editor"
         if project_path:
-            cmd += f" --path {project_path}"
+            cmd += f" --path {windows_arg(project_path)}"
         if scene:
-            cmd += f" {scene}"
+            cmd += f" {windows_arg(scene)}"
 
         await self.session.run_command(f"start /B {cmd}", check=False)
         await asyncio.sleep(3)
@@ -247,9 +248,9 @@ class Godot(App):
         if editor:
             cmd += " --editor"
         if project_path:
-            cmd += f" --path {project_path}"
+            cmd += f" --path {posix_path(project_path)}"
         if scene:
-            cmd += f" {scene}"
+            cmd += f" {posix_path(scene)}"
 
         await self.session.run_command(cmd, check=False)
         await asyncio.sleep(3)

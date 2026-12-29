@@ -10,10 +10,9 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cua_spacesd_provider_api::{
     CaptureEvent, CaptureSink, OwnedFrame, PixelFormat, ProviderError, ProviderErrorCode,
@@ -25,6 +24,8 @@ const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 const CODEC_H264: u32 = u32::from_be_bytes(*b"avc1");
 const CM_TIME_VALID: u32 = 1;
 const CF_NUMBER_SINT32: isize = 3;
+/// `kVTEncodeInfo_FrameDropped`: the encoder skipped the frame to keep up.
+const VT_ENCODE_INFO_FRAME_DROPPED: u32 = 1 << 1;
 // From VideoToolbox/VTErrors.h: property or profile value unsupported by the
 // selected encoder (for example, macOS VM encoders rejecting
 // ConstrainedBaseline_AutoLevel).
@@ -245,6 +246,26 @@ impl EncoderMailbox {
         Some((frame, force))
     }
 
+    /// Puts back a frame that produced no output, after `delay` or as soon as
+    /// a newer frame takes its place. Without this a static screen, which
+    /// submits nothing more, would stay on its previous picture.
+    fn retry(&self, frame: EncoderInput, force_keyframe: bool, delay: Duration) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.force_keyframe |= force_keyframe;
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, delay, |state| {
+                state.latest.is_none() && !state.closed
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.latest.is_none() && !state.closed {
+            state.latest = Some(frame);
+        }
+    }
+
     fn close(&self) {
         let mut state = self
             .state
@@ -274,7 +295,17 @@ impl MacosH264Encoder {
         let worker_sink = sink.clone();
         let worker = std::thread::Builder::new()
             .name("rcdp-macos-h264".into())
-            .spawn(move || encoder_loop(max_fps, target_bitrate_kbps, worker_sink, worker_mailbox))
+            .spawn(move || {
+                encoder_loop(max_fps, &worker_sink, &worker_mailbox, |width, height| {
+                    NativeEncoder::new(
+                        width,
+                        height,
+                        max_fps,
+                        target_bitrate_kbps,
+                        worker_sink.clone(),
+                    )
+                })
+            })
             .map_err(|error| {
                 ProviderError::new(
                     ProviderErrorCode::CaptureFailed,
@@ -357,77 +388,131 @@ impl Drop for MacosH264Encoder {
     }
 }
 
-fn encoder_loop(
+/// What became of a frame the encoder accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoded {
+    Emitted,
+    /// Skipped by the encoder: no output, and nothing wrong with the session.
+    Dropped,
+}
+
+/// One encoder session for one frame size.
+trait SessionEncoder {
+    fn dimensions(&self) -> (u32, u32);
+    fn encode(
+        &mut self,
+        frame: &EncoderInput,
+        metadata: FrameMetadata,
+        force_keyframe: bool,
+        fps: u16,
+    ) -> Result<Encoded, String>;
+}
+
+/// The pause before a frame without output is encoded again: `first`, doubling
+/// to at most 2 s.
+fn retry_delay(first: Duration, attempts: u32) -> Duration {
+    first
+        .saturating_mul(1 << attempts.min(6))
+        .min(Duration::from_secs(2))
+}
+
+fn encoder_loop<E: SessionEncoder>(
     max_fps: u16,
-    target_bitrate_kbps: Option<u32>,
-    sink: Arc<dyn CaptureSink>,
-    mailbox: Arc<EncoderMailbox>,
+    sink: &Arc<dyn CaptureSink>,
+    mailbox: &EncoderMailbox,
+    mut create: impl FnMut(u32, u32) -> Result<E, String>,
 ) {
-    let mut native: Option<NativeEncoder> = None;
+    let frame_interval = Duration::from_secs(1) / u32::from(max_fps.max(1));
+    let mut session: Option<E> = None;
     let mut codec_epoch = 0u64;
     let mut last_presentation_timestamp_us = 0u64;
+    // Attempts in a row that gave no output, and the frame that last failed:
+    // its retries fail quietly.
+    let mut attempts = 0u32;
+    let mut reported: Option<u64> = None;
     while let Some((frame, mut force_keyframe)) = mailbox.take() {
         let dimensions = frame.dimensions();
-        if native.as_ref().map(NativeEncoder::dimensions) != Some(dimensions) {
-            native = None;
+        let capture_timestamp_us = frame.capture_timestamp_us();
+        if session.as_ref().map(E::dimensions) != Some(dimensions) {
+            session = None;
             codec_epoch = codec_epoch.saturating_add(1);
-            match NativeEncoder::new(
-                dimensions.0,
-                dimensions.1,
-                max_fps,
-                target_bitrate_kbps,
-                sink.clone(),
-            ) {
-                Ok(encoder) => native = Some(encoder),
-                Err(error) => {
-                    sink.on_event(CaptureEvent::Suspended(format!(
-                        "VideoToolbox encoder creation failed for a {}x{} frame: {error}",
-                        dimensions.0, dimensions.1
-                    )));
-                    continue;
-                }
-            }
             force_keyframe = true;
         }
-        let Some(native_encoder) = native.as_mut() else {
-            continue;
-        };
-        let capture_timestamp_us = frame.capture_timestamp_us();
-        let presentation_timestamp_us =
-            capture_timestamp_us.max(last_presentation_timestamp_us.saturating_add(1));
-        last_presentation_timestamp_us = presentation_timestamp_us;
-        let metadata = FrameMetadata {
-            codec_epoch,
-            width_px: dimensions.0,
-            height_px: dimensions.1,
-            capture_timestamp_us,
-            presentation_timestamp_us,
-            encode_started_at: Instant::now(),
-        };
-        let result = match frame {
-            EncoderInput::Owned(frame) => native_encoder.encode_bgra(
-                &frame.bytes,
-                frame.bytes_per_row.unwrap_or_default(),
-                metadata,
-                force_keyframe,
-                max_fps,
-            ),
-            EncoderInput::PixelBuffer { buffer, .. } => {
-                native_encoder.encode_pixel_buffer(&buffer, metadata, force_keyframe, max_fps)
+        let result = match session.as_mut() {
+            Some(session) => Ok(session),
+            None => create(dimensions.0, dimensions.1)
+                .map(|created| session.insert(created))
+                .map_err(|error| {
+                    format!(
+                        "VideoToolbox encoder creation failed for a {}x{} frame: {error}",
+                        dimensions.0, dimensions.1
+                    )
+                }),
+        }
+        .and_then(|session| {
+            let presentation_timestamp_us =
+                capture_timestamp_us.max(last_presentation_timestamp_us.saturating_add(1));
+            last_presentation_timestamp_us = presentation_timestamp_us;
+            let metadata = FrameMetadata {
+                codec_epoch,
+                width_px: dimensions.0,
+                height_px: dimensions.1,
+                capture_timestamp_us,
+                presentation_timestamp_us,
+                encode_started_at: Instant::now(),
+            };
+            session
+                .encode(&frame, metadata, force_keyframe, max_fps)
+                .map_err(|error| format!("VideoToolbox frame submission failed: {error}"))
+        });
+        let first_delay = match result {
+            Ok(Encoded::Emitted) => {
+                attempts = 0;
+                reported = None;
+                continue;
+            }
+            Ok(Encoded::Dropped) => frame_interval,
+            Err(error) => {
+                session = None;
+                if reported.replace(capture_timestamp_us) != Some(capture_timestamp_us) {
+                    sink.on_event(CaptureEvent::Suspended(error));
+                }
+                Duration::from_millis(100)
             }
         };
-        if let Err(error) = result {
-            sink.on_event(CaptureEvent::Suspended(format!(
-                "VideoToolbox frame submission failed: {error}"
-            )));
-            native = None;
-        }
+        mailbox.retry(frame, force_keyframe, retry_delay(first_delay, attempts));
+        attempts = attempts.saturating_add(1);
     }
 }
 
 struct CallbackContext {
     sink: Arc<dyn CaptureSink>,
-    failed: AtomicBool,
+    /// The outcome of the submitted frame, unless it was emitted.
+    outcome: Mutex<Option<Result<Encoded, String>>>,
+}
+
+impl CallbackContext {
+    fn new(sink: Arc<dyn CaptureSink>) -> Self {
+        Self {
+            sink,
+            outcome: Mutex::new(None),
+        }
+    }
+
+    fn set(&self, outcome: Result<Encoded, String>) {
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+    }
+
+    fn take(&self) -> Result<Encoded, String> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or(Ok(Encoded::Emitted))
+    }
 }
 
 struct FrameMetadata {
@@ -460,10 +545,7 @@ impl NativeEncoder {
     }
 
     fn create(width: u32, height: u32, sink: Arc<dyn CaptureSink>) -> Result<Self, String> {
-        let mut context = Box::new(CallbackContext {
-            sink,
-            failed: AtomicBool::new(false),
-        });
+        let mut context = Box::new(CallbackContext::new(sink));
         let mut session = std::ptr::null_mut();
         let status = unsafe {
             VTCompressionSessionCreate(
@@ -488,10 +570,6 @@ impl NativeEncoder {
             width,
             height,
         })
-    }
-
-    const fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
     }
 
     fn configure(&mut self, fps: u16, target_bitrate_kbps: Option<u32>) -> Result<(), String> {
@@ -596,7 +674,7 @@ impl NativeEncoder {
         metadata: FrameMetadata,
         force_keyframe: bool,
         fps: u16,
-    ) -> Result<(), String> {
+    ) -> Result<Encoded, String> {
         let packed_stride = self.width as usize * 4;
         let source_stride = source_stride as usize;
         let needed = source_stride.saturating_mul(self.height as usize);
@@ -631,10 +709,7 @@ impl NativeEncoder {
         metadata: FrameMetadata,
         force_keyframe: bool,
         fps: u16,
-    ) -> Result<(), String> {
-        if self.context.failed.swap(false, Ordering::AcqRel) {
-            return Err("VideoToolbox asynchronous output failed".into());
-        }
+    ) -> Result<Encoded, String> {
         let dimensions = (
             u32::try_from(pixel_buffer.width()).map_err(|_| "pixel buffer width exceeds u32")?,
             u32::try_from(pixel_buffer.height()).map_err(|_| "pixel buffer height exceeds u32")?,
@@ -673,9 +748,39 @@ impl NativeEncoder {
         // adds latency the mailbox was meant to drop.
         let status =
             unsafe { VTCompressionSessionCompleteFrames(self.session.as_ptr(), timestamp) };
-        (status == 0)
-            .then_some(())
-            .ok_or_else(|| format!("VTCompressionSessionCompleteFrames returned {status}"))
+        if status != 0 {
+            return Err(format!(
+                "VTCompressionSessionCompleteFrames returned {status}"
+            ));
+        }
+        self.context.take()
+    }
+}
+
+impl SessionEncoder for NativeEncoder {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn encode(
+        &mut self,
+        frame: &EncoderInput,
+        metadata: FrameMetadata,
+        force_keyframe: bool,
+        fps: u16,
+    ) -> Result<Encoded, String> {
+        match frame {
+            EncoderInput::Owned(frame) => self.encode_bgra(
+                &frame.bytes,
+                frame.bytes_per_row.unwrap_or_default(),
+                metadata,
+                force_keyframe,
+                fps,
+            ),
+            EncoderInput::PixelBuffer { buffer, .. } => {
+                self.encode_pixel_buffer(buffer, metadata, force_keyframe, fps)
+            }
+        }
     }
 }
 
@@ -810,7 +915,7 @@ unsafe extern "C" fn compression_output_callback(
     output_refcon: *mut c_void,
     source_refcon: *mut c_void,
     status: i32,
-    _info_flags: u32,
+    info_flags: u32,
     sample_buffer: *mut c_void,
 ) {
     let metadata = (!source_refcon.is_null())
@@ -822,22 +927,23 @@ unsafe extern "C" fn compression_output_callback(
         return;
     }
     let context = unsafe { &*output_refcon.cast::<CallbackContext>() };
-    if status != 0 || sample_buffer.is_null() {
-        context.failed.store(true, Ordering::Release);
-        context.sink.on_event(CaptureEvent::Suspended(format!(
-            "VideoToolbox output callback failed with status {status}"
-        )));
+    if status != 0 {
+        context.set(Err(format!("the output callback got status {status}")));
         return;
     }
-    let Some(sample) = (unsafe { CMSampleBuffer::from_raw_retained(sample_buffer) }) else {
-        context.failed.store(true, Ordering::Release);
+    if info_flags & VT_ENCODE_INFO_FRAME_DROPPED != 0 {
+        context.set(Ok(Encoded::Dropped));
+        return;
+    }
+    let sample = (!sample_buffer.is_null())
+        .then(|| unsafe { CMSampleBuffer::from_raw_retained(sample_buffer) })
+        .flatten();
+    let Some(sample) = sample else {
+        context.set(Err("the output callback got no sample".into()));
         return;
     };
     let Some((bytes, keyframe)) = encoded_annex_b(&sample) else {
-        context.failed.store(true, Ordering::Release);
-        context.sink.on_event(CaptureEvent::Suspended(
-            "VideoToolbox produced an invalid H.264 access unit".into(),
-        ));
+        context.set(Err("the output is not a valid H.264 access unit".into()));
         return;
     };
     context.sink.on_event(CaptureEvent::Frame(OwnedFrame {
@@ -1203,6 +1309,159 @@ mod tests {
         let (replayed, force) = mailbox.take().unwrap();
         assert_eq!(replayed.capture_timestamp_us(), 7);
         assert!(force);
+    }
+
+    /// What VideoToolbox reports for a frame it skipped is not a failure.
+    #[test]
+    fn a_dropped_frame_is_told_apart_from_a_failed_one() {
+        let events = Arc::new(Events::default());
+        let context = CallbackContext::new(events.clone());
+        let output = |status, info_flags| {
+            let metadata = Box::new(FrameMetadata {
+                codec_epoch: 1,
+                width_px: 64,
+                height_px: 64,
+                capture_timestamp_us: 1,
+                presentation_timestamp_us: 1,
+                encode_started_at: Instant::now(),
+            });
+            // SAFETY: the callback takes back the boxed metadata and only
+            // borrows the context, which outlives the call.
+            unsafe {
+                compression_output_callback(
+                    std::ptr::from_ref(&context).cast_mut().cast(),
+                    Box::into_raw(metadata).cast(),
+                    status,
+                    info_flags,
+                    std::ptr::null_mut(),
+                );
+            }
+            context.take()
+        };
+        assert_eq!(
+            output(0, VT_ENCODE_INFO_FRAME_DROPPED),
+            Ok(Encoded::Dropped)
+        );
+        assert!(output(0, 0).is_err());
+        assert!(output(-12_903, 0).unwrap_err().contains("-12903"));
+        assert!(events.0.lock().unwrap().is_empty());
+    }
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<CaptureEvent>>);
+
+    impl CaptureSink for Events {
+        fn on_event(&self, event: CaptureEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    /// Answers each encode with the next scripted outcome, and closes the
+    /// mailbox after the last one.
+    struct ScriptedEncoder<'a> {
+        outcomes: &'a Mutex<std::collections::VecDeque<Result<Encoded, String>>>,
+        /// The epoch, capture time and keyframe request of each encode.
+        encoded: &'a Mutex<Vec<(u64, u64, bool)>>,
+        mailbox: &'a EncoderMailbox,
+    }
+
+    impl SessionEncoder for ScriptedEncoder<'_> {
+        fn dimensions(&self) -> (u32, u32) {
+            (64, 64)
+        }
+
+        fn encode(
+            &mut self,
+            _: &EncoderInput,
+            metadata: FrameMetadata,
+            force_keyframe: bool,
+            _: u16,
+        ) -> Result<Encoded, String> {
+            self.encoded.lock().unwrap().push((
+                metadata.codec_epoch,
+                metadata.capture_timestamp_us,
+                force_keyframe,
+            ));
+            let mut outcomes = self.outcomes.lock().unwrap();
+            let outcome = outcomes.pop_front().expect("a scripted outcome");
+            if outcomes.is_empty() {
+                self.mailbox.close();
+            }
+            outcome
+        }
+    }
+
+    /// Submit one frame, as a static screen does, and encode it with the
+    /// scripted outcomes. Returns the encodes and the reported suspensions.
+    fn encode_static_frame(
+        outcomes: Vec<Result<Encoded, String>>,
+    ) -> (Vec<(u64, u64, bool)>, usize) {
+        let outcomes = Mutex::new(outcomes.into());
+        let encoded = Mutex::new(Vec::new());
+        let mailbox = EncoderMailbox::new();
+        let events = Arc::new(Events::default());
+        mailbox.submit(EncoderInput::Owned(frame(7, 64, 64)));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let sink: Arc<dyn CaptureSink> = events.clone();
+                encoder_loop(30, &sink, &mailbox, |_, _| {
+                    Ok(ScriptedEncoder {
+                        outcomes: &outcomes,
+                        encoded: &encoded,
+                        mailbox: &mailbox,
+                    })
+                });
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            mailbox.close();
+        });
+        let suspended = events.0.lock().unwrap().len();
+        (encoded.into_inner().unwrap(), suspended)
+    }
+
+    /// A dropped frame is encoded again in the same session, still as the
+    /// keyframe it had to be, and viewers are not told the capture failed.
+    #[test]
+    fn a_dropped_static_frame_is_encoded_again_as_the_keyframe_it_owed() {
+        let (encoded, suspended) =
+            encode_static_frame(vec![Ok(Encoded::Dropped), Ok(Encoded::Emitted)]);
+        assert_eq!(encoded, [(1, 7, true), (1, 7, true)]);
+        assert_eq!(suspended, 0);
+    }
+
+    /// A failed frame is encoded again in a new session, and its failure is
+    /// reported once however often it repeats.
+    #[test]
+    fn a_failed_static_frame_is_encoded_again_in_a_new_session() {
+        let (encoded, suspended) = encode_static_frame(vec![
+            Err("one".into()),
+            Err("two".into()),
+            Ok(Encoded::Emitted),
+        ]);
+        assert_eq!(encoded, [(1, 7, true), (2, 7, true), (3, 7, true)]);
+        assert_eq!(suspended, 1);
+    }
+
+    #[test]
+    fn a_retry_gives_way_to_a_newer_frame_and_to_close() {
+        let mailbox = EncoderMailbox::new();
+        mailbox.submit(EncoderInput::Owned(frame(2, 64, 64)));
+        let started = Instant::now();
+        let retried = || EncoderInput::Owned(frame(1, 64, 64));
+        mailbox.retry(retried(), true, Duration::from_secs(60));
+        let (latest, force) = mailbox.take().unwrap();
+        assert_eq!((latest.capture_timestamp_us(), force), (2, true));
+        mailbox.close();
+        mailbox.retry(retried(), true, Duration::from_secs(60));
+        assert!(mailbox.take().is_none());
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(
+            retry_delay(Duration::from_millis(100), 40),
+            Duration::from_secs(2)
+        );
     }
 
     struct Sink(mpsc::Sender<OwnedFrame>);

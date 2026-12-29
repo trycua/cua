@@ -8,6 +8,7 @@
  */
 
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs"
+import { open } from "node:fs/promises"
 
 export const PRIVATE_DIR = 0o700
 export const PRIVATE_FILE = 0o600
@@ -30,10 +31,26 @@ function tighten(path: string, mode: number): void {
   }
 }
 
-/** Creates `path` (and its parents) when needed and makes it private. */
-export function privateDir(path: string): void {
-  mkdirSync(path, { recursive: true, mode: PRIVATE_DIR })
+/** Creates `path` (and its parents) when needed and makes it private. Returns the first directory created, if any. */
+export function privateDir(path: string): string | undefined {
+  const made = mkdirSync(path, { recursive: true, mode: PRIVATE_DIR })
   tighten(path, PRIVATE_DIR)
+  return made
+}
+
+/** Puts the names in `dir` on disk, so that a file linked or renamed into it survives a power loss. */
+export async function syncDirectory(dir: string): Promise<void> {
+  try {
+    const handle = await open(dir, "r")
+    try {
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+  } catch (error) {
+    // Windows and some file systems cannot open or sync a directory; a real I/O error is not hidden.
+    if (!["EPERM", "EACCES", "EISDIR", "EINVAL", "EBADF", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(codeOf(error) ?? "")) throw error
+  }
 }
 
 /** Makes an existing file private; a missing one is left missing. */

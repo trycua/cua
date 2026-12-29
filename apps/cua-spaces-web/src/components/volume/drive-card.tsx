@@ -3,13 +3,14 @@
 
 import { useState } from "react";
 
-import { storageChoose, storageEdit, useBridge, useSession, type DriveCard, type SettingsRow, type StorageAction, type StorageChoice } from "@/bridge";
+import { storageChoose, storageEdit, useBridge, type DriveCard, type SettingsRow, type StorageAction, type StorageChoice } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { GroupedSection } from "@/components/ui/grouped";
 import { Input } from "@/components/ui/input";
 import { Segmented } from "@/components/ui/segmented";
 import { Switch } from "@/components/ui/switch";
+import { useOpenLink } from "@/hooks/use-open-link";
 import { cn } from "@/lib/utils";
 import { DriveMountPreview } from "./previews";
 
@@ -26,7 +27,7 @@ export interface DriveCardActions {
  * with its note, and Open System Settings while macOS waits for approval.
  */
 export function DriveCardView({ card, act, fixedMs }: { card: DriveCard; act: DriveCardActions; fixedMs?: number | "still" }) {
-  const { openExternal } = useSession();
+  const openLink = useOpenLink();
   const { core } = useBridge();
   const edit = (id: string, value: string) => {
     const a = storageEdit(core, id, value);
@@ -77,7 +78,7 @@ export function DriveCardView({ card, act, fixedMs }: { card: DriveCard; act: Dr
       {card.storageRows.length > 0 ? (
         <GroupedSection aria-label={card.storageTitle ?? undefined}>
           {card.storageRows.map((row) => (
-            <StorageRow key={row.id} row={row} onEdit={edit} onChoose={choose} onPress={press} onOpen={(url) => void openExternal(url)} />
+            <StorageRow key={row.id} row={row} onEdit={edit} onChoose={choose} onPress={press} onOpen={openLink} />
           ))}
         </GroupedSection>
       ) : null}
@@ -108,7 +109,7 @@ export function DriveCardView({ card, act, fixedMs }: { card: DriveCard; act: Dr
       ) : null}
       {card.settingsUrl && card.settingsLabel ? (
         <div>
-          <Button variant="secondary" size="sm" data-drive-settings="" onClick={() => void openExternal(card.settingsUrl!)}>
+          <Button variant="secondary" size="sm" data-drive-settings="" onClick={() => openLink(card.settingsUrl!)}>
             {card.settingsLabel}
           </Button>
         </div>

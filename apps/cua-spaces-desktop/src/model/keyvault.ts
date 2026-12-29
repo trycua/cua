@@ -32,6 +32,21 @@ export interface PendingDelete {
   confirm: KvDeleteConfirm;
 }
 
+/** One action's own answer: `error` says why it failed. The model's `error` is only the latest failure to show, which another action running beside this one clears or replaces. */
+export interface KvResult {
+  outcome: KvOutcome | null;
+  error: string | null;
+}
+
+/** Nothing was asked of the broker. */
+const NOTHING: KvResult = { outcome: null, error: null };
+
+/** A credential's own answer: the recovery key of a setup, to show once. */
+export interface CredentialResult {
+  recoveryKey: string | null;
+  error: string | null;
+}
+
 /** What a secure credential form hands back: the passphrase (and its confirmation at setup), or null when cancelled. */
 export type CredentialAnswer = { passphrase: string; confirm: string } | null;
 
@@ -89,7 +104,7 @@ export class KeyvaultModel {
   selection: KvSelection;
   /** The delete waiting for the user's answer (the SwiftUI sheet's state). */
   deleteConfirm: PendingDelete | null = null;
-  busy = false;
+  private running = 0;
   error: string | null = null;
   /** Shown once: never again after the vault locks. */
   recoveryKey: string | null = null;
@@ -114,6 +129,11 @@ export class KeyvaultModel {
   ) {
     this.overview = overview ?? unavailableOverview();
     this.selection = new native.KvSelection.Category({ category: native.KvCategory.All });
+  }
+
+  /** An action waits for the broker. */
+  get busy(): boolean {
+    return this.running > 0;
   }
 
   /** Called when the overview, the busy flag or the dismissed copies change; returns the unsubscribe. */
@@ -203,16 +223,16 @@ export class KeyvaultModel {
   }
 
   /** The prompt's answers: Allow, Never ask again (stored in the vault, revertible in Settings), Deny. */
-  async answerUnlock(ids: string[], answer: UnlockAnswer): Promise<void> {
-    if (answer === "deny") return;
+  async answerUnlock(ids: string[], answer: UnlockAnswer): Promise<KvResult> {
+    if (answer === "deny") return NOTHING;
     if (answer === "neverAskAgain") await this.setSkipUnlockPrompt(true);
-    await this.run(this.unlockCommand(ids));
+    return this.run(this.unlockCommand(ids));
   }
 
   /** Locks items (narrowing: no prompt, no presence check). */
-  async lock(ids: string[]): Promise<void> {
-    if (ids.length === 0) return;
-    await this.run(this.native.kvLockCommand(ids));
+  async lock(ids: string[]): Promise<KvResult> {
+    if (ids.length === 0) return NOTHING;
+    return this.run(this.native.kvLockCommand(ids));
   }
 
   /** A delete asks first, in the core's words (naming the Spaces whose copies are wiped too). */
@@ -223,15 +243,15 @@ export class KeyvaultModel {
   }
 
   /** Deletes the items and wipes their live copies in Spaces. */
-  async confirmDelete(): Promise<void> {
+  async confirmDelete(): Promise<KvResult> {
     const pending = this.deleteConfirm;
-    if (!pending) return;
+    if (!pending) return NOTHING;
     this.deleteConfirm = null;
-    await this.run(this.native.kvDeleteCommand(pending.ids));
+    return this.run(this.native.kvDeleteCommand(pending.ids));
   }
 
-  async deny(requestId: string): Promise<void> {
-    await this.run(this.native.kvApprovalDenyCommand(this.native.kvApprovalOpen(requestId)));
+  async deny(requestId: string): Promise<KvResult> {
+    return this.run(this.native.kvApprovalDenyCommand(this.native.kvApprovalOpen(requestId)));
   }
 
   // MARK: Refresh
@@ -282,62 +302,67 @@ export class KeyvaultModel {
    * asked for through `ask` (a secure form of this app, never the page) and
    * goes only to the broker over the verified Keyvault socket.
    */
-  async submitCredential(ask: (form: NonNullable<KvPage["form"]>) => Promise<CredentialAnswer>): Promise<void> {
+  async submitCredential(ask: (form: NonNullable<KvPage["form"]>) => Promise<CredentialAnswer>): Promise<CredentialResult> {
     const client = this.client;
     const form = this.page.form;
-    if (!client || !form || this.busy) return;
+    if (!client || !form) return { recoveryKey: null, error: null };
+    if (this.busy) return { recoveryKey: null, error: "Another Keyvault change is still running. Try again when it finishes." };
     const { KvFormMode, KvMethod, KvCommand, KvOutcome_Tags } = this.native;
     let secret = "";
     if (form.method === KvMethod.Passphrase) {
       const answer = await ask(form);
-      if (!answer) return;
+      if (!answer) return { recoveryKey: null, error: null };
       const check = this.native.kvPassphraseCheck(form.mode, answer.passphrase, answer.confirm);
       if (!check.canSubmit) {
-        this.error = check.hint ?? "Check the passphrase.";
+        const error = check.hint ?? "Check the passphrase.";
+        this.error = error;
         this.changed();
-        return;
+        return { recoveryKey: null, error };
       }
       secret = answer.passphrase;
     }
-    this.busy = true;
+    this.running += 1;
     this.error = null;
     this.changed();
+    const result: CredentialResult = { recoveryKey: null, error: null };
     try {
       if (form.method === KvMethod.TouchId) {
         const outcome = await client.execute(form.mode === KvFormMode.Setup ? new KvCommand.Setup() : new KvCommand.Unlock());
-        if (form.mode === KvFormMode.Setup && outcome.tag === KvOutcome_Tags.RecoveryKey) this.recoveryKey = outcome.inner.key ?? null;
+        if (form.mode === KvFormMode.Setup && outcome.tag === KvOutcome_Tags.RecoveryKey) result.recoveryKey = outcome.inner.key ?? null;
       } else if (form.mode === KvFormMode.Setup) {
-        this.recoveryKey = (await client.setupWithPassphrase(secret)) ?? null;
+        result.recoveryKey = (await client.setupWithPassphrase(secret)) ?? null;
       } else {
         await client.unlockWithPassphrase(secret);
       }
+      if (result.recoveryKey !== null) this.recoveryKey = result.recoveryKey;
     } catch (error) {
-      this.error = brokerWords(error);
+      result.error = this.error = brokerWords(error);
     }
     secret = "";
-    this.busy = false;
+    this.running -= 1;
     await this.refresh();
     this.changed();
+    return result;
   }
 
   // MARK: Actions (each one broker request)
 
-  /** Sends one command, then re-reads the broker. Returns what the broker answered (null when it failed: `error` says why, or with no client). */
-  async run(command: KvCommand): Promise<KvOutcome | null> {
+  /** Sends one command, then re-reads the broker. Returns this command's own answer (`outcome` is null when it failed, or with no client). */
+  async run(command: KvCommand): Promise<KvResult> {
     const client = this.client;
-    if (!client) return null;
-    this.busy = true;
+    if (!client) return NOTHING;
+    this.running += 1;
     this.error = null;
     this.changed();
-    let result: KvOutcome | null = null;
+    const result: KvResult = { outcome: null, error: null };
     try {
       const outcome = await client.execute(command);
       if (outcome.tag === this.native.KvOutcome_Tags.RecoveryKey) this.recoveryKey = outcome.inner.key ?? null;
-      result = outcome;
+      result.outcome = outcome;
     } catch (error) {
-      this.error = brokerWords(error);
+      result.error = this.error = brokerWords(error);
     }
-    this.busy = false;
+    this.running -= 1;
     await this.refresh();
     this.changed();
     return result;

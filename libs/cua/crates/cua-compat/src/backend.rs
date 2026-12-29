@@ -471,18 +471,22 @@ impl CuaBackend {
     }
 
     /// The Space id of a sandbox this backend made with `Spaces.create`
-    /// (also after a gateway restart: resolved by name).
-    async fn space_id(&self, who: &Identity, name: &str) -> Option<String> {
+    /// (also after a gateway restart: resolved by name). `None`: it is no
+    /// Space. A lookup that failed is an error: taken for "no Space", a
+    /// sandbox on another machine would count as gone.
+    async fn space_id(&self, who: &Identity, name: &str) -> Result<Option<String>> {
         if let Some(id) = self.spaces.lock().await.get(name).cloned() {
-            return Some(id);
+            return Ok(Some(id));
         }
-        let c = self.client(who).await.ok()?;
-        let info = c.spaces().resolve(name.to_string()).await.ok()?;
+        let c = self.client(who).await?;
+        let Some(info) = found(c.spaces().resolve(name.to_string()).await)? else {
+            return Ok(None);
+        };
         self.spaces
             .lock()
             .await
             .insert(name.to_string(), info.id.clone());
-        Some(info.id)
+        Ok(Some(info.id))
     }
 
     async fn forget(&self, who: &Identity, name: &str) {
@@ -491,6 +495,16 @@ impl CuaBackend {
             .await
             .remove(&(who.clone(), name.to_string()));
         self.forwards.lock().await.retain(|(n, _), _| n != name);
+    }
+}
+
+/// What a lookup found: `None` only when the daemon says there is none (one
+/// built without Spaces has none at all).
+fn found<T>(r: std::result::Result<T, CuaError>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(CuaError::NotFound(_) | CuaError::Unsupported(_)) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -880,7 +894,7 @@ impl Backend for CuaBackend {
     ) -> Result<bool> {
         // The Cua daemon (on the machine that holds the Space) enforces the
         // deadline whether or not this gateway is running.
-        if let Some(id) = self.space_id(who, name).await {
+        if let Some(id) = self.space_id(who, name).await? {
             let c = self.client(who).await?;
             c.spaces()
                 .set_lifetime(id, seconds, Some(on_expire.to_string()))
@@ -899,7 +913,7 @@ impl Backend for CuaBackend {
         // Core says where the policy is enforced: by the host, outside the
         // guest. That is the control; the probe below is defence in depth
         // for sandboxes core does not report on.
-        if let Some(id) = self.space_id(who, name).await
+        if let Some(id) = self.space_id(who, name).await?
             && let Ok(info) = self.client(who).await?.spaces().resolve(id).await
             && enforced_by_host(info.egress_enforced)
         {
@@ -934,7 +948,7 @@ impl Backend for CuaBackend {
     async fn delete(&self, who: &Identity, name: &str) -> Result<bool> {
         let c = self.client(who).await?;
         self.forget(who, name).await;
-        let id = self.space_id(who, name).await;
+        let id = self.space_id(who, name).await?;
         self.spaces.lock().await.remove(name);
         let r = match id {
             Some(id) => c.spaces().delete(id).await.map(|_| ()),
@@ -949,7 +963,7 @@ impl Backend for CuaBackend {
 
     async fn liveness(&self, who: &Identity, name: &str) -> Result<Liveness> {
         let c = self.client(who).await?;
-        if let Some(id) = self.space_id(who, name).await {
+        if let Some(id) = self.space_id(who, name).await? {
             return match c.spaces().resolve(id).await {
                 Ok(_) => Ok(Liveness::Running),
                 Err(CuaError::NotFound(_)) => Ok(Liveness::Gone),
@@ -971,7 +985,7 @@ impl Backend for CuaBackend {
     }
 
     async fn spacesd(&self, who: &Identity, name: &str) -> Result<SpacesdClient> {
-        if let Some(id) = self.space_id(who, name).await {
+        if let Some(id) = self.space_id(who, name).await? {
             let c = self.client(who).await?;
             let space = c.spaces().space(id).await?;
             return Ok(space.spacesd()?.inner().clone());
@@ -1029,7 +1043,7 @@ impl Backend for CuaBackend {
         // The VM booted again on new host ports. A Space keeps the connection
         // it opened before; turning it off and on drops that connection, and
         // the next one finds the new address.
-        if let Some(id) = self.space_id(who, name).await {
+        if let Some(id) = self.space_id(who, name).await? {
             let spaces = self.client(who).await?.spaces();
             spaces.stop(id.clone()).await?;
             spaces.start(id).await?;
@@ -1104,7 +1118,7 @@ impl Backend for CuaBackend {
     }
 
     async fn placement_of(&self, who: &Identity, name: &str) -> Result<Option<String>> {
-        let Some(id) = self.space_id(who, name).await else {
+        let Some(id) = self.space_id(who, name).await? else {
             return Ok(None);
         };
         let info = self.client(who).await?.spaces().resolve(id).await?;
@@ -1186,6 +1200,9 @@ pub mod mock {
         pub leaky_network: std::sync::atomic::AtomicBool,
         /// A refusal the next create returns (a core capability error).
         pub create_fails: Mutex<Option<BackendError>>,
+        /// Checkpoint and volume file deletes fail (a busy or lost host).
+        pub checkpoint_delete_fails: std::sync::atomic::AtomicBool,
+        pub volume_delete_fails: std::sync::atomic::AtomicBool,
         /// Every cancelled create, for assertions.
         pub cancelled: Mutex<Vec<String>>,
         /// Every delete, for assertions.
@@ -1338,6 +1355,12 @@ pub mod mock {
         }
 
         async fn volume_delete(&self, _who: &Identity, path: &str) -> Result<()> {
+            if self
+                .volume_delete_fails
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(BackendError::Other("the host is busy".into()));
+            }
             self.volume
                 .lock()
                 .await
@@ -1542,6 +1565,12 @@ pub mod mock {
         }
 
         async fn delete_checkpoint(&self, _who: &Identity, checkpoint: &str) -> Result<bool> {
+            if self
+                .checkpoint_delete_fails
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(BackendError::Other("the host is busy".into()));
+            }
             Ok(self.checkpoints.lock().await.remove(checkpoint).is_some())
         }
     }
@@ -1564,6 +1593,16 @@ mod default_tests {
         assert!(b.forks_fast(&p(Some("local"), Some("vm"))));
         assert!(!b.forks_fast(&p(Some("aws"), Some("container"))));
         assert!(!b.forks_fast(&p(Some("host:kvm-a"), Some("vm"))));
+    }
+
+    #[test]
+    fn a_failed_lookup_is_not_an_absent_space() {
+        assert_eq!(found(Ok(1)).unwrap(), Some(1));
+        assert_eq!(
+            found::<u8>(Err(CuaError::NotFound("x".into()))).unwrap(),
+            None
+        );
+        assert!(found::<u8>(Err(CuaError::Internal("the daemon is busy".into()))).is_err());
     }
 
     #[test]

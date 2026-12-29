@@ -9,6 +9,10 @@
 //!   refs/<registry>/<repo>/<tag>.json  last resolved digest per tag (informational)
 //! ```
 
+#[cfg(unix)]
+use std::fs::TryLockError;
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -100,58 +104,166 @@ impl ImageCache {
     }
 }
 
-/// An exclusive cross-process lock file (`O_EXCL`), removed on drop.
+/// How long a lock file that says nothing about its holder is honoured.
+pub const LOCK_STALE: Duration = Duration::from_secs(6 * 3600);
+
+/// An exclusive cross-process lock file, removed on drop.
+///
+/// The OS holds the lock for as long as the file is open, so it ends with its
+/// process, however that ends: a killed pull never blocks the next one, and a
+/// long one is never taken for dead. The file's content says that its holder
+/// works this way; an empty one was left by a cua that locked by the file's
+/// existence alone, and counts as held until it is `stale`.
 pub struct CacheLock {
     path: PathBuf,
+    /// `None` once dropped.
+    file: Option<File>,
+}
+
+/// Opens lock file `path` (with `make`, making it) and takes its lock; also
+/// says whether the file is new. `None` while another holds it.
+#[cfg(unix)]
+fn open_locked(path: &Path, make: bool) -> io::Result<Option<(File, bool)>> {
+    let mut o = OpenOptions::new();
+    o.read(true).write(true);
+    let made = match make {
+        true => o.clone().create_new(true).open(path),
+        false => Err(ErrorKind::AlreadyExists.into()),
+    };
+    let (file, new) = match made {
+        Ok(f) => {
+            // Held a moment at most, by one that looks at the empty file.
+            f.lock()?;
+            (f, true)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let f = match o.open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            match f.try_lock() {
+                Ok(()) => (f, false),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    // Its last holder may have removed it since it was opened: a lock on a
+    // file that is not at `path` any more keeps nobody out.
+    Ok(is_at(&file, path).then_some((file, new)))
+}
+
+/// Whether `path` is the file opened as `file`.
+#[cfg(unix)]
+fn is_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (file.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// Opens lock file `path` (with `make`, making it) for this process alone;
+/// also says whether the file is new. `None` while another has it open.
+#[cfg(windows)]
+fn open_locked(path: &Path, make: bool) -> io::Result<Option<(File, bool)>> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut o = OpenOptions::new();
+    // Shared with nobody: nobody else opens, removes or renames it.
+    o.read(true).write(true).share_mode(0);
+    let made = match make {
+        true => o.clone().create_new(true).open(path),
+        false => Err(ErrorKind::AlreadyExists.into()),
+    };
+    let opened = match made {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => o.open(path).map(|f| (f, false)),
+        other => other.map(|f| (f, true)),
+    };
+    match opened {
+        Ok(found) => Ok(Some(found)),
+        Err(e)
+            if e.kind() == ErrorKind::NotFound
+                || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether locked `file` was left by a cua that locks by existence, and may
+/// still be at work.
+fn held_by_existence(file: &File, stale: Duration) -> io::Result<bool> {
+    let m = file.metadata()?;
+    let age = m.modified()?.elapsed().unwrap_or_default();
+    Ok(m.len() == 0 && age <= stale)
 }
 
 impl CacheLock {
     /// Acquire `path`, waiting while another process holds it. Returns `None`
     /// when `done()` becomes true while waiting (the other process finished
-    /// the work). Stale locks older than `stale` are broken.
+    /// the work).
     pub async fn acquire(
         path: &Path,
         done: impl Fn() -> bool,
         stale: Duration,
     ) -> Result<Option<Self>> {
+        loop {
+            if let Some(lock) = Self::try_acquire(path, stale)? {
+                return Ok(Some(lock));
+            }
+            if done() {
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Acquire `path` if nobody holds it.
+    pub fn try_acquire(path: &Path, stale: Duration) -> Result<Option<Self>> {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(_) => {
-                    return Ok(Some(Self {
-                        path: path.to_path_buf(),
-                    }));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if done() {
-                        return Ok(None);
-                    }
-                    let age = std::fs::metadata(path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .unwrap_or_default();
-                    if age > stale {
-                        tracing::warn!(lock = %path.display(), "breaking stale cache lock");
-                        let _ = std::fs::remove_file(path);
-                        continue;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                Err(e) => return Err(e.into()),
-            }
+        let Some((mut file, new)) = open_locked(path, true)? else {
+            return Ok(None);
+        };
+        if !new && held_by_existence(&file, stale)? {
+            return Ok(None);
+        }
+        if file.metadata()?.len() == 0 {
+            writeln!(file, "locked while open by pid {}", std::process::id())?;
+        }
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            file: Some(file),
+        }))
+    }
+
+    /// Whether somebody holds `path` (also when that cannot be told).
+    pub fn held(path: &Path, stale: Duration) -> bool {
+        match open_locked(path, false) {
+            Ok(Some((file, _))) => held_by_existence(&file, stale).unwrap_or(true),
+            Ok(None) => path.exists(),
+            Err(_) => true,
         }
     }
 }
 
 impl Drop for CacheLock {
     fn drop(&mut self) {
+        // Removed before it is unlocked, or one that waits would take a lock
+        // on a file about to go. Not when the file there is another's (the
+        // cache was cleared meanwhile).
+        #[cfg(unix)]
+        if self.file.as_ref().is_some_and(|f| is_at(f, &self.path)) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        drop(self.file.take());
+        // An open file cannot go here; one that somebody took since stays.
+        #[cfg(windows)]
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -209,5 +321,83 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// A pull that was killed left its lock file, and every later pull of the
+    /// image waited hours for nobody.
+    #[tokio::test]
+    async fn a_lock_ends_with_its_holder() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x.lock");
+        let hours = Duration::from_secs(6 * 3600);
+        let l = CacheLock::acquire(&p, || false, hours).await.unwrap();
+        // As a kill does: closed, and not removed.
+        let mut l = std::mem::ManuallyDrop::new(l.unwrap());
+        assert!(CacheLock::held(&p, hours));
+        drop(l.file.take());
+        assert!(p.exists() && !CacheLock::held(&p, hours));
+        let next = CacheLock::acquire(&p, || false, hours);
+        let next = tokio::time::timeout(Duration::from_secs(5), next).await;
+        assert!(next.expect("waits for nobody").unwrap().is_some());
+    }
+
+    /// A holder still at work is not broken into, whatever the file's age; a
+    /// file of an older cua counts until it is stale.
+    #[tokio::test]
+    async fn a_lock_does_not_wear_out() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x.lock");
+        let old = std::time::SystemTime::now() - Duration::from_secs(7 * 3600);
+        let hours = Duration::from_secs(6 * 3600);
+        let l = CacheLock::acquire(&p, || false, hours).await.unwrap();
+        l.as_ref()
+            .unwrap()
+            .file
+            .as_ref()
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let second = CacheLock::acquire(&p, || false, hours);
+        let second = tokio::time::timeout(Duration::from_secs(1), second).await;
+        assert!(second.is_err(), "the holder is still at work");
+        drop(l);
+        std::fs::write(&p, b"").unwrap();
+        assert!(CacheLock::held(&p, hours));
+        assert!(CacheLock::try_acquire(&p, hours).unwrap().is_none());
+        assert!(!CacheLock::held(&p, Duration::ZERO));
+        assert!(
+            CacheLock::try_acquire(&p, Duration::ZERO)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!p.exists());
+        assert!(!CacheLock::held(&p, hours));
+    }
+
+    #[test]
+    fn many_threads_take_the_lock_in_turn() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x.lock");
+        let inside = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let mut turns = 0;
+                    while turns < 100 {
+                        let Some(l) = CacheLock::try_acquire(&p, LOCK_STALE).unwrap() else {
+                            std::thread::yield_now();
+                            continue;
+                        };
+                        assert_eq!(inside.fetch_add(1, SeqCst), 0);
+                        std::thread::yield_now();
+                        inside.fetch_sub(1, SeqCst);
+                        drop(l);
+                        turns += 1;
+                    }
+                });
+            }
+        });
+        assert!(!p.exists());
     }
 }

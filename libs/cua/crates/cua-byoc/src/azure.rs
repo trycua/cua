@@ -337,8 +337,7 @@ impl Azure {
                 .then(|| header("location"))
                 .flatten()
         });
-        let text = resp.text().await.unwrap_or_default();
-        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let v = crate::api::json_body(resp, "azure", what).await?;
         if !status.is_success() {
             return Err(cloud_err("azure", what, arm_error(&v, status.as_u16())));
         }
@@ -1211,15 +1210,13 @@ impl CloudApi for Azure {
     }
 
     async fn delete(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
-        if !self.guard(conn, r, owner, "delete").await? {
-            return Ok(());
-        }
         let p = Purpose::Manage;
         self.delete_one(conn, p, &r.resource_type, &r.id, owner)
             .await?;
         if r.resource_type == "instance" {
             // Its interface goes with it; the address too, and both again
-            // here in case Azure kept them.
+            // here in case Azure kept them, or an earlier delete ended after
+            // the VM (a static address is billed on its own).
             let nic = r
                 .extra
                 .get("nic")

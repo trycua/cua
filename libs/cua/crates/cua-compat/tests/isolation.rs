@@ -182,6 +182,182 @@ async fn the_booted_base_is_not_a_clients_snapshot() {
     assert_eq!(g.post(B, "/sandboxes", from).await.0, 404);
 }
 
+/// The checkpoint a fork is made from is its key's alone, and is gone with
+/// the last fork.
+#[tokio::test]
+async fn a_forks_checkpoint_belongs_to_the_key_that_forked() {
+    let who = Identity::default();
+    for p in [Provider::E2b, Provider::Daytona] {
+        let g = start(p).await;
+        let e2b = matches!(p, Provider::E2b);
+        let fork = if e2b {
+            let a = g
+                .e2b(A, json!({"templateID": "base", "timeout": 600}))
+                .await;
+            format!("/sandboxes/{}/fork", a["sandboxID"].as_str().unwrap())
+        } else {
+            format!("/api/sandbox/{}/fork", g.daytona(A, json!({})).await)
+        };
+        let (s, v) = g.post(A, &fork, json!({})).await;
+        assert!(s < 300, "{s} {v}");
+        let cps = g.mock.checkpoints(&who).await.unwrap();
+        assert_eq!(cps.len(), 1);
+        let cp = &cps[0].name;
+        let (s, v) = if e2b {
+            let from = json!({"templateID": cp, "timeout": 600});
+            g.post(B, "/sandboxes", from).await
+        } else {
+            g.post(B, "/api/sandbox", json!({"snapshot": cp})).await
+        };
+        assert!(s >= 400, "another key started from the fork's memory: {v}");
+        let mine = if e2b {
+            for name in [cp.clone(), format!("x/{cp}")] {
+                let path = format!("/templates/{}", name.replace('/', "%2F"));
+                let (s, v) = g.call(A, Method::DELETE, &path, Value::Null).await;
+                assert_eq!(s, 409, "deleted under a running fork: {v}");
+            }
+            let id = v_id(&g.get(A, "/v2/sandboxes").await.1, "sandboxID", &fork);
+            format!("/sandboxes/{id}")
+        } else {
+            let list = g.get(A, "/api/sandbox").await.1;
+            let list = list.get("items").cloned().unwrap_or(list);
+            format!("/api/sandbox/{}", v_id(&list, "id", &fork))
+        };
+        let (s, v) = g.call(A, Method::DELETE, &mine, Value::Null).await;
+        assert!(s < 300, "{s} {v}");
+        eventually("the checkpoint is deleted", async || {
+            g.mock.checkpoints(&who).await.unwrap().is_empty()
+        })
+        .await;
+
+        let refused = cua_compat::backend::BackendError::Invalid("no".into());
+        *g.mock.create_fails.lock().await = Some(refused);
+        g.post(A, &fork, json!({})).await;
+        let left = g.mock.checkpoints(&who).await.unwrap();
+        assert!(left.is_empty(), "a fork that failed left {left:?}");
+    }
+}
+
+/// The id in `list` that is not the one named in the path `not`.
+fn v_id(list: &Value, field: &str, not: &str) -> String {
+    let ids = list.as_array().unwrap().iter();
+    let mut ids = ids.map(|s| s[field].as_str().unwrap());
+    ids.find(|id| !not.contains(id)).unwrap().to_string()
+}
+
+/// A `COPY` step names an uploaded context, never another file of the machine
+/// the gateway runs on.
+#[tokio::test]
+async fn a_build_does_not_copy_the_gateways_files() {
+    let g = start(Provider::E2b).await;
+    let secret = g.dir.path().join("secret");
+    std::fs::write(&secret, "host secret").unwrap();
+    for (i, hash) in [secret.to_str().unwrap(), "../../secret"]
+        .iter()
+        .enumerate()
+    {
+        let name = json!({"name": format!("tpl{i}")});
+        let (_, t) = g.post(A, "/v3/templates", name).await;
+        let tid = t["templateID"].as_str().unwrap();
+        std::fs::create_dir_all(g.dir.path().join("template-uploads").join(tid)).unwrap();
+        let path = format!(
+            "/v2/templates/{tid}/builds/{}",
+            t["buildID"].as_str().unwrap()
+        );
+        let step = json!({"type": "COPY", "args": ["a", "/a"], "filesHash": hash});
+        let body = json!({"fromImage": "e2bdev/base", "steps": [step]});
+        let (s, v) = g.post(A, &path, body).await;
+        for _ in 0..200 {
+            for name in g.mock.names().await {
+                let files = g.mock.state(&name).await.map(|s| s.files());
+                let leaked = files.iter().flatten().any(|(_, d)| d == b"host secret");
+                assert!(!leaked, "the guest got the host's file through {hash}");
+            }
+            if s >= 400 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(s, 400, "{v}");
+    }
+}
+
+/// A template whose checkpoint could not be deleted leaves it to its key:
+/// without an owner, every key could start from it.
+#[tokio::test]
+async fn a_checkpoint_that_could_not_be_deleted_keeps_its_owner() {
+    let g = start(Provider::E2b).await;
+    let (_, t) = g.post(A, "/v3/templates", json!({"name": "tpl"})).await;
+    let tid = t["templateID"].as_str().unwrap();
+    let bid = t["buildID"].as_str().unwrap();
+    let from = json!({"fromImage": "e2bdev/base"});
+    let (s, v) = g
+        .post(A, &format!("/v2/templates/{tid}/builds/{bid}"), from)
+        .await;
+    assert_eq!(s, 202, "{v}");
+    let status = format!("/templates/{tid}/builds/{bid}/status");
+    eventually("the template is built", async || {
+        g.get(A, &status).await.1["status"] == "ready"
+    })
+    .await;
+    let cps = g.mock.checkpoints(&Identity::default()).await.unwrap();
+    assert_eq!(cps.len(), 1);
+    g.mock
+        .checkpoint_delete_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let path = format!("/templates/{tid}");
+    let (s, v) = g.call(A, Method::DELETE, &path, Value::Null).await;
+    assert!(s < 300, "{s} {v}");
+    let from = json!({"templateID": cps[0].name, "timeout": 600});
+    let (s, v) = g.post(B, "/sandboxes", from).await;
+    assert_eq!(s, 404, "another key started from the template: {v}");
+}
+
+/// A paused sandbox has no lifetime: setting one does not have it deleted.
+#[tokio::test]
+async fn a_timeout_does_not_delete_a_paused_sandbox() {
+    let g = start(Provider::E2b).await;
+    let sb = g
+        .e2b(A, json!({"templateID": "base", "timeout": 600}))
+        .await;
+    let path = format!("/sandboxes/{}", sb["sandboxID"].as_str().unwrap());
+    let (s, v) = g.post(A, &format!("{path}/pause"), json!({})).await;
+    assert_eq!(s, 204, "{v}");
+    let now = json!({"timeout": 0, "duration": 1});
+    let mut answers = Vec::new();
+    for op in ["refreshes", "timeout"] {
+        answers.push(g.post(A, &format!("{path}/{op}"), now.clone()).await.0);
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (s, v) = g.get(A, &path).await;
+    assert_eq!((s, &v["state"]), (200, &json!("paused")), "{v}");
+    assert_eq!(answers, [404, 404]);
+}
+
+/// What the operator registered is every key's to use and no key's to change.
+#[tokio::test]
+async fn an_operators_snapshot_is_not_a_clients_to_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let templates = json!({"shared": {"image": "ubuntu:24.04"}});
+    std::fs::write(dir.path().join("templates.json"), templates.to_string()).unwrap();
+    let mock = Arc::new(MockBackend::new());
+    let g = Gw {
+        gw: open(Provider::Daytona, dir.path(), mock.clone())
+            .await
+            .unwrap(),
+        mock,
+        http: reqwest::Client::new(),
+        dir,
+    };
+    let path = "/api/snapshots/shared";
+    let off = g.post(A, &format!("{path}/deactivate"), Value::Null).await;
+    assert_eq!(off.0, 403, "{}", off.1);
+    let gone = g.call(A, Method::DELETE, path, Value::Null).await;
+    assert_eq!(gone.0, 403, "{}", gone.1);
+    let (s, v) = g.get(B, path).await;
+    assert_eq!((s, &v["state"]), (200, &json!("active")));
+}
+
 /// One key cannot expire another's signed preview link.
 #[tokio::test]
 async fn a_signed_preview_is_expired_by_its_owner_only() {

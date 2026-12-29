@@ -427,11 +427,15 @@ function Remove-FromUserPath([string]$Dir) {
 function Remove-CuaState {
     $cuaHome = Get-CuaHome
     if (-not (Test-Path -LiteralPath $cuaHome -PathType Container)) { return }
+    if (-not $script:HomeRecognised) {
+        Write-Warn "CUA_HOME=$cuaHome has no Cua files in it; leaving it alone"
+        return
+    }
+    if (-not (Test-CleanableHome)) {
+        Write-Warn "not touching ${cuaHome}: CUA_HOME is a folder that others use too"
+        return
+    }
     if ($DeleteSpaces) {
-        if (($env:CUA_HOME) -and -not $script:HomeRecognised) {
-            Write-Warn "CUA_HOME=$cuaHome has no Cua files in it; leaving it alone"
-            return
-        }
         Remove-CuaPath $cuaHome
         return
     }
@@ -456,13 +460,20 @@ function Remove-CuaState {
     }
 }
 
-# A CUA_HOME that was set by hand is only deleted when Cua files are in it,
-# checked before any step removes some of them.
+# Whether the cua home may lose files. Names such as bin, config and cache also
+# exist in folders that are not Cua's, so a CUA_HOME that was set by hand must
+# hold Cua files and not be a folder like the user's profile.
+function Test-CleanableHome {
+    return ($script:HomeRecognised -and (Test-SafePath (Get-CuaHome)))
+}
+
+# Checked before any step removes some of the files.
 $script:HomeRecognised = $true
 function Test-HomeRecognised {
-    if (-not $env:CUA_HOME) { return }
+    if (-not $env:CUA_HOME -or $env:CUA_HOME.TrimEnd('\', '/') -eq (Join-Path $HOME '.cua')) { return }
     $script:HomeRecognised = $false
-    foreach ($name in @('host', 'sandboxes', 'vmm', 'daemon.json', 'config.toml', 'credentials.json', 'spaces.json', 'volume')) {
+    foreach ($name in @('host', 'sandboxes', 'vmm', 'daemon.json', 'config.toml', 'credentials.json', 'spaces.json', 'volume',
+            'spacesd', 'env-tokens.json', 'fleet-gc.lock', 'host_consented', 'spaces-install-mode')) {
         if (Test-Path -LiteralPath (Join-Path $env:CUA_HOME $name)) { $script:HomeRecognised = $true }
     }
 }
@@ -487,14 +498,53 @@ function Remove-CuaApp($Entry) {
     if (-not $KeepData) { Remove-CuaPath (Join-Path (Get-RoamingAppData) 'Cua Spaces') }
 }
 
+function Test-DownloadUrl([Uri]$Uri, [bool]$AllowLoopback) {
+    if ($Uri.Scheme -eq 'https') { return $true }
+    return ($AllowLoopback -and $Uri.Scheme -eq 'http' -and $Uri.IsLoopback -and -not $Uri.UserInfo)
+}
+
+# Downloads Url to Dest, a new file. Windows PowerShell follows a redirect from
+# HTTPS to plain HTTP, so every hop is checked here before it is requested, as
+# in install.ps1.
+function Get-RemoteScript([string]$Url, [string]$Dest) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $at = [Uri]$Url
+    $resp = $null
+    for ($hop = 0; -not $resp; $hop++) {
+        if ($hop -gt 10) { throw 'too many redirects' }
+        $req = [Net.WebRequest]::Create($at)
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = 'cua-uninstall'
+        $resp = $req.GetResponse()
+        if (@(301, 302, 303, 307, 308) -contains [int]$resp.StatusCode) {
+            $location = $resp.Headers['Location']
+            $resp.Close()
+            $resp = $null
+            if (-not $location) { throw 'a redirect without a location' }
+            $next = [Uri]::new($at, $location)
+            if (-not (Test-DownloadUrl $next ($at.Scheme -eq 'http'))) { throw "refusing a redirect to a non-HTTPS URL: $($next.AbsoluteUri)" }
+            $at = $next
+        }
+    }
+    try {
+        if ([int]$resp.StatusCode -ne 200) { throw "HTTP status $([int]$resp.StatusCode)" }
+        $in = $resp.GetResponseStream()
+        # CreateNew: an existing file (or link) at Dest is an error.
+        $out = [IO.FileStream]::new($Dest, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
+        if ($resp.ContentLength -ge 0 -and (Get-Item -LiteralPath $Dest).Length -ne $resp.ContentLength) { throw 'the download is incomplete' }
+    } finally { $resp.Close() }
+}
+
 function Invoke-OtherUninstaller([string]$Name, [string]$Url) {
     if ($DryRun) { Write-Host "[dry-run] download $Url"; Write-Host "[dry-run] run the $Name uninstaller"; return }
-    if ($Url -notmatch '^https://' -and $Url -notmatch '^http://(127\.0\.0\.1|localhost)[:/]') {
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or -not (Test-DownloadUrl $uri $true)) {
         Stop-Uninstall "refusing a non-HTTPS download: $Url"
     }
     $script = Join-Path ([IO.Path]::GetTempPath()) ("cua-$Name-uninstall-" + [Guid]::NewGuid().ToString('N') + '.ps1')
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $script
+        Get-RemoteScript $Url $script
         Write-Info "running the $Name uninstaller"
         $shell = (Get-Process -Id $PID).Path
         if (-not $shell) { $shell = 'powershell.exe' }
@@ -587,8 +637,10 @@ function Invoke-CuaUninstall {
             $null = Invoke-Cua 'signing out of staging' 60 @('auth', 'logout') @{ CUA_ENV = 'staging' }
         }
     }
-    foreach ($h in Get-CuaHomes) {
-        foreach ($name in $SessionFiles) { Remove-CuaPath (Join-Path $h $name) }
+    if (Test-CleanableHome) {
+        foreach ($h in Get-CuaHomes) {
+            foreach ($name in $SessionFiles) { Remove-CuaPath (Join-Path $h $name) }
+        }
     }
     Remove-CuaApp $entry
     Remove-CuaCli

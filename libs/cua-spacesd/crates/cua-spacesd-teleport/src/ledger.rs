@@ -28,6 +28,7 @@
 //! what it had replaced to the delivery above it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -548,6 +549,45 @@ impl ImportRecord {
         Ok(())
     }
 
+    /// Names the temp files [`replace_with`] left beside this record's files
+    /// when the process died in it: they hold what was being written.
+    fn find_leftovers(&mut self) -> io::Result<()> {
+        let mut names: BTreeMap<PathBuf, HashSet<OsString>> = BTreeMap::new();
+        for file in &self.files {
+            let prefix = file.path.with_extension(TEMP_EXTENSION);
+            if let (Some(dir), Some(name)) = (prefix.parent(), prefix.file_name()) {
+                let of_dir = names.entry(dir.to_path_buf()).or_default();
+                of_dir.insert(name.to_owned());
+            }
+        }
+        for (dir, prefixes) in names {
+            let entries = match std::fs::read_dir(&dir) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue
+                }
+                entries => entries?,
+            };
+            for entry in entries {
+                let entry = entry?;
+                let ours = temp_prefix(&entry.file_name()).is_some_and(|p| prefixes.contains(p));
+                if ours && entry.file_type()?.is_file() {
+                    self.files.push(FileRef {
+                        path: entry.path(),
+                        seq: self.seq,
+                        origin: FileOrigin::Created,
+                        part: false,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Records a file this import created by other means than
     /// [`Self::write_file`]. It must not have been there before.
     pub fn file_created(&mut self, path: &Path) -> io::Result<()> {
@@ -602,9 +642,10 @@ impl ImportRecord {
         Ok(())
     }
 
-    /// Records localStorage keys written into the LevelDB at `db`.
-    /// `before` is what the store held before `items` were written to it.
-    pub fn local_storage_written(
+    /// Records localStorage keys that are about to be written into the LevelDB
+    /// at `db` ([`Self::merging`]). `before` is what the store holds until
+    /// `items` are written to it.
+    pub(crate) fn writing_local_storage(
         &mut self,
         db: &Path,
         items: &[LocalStorageItem],
@@ -2048,6 +2089,7 @@ impl LedgerStore {
             self.finish(seq);
             return Ok(None);
         }
+        record.find_leftovers()?;
         let report = self.roll_back(&provider, &record, dest_home, host)?;
         Ok(Some(Wiped { import_id, report }))
     }
@@ -2207,6 +2249,21 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> 
     })
 }
 
+/// Starts the extension of the temp files of [`replace_with`]; the process id,
+/// a dash and a counter follow.
+const TEMP_EXTENSION: &str = "tmp-";
+
+/// What a temp file name of [`replace_with`] has before its two numbers. None
+/// for any other name.
+fn temp_prefix(name: &OsStr) -> Option<&OsStr> {
+    let name = name.to_str()?;
+    let digits = |c: char| c.is_ascii_digit();
+    let rest = name.trim_end_matches(digits);
+    let prefix = rest.strip_suffix('-')?.trim_end_matches(digits);
+    let numbered = rest.len() < name.len() && prefix.len() + 1 < rest.len();
+    (numbered && prefix.ends_with(TEMP_EXTENSION)).then(|| OsStr::new(prefix))
+}
+
 /// Replaces `path` atomically with a new 0600 file that `fill` writes, created
 /// with `O_EXCL` beside it. A symlink at `path` is replaced, not followed.
 /// `durable` waits until the new file is on disk.
@@ -2217,7 +2274,7 @@ pub(crate) fn replace_with(
 ) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    let tmp = path.with_extension(format!("{TEMP_EXTENSION}{}-{seq}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut file = create_new_private(&tmp)?;
     let written = fill(&mut file).and_then(|()| if durable { file.sync_all() } else { Ok(()) });
@@ -2768,6 +2825,49 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
         store.wipe_and_forget("i", h, &FakeHost::new()).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+    }
+
+    /// Cut off inside the write itself: the temp file holds the session.
+    #[test]
+    fn a_half_written_file_of_an_import_that_was_cut_off_is_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let store = LedgerStore::new(state.path().join("ledger"));
+        let mut record = store.begin(h, "i", "slack").unwrap();
+        let file = h.join("app/auth.json");
+        record.write_file(&file, 0o600, b"token").unwrap();
+        drop(record);
+        std::fs::rename(&file, h.join("app/auth.tmp-4242-7")).unwrap();
+        // Not named like one of ours.
+        let others = ["auth.tmp-7", "auth.tmp-a-7", "other.tmp-4242-7"];
+        for name in others {
+            std::fs::write(h.join("app").join(name), b"mine").unwrap();
+        }
+
+        let (wiped, unreadable) = store.sweep_expired(0, h, &FakeHost::new());
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(wiped.len(), 1);
+        assert!(!h.join("app/auth.tmp-4242-7").exists());
+        for name in others {
+            assert!(h.join("app").join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_temp_names_have_a_temp_prefix() {
+        let prefix = |name: &str| temp_prefix(OsStr::new(name)).map(|p| p.to_owned());
+        assert_eq!(prefix("auth.tmp-12-3"), Some("auth.tmp-".into()));
+        for name in [
+            "auth.json",
+            "auth.tmp-",
+            "auth.tmp-12",
+            "auth.tmp-12-",
+            "12-3",
+            "a-12-3",
+        ] {
+            assert_eq!(prefix(name), None, "{name}");
+        }
     }
 
     /// Cut off after its cookies were committed: they are the session itself,

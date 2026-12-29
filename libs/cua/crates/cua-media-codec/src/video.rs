@@ -85,9 +85,44 @@ impl EpochState {
         }
     }
 
+    /// A forced keyframe is owed until one comes out: the frame it was asked
+    /// for may be dropped or fail.
+    pub fn emitted(&mut self, units: &[AccessUnit]) {
+        if units.iter().any(|unit| unit.keyframe) {
+            self.force_keyframe = false;
+        }
+    }
+
     pub fn restart(&mut self) -> u64 {
         self.epoch += 1;
         self.force_keyframe = true;
         self.epoch
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forced_keyframe_is_owed_until_one_comes_out() {
+        let unit = |keyframe| AccessUnit {
+            data: vec![1],
+            codec: VideoCodec::H264,
+            keyframe,
+            codec_epoch: 1,
+            pts_us: 0,
+            width: 2,
+            height: 2,
+            encode_duration_us: 0,
+            backend: Backend::OpenH264,
+        };
+        let mut state = EpochState::new();
+        state.emitted(&[]);
+        assert!(state.force_keyframe, "the frame was dropped");
+        state.emitted(&[unit(false)]);
+        assert!(state.force_keyframe);
+        state.emitted(&[unit(true)]);
+        assert!(!state.force_keyframe);
     }
 }

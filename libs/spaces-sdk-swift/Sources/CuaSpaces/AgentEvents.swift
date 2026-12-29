@@ -11,12 +11,18 @@ public struct OutputCursor: Sendable, Hashable, Comparable, Codable,
     init(line: Int) { self.line = line }
 
     /// Everything this SDK has seen, from the start.
-    public static let beginning = OutputCursor(line: 0)
+    public static let beginning = OutputCursor(line: Int.min)
     /// "From now on." Nothing already in the window is replayed.
     public static let live = OutputCursor(line: Int.max)
 
     public static func < (a: OutputCursor, b: OutputCursor) -> Bool { a.line < b.line }
-    public var description: String { self == .live ? "live" : "line \(line)" }
+    public var description: String {
+        switch self {
+        case .live: return "live"
+        case .beginning: return "beginning"
+        default: return "line \(line)"
+        }
+    }
 }
 
 /// One page of a run's output.
@@ -168,36 +174,73 @@ public protocol AgentTranscriptClassifying: Sendable {
 /// detected rather than papered over.
 struct TranscriptWindow: Sendable {
     private(set) var lines: [String] = []
+    /// The position of `lines[0]`. A longer tail can reach back before the
+    /// first line held: those lines get positions below it, so a cursor
+    /// already handed out keeps naming the line it named.
+    private(set) var startIndex = 0
     /// `true` once a window has slid past something we never saw.
     private(set) var lostBefore = false
 
-    /// Ingest a tail and report which lines are new.
-    @discardableResult
-    mutating func ingest(_ tail: String?) -> Range<Int> {
-        guard let tail, !tail.isEmpty else { return lines.count..<lines.count }
-        let incoming = TranscriptWindow.split(tail)
-        guard !incoming.isEmpty else { return lines.count..<lines.count }
+    var endIndex: Int { startIndex + lines.count }
+
+    /// The line at a position from `startIndex..<endIndex`.
+    subscript(position: Int) -> String { lines[position - startIndex] }
+
+    /// Fold in one tail: any length, and possibly older than the last one.
+    mutating func ingest(_ tail: String?) {
+        guard let tail, !tail.isEmpty else { return }
+        var incoming = TranscriptWindow.split(tail)
+        // The end of the last line, not a line of its own.
+        if incoming.last == "" { incoming.removeLast() }
+        guard !incoming.isEmpty else { return }
         guard !lines.isEmpty else {
-            let start = 0
             lines = incoming
-            return start..<lines.count
+            return
         }
+        // Everything held is in what arrived (the first poll after it, or a
+        // longer tail). The last line may have been cut off mid-write.
+        for grown in [false, true] {
+            if let offset = Self.offset(of: lines, in: incoming, lastMayGrow: grown) {
+                lines = incoming
+                startIndex -= offset
+                if offset > 0 { lostBefore = false }
+                return
+            }
+        }
+        // Everything that arrived is held already (a shorter tail, or an
+        // answer overtaken by a newer one). One line proves that only at the end.
+        if incoming.count > 1 || incoming.last == lines.last,
+           Self.offset(of: incoming, in: lines, lastMayGrow: false) != nil { return }
         // The largest suffix of what we have that is a prefix of what arrived.
-        let maximum = min(lines.count, incoming.count)
-        var overlap = 0
-        for k in stride(from: maximum, through: 1, by: -1)
-        where Array(lines.suffix(k)) == Array(incoming.prefix(k)) {
-            overlap = k
-            break
+        for k in stride(from: min(lines.count, incoming.count), through: 1, by: -1)
+        where Self.matches(lines.suffix(k), incoming.prefix(k), lastMayGrow: k > 1) {
+            lines.replaceSubrange((lines.count - k)..., with: incoming)
+            return
         }
-        if overlap == 0 {
-            // No overlap at all: the harness window moved past everything we
-            // had. Lines were produced that nobody will ever see. Say so.
-            lostBefore = true
+        // No overlap at all: the harness window moved past everything we
+        // had. Lines were produced that nobody will ever see. Say so.
+        lostBefore = true
+        lines.append(contentsOf: incoming)
+    }
+
+    /// Where all of `part` first appears in `whole`.
+    private static func offset(of part: [String], in whole: [String], lastMayGrow: Bool) -> Int? {
+        guard part.count <= whole.count else { return nil }
+        // One unfinished line is too little to go by except at the front.
+        let last = lastMayGrow && part.count == 1 ? 0 : whole.count - part.count
+        return (0...last).first {
+            matches(part[...], whole[$0..<($0 + part.count)], lastMayGrow: lastMayGrow)
         }
-        let start = lines.count
-        lines.append(contentsOf: incoming.dropFirst(overlap))
-        return start..<lines.count
+    }
+
+    /// Line for line; `lastMayGrow`: the newer last line may continue the
+    /// older one.
+    private static func matches(_ older: ArraySlice<String>, _ newer: ArraySlice<String>,
+                                lastMayGrow: Bool) -> Bool {
+        guard lastMayGrow, let old = older.last, let new = newer.last, !old.isEmpty else {
+            return older.elementsEqual(newer)
+        }
+        return older.dropLast().elementsEqual(newer.dropLast()) && new.hasPrefix(old)
     }
 
     static func split(_ text: String) -> [String] {
@@ -267,47 +310,45 @@ extension AgentRun {
                        classifier: AgentTranscriptClassifying? = nil) -> AsyncStream<AgentEvent> {
         AsyncStream { continuation in
             let task = Task {
-                var window = TranscriptWindow()
                 var lastState: AgentState?
-                var skipUntilLive = (cursor == .live)
+                // The next position to publish, once the first answer says
+                // where the transcript starts and ends, and the line before
+                // it as published.
+                var next: Int?
+                var published: String?
                 while !Task.isCancelled {
                     guard let snapshot = try? await status(tail: tail) else {
                         try? await Task.sleep(for: interval)
                         continue
                     }
-                    let fresh = window.ingest(snapshot.outputTail)
-                    if skipUntilLive {
-                        // ".live" means nothing already in the window replays.
-                        skipUntilLive = false
-                    } else {
-                        let turn = await space.connection.currentTurn(of: id)
-                        for index in fresh where index >= cursor.line {
-                            let line = window.lines[index]
-                            guard !line.isEmpty else { continue }
-                            let position = OutputCursor(line: index)
-                            if let guessed = classifier?.classify(line: line, in: id) {
-                                continuation.yield(AgentEvent(
-                                    run: id, cursor: position, turn: turn,
-                                    kind: guessed, isInferred: true))
-                            } else {
-                                continuation.yield(AgentEvent(
-                                    run: id, cursor: position, turn: turn,
-                                    kind: .text(line), isInferred: false))
-                            }
-                        }
+                    let window = await space.connection.ingest(snapshot.outputTail, for: id)
+                    // ".live" means nothing already in the window replays.
+                    var from = max(next ?? min(cursor.line, window.endIndex), window.startIndex)
+                    // A line published while it was still being written comes
+                    // again, whole, at the position it had.
+                    if let published, from > window.startIndex, window[from - 1] != published { from -= 1 }
+                    let turn = await space.connection.currentTurn(of: id)
+                    for index in from..<max(from, window.endIndex) {
+                        let line = window[index]
+                        guard !line.isEmpty else { continue }
+                        let guessed = classifier?.classify(line: line, in: id)
+                        continuation.yield(AgentEvent(
+                            run: id, cursor: OutputCursor(line: index), turn: turn,
+                            kind: guessed ?? .text(line), isInferred: guessed != nil))
                     }
+                    next = window.endIndex
+                    published = window.lines.last
                     if snapshot.state != lastState {
                         lastState = snapshot.state
                         continuation.yield(AgentEvent(
-                            run: id, cursor: OutputCursor(line: window.lines.count),
+                            run: id, cursor: OutputCursor(line: window.endIndex),
                             turn: await space.connection.currentTurn(of: id),
                             kind: .stateChanged(snapshot.state, reason: snapshot.reason),
                             isInferred: false))
                     }
-                    await space.connection.recordTranscript(window, for: id)
                     if snapshot.state.hasEnded {
                         continuation.yield(AgentEvent(
-                            run: id, cursor: OutputCursor(line: window.lines.count),
+                            run: id, cursor: OutputCursor(line: window.endIndex),
                             turn: nil, kind: .finished(exitCode: snapshot.exitCode),
                             isInferred: false))
                         break
@@ -329,23 +370,21 @@ extension AgentRun {
                        limit: Int = 4_000,
                        tail: Int = 4_000) async throws -> OutputPage {
         let snapshot = try await status(tail: tail)
-        var window = await space.connection.transcript(of: id)
-        window.ingest(snapshot.outputTail)
-        await space.connection.recordTranscript(window, for: id)
+        let window = await space.connection.ingest(snapshot.outputTail, for: id)
 
-        let start = min(max(cursor.line, 0), window.lines.count)
-        let end = min(start + limit, window.lines.count)
+        let start = min(max(cursor.line, window.startIndex), window.endIndex)
+        let end = start + min(max(limit, 0), window.endIndex - start)
         let turn = await space.connection.currentTurn(of: id)
         let events = (start..<end).compactMap { index -> AgentEvent? in
-            let line = window.lines[index]
+            let line = window[index]
             guard !line.isEmpty else { return nil }
             return AgentEvent(run: id, cursor: OutputCursor(line: index), turn: turn,
                               kind: .text(line), isInferred: false)
         }
         return OutputPage(events: events,
                           next: OutputCursor(line: end),
-                          truncatedBefore: window.lostBefore && start == 0,
-                          reachedEnd: end == window.lines.count)
+                          truncatedBefore: window.lostBefore && start == window.startIndex,
+                          reachedEnd: end == window.endIndex)
     }
 
     /// The thread, as turns.

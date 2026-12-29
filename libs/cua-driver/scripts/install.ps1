@@ -1,5 +1,5 @@
-# cua-driver-rs installer (Windows) — download the latest cua-driver-rs
-# release zip from GitHub Releases and wire it up via a chain of
+# Cua Driver installer (Windows) — download the latest release zip
+# from GitHub Releases and wire it up via a chain of
 # directory junctions, so future upgrades / rollbacks retarget a
 # junction instead of overwriting files. Sudo-free, no Developer Mode
 # required, no admin elevation.
@@ -87,8 +87,16 @@
 #               this when you manage PATH out-of-band (chezmoi, a dotfiles
 #               repo, group policy). Idempotent either way: if the dir is
 #               already on PATH, nothing changes.
+#   -NoConnect  do not connect Claude Code, Codex and Cursor to Cua Driver.
+#               Same as $env:CUA_DRIVER_NO_CONNECT=1 (use the env var with
+#               `irm | iex`, which cannot take switches).
+#   -NoTest     do not run `cua-driver test` at the end. Same as
+#               $env:CUA_DRIVER_NO_TEST=1.
 #
-# To connect your agents, run `cua connect setup --cua-driver`.
+# After installing, this script runs `cua-driver connect` and then
+# `cua-driver test`. Each is skipped when the installed binary does not have
+# it yet, and a failing step never fails the install. There is no permission
+# step on Windows.
 #
 # Windows installer for the cross-platform cua-driver Rust implementation.
 
@@ -110,8 +118,12 @@ param(
     [switch]$AutoStart = $true,
     [switch]$NoAutoStart,
     [switch]$NoPathUpdate,
-    [switch]$RequireSignature
+    [switch]$RequireSignature,
+    [switch]$NoConnect,
+    [switch]$NoTest
 )
+if ($env:CUA_DRIVER_NO_CONNECT -eq '1') { $NoConnect = $true }
+if ($env:CUA_DRIVER_NO_TEST -eq '1') { $NoTest = $true }
 # `-NoAutoStart` is the explicit opt-out and takes precedence over
 # the default-true `-AutoStart`.
 if ($NoAutoStart) { $AutoStart = $false }
@@ -163,7 +175,7 @@ $BinaryName = "cua-driver.exe"
 # where the baked line hasn't been updated yet.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-$Script:CuaDriverRsBakedVersion = "0.88.0" # published-installer-version
+$Script:CuaDriverRsBakedVersion = "0.88.1" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a release published without valid
@@ -301,7 +313,7 @@ function Get-TargetTriple {
         "Arm64" { return "aarch64-pc-windows-msvc" }
         default {
             Write-ErrorStep "unsupported Windows architecture: $arch"
-            Write-ErrorStep "  cua-driver-rs ships prebuilts for: x86_64 (AMD64) and arm64 (ARM64)."
+            Write-ErrorStep "  Cua Driver ships prebuilts for: x86_64 (AMD64) and arm64 (ARM64)."
             Write-ErrorStep "  Please file an issue at https://github.com/trycua/cua/issues with the output of"
             Write-ErrorStep "  'echo `$env:PROCESSOR_ARCHITECTURE'."
             exit 1
@@ -916,7 +928,7 @@ function Acquire-InstallLock {
         }
         catch [System.IO.IOException] {
             if (-not $announced) {
-                Write-Step "another cua-driver-rs install is already in progress (lock at $($Script:LockFilePath)); waiting..."
+                Write-Step "another Cua Driver install is already in progress (lock at $($Script:LockFilePath)); waiting..."
                 $announced = $true
             }
             Start-Sleep -Seconds $Script:LockPollIntervalSeconds
@@ -1219,7 +1231,7 @@ function Resolve-SelectedChannel {
         }
         if ($saved -notin @('stable', 'nightly')) {
             Write-ErrorStep "invalid release channel '$saved' in $ReleaseChannelPath; expected stable or nightly"
-            Write-ErrorStep "  repair by running the installer again with -Channel stable"
+            Write-ErrorStep "  repair with: cua-driver channel set stable"
             exit 1
         }
         return $saved
@@ -1624,7 +1636,7 @@ function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir
 
 # ---------- Main -----------------------------------------------------------
 
-Write-Step "cua-driver-rs installer (Windows)"
+Write-Step "Cua Driver installer (Windows)"
 Write-Step "  install dir : $VisibleBinDir"
 Write-Step "  package home: $HomeDir"
 
@@ -1638,8 +1650,9 @@ function Remove-LegacyInstall {
     if ($env:CUA_DRIVER_RS_INSTALL_DIR -or $env:CUA_DRIVER_RS_HOME) {
         return
     }
-    # A bare `~/.cua-driver-rs` is NOT evidence of a legacy install: older
-    # releases still wrote their update-check cache and telemetry ids there. Requiring
+    # A bare `~/.cua-driver-rs` is NOT evidence of a legacy install: the current
+    # version still writes its update-check cache and telemetry ids there
+    # (see crates/cua-driver/src/version_check.rs, HOME_SUBDIRECTORY). Requiring
     # an actual legacy artifact keeps `update --apply` from walking into this
     # branch on every single run once the update banner has been checked once.
     $hasLegacyHome = (Test-Path -LiteralPath (Join-Path $LegacyHomeDir 'packages')) -or `
@@ -1994,7 +2007,7 @@ function Write-ManualPathInstructions([string]$dir) {
 }
 
 Write-Host ""
-Write-Host "cua-driver-rs $version installed."
+Write-Host "Cua Driver $version installed."
 Write-Host ""
 $shadowingDriver = Get-ShadowingDriver $VisibleBinDir
 $onPath = Test-OnUserPath $VisibleBinDir
@@ -2109,22 +2122,75 @@ elseif ($AutoStart) {
     }
 }
 
+# Connect the user's agents and run the self-test, so one paste leaves Cua
+# Driver ready to use. Calls use the absolute path (the visible bin dir may not
+# be on this session's PATH yet) and are guarded so an older binary without
+# `connect` / `test` falls back to the hints below. A failing step never fails
+# the install.
+function Test-CuaDriverCommand {
+    param([string]$Binary, [string]$Name)
+    try {
+        $helpText = (& $Binary --help 2>&1 | Out-String)
+    } catch { return $false }
+    # From 0.88, `--help` lists one command per line; before, on one line.
+    $command = [regex]::Escape($Name)
+    return [bool]($helpText -match "(?m)^Subcommands:.*(: |, )$command(,|\s*$)|^  $command\s")
+}
+
+$ConnectedAgent = ''
+if (-not $NoConnect -and (Test-CuaDriverCommand $installedBinary 'connect')) {
+    $connectOut = @()
+    $connectRc = 1
+    try {
+        $connectOut = @(& $installedBinary connect 2>$null)
+        $connectRc = $LASTEXITCODE
+    } catch { }
+    $connectOut | ForEach-Object { Write-Host $_ }
+    if ($connectRc -eq 0) {
+        foreach ($agentName in @('Claude Code', 'Codex', 'Cursor')) {
+            if ($connectOut -match "^$([regex]::Escape($agentName)): (already )?connected$") {
+                $ConnectedAgent = $agentName
+                break
+            }
+        }
+    }
+}
+
+if (-not $NoTest -and (Test-CuaDriverCommand $installedBinary 'test')) {
+    Write-Host ""
+    $testRc = 1
+    try {
+        & $installedBinary test
+        $testRc = $LASTEXITCODE
+    } catch { }
+    if ($testRc -ne 0) {
+        Write-Host "The test did not pass. Run it again later: $installedBinary test" -ForegroundColor Yellow
+    }
+}
+
+$SkipHints = $false
+if ($ConnectedAgent) {
+    Write-Host ""
+    Write-Host "Done. Ask $ConnectedAgent (restart it first if it is open): `"Use Cua Driver to open Notepad and write a haiku.`""
+    $SkipHints = $true
+}
+
 # Unified post-install hints come from a single shared text file so the
 # 4 Rust installers (this script + _install-rust.sh + install-local.ps1 +
 # install-local.sh) never drift. The .txt holds the OS-agnostic bulk
-# (agent setup / permissions / docs link) with {{BINARY}}
+# (Try-it / skill pack / MCP setup / docs link) with {{BINARY}}
 # placeholders; OS-specific bits (autostart) stay inline below.
 $HintsUrl = "https://cua.ai/driver/post-install-hints.txt"
-try {
+if (-not $SkipHints) { try {
     $hintsRaw = (Invoke-WebRequest -Uri $HintsUrl -UseBasicParsing -TimeoutSec 10).Content
     Write-Host ($hintsRaw -replace '\{\{BINARY\}\}', $installedBinary)
 }
 catch {
     # Network fetch failed — print one-line essentials so users always
     # get enough to recover.
-    Write-Host "Next steps: cua connect setup --cua-driver  |  $installedBinary doctor"
+    Write-Host "Next steps: $installedBinary --version  |  $installedBinary connect  |  $installedBinary skills install"
     Write-Host "Docs: https://github.com/trycua/cua/tree/main/libs/cua-driver/rust"
-}
+} }
 
 # Windows-specific autostart hint (kept inline; OS-natural location).
 Write-Host ""

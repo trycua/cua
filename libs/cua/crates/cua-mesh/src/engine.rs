@@ -20,10 +20,10 @@ use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use boringtun::noise::handshake::parse_handshake_anon;
+use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -32,7 +32,7 @@ use crate::disco::{self, Message, Sealer};
 use crate::key::{NodeIdentity, PublicKey};
 use crate::proto::PeerInfo;
 use crate::stun;
-use crate::vnet::{Outbound, VNet};
+use crate::vnet::{Outbound, VNet, Writable};
 
 /// How long a direct path stays in use after its last pong.
 pub const TRUST: Duration = Duration::from_millis(6500);
@@ -333,6 +333,9 @@ pub(crate) type RelayTx = mpsc::Sender<(PublicKey, Vec<u8>)>;
 pub(crate) struct Engine {
     identity: NodeIdentity,
     me: PublicKey,
+    /// Checks a handshake's first MAC, and never limits (each [`Tunn`] has
+    /// its own limit).
+    handshake_mac: RateLimiter,
     pub(crate) vnet: Arc<VNet>,
     peers: RwLock<PeerTable>,
     sockets: RwLock<Option<Sockets>>,
@@ -366,6 +369,7 @@ impl Engine {
         let engine = Arc::new(Self {
             identity,
             me,
+            handshake_mac: RateLimiter::new(&me.x25519(), u64::MAX),
             vnet,
             peers: RwLock::new(PeerTable::default()),
             sockets: RwLock::new(None),
@@ -701,9 +705,11 @@ impl Engine {
     fn send_relay(&self, dst: PublicKey, data: &[u8]) -> io::Result<()> {
         let tx = self.relay_tx.lock().expect("relay").clone();
         match tx {
+            // Not `WouldBlock`: that is a full socket, which QUIC waits out
+            // by polling the sockets, and they say nothing about this queue.
             Some(tx) => tx
                 .try_send((dst, data.to_vec()))
-                .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "relay queue full")),
+                .map_err(|_| io::Error::other("relay queue full")),
             None => Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "relay unavailable",
@@ -767,29 +773,32 @@ impl Engine {
         self.on_wireguard(path, relay_src, data);
     }
 
+    /// Who a handshake says it is from. Anyone can send one here, and
+    /// reading the name costs a key agreement, so the MAC that proves the
+    /// sender knows this node's key (a hash) is checked first.
+    fn handshake_sender(&self, data: &[u8]) -> Option<PublicKey> {
+        let Ok(Packet::HandshakeInit(init)) = self.handshake_mac.verify_packet(None, data, &mut [])
+        else {
+            return None;
+        };
+        parse_handshake_anon(&self.identity.node.x25519(), &self.me.x25519(), &init)
+            .ok()
+            .map(|half| PublicKey(half.peer_static_public))
+    }
+
     fn on_wireguard(&self, path: Path, relay_src: Option<PublicKey>, data: &[u8]) {
-        let peer = {
+        let by_index = |receiver: u32| {
             let table = self.peers.read().expect("peers");
-            match Tunn::parse_incoming_packet(data) {
-                Ok(Packet::HandshakeInit(ref init)) => {
-                    let me = self.identity.node.public();
-                    match parse_handshake_anon(&self.identity.node.x25519(), &me.x25519(), init) {
-                        Ok(half) => table
-                            .by_key
-                            .get(&PublicKey(half.peer_static_public))
-                            .cloned(),
-                        Err(_) => None,
-                    }
-                }
-                Ok(Packet::HandshakeResponse(r)) => {
-                    table.by_index.get(&(r.receiver_idx >> 8)).cloned()
-                }
-                Ok(Packet::PacketCookieReply(c)) => {
-                    table.by_index.get(&(c.receiver_idx >> 8)).cloned()
-                }
-                Ok(Packet::PacketData(d)) => table.by_index.get(&(d.receiver_idx >> 8)).cloned(),
-                Err(_) => None,
+            table.by_index.get(&(receiver >> 8)).cloned()
+        };
+        let peer = match Tunn::parse_incoming_packet(data) {
+            Ok(Packet::HandshakeInit(_)) => {
+                self.handshake_sender(data).and_then(|key| self.peer(&key))
             }
+            Ok(Packet::HandshakeResponse(r)) => by_index(r.receiver_idx),
+            Ok(Packet::PacketCookieReply(c)) => by_index(c.receiver_idx),
+            Ok(Packet::PacketData(d)) => by_index(d.receiver_idx),
+            Err(_) => None,
         };
         let Some(peer) = peer else {
             return;
@@ -818,10 +827,16 @@ impl Engine {
         // handshake are at most one tunnel MTU plus overhead.
         let mut buf = vec![0u8; (data.len() + 64).max(2048)];
         let mut tunn = peer.tunn.lock().expect("tunn");
-        match tunn.decapsulate(src_ip, data, &mut buf) {
+        let authentic = match tunn.decapsulate(src_ip, data, &mut buf) {
             TunnResult::WriteToNetwork(p) => {
+                // A cookie reply answers a handshake that was not looked at.
+                let authentic = !matches!(
+                    Tunn::parse_incoming_packet(p),
+                    Ok(Packet::PacketCookieReply(_))
+                );
                 let _ = self.send_via(&peer, path, p);
                 self.drain(&peer, path, &mut tunn, &mut buf);
+                authentic
             }
             TunnResult::WriteToTunnelV6(p, src) => {
                 // Cryptokey routing: the inner source must be the peer's
@@ -830,12 +845,17 @@ impl Engine {
                     peer.touch();
                     self.vnet.deliver(p);
                 }
+                true
             }
-            TunnResult::WriteToTunnelV4(..) | TunnResult::Done | TunnResult::Err(_) => {}
-        }
+            TunnResult::WriteToTunnelV4(..) | TunnResult::Done => true,
+            TunnResult::Err(_) => false,
+        };
         drop(tunn);
-        if let Path::Direct(addr) = path {
-            // Authenticated traffic from an endpoint: worth probing.
+        if let Path::Direct(addr) = path
+            && authentic
+        {
+            // Traffic the peer sent from an endpoint: worth probing. Anyone
+            // can send the rest, from any address.
             let mut ps = peer.path.lock().expect("path");
             if ps.best.is_none() && !ps.candidates.contains_key(&addr) && self.may_use(&addr) {
                 ps.learn(addr);
@@ -1178,7 +1198,7 @@ impl Outbound for Engine {
         if let Some(n) = out
             && let Err(e) = self.send_to_peer(&peer, &buf[..n])
         {
-            if e.kind() == io::ErrorKind::WouldBlock && matches!(peer.path(), Path::Direct(_)) {
+            if e.kind() == io::ErrorKind::WouldBlock {
                 return Err(e);
             }
             tracing::trace!(error = %e, "mesh send dropped");
@@ -1186,14 +1206,31 @@ impl Outbound for Engine {
         Ok(())
     }
 
-    fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let s = self.sockets.read().expect("sockets");
-        match s.as_ref() {
-            Some(s) => s.v4.poll_send_ready(cx),
-            // Shut down: sends are dropped (see `send_ip`), never an error
-            // QUIC would report.
-            None => Poll::Ready(Ok(())),
-        }
+    /// Both sockets: a path may use either, so either may be the full one.
+    /// Shut down, there is none to wait for: sends are dropped (see
+    /// `send_ip`), never an error QUIC would report.
+    fn writable(&self) -> Writable {
+        let sockets = {
+            let s = self.sockets.read().expect("sockets");
+            s.as_ref().map(|s| (s.v4.clone(), s.v6.clone()))
+        };
+        Box::pin(async move {
+            if let Some((v4, v6)) = sockets {
+                v4.writable().await?;
+                if let Some(v6) = v6 {
+                    v6.writable().await?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The receive loops own the sockets and wait on them, not on the engine: one
+/// dropped without [`Engine::shutdown`] would leave them bound for good.
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -1565,5 +1602,155 @@ mod hostile_peer_tests {
         assert_eq!(peer.path(), Path::Direct(addr));
         e.remove_peer(&claimant.public());
         assert!(ping_from(SocketAddr::from(([127, 0, 0, 1], 20_002))));
+    }
+
+    /// A WireGuard packet that does not decrypt says nothing about its peer:
+    /// its source is not taken as one of the peer's endpoints.
+    #[tokio::test]
+    async fn a_forged_packet_teaches_no_endpoint() {
+        let e = Engine::new(NodeIdentity::generate().unwrap(), 0, false)
+            .await
+            .unwrap();
+        let theirs = NodeIdentity::generate().unwrap();
+        e.set_peers(vec![info(&theirs, theirs.disco.public())]);
+        let peer = e.peer(&theirs.public()).unwrap();
+        let from = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let knows = |a: SocketAddr| peer.path.lock().unwrap().candidates.contains_key(&a);
+
+        // Transport data for the peer's session index, seen on the wire.
+        let mut forged = vec![0u8; 64];
+        forged[0] = 4;
+        forged[4..8].copy_from_slice(&(peer.index << 8).to_le_bytes());
+        e.on_datagram(Path::Direct(from(20_001)), None, &forged);
+        assert!(!knows(from(20_001)), "learned from a forged packet");
+
+        // The peer's own handshake does teach where it is.
+        let mut tunn = Tunn::new(theirs.node.x25519(), e.me.x25519(), None, None, 1, None);
+        let mut buf = vec![0u8; 256];
+        let TunnResult::WriteToNetwork(init) = tunn.format_handshake_initiation(&mut buf, false)
+        else {
+            panic!("no handshake")
+        };
+        e.on_datagram(Path::Direct(from(20_002)), None, init);
+        assert!(knows(from(20_002)));
+    }
+
+    /// Reading who a handshake is from costs a key agreement: not spent on
+    /// one whose sender does not know this node's key.
+    #[tokio::test]
+    async fn a_handshake_without_a_valid_mac_is_not_read() {
+        let e = Engine::new(NodeIdentity::generate().unwrap(), 0, false)
+            .await
+            .unwrap();
+        let theirs = NodeIdentity::generate().unwrap();
+        let mut tunn = Tunn::new(theirs.node.x25519(), e.me.x25519(), None, None, 1, None);
+        let mut buf = vec![0u8; 256];
+        let TunnResult::WriteToNetwork(init) = tunn.format_handshake_initiation(&mut buf, false)
+        else {
+            panic!("no handshake")
+        };
+        assert_eq!(e.handshake_sender(init), Some(theirs.public()));
+        let mac1 = init.len() - 32;
+        init[mac1] ^= 1;
+        assert_eq!(e.handshake_sender(init), None);
+    }
+
+    /// QUIC waits out a `WouldBlock` by polling the UDP sockets. A full relay
+    /// queue behind a direct path that fails must not be one: the sockets are
+    /// writable, so QUIC would retry at once, without end.
+    #[tokio::test]
+    async fn a_full_relay_queue_drops_the_packet() {
+        let e = Engine::new(NodeIdentity::generate().unwrap(), 0, false)
+            .await
+            .unwrap();
+        let theirs = NodeIdentity::generate().unwrap();
+        e.set_peers(vec![info(&theirs, theirs.disco.public())]);
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send((theirs.public(), Vec::new())).unwrap();
+        e.set_relay(Some(tx));
+        e.set_lan_allowed(false);
+        // Sending to it fails outright, as with no route to it.
+        let unusable = SocketAddr::from(([192, 168, 0, 20], 41641));
+        let peer = e.peer(&theirs.public()).unwrap();
+        peer.path.lock().unwrap().best = Some((unusable, Duration::from_millis(1), Instant::now()));
+        e.send_ip(theirs.addr(), &[0u8; 64]).unwrap();
+    }
+}
+
+/// How QUIC waits for the UDP sockets. A socket is made to look full by
+/// reporting `WouldBlock` to tokio, as a send on a full one does.
+#[cfg(all(test, unix))]
+mod writable_tests {
+    use super::*;
+    use quinn::{AsyncUdpSocket as _, UdpPoller};
+    use std::pin::Pin;
+
+    fn fill(sock: &UdpSocket) {
+        let full = sock.try_io(tokio::io::Interest::WRITABLE, || {
+            Err::<(), _>(io::ErrorKind::WouldBlock.into())
+        });
+        assert!(full.is_err());
+    }
+
+    async fn wait(mut poller: Pin<Box<dyn UdpPoller>>) {
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+            .await
+            .unwrap();
+    }
+
+    async fn engine() -> (Arc<Engine>, Arc<UdpSocket>, Option<Arc<UdpSocket>>) {
+        let e = Engine::new(NodeIdentity::generate().unwrap(), 0, false)
+            .await
+            .unwrap();
+        let (v4, v6) = {
+            let s = e.sockets.read().unwrap();
+            let s = s.as_ref().unwrap();
+            (s.v4.clone(), s.v6.clone())
+        };
+        v4.writable().await.unwrap();
+        if let Some(v6) = &v6 {
+            v6.writable().await.unwrap();
+        }
+        (e, v4, v6)
+    }
+
+    #[tokio::test]
+    async fn a_full_ipv6_socket_is_waited_for() {
+        let (e, _v4, v6) = engine().await;
+        let Some(v6) = v6 else {
+            return; // No IPv6 here.
+        };
+        let sock = e.vnet.bind(0).unwrap();
+        fill(&v6);
+        let ready = tokio::time::timeout(Duration::from_millis(200), wait(sock.create_io_poller()));
+        assert!(ready.await.is_err(), "QUIC would retry without end");
+    }
+
+    #[tokio::test]
+    async fn every_connection_waiting_on_a_full_socket_is_woken() {
+        let (e, v4, _v6) = engine().await;
+        let sock = e.vnet.bind(0).unwrap();
+        fill(&v4);
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            waiting.spawn(wait(sock.clone().create_io_poller()));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(waiting.try_join_next().is_none(), "the socket is full");
+        // Shutting down its sending half makes the system report it again.
+        // Not both halves: the engine still receives on it, and on Linux a
+        // receive on one shut for reading is `WouldBlock` while tokio counts
+        // it as readable for good, so `recv_from` never yields the thread.
+        let to = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = socket2::SockRef::from(&*v4);
+        sock.connect(&to.local_addr().unwrap().into()).unwrap();
+        sock.shutdown(std::net::Shutdown::Write).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(woken) = waiting.join_next().await {
+                woken.unwrap();
+            }
+        })
+        .await
+        .expect("a waiting connection was never woken");
     }
 }

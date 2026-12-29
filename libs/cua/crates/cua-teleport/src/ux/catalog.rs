@@ -212,6 +212,8 @@ impl SensitiveGroup {
 /// move, and they have no saved passwords or browsing history.
 pub const OPT_IN_ITEMS: &[(&str, &str, SensitiveGroup)] = &[
     (chrome::ID, "Cookies", SensitiveGroup::SignIns),
+    // It holds the browser's own sign-in refresh tokens.
+    (chrome::ID, "Web Data", SensitiveGroup::SignIns),
     (chrome::ID, "Login Data", SensitiveGroup::Passwords),
     (chrome::ID, "History", SensitiveGroup::History),
     (firefox::ID, "cookies.sqlite", SensitiveGroup::SignIns),

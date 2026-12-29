@@ -25,6 +25,13 @@ echo "Waiting for Ubuntu to boot and cua-spacesd to start..."
 
 VM_IP=""
 while true; do
+  if ! kill -0 "$VM_PID" 2>/dev/null; then
+    wait "$VM_PID"
+    status=$?
+    echo "The VM exited (status $status) before cua-spacesd was ready." >&2
+    exit "$((status ? status : 1))"
+  fi
+
   # Wait for VM and get the IP
   if [ -z "$VM_IP" ]; then
     VM_IP=$(ps aux | grep dnsmasq | grep -oP '(?<=--dhcp-range=)[0-9.]+' | head -1)
@@ -39,7 +46,7 @@ while true; do
 
   # Ready once cua-spacesd answers HTTP on its port (any status, e.g. 401
   # without a token, means the daemon is up).
-  response=$(curl --write-out '%{http_code}' --silent --output /dev/null "http://$VM_IP:${CUA_ENV_PORT:-3211}/health")
+  response=$(curl --connect-timeout 5 --max-time 10 --write-out '%{http_code}' --silent --output /dev/null "http://$VM_IP:${CUA_ENV_PORT:-3211}/health")
 
   if [ "${response:-000}" != "000" ]; then
     break
@@ -60,6 +67,11 @@ if [ -n "$CUSTOM_ISO" ]; then
   cleanup
 fi
 
-# Keep container alive for golden image boots
+# The container lives as long as the VM. bash runs traps only between foreground
+# commands or during `wait`, so this must be `wait` for `docker stop` to reach
+# the VM before the container is killed.
 echo "Container running. Press Ctrl+C to stop."
-tail -f /dev/null
+wait "$VM_PID"
+status=$?
+echo "The VM exited (status $status)."
+exit "$status"

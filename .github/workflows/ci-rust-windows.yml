@@ -59,8 +59,6 @@ env:
   DO_NOT_TRACK: "1"
 
 jobs:
-  # Three shards of the same job. Each builds (the Rust cache key is shared)
-  # and runs a third of the test steps; `unit` below keeps the check name.
   quick:
     name: quick
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
@@ -96,8 +94,8 @@ jobs:
         with:
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: windows-unit
-          # All three shards compile the same targets before splitting tests.
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+          # The shard that compiles all targets seeds the shared cache.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 2 }}
       - name: Record Windows runner session
         id: runner-session
         shell: pwsh
@@ -105,10 +103,12 @@ jobs:
           $sessionId = (Get-Process -Id $PID).SessionId
           "session_id=$sessionId" >> $env:GITHUB_OUTPUT
           "Windows runner process session id: $sessionId"
-      - name: Run Windows Rust tests
+      # Keep one all-targets link check on the lightest shard. The other
+      # shards build their selected targets, including the driver binary
+      # Cargo builds for the integration tests.
+      - name: Compile all Windows Rust test targets
+        if: matrix.shard == 2
         working-directory: libs/cua-driver/rust
-        # Compile every Rust target without executing desktop-dependent integration
-        # tests; interactive behavior belongs in e2e-rust-windows.yml.
         run: cargo test -p cua-driver -p cua-driver-live -p cua-driver-e2e -p cua-driver-core -p cua-driver-sdk -p cua-driver-testkit -p cursor-overlay -p platform-windows -p cua-driver-uia --all-targets --no-run --locked
       - name: Run complete desktop-independent core tests
         if: matrix.shard == 1
@@ -119,19 +119,11 @@ jobs:
         working-directory: libs/cua-driver/rust
         env:
           CUA_TEST_REQUIRE_DRIVER_BIN: "1"
-        run: |
-          cargo test -p cua-driver --test testkit_host_state_isolation_test --locked
-          if ($LASTEXITCODE -ne 0) { throw "driver state isolation tests failed with exit $LASTEXITCODE" }
-          cargo test -p cua-driver --test permission_policy_startup_test --locked
-          if ($LASTEXITCODE -ne 0) { throw "startup authorization contract tests failed with exit $LASTEXITCODE" }
-      - name: Run perception install and CLI tests
+        run: cargo test -p cua-driver --test testkit_host_state_isolation_test --test permission_policy_startup_test --locked
+      - name: Run perception CLI and app path parity tests
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
-        run: |
-          cargo test -p cua-driver --bin cua-driver perception --locked
-          if ($LASTEXITCODE -ne 0) { throw "perception install tests failed with exit $LASTEXITCODE" }
-          cargo test -p cua-driver --test perception_cli_test --locked
-          if ($LASTEXITCODE -ne 0) { throw "perception CLI tests failed with exit $LASTEXITCODE" }
+        run: cargo test -p cua-driver --test perception_cli_test --test app_paths_parity_test --locked
       # Run the whole inline suite so new platform-windows test modules cannot
       # be silently left out by a hand-maintained module filter list. Also run
       # `mta_lifetime` in its own test binary so it observes an unpinned MTA first.
@@ -167,15 +159,6 @@ jobs:
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
         run: cargo test -p cua-driver-live --locked
-      # The whole binary suite, so a new test module there is never left out.
-      - name: Run cua-driver binary unit tests
-        if: matrix.shard == 1
-        working-directory: libs/cua-driver/rust
-        run: cargo test -p cua-driver --bin cua-driver --locked
-      - name: Run app path parity
-        if: matrix.shard == 1
-        working-directory: libs/cua-driver/rust
-        run: cargo test -p cua-driver --test app_paths_parity_test --locked
       - name: Run real MCP proxy recovery regression
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
@@ -197,14 +180,6 @@ jobs:
         if: matrix.shard == 2
         working-directory: libs/cua-driver/rust
         run: cargo test -p cursor-overlay --lib --locked
-      - name: Run autostart registration and self-elevation tests
-        if: matrix.shard == 2
-        # The elevation tests drive the shipped PowerShell against a stubbed
-        # Start-Process, so they prove the exit-code contract (a declined UAC
-        # prompt must not exit 0 — trycua/cua#3179) without any real UAC
-        # prompt or an interactive desktop.
-        working-directory: libs/cua-driver/rust
-        run: "cargo test -p cua-driver --bin cua-driver autostart::tests:: --locked"
       - name: Prove unknown app launch stays bounded and responsive
         if: matrix.shard == 2
         working-directory: libs/cua-driver/rust
@@ -223,6 +198,8 @@ jobs:
         env:
           CUA_TEST_REQUIRE_DRIVER_BIN: "1"
         run: cargo test -p cua-driver --test launch_app_standard_user_test --locked -- --ignored --nocapture
+      # Includes perception install, autostart, self-elevation and named-pipe
+      # authentication. Keep the pipe shutdown assertion on the full suite.
       - name: Run cua-driver unit tests
         if: matrix.shard == 3
         working-directory: libs/cua-driver/rust
@@ -231,29 +208,22 @@ jobs:
           cargo test -p cua-driver --bin cua-driver --locked | Tee-Object -Variable unitLog
           if ($LASTEXITCODE -ne 0) { throw "cua-driver unit tests failed with exit $LASTEXITCODE" }
           if (-not ($unitLog -match 'pipe_shutdown_tests::shutdown_drains_open_control_connections \.\.\. ok')) { throw "cua-driver unit tests did not run the pipe shutdown drain test" }
-      - name: Run transport-independent authorization and SDK tests
+      # The production binary embeds uiAccess=true. Exercise the same
+      # policy from the manifest-free library test target.
+      - name: Run UIAccess authorization tests
         if: matrix.shard == 3
         working-directory: libs/cua-driver/rust
-        run: |
-          cargo test -p cua-driver-core session_authorization::tests:: --lib --locked
-          if ($LASTEXITCODE -ne 0) { throw "session authorization tests failed with exit $LASTEXITCODE" }
-          cargo test -p cua-driver-sdk abi::tests:: --lib --locked
-          if ($LASTEXITCODE -ne 0) { throw "SDK ABI tests failed with exit $LASTEXITCODE" }
-          cargo test -p cua-driver-sdk remote_ --lib --locked
-          if ($LASTEXITCODE -ne 0) { throw "remote SDK tests failed with exit $LASTEXITCODE" }
-          cargo test -p cua-driver-sdk driver_state_root_is_inherited_and_overridable --lib --locked
-          if ($LASTEXITCODE -ne 0) { throw "SDK driver state root tests failed with exit $LASTEXITCODE" }
-          cargo test -p cua-driver --bin cua-driver named_pipe_authentication_tests:: --locked
-          if ($LASTEXITCODE -ne 0) { throw "named-pipe authentication tests failed with exit $LASTEXITCODE" }
-          # The production binary embeds uiAccess=true and Windows correctly
-          # refuses to launch it unelevated. Run the same pure security policy
-          # from the manifest-free library test target.
-          cargo test -p cua-driver-uia --lib authorization_tests:: --locked
-          if ($LASTEXITCODE -ne 0) { throw "UIAccess authorization tests failed with exit $LASTEXITCODE" }
+        run: "cargo test -p cua-driver-uia --lib authorization_tests:: --locked"
       - name: Run full SDK unit suite in an interactive runner session
         if: matrix.shard == 3 && steps.runner-session.outputs.session_id != '0'
         working-directory: libs/cua-driver/rust
         run: cargo test -p cua-driver-sdk --lib --locked -- --test-threads=1
+      - name: Run desktop-independent SDK tests in Session 0
+        if: matrix.shard == 3 && steps.runner-session.outputs.session_id == '0'
+        working-directory: libs/cua-driver/rust
+        run: >-
+          cargo test -p cua-driver-sdk --lib --locked -- --test-threads=1
+          abi::tests:: remote_ driver_state_root_is_inherited_and_overridable
       - name: Prove Session 0 refusal
         if: matrix.shard == 3 && steps.runner-session.outputs.session_id == '0'
         working-directory: libs/cua-driver/rust

@@ -34,6 +34,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import bench_v2 as v2
+
 HERE = Path(__file__).resolve().parent
 TASKPACK = Path(os.environ.get("CDB_TASKPACK") or HERE.parents[2] / "taskpack")
 SKIP_KINDS = {"terminal", "editor"}
@@ -307,10 +309,10 @@ class CdbTask:
             )
         except subprocess.TimeoutExpired:
             pass
-        if not result.is_file():
+        data = v2.read_result(result)
+        if data is None:
             return {"passed": False, "score": None, "error": "evaluator wrote no result",
                     "harness_error": "evaluator_no_result"}  # fmt: skip
-        data = json.loads(result.read_text("utf-8"))
         checks_raw = (data.get("detail") or {}).get("checks") or data.get("checks") or {}
         checks = {
             name: bool(c.get("passed")) if isinstance(c, dict) else bool(c)

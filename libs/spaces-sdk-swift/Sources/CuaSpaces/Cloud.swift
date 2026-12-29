@@ -7,7 +7,8 @@ import Foundation
 /// Modal profile), and Cua stores only these names. The one exception is
 /// Hetzner, which has no CLI sign-in: its project API token goes in `token`
 /// for one `cloudTest` / `cloudConnect` call, and is never printed.
-public struct CloudTarget: Sendable, Hashable, CustomStringConvertible, CustomDebugStringConvertible {
+public struct CloudTarget: Sendable, Hashable, CustomStringConvertible, CustomDebugStringConvertible,
+                           CustomReflectable {
     /// `aws`, `gcp`, `hetzner` or `modal`.
     public var provider: String
     public var profile: String?
@@ -36,6 +37,11 @@ public struct CloudTarget: Sendable, Hashable, CustomStringConvertible, CustomDe
         "CloudTarget(\(provider), token: \(token == nil ? "none" : "<redacted>"))"
     }
     public var debugDescription: String { description }
+    /// `dump` and crash reporters read the mirror, not the description.
+    public var customMirror: Mirror {
+        Mirror(self, children: ["provider": provider, "token": token == nil ? "none" : "<redacted>"],
+               displayStyle: .struct)
+    }
 
     var arguments: [String: JSONValue] {
         var a: [String: JSONValue] = ["provider": .string(provider)]
@@ -317,12 +323,14 @@ public struct CloudTestReport: Sendable, Hashable {
 
     init(_ d: [String: JSONValue]) {
         provider = d["provider"]?.stringValue ?? d["name"]?.stringValue ?? ""
-        ok = d["ok"]?.boolValue ?? true
         account = d["account"]?.stringValue ?? ""
-        checks = (d["checks"]?.arrayValue ?? []).compactMap { $0.objectValue }.map {
+        let checks = (d["checks"]?.arrayValue ?? []).compactMap { $0.objectValue }.map {
             CloudCheck(name: $0["name"]?.stringValue ?? "", ok: $0["ok"]?.boolValue ?? false,
                        detail: $0["detail"]?.stringValue ?? "")
         }
+        self.checks = checks
+        // `cloud_connect` sends no verdict: its checks are the verdict.
+        ok = d["ok"]?.boolValue ?? checks.allSatisfy(\.ok)
     }
 }
 
@@ -398,7 +406,7 @@ public struct CloudCostRow: Sendable, Hashable {
         key = d["key"]?.stringValue ?? ""
         usd = d["usd"]?.doubleValue ?? 0
         hours = d["hours"]?.doubleValue ?? 0
-        machines = Int(d["machines"]?.doubleValue ?? 0)
+        machines = d["machines"]?.intValue ?? 0
     }
 }
 

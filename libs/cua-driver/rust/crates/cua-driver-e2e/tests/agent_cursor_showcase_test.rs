@@ -1517,7 +1517,8 @@ fn capture_cursor_oracle_png(driver: &mut McpDriver, width: f64, height: f64) ->
     #[cfg(target_os = "windows")]
     {
         let _ = (driver, width, height);
-        platform_windows::capture::screenshot_display_bytes()
+        platform_windows::capture::screenshot_display_image()
+            .and_then(|frame| frame.into_png())
             .expect("external Windows display capture failed")
     }
 

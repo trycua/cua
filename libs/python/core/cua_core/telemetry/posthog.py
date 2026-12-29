@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import os
 import uuid
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, Optional
 
 import posthog
 from cua_core import __version__
@@ -19,6 +20,9 @@ logger = logging.getLogger("core.telemetry")
 # https://posthog.com/docs/product-analytics/troubleshooting#is-it-ok-for-my-api-key-to-be-exposed-and-public
 PUBLIC_POSTHOG_API_KEY = "phc_eSkLnbLxsnYFaXksif1ksbrNzYlJShr35miFLDppF14"
 PUBLIC_POSTHOG_HOST = "https://eu.i.posthog.com"
+
+#: Events kept while there is no client. The oldest go first.
+_MAX_QUEUED_EVENTS = 1000
 
 
 class PostHogTelemetryClient:
@@ -42,7 +46,7 @@ class PostHogTelemetryClient:
         """Initialize PostHog telemetry client."""
         self.installation_id: Optional[str] = None
         self.initialized = False
-        self.queued_events: List[Dict[str, Any]] = []
+        self.queued_events: Deque[Dict[str, Any]] = deque(maxlen=_MAX_QUEUED_EVENTS)
         self._client: Optional[Any] = None
 
         if self.is_telemetry_enabled():
@@ -100,13 +104,22 @@ class PostHogTelemetryClient:
         )
 
     def _capture(self, event_name: str, properties: Dict[str, Any]) -> None:
+        """Hand an event to the client; one that it refuses is dropped.
+
+        This only queues the event. The client's worker thread delivers it, and
+        its exit hook sends what is left. A flush here would block the caller,
+        often an event loop, for as long as the network is down.
+        """
         assert self._client is not None
-        self._client.capture(
-            distinct_id=self.installation_id,
-            event=event_name,
-            properties=properties,
-            disable_geoip=True,
-        )
+        try:
+            self._client.capture(
+                distinct_id=self.installation_id,
+                event=event_name,
+                properties=properties,
+                disable_geoip=True,
+            )
+        except Exception as e:
+            logger.debug(f"Failed to send telemetry event: {type(e).__name__}")
 
     def _initialize_posthog(self) -> bool:
         """Initialize the PostHog client.
@@ -123,16 +136,15 @@ class PostHogTelemetryClient:
             if self.installation_id is None:
                 self.installation_id = self._get_or_create_installation_id()
             self._client = self._create_client()
-
-            for event in self.queued_events:
-                self._capture(event["event"], event["properties"])
-            self.queued_events = []
-
-            self.initialized = True
-            return True
         except Exception as e:
             logger.debug(f"Failed to initialize PostHog: {type(e).__name__}")
             return False
+
+        self.initialized = True
+        while self.queued_events:
+            event = self.queued_events.popleft()
+            self._capture(event["event"], event["properties"])
+        return True
 
     def record_event(self, event_name: str, properties: Optional[Dict[str, Any]] = None) -> None:
         """Record an event with optional properties.
@@ -153,13 +165,7 @@ class PostHogTelemetryClient:
         logger.debug(f"Recording telemetry event: {event_name}")
 
         if self.initialized:
-            try:
-                # Only queues the event. The client's worker thread delivers it, and
-                # its exit hook sends what is left. A flush here would block the
-                # caller, often an event loop, for as long as the network is down.
-                self._capture(event_name, event_properties)
-            except Exception as e:
-                logger.debug(f"Failed to send telemetry event: {type(e).__name__}")
+            self._capture(event_name, event_properties)
         else:
             self.queued_events.append({"event": event_name, "properties": event_properties})
             self._initialize_posthog()

@@ -457,3 +457,26 @@ async fn a_finished_modal_sandbox_can_be_deleted() {
     sandboxes.delete("box").await.unwrap();
     assert!(clouds.status(None).await.unwrap().resources.is_empty());
 }
+
+/// A sealed link never signs in with this device's own Modal profile, which
+/// may be another workspace's.
+#[tokio::test]
+async fn a_sealed_link_never_uses_the_devices_own_sign_in() {
+    use cua_byoc::CloudApi as _;
+    let fake = Arc::new(FakeModal::default());
+    let api = ModalApi::with(
+        fake.clone(),
+        Arc::new(FixedConfigSource(ImageConfig::default())),
+        None,
+    );
+    let sealed = cua_byoc::Connection {
+        provider: "modal".into(),
+        auth: cua_byoc::Auth::Sealed {
+            conn_id: "conn_1".into(),
+        },
+        ..Default::default()
+    };
+    let e = api.list_owned(&sealed, "me").await.unwrap_err();
+    assert!(e.to_string().contains("sealed"), "{e}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+}

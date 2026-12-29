@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.27.12](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.11...cua-spacesd-v0.27.12) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua:** keep Keyvault history readable, shred leftovers and carry browser data exactly ([#11212](https://github.com/trycua/cua/issues/11212)) ([f5bca91](https://github.com/trycua/cua/commit/f5bca911f02a7846f2afe103dddb57ea948f5949))
+
+## [0.27.11](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.10...cua-spacesd-v0.27.11) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** stop desktop streams from leaking, freezing or spinning ([#11186](https://github.com/trycua/cua/issues/11186)) ([e0ba582](https://github.com/trycua/cua/commit/e0ba582942e1cce5fced628b0995ee0286125fa9))
+* **volume, cli, spacesd:** keep files, output and the access log whole when something fails ([#11183](https://github.com/trycua/cua/issues/11183)) ([24bdae3](https://github.com/trycua/cua/commit/24bdae381197a146e6e3c655aecd24c2c8e5d82a))
+
+## [0.27.10](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.9...cua-spacesd-v0.27.10) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** end whole process groups and keep file work off the worker ([#11166](https://github.com/trycua/cua/issues/11166)) ([539913b](https://github.com/trycua/cua/commit/539913b1dcdb8558fbb2501a3843fea94bef7b20))
+
+## [0.27.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.8...cua-spacesd-v0.27.9) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** keep pool data, process ends and uploads safe under faults ([#11100](https://github.com/trycua/cua/issues/11100)) ([24bcc91](https://github.com/trycua/cua/commit/24bcc91a84cc2ee123a5997499f22f1cc6c96821))
+* **spacesd:** harden session teleport recovery, microphone and rate control ([#11109](https://github.com/trycua/cua/issues/11109)) ([b8484ec](https://github.com/trycua/cua/commit/b8484ecc6cf70c07a5ff49ccebf1c35bf4fa465d))
+
 ## [0.27.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.7...cua-spacesd-v0.27.8) (2026-12-29)
 
 

@@ -15,6 +15,11 @@ const VERIFY_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// could not be reached, for less.
 const PRIVATE_FOR: Duration = Duration::from_secs(30 * 60);
 const UNREACHABLE_FOR: Duration = Duration::from_secs(60);
+/// One whose download was thrown away (too big, or it does not verify) is not
+/// downloaded again for this long: every clone would cost the whole download.
+const UNUSABLE_FOR: Duration = Duration::from_secs(30 * 60);
+/// The same for a download that failed, which may be the network's doing.
+const FILL_FAILED_FOR: Duration = Duration::from_secs(5 * 60);
 /// A mirror confirmed this recently is not asked about again.
 const CONFIRMED_FOR_SECS: u64 = 5;
 /// Packs a mirror may hold before it is repacked into one.
@@ -75,11 +80,56 @@ impl Reason {
     }
 }
 
+/// A repository that is not cached for now ([`crate::State::negative`]).
+pub(crate) struct Refused {
+    until: Instant,
+    reason: Reason,
+    /// The cap it was judged against.
+    cap: u64,
+}
+
+impl Refused {
+    /// Whether this still holds for a cache of `cap` bytes. One too big is
+    /// tried again when the cap was raised; the default cap follows the free
+    /// disk, so a small change is no raise.
+    fn holds(&self, cap: u64) -> bool {
+        self.until > Instant::now()
+            && (self.reason != Reason::TooBig || cap <= self.cap.saturating_add(self.cap / 10))
+    }
+}
+
+/// Notes that `key` is not cached because of `reason`, for as long as that
+/// is likely to last. What depends on the room here now is not noted.
+fn refuse(key: &(PathBuf, String), reason: Reason, cap: u64) {
+    let for_ = match reason {
+        Reason::Private => PRIVATE_FOR,
+        Reason::TooBig | Reason::VerifyFailed => UNUSABLE_FOR,
+        Reason::FillFailed => FILL_FAILED_FOR,
+        Reason::CacheFull | Reason::DiskFull => return,
+        _ => UNREACHABLE_FOR,
+    };
+    if let Ok(mut n) = state().negative.lock() {
+        let now = Instant::now();
+        n.retain(|_, r| r.until > now);
+        n.insert(
+            key.clone(),
+            Refused {
+                until: now + for_,
+                reason,
+                cap,
+            },
+        );
+    }
+}
+
 /// What a remote has, and the URL to download it from: another than was asked
 /// when the remote moved.
 struct Remote {
     refs: Refs,
     from: String,
+    /// When it was asked. A download can take minutes, and the remote may
+    /// change meanwhile.
+    asked_ms: u64,
 }
 
 /// The refs of a remote, as `ls-remote` lists them.
@@ -139,22 +189,20 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
         return skip(c, Reason::CacheFull);
     }
     let neg_key = (c.root.clone(), repo.key.clone());
-    let known_private = || {
-        state()
-            .negative
-            .lock()
-            .is_ok_and(|n| n.get(&neg_key).is_some_and(|until| *until > Instant::now()))
+    let refused = || {
+        let n = state().negative.lock().ok()?;
+        n.get(&neg_key).filter(|r| r.holds(cap)).map(|r| r.reason)
     };
-    if known_private() {
-        return skip(c, Reason::Private);
+    if let Some(reason) = refused() {
+        return skip(c, reason);
     }
     if c.prepare().is_err() {
         return skip(c, Reason::DiskFull);
     }
     let _gate = state().gate.lock().await;
     // Found so by the one that had the gate before.
-    if known_private() {
-        return skip(c, Reason::Private);
+    if let Some(reason) = refused() {
+        return skip(c, reason);
     }
 
     // Confirmed a moment ago (another clone of the same repository).
@@ -174,16 +222,7 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
     let remote = match ls_remote(&bin, &home, c.policy, repo).await {
         Ok(r) => r,
         Err(reason) => {
-            let for_ = if reason == Reason::Private {
-                PRIVATE_FOR
-            } else {
-                UNREACHABLE_FOR
-            };
-            if let Ok(mut n) = state().negative.lock() {
-                let now = Instant::now();
-                n.retain(|_, until| *until > now);
-                n.insert(neg_key.clone(), now + for_);
-            }
+            refuse(&neg_key, reason, cap);
             // A mirror of a repository that turned private is not served.
             if reason == Reason::Private && store::entry(&c.root, &repo.key).is_some() {
                 store::drop_entry(&c.root, &repo.key);
@@ -197,10 +236,17 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
         return skip(c, Reason::FillFailed);
     }
 
-    match store::entry(&c.root, &repo.key) {
+    let out = match store::entry(&c.root, &repo.key) {
         Some(e) => refresh(c, &bin, repo, e, &remote).await,
-        None => fill(c, &bin, repo, &remote.from, cap).await,
+        None => fill(c, &bin, repo, &remote, cap).await,
+    };
+    // With no mirror left the next clone would download all of it again.
+    if let Outcome::Skipped(reason) = out
+        && store::entry(&c.root, &repo.key).is_none()
+    {
+        refuse(&neg_key, reason, cap);
     }
+    out
 }
 
 /// Where git said a redirect led it.
@@ -228,6 +274,7 @@ async fn ls_remote(
         "refs/heads/*",
         "refs/tags/*",
     ]);
+    let asked_ms = now_ms();
     match git::run(cmd, LS_REMOTE_LIMIT).await {
         Ok(r) if r.ok => {
             // A public host can send git to one that is not. The download
@@ -242,6 +289,7 @@ async fn ls_remote(
             Ok(Remote {
                 refs: parse_ls_remote(&r.stdout),
                 from,
+                asked_ms,
             })
         }
         Ok(r) => {
@@ -297,7 +345,7 @@ async fn local_refs(bin: &Path, home: &Path, allow: &str, dir: &Path) -> Option<
     Some(Refs { refs, head: None })
 }
 
-async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, from: &str, cap: u64) -> Outcome {
+async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, remote: &Remote, cap: u64) -> Outcome {
     let home = store::home_dir(&c.root);
     // A new directory with a random name, removed unless it is kept below.
     let Ok(work) = tempfile::Builder::new()
@@ -318,7 +366,7 @@ async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, from: &str, cap: u64) -
     cmd.args(["-c", "transfer.unpackLimit=1", "-c", "fetch.unpackLimit=1"])
         // No template: a mirror has no hooks.
         .args(["clone", "--bare", "--progress", "--template=", "--"])
-        .arg(from)
+        .arg(&remote.from)
         .arg(tmp);
     let ran = run_bounded(cmd, tmp, room, FILL_LIMIT).await;
     let secs = started.elapsed().as_secs_f64();
@@ -354,14 +402,14 @@ async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, from: &str, cap: u64) -
         url: repo.url.clone(),
         key: repo.key.clone(),
         filled_ms: now,
-        refreshed_ms: now,
+        refreshed_ms: remote.asked_ms,
         used_ms: now,
         bytes,
         fill_secs: secs,
         head,
         packs,
     };
-    if store::publish(&c.root, &entry, true).is_err() {
+    if store::publish(&c.root, &entry, Some(remote.asked_ms)).is_err() {
         store::drop_entry(&c.root, &repo.key);
         return skip(c, Reason::DiskFull);
     }
@@ -534,7 +582,12 @@ async fn refresh(
     mut entry: Entry,
     remote: &Remote,
 ) -> Outcome {
-    let Remote { refs: remote, from } = remote;
+    let Remote {
+        refs: remote,
+        from,
+        asked_ms,
+    } = remote;
+    let confirmed = Some(*asked_ms);
     let home = store::home_dir(&c.root);
     let dir = store::mirror_dir(&c.root, &repo.key);
     sweep_partial_packs(&dir, ABANDONED_AFTER);
@@ -549,11 +602,11 @@ async fn refresh(
         // A refresh that was cut short after its fetch left packs that are
         // not on the record: the refs may need them.
         if packs_of(&dir) != entry.packs {
-            return settle(c, bin, repo, entry, true, false).await;
+            return settle(c, bin, repo, entry, confirmed, false).await;
         }
-        entry.refreshed_ms = now_ms();
+        entry.refreshed_ms = *asked_ms;
         entry.bytes = store::dir_size(&dir);
-        let _ = record(c, &mut entry, true);
+        let _ = record(c, &mut entry, confirmed);
         return Outcome::Refreshed { changed: false };
     }
 
@@ -596,7 +649,7 @@ async fn refresh(
         // It may have moved some refs before it failed: the record must
         // cover the packs they need.
         if packs_of(&dir) != entry.packs {
-            settle(c, bin, repo, entry, false, false).await;
+            settle(c, bin, repo, entry, None, false).await;
         }
         return skip(c, r);
     }
@@ -606,27 +659,27 @@ async fn refresh(
         cmd.args(["symbolic-ref", "HEAD", h]);
         let _ = git::run(cmd, Duration::from_secs(30)).await;
     }
-    settle(c, bin, repo, entry, true, true).await
+    settle(c, bin, repo, entry, confirmed, true).await
 }
 
 /// Writes the record of a refreshed mirror. A use noted while the refresh
 /// ran is kept, and a refresh is no use itself: one the daemon does by itself
 /// would keep a mirror nobody clones from ever being dropped.
-fn record(c: &RepoCache, entry: &mut Entry, fresh: bool) -> std::io::Result<()> {
+fn record(c: &RepoCache, entry: &mut Entry, confirmed_ms: Option<u64>) -> std::io::Result<()> {
     if let Some(now) = store::entry(&c.root, &entry.key) {
         entry.used_ms = entry.used_ms.max(now.used_ms);
     }
-    store::publish(&c.root, entry, fresh)
+    store::publish(&c.root, entry, confirmed_ms)
 }
 
 /// Verifies a mirror whose packs changed and records what it has now, or
-/// drops it. `confirmed`: its refs are the remote's.
+/// drops it. `confirmed_ms`: when the remote had the refs it has.
 async fn settle(
     c: &RepoCache,
     bin: &Path,
     repo: &RepoUrl,
     mut entry: Entry,
-    confirmed: bool,
+    confirmed_ms: Option<u64>,
     changed: bool,
 ) -> Outcome {
     let dir = store::mirror_dir(&c.root, &repo.key);
@@ -638,10 +691,10 @@ async fn settle(
             entry.head = head;
             entry.packs = packs;
             entry.bytes = store::dir_size(&dir);
-            if confirmed {
-                entry.refreshed_ms = now_ms();
+            if let Some(ms) = confirmed_ms {
+                entry.refreshed_ms = ms;
             }
-            if record(c, &mut entry, confirmed).is_err() {
+            if record(c, &mut entry, confirmed_ms).is_err() {
                 return drop_mirror(c, &repo.key, Reason::DiskFull);
             }
             // It may have grown into the room of mirrors nobody uses.

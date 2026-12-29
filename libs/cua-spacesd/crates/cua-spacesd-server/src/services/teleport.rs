@@ -126,12 +126,104 @@ struct Transfer {
     honor_gitignore: bool,
     ttl: Duration,
     expires: Instant,
+    /// The entries dealt with so far, by index. A commit that failed or was
+    /// cut off goes on from there: what it moved is no longer staged.
+    outcomes: Vec<Option<Outcome>>,
+    /// What `honor_gitignore` leaves out, read once: the files that say so
+    /// are moved too.
+    rules: Option<IgnoreRules>,
     /// Set once the transfer left `transfers`: a request that was waiting for
     /// it must not touch its staging directory any more.
     closed: bool,
 }
 
+/// What a commit did with one entry.
+#[derive(Clone)]
+enum Outcome {
+    Published(ReceivedFile),
+    Skipped,
+    Directory,
+}
+
 impl Transfer {
+    /// Moves every entry that is not yet dealt with to its place. Blocking.
+    fn publish(&mut self) -> Result<(), Status> {
+        if self.honor_gitignore && self.rules.is_none() {
+            let mut rules = IgnoreRules::default();
+            for file in &self.accepted {
+                let rel = Path::new(&file.relative_path);
+                if rel.file_name().is_some_and(|n| n == ".gitignore") && !file.directory {
+                    let contents =
+                        std::fs::read_to_string(self.staging.join(rel)).unwrap_or_default();
+                    rules
+                        .add_gitignore(rel.parent().unwrap_or(Path::new("")), &contents)
+                        .map_err(crate::error::invalid)?;
+                }
+            }
+            self.rules = Some(rules);
+        }
+        for index in 0..self.accepted.len() {
+            if self.outcomes[index].is_none() {
+                self.outcomes[index] = Some(self.publish_entry(&self.accepted[index])?);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_entry(&self, file: &TransferEntry) -> Result<Outcome, Status> {
+        let rel = Path::new(&file.relative_path);
+        let ignored = |rules: &IgnoreRules| rules.is_ignored(rel, file.directory);
+        if self.rules.as_ref().is_some_and(ignored) {
+            return Ok(Outcome::Skipped);
+        }
+        let target = self.root.join(rel);
+        if file.directory {
+            std::fs::create_dir_all(&target).map_err(|e| io_status(&e, &target))?;
+            return Ok(Outcome::Directory);
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io_status(&e, parent))?;
+        }
+        let staged = self.staging.join(rel);
+        if file.size == 0 && !staged.exists() {
+            if let Some(parent) = staged.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| io_status(&e, parent))?;
+            }
+            std::fs::write(&staged, b"").map_err(|e| io_status(&e, &staged))?;
+        }
+        let final_path = if target.exists() {
+            match self.conflict {
+                ConflictPolicy::Skip => return Ok(Outcome::Skipped),
+                ConflictPolicy::Overwrite => target,
+                _ => conflict_free_path(&target),
+            }
+        } else {
+            target
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = if file.mode == 0 {
+                0o644
+            } else {
+                crate::filesystem::remote_mode(file.mode)
+            };
+            // Before the rename: it may be a private file.
+            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode));
+        }
+        std::fs::rename(&staged, &final_path).map_err(|e| io_status(&e, &final_path))?;
+        if let Some(mtime) = &file.modified_at {
+            if let Ok(handle) = std::fs::File::options().write(true).open(&final_path) {
+                let _ = handle.set_modified(system_time(mtime));
+            }
+        }
+        Ok(Outcome::Published(ReceivedFile {
+            path: final_path.display().to_string(),
+            size: file.size,
+            sha256: file.sha256.to_ascii_lowercase(),
+        }))
+    }
+
     /// Stores one chunk at the end of what entry `index` has. Blocking.
     ///
     /// The staged file is cut back to the received length first: a write that
@@ -795,6 +887,8 @@ impl TeleportService for TeleportServiceImpl {
             ignored,
             received: vec![0; count],
             hashers: vec![Sha256::new(); count],
+            outcomes: vec![None; count],
+            rules: None,
             conflict: ConflictPolicy::try_from(body.conflict_policy)
                 .unwrap_or(ConflictPolicy::Rename),
             honor_gitignore: body.honor_gitignore,
@@ -902,7 +996,7 @@ impl TeleportService for TeleportServiceImpl {
             .get(&body.transfer_id)
             .cloned()
             .ok_or_else(|| session_not_found("transfer", &body.transfer_id))?;
-        let mut transfer = entry.lock().await;
+        let mut transfer = entry.lock_owned().await;
         if transfer.closed {
             return Err(session_not_found("transfer", &body.transfer_id));
         }
@@ -925,82 +1019,26 @@ impl TeleportService for TeleportServiceImpl {
                 .build());
             }
         }
-        let mut rules = IgnoreRules::default();
-        if transfer.honor_gitignore {
-            for file in &transfer.accepted {
-                let rel = Path::new(&file.relative_path);
-                if rel.file_name().is_some_and(|n| n == ".gitignore") && !file.directory {
-                    let contents = tokio::fs::read_to_string(transfer.staging.join(rel))
-                        .await
-                        .unwrap_or_default();
-                    rules
-                        .add_gitignore(rel.parent().unwrap_or(Path::new("")), &contents)
-                        .map_err(crate::error::invalid)?;
-                }
-            }
+        // On a blocking thread that holds the transfer: a cancelled request
+        // leaves every entry either moved and noted, or staged.
+        let (mut transfer, published) = tokio::task::spawn_blocking(move || {
+            let published = transfer.publish();
+            (transfer, published)
+        })
+        .await
+        .map_err(|e| crate::error::internal(e.to_string()))?;
+        if let Err(error) = published {
+            transfer.expires = Instant::now() + transfer.ttl;
+            return Err(error);
         }
         let mut files = Vec::new();
         let mut skipped = Vec::new();
-        for file in &transfer.accepted {
-            let rel = Path::new(&file.relative_path);
-            if transfer.honor_gitignore && rules.is_ignored(rel, file.directory) {
-                skipped.push(file.relative_path.clone());
-                continue;
+        for (file, outcome) in transfer.accepted.iter().zip(&transfer.outcomes) {
+            match outcome {
+                Some(Outcome::Published(file)) => files.push(file.clone()),
+                Some(Outcome::Skipped) => skipped.push(file.relative_path.clone()),
+                Some(Outcome::Directory) | None => {}
             }
-            let target = transfer.root.join(rel);
-            if file.directory {
-                tokio::fs::create_dir_all(&target)
-                    .await
-                    .map_err(|e| io_status(&e, &target))?;
-                continue;
-            }
-            if let Some(parent) = target.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| io_status(&e, parent))?;
-            }
-            let staged = transfer.staging.join(rel);
-            if file.size == 0 && !staged.exists() {
-                tokio::fs::write(&staged, b"")
-                    .await
-                    .map_err(|e| io_status(&e, &staged))?;
-            }
-            let final_path = if target.exists() {
-                match transfer.conflict {
-                    ConflictPolicy::Skip => {
-                        skipped.push(file.relative_path.clone());
-                        continue;
-                    }
-                    ConflictPolicy::Overwrite => target.clone(),
-                    _ => conflict_free_path(&target),
-                }
-            } else {
-                target.clone()
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = if file.mode == 0 {
-                    0o644
-                } else {
-                    crate::filesystem::remote_mode(file.mode)
-                };
-                // Before the rename: it may be a private file.
-                let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode));
-            }
-            tokio::fs::rename(&staged, &final_path)
-                .await
-                .map_err(|e| io_status(&e, &final_path))?;
-            if let Some(mtime) = &file.modified_at {
-                if let Ok(handle) = std::fs::File::options().write(true).open(&final_path) {
-                    let _ = handle.set_modified(system_time(mtime));
-                }
-            }
-            files.push(ReceivedFile {
-                path: final_path.display().to_string(),
-                size: file.size,
-                sha256: file.sha256.to_ascii_lowercase(),
-            });
         }
         let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
         let destination = transfer.root.display().to_string();
@@ -1729,6 +1767,36 @@ mod tests {
         h.service = TeleportServiceImpl::new(ctx.clone(), h.service.receiver.clone());
         h.ctx = ctx;
         h
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_failed_halfway_can_be_repeated() {
+        let h = receiving();
+        let mut begin = transfer_of("first.txt", b"one");
+        begin
+            .entries
+            .extend(transfer_of("dir/second.txt", b"two").entries);
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        h.service
+            .receive_files_chunk(part(0, b"one"))
+            .await
+            .unwrap();
+        let mut second = part(0, b"two");
+        second.get_mut().index = 1;
+        h.service.receive_files_chunk(second).await.unwrap();
+        // The second file has no place to go, for now.
+        let blocker = h.service.downloads().join("dir");
+        std::fs::write(&blocker, b"").unwrap();
+        assert!(h.service.commit_receive_files(commit()).await.is_err());
+        std::fs::remove_file(&blocker).unwrap();
+        let done = h.service.commit_receive_files(commit()).await.unwrap();
+        let read = |f: &ReceivedFile| std::fs::read_to_string(&f.path).unwrap();
+        let contents: Vec<_> = done.get_ref().files.iter().map(read).collect();
+        assert_eq!(contents, ["one", "two"]);
+        assert!(staging_dirs(&h).is_empty());
     }
 
     #[tokio::test]

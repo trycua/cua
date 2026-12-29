@@ -211,3 +211,23 @@ def test_orchestrator_deletes_the_sandboxes_that_are_left(creator, monkeypatch, 
     catalog.write_text('{"id": "app", "name": "App", "os_support": ["linux"]}', encoding="utf-8")
     asyncio.run(orchestrator.run_orchestrator(catalog, tmp_path / "apps", os_filter=["linux"]))
     assert left.deleted
+
+
+def test_an_entry_without_an_os_does_not_stop_the_others(creator, monkeypatch, tmp_path):
+    from cua_sandbox_apps.pipeline import orchestrator
+
+    created = []
+
+    async def create(entry, *args, **kwargs):
+        created.append(entry["id"])
+        return {}
+
+    monkeypatch.setattr(creator, "create_installer_from_entry", create)
+    catalog = tmp_path / "catalog.jsonl"
+    entries = [
+        {"id": "a", "name": "A", "os_support": None},
+        {"id": "b", "name": "B", "os_support": ["linux"]},
+    ]
+    catalog.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+    asyncio.run(orchestrator.run_orchestrator(catalog, tmp_path / "apps", os_filter=["linux"]))
+    assert created == ["b"]

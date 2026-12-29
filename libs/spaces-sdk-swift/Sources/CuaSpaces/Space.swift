@@ -120,12 +120,19 @@ public struct Space: Sendable, Identifiable {
         let run = try await startAgent(request)
         do {
             let value = try await body(run)
-            _ = try? await run.delete()
+            await deleteShielded(run)
             return value
         } catch {
-            _ = try? await run.delete()
+            await deleteShielded(run)
             throw error
         }
+    }
+
+    /// Deletes in a task of its own: the caller may be cancelled, and calls
+    /// made from a cancelled task can fail before they are sent, which left
+    /// the agent running.
+    private func deleteShielded(_ run: AgentRun) async {
+        _ = await Task { try? await run.delete() }.value
     }
 
     /// Every run in this Space, as `RunSnapshot` — the **same** type
@@ -283,6 +290,7 @@ public struct Space: Sendable, Identifiable {
         var written: [RemoteFile] = []
         for url in localFiles {
             let dest = try await destination(for: url, placement: placement)
+            defer { SpaceFileCache.shared.invalidate(guestPath(dest), in: id) }
             _ = try await connection.callTool("upload", args([
                 "path": .string(url.path), "dest": .string(dest),
             ]))
@@ -299,14 +307,14 @@ public struct Space: Sendable, Identifiable {
             return path
         case let .clobbering(directory):
             let dir = guestPath(directory.isEmpty ? provider.defaultUploadDirectory : directory)
-            _ = try await bash("mkdir -p '\(escaped(dir))'")
+            _ = try await bash("mkdir -p \(quoted(dir))")
             return "\(dir)/\(name)"
         case let .collisionSafe(directory):
             let dir = guestPath(directory.isEmpty ? provider.defaultUploadDirectory : directory)
             // A unique *directory*, not a mangled filename: two drops of
             // notes.txt stay two files, and the agent still sees `notes.txt`.
             let slot = "\(dir)/\(UUID().uuidString.prefix(8).lowercased())"
-            _ = try await bash("mkdir -p '\(escaped(slot))'")
+            _ = try await bash("mkdir -p \(quoted(slot))")
             return "\(slot)/\(name)"
         }
     }
@@ -331,9 +339,19 @@ public struct Space: Sendable, Identifiable {
         return dir.appendingPathComponent((remotePath as NSString).lastPathComponent)
     }
 
-    /// Delete a file inside the Space.
+    /// Delete a file inside the Space. A file already gone is not an error.
+    ///
+    /// - Throws: `SpacesError.toolFailed` when the file is still there
+    ///   afterwards (no permission, a folder, a read-only disk).
     public func removeFile(_ remotePath: String) async throws {
-        _ = try await bash("rm -f '\(escaped(guestPath(remotePath)))'")
+        let path = guestPath(remotePath)
+        defer { SpaceFileCache.shared.invalidate(path, in: id) }
+        _ = try await bash("rm -f \(quoted(path))")
+        // `bash` returns what the command printed, not whether it worked.
+        guard try await !fileExists(path) else {
+            throw SpacesError.toolFailed(
+                tool: "space_bash", message: "\(remotePath) is still there after rm: it could not be deleted")
+        }
     }
 
     /// Whether a path exists inside the Space.
@@ -354,7 +372,7 @@ public struct Space: Sendable, Identifiable {
     public func fileExists(_ remotePath: String) async throws -> Bool {
         let nonce = UUID().uuidString.prefix(12)
         let out = try await bash(
-            "test -e '\(escaped(guestPath(remotePath)))' "
+            "test -e \(quoted(guestPath(remotePath))) "
             + "&& printf '%s' 'E\(nonce)' || printf '%s' 'M\(nonce)'")
         if out.contains("E\(nonce)") { return true }
         if out.contains("M\(nonce)") { return false }
@@ -393,8 +411,11 @@ public struct Space: Sendable, Identifiable {
         return out.stringValue ?? out.description
     }
 
-    private func escaped(_ s: String) -> String {
-        s.replacingOccurrences(of: "'", with: "'\\''")
+    /// One path as one shell word, never an option: a relative name such as
+    /// `-rf` becomes `./-rf`.
+    private func quoted(_ path: String) -> String {
+        let word = path.hasPrefix("-") ? "./" + path : path
+        return "'" + word.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     // MARK: - Presentation vs frames
@@ -418,6 +439,7 @@ public struct Space: Sendable, Identifiable {
                 tool: "stream_endpoint", provider: provider,
                 detail: "this provider has no stream")
         }
+        let epoch = await connection.currentCacheEpoch()
         // `stream_endpoint` mints a media ticket for any provider: no ssh read
         // of a per-boot token, no `local_rcdp`. The ticket is in the URL.
         let d = try await connection.object("stream_endpoint", spaceArg)
@@ -436,8 +458,9 @@ public struct Space: Sendable, Identifiable {
             codec: d["codec"]?.stringValue ?? "",
             frameSize: CGSize(width: size.first?.doubleValue ?? 0,
                               height: size.dropFirst().first?.doubleValue ?? 0),
-            needsHeaders: d["needs_gateway_headers"]?.boolValue ?? false)
-        await connection.cacheEndpoint(endpoint, for: id)
+            needsHeaders: d["needs_gateway_headers"]?.boolValue ?? false,
+            expiresAt: d["ticket_expires_at"]?.stringValue.flatMap(StreamEndpoint.date(rfc3339:)))
+        await connection.cacheEndpoint(endpoint, for: id, since: epoch)
         return endpoint
     }
 

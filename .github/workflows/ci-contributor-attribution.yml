@@ -17,6 +17,7 @@ jobs:
     name: contributor-attribution
     if: github.event_name != 'merge_group'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       # For pull_request, github.sha is the merge commit, which contains the pull request's
       # own code. Check out the tip of the base branch instead (the PR's recorded base.sha can

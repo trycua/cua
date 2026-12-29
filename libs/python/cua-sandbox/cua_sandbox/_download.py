@@ -5,9 +5,17 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 #: Seconds a download may stall before it fails.
 STALL_TIMEOUT = 60
+
+
+def loggable_url(url: str) -> str:
+    """``url`` for logs and errors: without its login, query and fragment, which
+    is where a private or signed URL has its credentials."""
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
 
 
 def save_response(response: Any, dest: Path) -> None:

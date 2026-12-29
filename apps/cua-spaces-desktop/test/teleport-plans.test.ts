@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: FSL-1.1-MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+// The plan the host keeps for a Space is the one the page shows: the last one
+// asked for, whichever the SDK finishes first. And a plan runs once. No
+// native layer here.
+import { describe, expect, it } from "vitest";
+import { teleportMethods } from "../src/bridge/teleport";
+import { TeleportCache } from "../src/model/teleport";
+
+function teleport() {
+  const planning: ((json: string) => void)[] = [];
+  const runs: string[] = [];
+  const ran: (() => void)[] = [];
+  const sdk = {
+    plan: () => new Promise((resolve) => planning.push((json) => resolve({ json }))),
+    run: (plan: { json: string }) => {
+      runs.push(plan.json);
+      return new Promise((resolve) => ran.push(() => resolve({ appId: "slack", installed: [], sent: [], imported: [], skipped: [], launched: true })));
+    },
+  };
+  const model = {
+    native: { TeleportMove: {}, TeleportSensitiveGroup: {}, appTeleportPlan: (plan: { json: string }) => ({ json: plan.json, app: {} }) },
+    backend: { teleportContext: async () => ({ teleport: sdk, space: {} }) },
+    activity: { during: (work: () => unknown) => work() },
+  };
+  const cache = new TeleportCache();
+  cache.setCatalog([{ id: "slack" }] as never);
+  const methods = teleportMethods({ model, ui: {}, events: { emit() {} }, platform: "darwin", teleportCache: cache } as unknown as Parameters<
+    typeof teleportMethods
+  >[0]);
+  const plan = async (spaceId = "s") => methods["teleport.plan"]!({ spaceId, entry: { id: "slack" }, move: "app_only" }, {} as never);
+  const run = async (json: string) => methods["teleport.run"]!({ spaceId: "s", plan: { json }, runId: "r", consent: { approved: true } }, {} as never);
+  return { planning, runs, ran, plan, run };
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+describe("the plan a Space runs", () => {
+  it("is the last one asked for, though an earlier one is made later", async () => {
+    const t = teleport();
+    const first = t.plan();
+    await flush();
+    const second = t.plan();
+    await flush();
+    t.planning[1]!("new");
+    await second;
+    t.planning[0]!("old");
+    await first;
+    // The page shows the new one.
+    const run = t.run("new");
+    run.catch(() => {});
+    await flush();
+    expect(t.runs).toEqual(["new"]);
+    t.ran[0]!();
+    await expect(run).resolves.toMatchObject({ launched: true });
+  });
+
+  it("runs once, though it is sent again while it runs", async () => {
+    const t = teleport();
+    const planned = t.plan();
+    await flush();
+    t.planning[0]!("p");
+    await planned;
+    const run = t.run("p");
+    await flush();
+    const again = t.run("p");
+    again.catch(() => {});
+    await flush();
+    expect(t.runs).toEqual(["p"]);
+    t.ran[0]!();
+    await run;
+    await expect(again).rejects.toThrow("Plan the teleport again");
+  });
+});

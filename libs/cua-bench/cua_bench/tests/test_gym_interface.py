@@ -124,7 +124,6 @@ async def setup(task, session):
             assert env.step_count == 2
 
             # Reset should clear step count
-            env.current_task = None  # Allow re-reset
             await env.reset(task_id=0)
             assert env.step_count == 0
         finally:

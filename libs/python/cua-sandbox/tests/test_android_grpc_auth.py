@@ -7,6 +7,7 @@ import email
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -198,6 +199,30 @@ async def test_every_call_carries_the_discovered_token(running_dir, emulator):
     list(transport._stub.streamScreenshot(pb2.ImageFormat()))
     await transport.disconnect()
     assert seen == [f"Bearer {TOKEN}"] * 4
+
+
+@pytest.mark.parametrize("error", [RuntimeError("emulator went away"), asyncio.CancelledError()])
+async def test_a_gesture_that_fails_lifts_its_fingers(monkeypatch, error):
+    transport = grpc_emulator.GRPCEmulatorTransport(token=TOKEN)
+    transport._stub = object()
+    sent = []
+
+    async def send_touch(event):
+        sent.append([(t.x, t.y, t.pressure) for t in event.touches])
+        if len(sent) == 3:
+            raise error
+
+    monkeypatch.setattr(transport, "_send_touch", send_touch)
+    fingers = [{"start": [0, 0], "end": [100, 0]}, {"start": [0, 50], "end": [100, 50]}]
+    with pytest.raises(type(error)):
+        await transport.send("multitouch_gesture", fingers=fingers, steps=4, duration_ms=0)
+    assert len(sent) == 4 and sent[-1] == [(50, 0, 0), (50, 50, 0)]
+
+    sent.clear()
+    error = None
+    sent += [None] * 3  # past the failure
+    await transport.send("multitouch_gesture", fingers=fingers, steps=2, duration_ms=0)
+    assert [frame[0] for frame in sent[3:]] == [(0, 0, 1), (50, 0, 1), (100, 0, 1), (100, 0, 0)]
 
 
 async def test_refuses_to_connect_without_a_token(running_dir, emulator):
@@ -613,6 +638,22 @@ async def test_plain_http_apk_is_refused(url):
         await android.AndroidEmulatorRuntime._resolve_apk(url)
 
 
+async def test_the_credentials_of_an_apk_url_are_not_shown(monkeypatch, tmp_path, caplog):
+    def refuse(*_):
+        raise OSError("offline")
+
+    monkeypatch.setattr(android, "cua_home", lambda: tmp_path)
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", refuse)
+    caplog.set_level("DEBUG")
+    secret = "me:s3cret@example.com/a.apk?sig=s3cret"
+    with pytest.raises(OSError):
+        await android.AndroidEmulatorRuntime._resolve_apk(f"https://{secret}")
+    with pytest.raises(ValueError) as refused:
+        await android.AndroidEmulatorRuntime._resolve_apk(f"http://{secret}")
+    for text in (caplog.text, str(refused.value)):
+        assert "example.com/a.apk" in text and "s3cret" not in text
+
+
 def test_http_apk_opt_in_is_loopback_only(monkeypatch):
     monkeypatch.setenv("CUA_ALLOW_LOCALHOST_HTTP_APK", "1")
     android._check_apk_url("http://127.0.0.1:8000/a.apk")
@@ -807,3 +848,20 @@ async def test_adb_forwards_are_bounded(monkeypatch):
     transport._adb = "adb"
     await transport.close_tunnel(await transport.forward_tunnel(80))
     assert len(timeouts) == 2 and all(timeouts)
+
+
+async def test_a_stopped_emulator_is_not_running_because_of_a_longer_name(monkeypatch):
+    processes = ["/sdk/emulator/qemu/qemu-system-aarch64 -avd box-2 -port 5554", "qemu -avd my.vm"]
+    names = ["box", "box-2", "my.vm", "my-vm"]
+    states = [
+        {"name": name, "runtime_type": "androidemulator", "status": "running"} for name in names
+    ]
+    monkeypatch.setattr(sandbox_state, "list_all", lambda: states)
+
+    def pgrep(command, **kwargs):
+        found = any(re.search(command[-1], line) for line in processes)
+        return subprocess.CompletedProcess(command, 0 if found else 1)
+
+    monkeypatch.setattr(subprocess, "run", pgrep)
+    vms = await android.AndroidEmulatorRuntime().list()
+    assert [vm["name"] for vm in vms if vm["status"] == "running"] == ["box-2", "my.vm"]

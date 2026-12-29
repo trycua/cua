@@ -43,12 +43,15 @@ base_target_args=()
 [ -z "$BASE_TARGET" ] || base_target_args=(--target "$BASE_TARGET")
 WORK="$WORK_ROOT/$ID"
 mkdir -p "$WORK/out"
+# Captured first: a failure inside `< <(...)` would build without them.
+contexts="$(bench get "$ID" build \
+    | python3 -c 'import json,sys,os; r=sys.argv[1]; [print(f"{k}={os.path.join(r,v)}") for k,v in json.load(sys.stdin).get("build_contexts",{}).items()]' "$REPO")"
+labels="$(bench labels "$ID" --variant rootfs \
+    | python3 -c 'import json,sys; [print(f"{k}={v}") for k,v in json.load(sys.stdin).items()]')"
 ctx_args=()
-while IFS= read -r c; do ctx_args+=(--build-context "$c"); done < <(bench get "$ID" build.build_contexts \
-    | python3 -c 'import json,sys,os; r=sys.argv[1]; [print(f"{k}={os.path.join(r,v)}") for k,v in json.load(sys.stdin).items()]' "$REPO")
+while IFS= read -r c; do [ -z "$c" ] || ctx_args+=(--build-context "$c"); done <<<"$contexts"
 label_args=()
-while IFS= read -r l; do label_args+=(--label "$l"); done < <(bench labels "$ID" --variant rootfs \
-    | python3 -c 'import json,sys; [print(f"{k}={v}") for k,v in json.load(sys.stdin).items()]')
+while IFS= read -r l; do label_args+=(--label "$l"); done <<<"$labels"
 
 for platform in ${PLATFORMS//,/ }; do
     arch="${platform#linux/}"

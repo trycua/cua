@@ -532,6 +532,13 @@ class EnvWatchdog:
                 "environment lost during the agent phase",
                 {"lost_after_s": round(self.lost_at, 1), "probes": self.probes},
             )
+        if self._thread.is_alive():  # the probe itself hangs, as it does when the machine is gone
+            return Check(
+                "env_watchdog",
+                False,
+                "environment probe did not return",
+                {"probes": self.probes},
+            )
         return Check("env_watchdog", True, "ok", {"probes": self.probes})
 
 

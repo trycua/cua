@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.11.20](https://github.com/trycua/cua/compare/lume-v0.11.19...lume-v0.11.20) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume, lumier, qemu-docker:** protect guest secrets and pin image downloads ([#11196](https://github.com/trycua/cua/issues/11196)) ([54e7bc7](https://github.com/trycua/cua/commit/54e7bc73be4f0dd9a33985eb420ce878dd9ae5c7))
+
+## [0.11.19](https://github.com/trycua/cua/compare/lume-v0.11.18...lume-v0.11.19) (2026-12-29)
+
+
+### Bug Fixes
+
+* **docs:** serve one hardened docs MCP, keep crawled code intact and catch dead links ([#11121](https://github.com/trycua/cua/issues/11121)) ([5daffc2](https://github.com/trycua/cua/commit/5daffc2ad27a8891ebbeb8b58c268f41fcf827f9))
+* **lume, cua-spaces:** keep guest names out of ssh options and suspended disks intact ([#11129](https://github.com/trycua/cua/issues/11129)) ([6a68319](https://github.com/trycua/cua/commit/6a683194793093f58fe4271c7c79c99bf61a764b))
+* **lume, installers:** keep running VMs' disks, refuse plain-HTTP downloads and stop false passes ([#11163](https://github.com/trycua/cua/issues/11163)) ([778cf21](https://github.com/trycua/cua/commit/778cf21b8f0aeb7d28a0fd8490c8470837d0fa02))
+
+## [0.11.18](https://github.com/trycua/cua/compare/lume-v0.11.17...lume-v0.11.18) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume:** copy files with cp, stop starting VMs and suspend the named VM ([#11103](https://github.com/trycua/cua/issues/11103)) ([f06a0ef](https://github.com/trycua/cua/commit/f06a0ef9296ff5d4c6eeae9d0479fb5a0fd62281))
+
 ## [0.11.17](https://github.com/trycua/cua/compare/lume-v0.11.16...lume-v0.11.17) (2026-12-28)
 
 

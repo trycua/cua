@@ -583,15 +583,42 @@ def _launch_error(proc: subprocess.Popen) -> str:
     return proc.stderr.read().decode(errors="replace")
 
 
-def _stop_failed_launch(processes: QemuProcesses, name: str, pidfile: str) -> bool:
-    """Stop a daemonized VM whose start failed. False when it may still run, and
-    then its disks have to stay."""
-    try:
-        processes.stop_launch(name, pidfile)
-        return True
-    except QemuProcessUnverified as exc:
-        logger.error(f"Could not stop QEMU VM {name}: {exc}")
-        return False
+class _DaemonLaunch:
+    """One start of a QEMU that puts itself in the background."""
+
+    def __init__(self, processes: QemuProcesses, name: str) -> None:
+        self._processes = processes
+        self._name = name
+        self._pidfile = ""
+        #: Whether QEMU came up; None when the launch was cut short.
+        self._started: Optional[bool] = False
+
+    def run(self, cmd: list[str], pidfile: str, **options: Any) -> None:
+        """Run ``cmd``, which returns once QEMU is up. Raises when it is not."""
+        self._pidfile = pidfile
+        self._started = None
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, **options)
+        except OSError:
+            self._started = False
+            raise
+        self._started = result.returncode == 0
+        if not self._started:
+            raise RuntimeError(f"QEMU launch failed: {result.stderr}")
+
+    def undo(self) -> bool:
+        """Stop the VM after a failed start. False when it may still run, and
+        then its disks have to stay."""
+        if self._started is False:
+            return True
+        try:
+            self._processes.stop_launch(
+                self._name, self._pidfile, finished=self._started is not None
+            )
+            return True
+        except QemuProcessUnverified as exc:
+            logger.error(f"Could not stop QEMU VM {self._name}: {exc}")
+            return False
 
 
 class NativeQEMURuntime(NativeRuntime):
@@ -754,6 +781,27 @@ def _netdev(forwards: str, *, restrict: bool = False) -> str:
     still serves the host forwards the SDK talks to the guest through.
     """
     return f"user,id=net0,{'restrict=on,' if restrict else ''}{forwards}"
+
+
+#: The computer-server of an Android-x86 image.
+_ANDROID_API_PORT = 8000
+
+
+def _guest_agent_port(image: Image) -> int:
+    """The guest port behind the API port: Android's computer-server, the OSWorld
+    Flask server, else cua-spacesd."""
+    if image.os_type == "android":
+        return _ANDROID_API_PORT
+    return 5000 if image._agent_type == "osworld" else SPACESD_PORT
+
+
+def _exposed_forwards(ports: dict[int, int], agent_port: int) -> list[str]:
+    """``-netdev`` forwards for ``ports`` (guest to host). The agent port has its own."""
+    return [
+        f"hostfwd=tcp:127.0.0.1:{host}-:{guest}"
+        for guest, host in ports.items()
+        if guest != agent_port
+    ]
 
 
 def _find_free_vnc_display(start: int = 0, span: int = 64) -> int:
@@ -1090,7 +1138,12 @@ class QEMUBaremetalRuntime(Runtime):
         build_disk: Optional[Path] = None,
         **opts,
     ) -> RuntimeInfo:
+        from cua_sandbox import sandbox_state
+
         self._check_arch(image)
+        if build_disk is None and sandbox_state.load(name) is not None:
+            # Its record is the only trace of its disk, and stop() works by name.
+            raise sandbox_state.name_taken(name)
 
         # The SDK-backed path above takes the readiness budget; this one waits
         # on its own timeouts.
@@ -1116,14 +1169,17 @@ class QEMUBaremetalRuntime(Runtime):
             overlay, caller_disk = await _create_session_overlay(image, name, requested)
             disk_path = str(overlay) if overlay is not None else None
 
-        created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
-        created_efivars: Optional[Path] = None
+        # What this launch makes. A failed one deletes it, a persistent one too:
+        # without a record nothing else ever would.
+        new_overlay = _owned_overlay_path(overlay, caller_disk)
+        new_efivars: Optional[Path] = None
 
         proc: Optional[subprocess.Popen] = None
-        daemonized = False
         processes = self._qemu_processes()
+        launch = _DaemonLaunch(processes, name)
         pidfile = ""
         qmp_port: Optional[int] = None
+        recorded = False
         try:
             if not disk_path:
                 raise ValueError(
@@ -1142,8 +1198,7 @@ class QEMUBaremetalRuntime(Runtime):
             hostfwd_port = int(opts.get("api_port") or _find_free_port(self.api_port))
             enable_kvm = opts.get("enable_kvm", True)
 
-            # Guest agent port: the OSWorld Flask server, else cua-spacesd.
-            guest_port = 5000 if image._agent_type == "osworld" else SPACESD_PORT
+            guest_port = _guest_agent_port(image)
 
             # Image.expose() ports. Without these the port is silently unreachable
             # from the host: the guest listens, nothing forwards, and nothing errors.
@@ -1154,7 +1209,11 @@ class QEMUBaremetalRuntime(Runtime):
                     exposed_ports[exposed] = hostfwd_port
                     continue
                 host_port = _find_free_port(exposed)
-                while host_port in exposed_ports.values() or host_port == hostfwd_port:
+                # Android also forwards the port after the API port, to adb.
+                while host_port in exposed_ports.values() or host_port in (
+                    hostfwd_port,
+                    hostfwd_port + 1,
+                ):
                     host_port = _find_free_port(host_port + 1)
                 exposed_ports[exposed] = host_port
             if exposed_ports:
@@ -1173,11 +1232,8 @@ class QEMUBaremetalRuntime(Runtime):
             # guest at once, so they would clobber each other's boot variables.
             efivars = Path(disk_path).with_suffix(".efivars.fd")
             if needs_efivars and not efivars.exists() and not efivars.is_symlink():
-                if (
-                    created_overlay is not None
-                    and Path(os.path.abspath(disk_path)) == created_overlay
-                ):
-                    created_efivars = Path(os.path.abspath(efivars))
+                if new_overlay is not None and Path(os.path.abspath(disk_path)) == new_overlay:
+                    new_efivars = Path(os.path.abspath(efivars))
                 sidecar = _sidecar_varstore(caller_disk)
                 if sidecar is not None:
                     # Boot entries that belong to the caller's disk: a copy, never the file.
@@ -1219,11 +1275,8 @@ class QEMUBaremetalRuntime(Runtime):
 
             logger.info(f"Starting bare-metal QEMU: {' '.join(cmd)}")
             if "-daemonize" in cmd:
-                # daemonize mode: QEMU forks to background and parent exits immediately
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                if result.returncode != 0:
-                    raise RuntimeError(f"QEMU launch failed: {result.stderr}")
-                daemonized = True
+                # QEMU forks to the background and the parent exits immediately
+                launch.run(cmd, pidfile)
             else:
                 # Popen mode: keep reference to the process
                 proc = _spawn(cmd)
@@ -1243,7 +1296,7 @@ class QEMUBaremetalRuntime(Runtime):
                 qmp_port=qmp_port if use_qmp else None,
                 environment=image.os_type if use_qmp else None,
                 agent_type=image._agent_type,
-                guest_server_port=guest_port if not is_android else 8000,
+                guest_server_port=guest_port,
             )
 
             # For ISO boots, send Enter key via QMP to skip GRUB countdown
@@ -1255,8 +1308,6 @@ class QEMUBaremetalRuntime(Runtime):
             await self.is_ready(info, timeout=boot_timeout)
 
             if not ephemeral:
-                from cua_sandbox import sandbox_state
-
                 sandbox_state.save(
                     name,
                     runtime_type="qemu-baremetal",
@@ -1277,6 +1328,7 @@ class QEMUBaremetalRuntime(Runtime):
                     network="none" if restrict else "default",
                     status="running",
                 )
+                recorded = True
                 # The rest of the machine, for resume().
                 sandbox_state.update(
                     name,
@@ -1289,17 +1341,18 @@ class QEMUBaremetalRuntime(Runtime):
         except BaseException:
             if proc is not None:
                 _close_process(proc)
-            if not daemonized or _stop_failed_launch(processes, name, pidfile):
+            if launch.undo():
                 if qmp_port is not None:
                     _qmp.release(qmp_port)
-                _release_session_disk(
-                    self._session_disks,
-                    name,
-                    created_overlay,
-                    self._retired_session_disks,
-                    session_sidecars=self._session_sidecars,
-                    created_sidecar=created_efivars,
-                )
+                if not recorded:  # a record that was written still names the disk
+                    _release_session_disk(
+                        self._session_disks,
+                        name,
+                        new_overlay,
+                        self._retired_session_disks,
+                        session_sidecars=self._session_sidecars,
+                        created_sidecar=new_efivars,
+                    )
             raise
 
         if proc is not None:
@@ -1307,10 +1360,10 @@ class QEMUBaremetalRuntime(Runtime):
         _commit_session_disk(
             self._session_disks,
             name,
-            created_overlay,
+            new_overlay if ephemeral else None,
             self._retired_session_disks,
             session_sidecars=self._session_sidecars,
-            created_sidecar=created_efivars,
+            created_sidecar=new_efivars if ephemeral else None,
         )
         _set_vm_backend(self, name, native=False)
         return info
@@ -1339,6 +1392,7 @@ class QEMUBaremetalRuntime(Runtime):
                 machine.vnc_display,
                 machine.enable_kvm,
                 qmp_socket,
+                exposed_ports=machine.exposed_ports,
                 restrict=machine.restrict,
             )
         else:
@@ -1373,11 +1427,9 @@ class QEMUBaremetalRuntime(Runtime):
                     ]
                 cmd += ["-drive", f"file={opt_value(disk.path)},format={disk.format},if=virtio"]
 
-            forwards = [f"hostfwd=tcp:127.0.0.1:{machine.api_port}-:{machine.guest_port}"]
-            forwards += [
-                f"hostfwd=tcp:127.0.0.1:{host}-:{guest}"
-                for guest, host in machine.exposed_ports.items()
-                if guest != machine.guest_port
+            forwards = [
+                f"hostfwd=tcp:127.0.0.1:{machine.api_port}-:{machine.guest_port}",
+                *_exposed_forwards(machine.exposed_ports, machine.guest_port),
             ]
             cmd += [
                 "-netdev",
@@ -1451,6 +1503,7 @@ class QEMUBaremetalRuntime(Runtime):
         enable_kvm: bool,
         qmp_socket: str | Path,
         *,
+        exposed_ports: Optional[dict[int, int]] = None,
         restrict: bool = False,
     ) -> list[str]:
         """Build QEMU command for Android x86_64 VM.
@@ -1487,13 +1540,14 @@ class QEMUBaremetalRuntime(Runtime):
 
         # Networking — forward API (8000); ADB forwarded on api_port+1
         adb_port = hostfwd_port + 1
+        forwards = [
+            f"hostfwd=tcp:127.0.0.1:{hostfwd_port}-:{_ANDROID_API_PORT}",
+            f"hostfwd=tcp:127.0.0.1:{adb_port}-:5555",
+            *_exposed_forwards(exposed_ports or {}, _ANDROID_API_PORT),
+        ]
         cmd += [
             "-netdev",
-            _netdev(
-                f"hostfwd=tcp:127.0.0.1:{hostfwd_port}-:8000,"
-                f"hostfwd=tcp:127.0.0.1:{adb_port}-:5555",
-                restrict=restrict,
-            ),
+            _netdev(",".join(forwards), restrict=restrict),
             "-device",
             "virtio-net-pci,netdev=net0",
         ]
@@ -1701,13 +1755,10 @@ class QEMUBaremetalRuntime(Runtime):
 
         logger.info(f"Resuming bare-metal QEMU from snapshot: {' '.join(cmd)}")
         proc: Optional[subprocess.Popen] = None
-        daemonized = False
+        launch = _DaemonLaunch(processes, name)
         try:
             if "-daemonize" in cmd:
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                if result.returncode != 0:
-                    raise RuntimeError(f"QEMU resume failed: {result.stderr}")
-                daemonized = True
+                launch.run(cmd, pidfile)
             else:
                 proc = _spawn(cmd)
                 await _wait_until_started(proc, qmp_port)
@@ -1720,7 +1771,7 @@ class QEMUBaremetalRuntime(Runtime):
             # The state stays "suspended" and the snapshot in the disks: it can be retried.
             if proc is not None:
                 _close_process(proc)
-            if not daemonized or _stop_failed_launch(processes, name, pidfile):
+            if launch.undo():
                 _qmp.release(qmp_port)
             raise
 
@@ -1735,7 +1786,7 @@ class QEMUBaremetalRuntime(Runtime):
             qmp_port=qmp_port if use_qmp else None,
             environment=image.os_type if use_qmp else None,
             agent_type=image._agent_type,
-            guest_server_port=machine.guest_port if image.os_type != "android" else 8000,
+            guest_server_port=machine.guest_port,
         )
         sandbox_state.update(
             name,
@@ -1786,7 +1837,7 @@ class QEMUBaremetalRuntime(Runtime):
             # Not part of the machine: another VM may have taken it meanwhile.
             vnc_display=_find_free_vnc_display(int(state.get("vnc_display") or 0)),
             api_port=int(state.get("api_port") or self.api_port),
-            guest_port=5000 if image._agent_type == "osworld" else SPACESD_PORT,
+            guest_port=_guest_agent_port(image),
             exposed_ports={int(guest): int(host) for guest, host in ports.items()},
             restrict=state.get("network") == "none",
             enable_kvm=state.get("enable_kvm", True),
@@ -1983,14 +2034,22 @@ class QEMUWSL2Runtime(Runtime):
                 "use mode='bare-metal'"
             )
 
+        from cua_sandbox import sandbox_state
+
+        if sandbox_state.load(name) is not None:
+            # stop() works by name, so it would stop that VM too.
+            raise sandbox_state.name_taken(name)
+
         overlay, caller_disk = await _create_session_overlay(image, name, opts.get("disk_path"))
         disk_path = str(overlay) if overlay is not None else None
 
-        created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
-        created_efivars: Optional[Path] = None
+        # What this launch makes. A failed one deletes it, a persistent one too:
+        # without a record nothing else ever would.
+        new_overlay = _owned_overlay_path(overlay, caller_disk)
+        new_efivars: Optional[Path] = None
 
-        daemonized = False
         processes = self._qemu_processes()
+        launch = _DaemonLaunch(processes, name)
         pidfile = ""
         try:
             if not disk_path:
@@ -2029,11 +2088,8 @@ class QEMUWSL2Runtime(Runtime):
                         "Install the OVMF package inside the WSL distribution "
                         "(apt install ovmf) so the two halves match."
                     )
-                if (
-                    created_overlay is not None
-                    and Path(os.path.abspath(disk_path)) == created_overlay
-                ):
-                    created_efivars = Path(os.path.abspath(efivars_win))
+                if new_overlay is not None and Path(os.path.abspath(disk_path)) == new_overlay:
+                    new_efivars = Path(os.path.abspath(efivars_win))
                 sidecar = _sidecar_varstore(caller_disk)
                 if sidecar is not None:
                     # Boot entries that belong to the caller's disk: a copy, never the file.
@@ -2087,15 +2143,7 @@ class QEMUWSL2Runtime(Runtime):
             logger.info(f"Starting QEMU in WSL2: {' '.join(cmd)}")
 
             # Launch QEMU inside WSL2 (daemonize means it returns immediately)
-            result = subprocess.run(
-                ["wsl", "--exec", *cmd],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if result.returncode != 0:
-                raise RuntimeError(f"QEMU WSL2 launch failed: {result.stderr}")
-            daemonized = True
+            launch.run(["wsl", "--exec", *cmd], pidfile, timeout=30)
 
             info = RuntimeInfo(
                 host="localhost",
@@ -2105,24 +2153,24 @@ class QEMUWSL2Runtime(Runtime):
             )
             await self.is_ready(info)
         except BaseException:
-            if not daemonized or _stop_failed_launch(processes, name, pidfile):
+            if launch.undo():
                 _release_session_disk(
                     self._session_disks,
                     name,
-                    created_overlay,
+                    new_overlay,
                     self._retired_session_disks,
                     session_sidecars=self._session_sidecars,
-                    created_sidecar=created_efivars,
+                    created_sidecar=new_efivars,
                 )
             raise
 
         _commit_session_disk(
             self._session_disks,
             name,
-            created_overlay,
+            new_overlay if ephemeral else None,
             self._retired_session_disks,
             session_sidecars=self._session_sidecars,
-            created_sidecar=created_efivars,
+            created_sidecar=new_efivars if ephemeral else None,
         )
         _set_vm_backend(self, name, native=False)
         return info

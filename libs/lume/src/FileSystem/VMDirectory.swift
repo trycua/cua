@@ -144,6 +144,12 @@ extension VMDirectory {
         statePath.exists()
     }
 
+    /// Refuses a disk resize while a saved state exists: the resumed guest would
+    /// write its old file system and partition map over the resized disk.
+    func requireNoSavedState(vmName: String) throws {
+        guard !hasSavedState() else { throw DiskResizeError.savedState(vmName) }
+    }
+
     /// Drops the saved machine state: once the VM booted or resumed, its
     /// disk no longer matches the memory the state holds.
     func discardSavedState() {
@@ -184,6 +190,17 @@ extension VMDirectory {
 // MARK: - Disk Management
 
 extension VMDirectory {
+    /// Throws unless the disk can be resized to `size`: it only ever grows.
+    func requireDiskGrowth(to size: UInt64) throws {
+        let currentSize =
+            ((try? FileManager.default.attributesOfItem(atPath: diskPath.path))?[.size]
+            as? NSNumber)?.uint64Value ?? 0
+        guard size >= currentSize else {
+            throw VMDirectoryError.diskOperationFailed(
+                "refusing to shrink disk from \(currentSize) to \(size) bytes")
+        }
+    }
+
     /// Resizes the VM's disk to the specified size (grow-only).
     /// - Parameter size: The new size in bytes
     /// - Throws: VMDirectoryError if the disk operation fails or would shrink
@@ -195,13 +212,7 @@ extension VMDirectory {
             }
         }
 
-        let currentSize =
-            ((try? FileManager.default.attributesOfItem(atPath: diskPath.path))?[.size]
-            as? NSNumber)?.uint64Value ?? 0
-        guard size >= currentSize else {
-            throw VMDirectoryError.diskOperationFailed(
-                "refusing to shrink disk from \(currentSize) to \(size) bytes")
-        }
+        try requireDiskGrowth(to: size)
 
         let handle: FileHandle
         do {

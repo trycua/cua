@@ -314,12 +314,14 @@ mod tests {
 
     #[test]
     fn a_burst_of_descriptors_is_not_cut_short() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let burst: Vec<_> = (0..300)
+        // Put the listener beyond the probe's extra slots. Opening it first
+        // would still find it in a truncated list. Leave room for the other
+        // tests under the default macOS limit of 256 descriptors.
+        let burst: Vec<_> = (0..=FD_HEADROOM)
             .map(|_| std::fs::File::open("/dev/null").unwrap())
             .collect();
-        assert!(found().contains(&addr));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(found().contains(&listener.local_addr().unwrap()));
         drop(burst);
     }
 }

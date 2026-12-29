@@ -203,7 +203,9 @@ for a in $ARCHES; do
         docker image inspect "$src" >/dev/null || { echo "missing $src or $layout (build it first)" >&2; exit 1; }
         log "rootfs $a: docker save $src"
         docker save --platform "linux/$a" -o "$WORK/rootfs-$a.tar" "$src"
-        label_args=(); while IFS= read -r l; do label_args+=(--label "$l"); done < <(bench labels "$ID" --variant rootfs --stamp "$STAMP" | jq -r 'to_entries[] | "\(.key)=\(.value)"')
+        # Captured first: a failure inside `< <(...)` would publish without labels.
+        labels="$(bench labels "$ID" --variant rootfs --stamp "$STAMP" | jq -r 'to_entries[] | "\(.key)=\(.value)"')"
+        label_args=(); while IFS= read -r l; do label_args+=(--label "$l"); done <<<"$labels"
         drop=(); [ "$VIS" = private ] && drop=(--drop-label org.opencontainers.image.source)
         bench docker-layout "$WORK/rootfs-$a.tar" "$WORK/rootfs-$a" --platform "linux/$a" "${label_args[@]}" ${drop[@]+"${drop[@]}"} >/dev/null
         rm -f "$WORK/rootfs-$a.tar"
@@ -235,9 +237,13 @@ if [ "$INDEXES_ONLY" = 1 ]; then
     for a in $ALL_ARCHES; do
         for kind in rootfs disk; do
             tag="$VER-$STAMP-$a"; [ "$kind" = disk ] && tag="$VER-disk-$STAMP-$a"
-            m="$(crane manifest "$REPO:$tag")"
-            jq -n --arg d "$(crane digest "$REPO:$tag")" --argjson size "$(crane manifest "$REPO:$tag" | wc -c | tr -d ' ')" \
-                --arg mt "$(jq -r .mediaType <<<"$m")" --arg a "$a" \
+            # One read of one digest, each step on its own line: a lookup that
+            # fails inside another command's arguments does not stop the script.
+            child="$(crane digest "$REPO:$tag")"
+            crane manifest "$REPO@$child" >"$WORK/$kind-$a.manifest.json"
+            mt="$(jq -er .mediaType "$WORK/$kind-$a.manifest.json")"
+            jq -n --arg d "$child" --argjson size "$(wc -c <"$WORK/$kind-$a.manifest.json" | tr -d ' ')" \
+                --arg mt "$mt" --arg a "$a" \
                 '{mediaType: $mt, digest: $d, size: $size, platform: {architecture: $a, os: "linux"}}' >"$WORK/$kind-$a.desc.json"
             if [ "$kind" = rootfs ]; then rootfs_descs+=(--rootfs "$WORK/$kind-$a.desc.json"); else disk_descs+=(--disk "$WORK/$kind-$a.desc.json"); fi
         done

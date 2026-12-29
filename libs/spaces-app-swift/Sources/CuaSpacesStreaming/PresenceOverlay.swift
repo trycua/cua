@@ -71,7 +71,9 @@ public enum PresenceOverlayLayout {
         guard geometry.isUsable else { return [] }
         return drawables.compactMap { d in
             if !d.isMe && (d.windowId ?? "") != (windowID ?? "") { return nil }
-            guard d.alpha > 0.001 else { return nil }
+            // Another participant's cursor is whatever they sent, not a number
+            // included; Core Animation throws on a layer placed there.
+            guard d.alpha > 0.001, d.x.isFinite, d.y.isFinite else { return nil }
             return PresenceCursorPlacement(
                 participantID: d.participantId, name: d.displayName, color: d.color, shape: d.shape,
                 isMe: d.isMe, isAgent: d.isAgent, alpha: CGFloat(d.alpha),

@@ -43,7 +43,8 @@ CODEX_ACTION = re.compile(
 
 def events(path: Path) -> list[dict[str, Any]]:
     out = []
-    for line in path.read_text("utf-8", "replace").splitlines():
+    # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which JSON strings may hold.
+    for line in path.read_text("utf-8", "replace").split("\n"):
         part = line.split("\t", 1)[-1]
         try:
             out.append(json.loads(part))

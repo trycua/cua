@@ -32,6 +32,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::scan::{Item, Report, Scanner, Target};
+use cua_image::cache::CacheLock;
 use cua_vmm::disk::{Budget, CacheConfig, format_size};
 
 /// Grace period of automatic collections.
@@ -40,7 +41,8 @@ pub const AUTO_GRACE: Duration = Duration::from_secs(10 * 60);
 pub const MANUAL_GRACE: Duration = Duration::from_secs(2 * 60);
 /// Minimum spacing of automatic collections.
 pub const AUTO_MIN_INTERVAL: Duration = Duration::from_secs(30);
-/// A GC lock older than this is broken.
+/// A GC lock of a cua that locked by the file's existence is broken when it is
+/// older than this.
 const STALE_LOCK: Duration = Duration::from_secs(3600);
 /// How automatic and budget eviction (the daemon, the cleanup after pulls
 /// and builds, `cua cache prune` without `--all`) treat base images. An
@@ -426,44 +428,6 @@ pub fn plan_with(
     Plan { remove: out, kept }
 }
 
-struct Lock(std::path::PathBuf);
-
-impl Lock {
-    fn take(path: &std::path::Path) -> Option<Self> {
-        if let Some(d) = path.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(_) => return Some(Self(path.to_path_buf())),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|a| a > STALE_LOCK);
-                    if !stale {
-                        return None;
-                    }
-                    let _ = std::fs::remove_file(path);
-                }
-                Err(_) => return None,
-            }
-        }
-        None
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// What the one layer collection of a run did, or why it did not run.
 type Swept = Result<Vec<(std::path::PathBuf, std::io::Result<()>)>, String>;
 
@@ -563,9 +527,10 @@ pub async fn collect(scanner: &Scanner, opts: GcOptions) -> GcReport {
     let _lock = if opts.dry_run {
         None
     } else {
-        match Lock::take(&scanner.layout().gc_lock()) {
-            Some(l) => Some(l),
-            None => return GcReport::skipped("another cua cache cleanup is running"),
+        match CacheLock::try_acquire(&scanner.layout().gc_lock(), STALE_LOCK) {
+            Ok(Some(l)) => Some(l),
+            Ok(None) => return GcReport::skipped("another cua cache cleanup is running"),
+            Err(e) => return GcReport::skipped(format!("the cache cleanup lock: {e}")),
         }
     };
     let mut report = scanner.scan_at(opts.now).await;

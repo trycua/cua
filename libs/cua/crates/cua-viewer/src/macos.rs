@@ -47,7 +47,7 @@ use objc2_foundation::{
     NSURL,
 };
 #[cfg(target_os = "macos")]
-use objc2_v5::rc::Retained;
+use objc2_v5::rc::{autoreleasepool, Retained};
 #[cfg(target_os = "macos")]
 use objc2_v5::runtime::ProtocolObject;
 use pixels::wgpu::{BlendState, Color, TextureFormat};
@@ -96,41 +96,60 @@ type ClientResult<T> = Result<T, Box<dyn Error>>;
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_INPUT_TO_PRESENT_SAMPLE: Duration = Duration::from_secs(1);
 
+// The network thread calls the clipboard functions below for as long as the
+// viewer runs, and has no run loop to drain an autorelease pool. Each brings
+// its own: without one, AppKit's temporary copies of the clipboard are never
+// freed.
+
 #[cfg(target_os = "macos")]
 fn local_clipboard_snapshot() -> Result<(u64, Option<String>), String> {
-    // SAFETY: NSPasteboard's general pasteboard and string accessors return
-    // retained Objective-C objects and are valid from this process thread.
+    // SAFETY: NSPasteboard's general pasteboard is a retained object, valid
+    // from this process thread.
     let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
+    Ok(pasteboard_text(&pasteboard))
+}
+
+#[cfg(target_os = "macos")]
+fn pasteboard_text(pasteboard: &NSPasteboard) -> (u64, Option<String>) {
     // SAFETY: `pasteboard` remains retained for both messages.
     let generation = unsafe { pasteboard.changeCount() };
     // SAFETY: `NSPasteboardTypeString` is the system UTF-8 text pasteboard type.
-    let text =
-        unsafe { pasteboard.stringForType(NSPasteboardTypeString) }.map(|value| value.to_string());
-    Ok((u64::try_from(generation).unwrap_or_default(), text))
+    let text = autoreleasepool(|_| {
+        unsafe { pasteboard.stringForType(NSPasteboardTypeString) }.map(|value| value.to_string())
+    });
+    (u64::try_from(generation).unwrap_or_default(), text)
 }
 
 #[cfg(target_os = "macos")]
 fn set_local_clipboard(text: &str) -> Result<u64, String> {
-    // SAFETY: NSPasteboard's general pasteboard returns a retained object.
-    let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
-    let text = NSString::from_str(text);
-    // SAFETY: Both objects are retained for these synchronous messages, and
-    // the pasteboard copies the supplied string.
-    unsafe {
-        pasteboard.clearContents();
-        if !pasteboard.setString_forType(&text, NSPasteboardTypeString) {
-            return Err("the native pasteboard rejected text".into());
+    autoreleasepool(|_| {
+        // SAFETY: NSPasteboard's general pasteboard returns a retained object.
+        let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
+        let text = NSString::from_str(text);
+        // SAFETY: Both objects are retained for these synchronous messages, and
+        // the pasteboard copies the supplied string.
+        unsafe {
+            pasteboard.clearContents();
+            if !pasteboard.setString_forType(&text, NSPasteboardTypeString) {
+                return Err("the native pasteboard rejected text".into());
+            }
         }
-    }
-    // SAFETY: `pasteboard` remains retained.
-    let generation = unsafe { pasteboard.changeCount() };
-    Ok(u64::try_from(generation).unwrap_or_default())
+        // SAFETY: `pasteboard` remains retained.
+        let generation = unsafe { pasteboard.changeCount() };
+        Ok(u64::try_from(generation).unwrap_or_default())
+    })
 }
 
 #[cfg(target_os = "macos")]
 fn local_file_clipboard_paths() -> Result<(u64, Vec<PathBuf>), String> {
+    // SAFETY: As in `local_clipboard_snapshot`.
     let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
-    let generation = unsafe { pasteboard.changeCount() };
+    Ok(autoreleasepool(|_| pasteboard_file_paths(&pasteboard)))
+}
+
+#[cfg(target_os = "macos")]
+fn pasteboard_file_paths(pasteboard: &NSPasteboard) -> (u64, Vec<PathBuf>) {
+    let generation = u64::try_from(unsafe { pasteboard.changeCount() }).unwrap_or_default();
     if let Some(items) = unsafe { pasteboard.pasteboardItems() } {
         let paths = (0..items.count())
             .filter_map(|index| {
@@ -144,27 +163,33 @@ fn local_file_clipboard_paths() -> Result<(u64, Vec<PathBuf>), String> {
             })
             .collect::<Vec<_>>();
         if !paths.is_empty() {
-            return Ok((u64::try_from(generation).unwrap_or_default(), paths));
+            return (generation, paths);
         }
     }
     let file_type = unsafe { NSFilenamesPboardType };
     let Some(property_list) = pasteboard.propertyListForType(file_type) else {
-        return Ok((u64::try_from(generation).unwrap_or_default(), Vec::new()));
+        return (generation, Vec::new());
     };
     // SAFETY: Cocoa property lists are NSObject instances.
     let object = unsafe { &*(property_list.as_ref() as *const _ as *const NSObject) };
-    if !object.is_kind_of::<NSArray<NSString>>() {
-        return Ok((u64::try_from(generation).unwrap_or_default(), Vec::new()));
+    if !object.is_kind_of::<NSArray<NSObject>>() {
+        return (generation, Vec::new());
     }
-    // SAFETY: Objective-C generics are erased. The runtime class check above
-    // establishes NSArray; Finder's filename contract establishes NSStrings.
-    let paths = unsafe { &*(property_list.as_ref() as *const _ as *const NSArray<NSString>) };
-    Ok((
-        u64::try_from(generation).unwrap_or_default(),
-        (0..paths.count())
-            .map(|index| PathBuf::from(unsafe { paths.objectAtIndex(index) }.to_string()))
-            .collect(),
-    ))
+    // SAFETY: Objective-C generics are erased, the runtime class check above
+    // establishes NSArray, and everything in a property list is an NSObject.
+    let values = unsafe { &*(property_list.as_ref() as *const _ as *const NSArray<NSObject>) };
+    let paths = (0..values.count())
+        .filter_map(|index| {
+            let value = unsafe { values.objectAtIndex(index) };
+            // Any application can write this list, with anything in it.
+            value.is_kind_of::<NSString>().then(|| {
+                // SAFETY: The class was checked just above.
+                let path = unsafe { &*(Retained::as_ptr(&value) as *const NSString) };
+                PathBuf::from(path.to_string())
+            })
+        })
+        .collect();
+    (generation, paths)
 }
 
 #[cfg(target_os = "macos")]
@@ -172,26 +197,28 @@ fn set_local_file_clipboard(paths: &[PathBuf]) -> Result<u64, String> {
     if paths.is_empty() {
         return Err("file clipboard requires at least one file".into());
     }
-    let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
-    let objects = paths
-        .iter()
-        .map(|path| {
-            let path = NSString::from_str(&path.to_string_lossy());
-            let url = unsafe { NSURL::fileURLWithPath(&path) };
-            let object: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
-                ProtocolObject::from_retained(url);
-            object
-        })
-        .collect::<Vec<_>>();
-    let objects = NSArray::from_vec(objects);
-    unsafe {
-        pasteboard.clearContents();
-        if !pasteboard.writeObjects(&objects) {
-            return Err("the native pasteboard rejected file URLs".into());
+    autoreleasepool(|_| {
+        let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
+        let objects = paths
+            .iter()
+            .map(|path| {
+                let path = NSString::from_str(&path.to_string_lossy());
+                let url = unsafe { NSURL::fileURLWithPath(&path) };
+                let object: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+                    ProtocolObject::from_retained(url);
+                object
+            })
+            .collect::<Vec<_>>();
+        let objects = NSArray::from_vec(objects);
+        unsafe {
+            pasteboard.clearContents();
+            if !pasteboard.writeObjects(&objects) {
+                return Err("the native pasteboard rejected file URLs".into());
+            }
         }
-    }
-    let generation = unsafe { pasteboard.changeCount() };
-    Ok(u64::try_from(generation).unwrap_or_default())
+        let generation = unsafe { pasteboard.changeCount() };
+        Ok(u64::try_from(generation).unwrap_or_default())
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1363,6 +1390,8 @@ const SESSION_VIDEO_IDLE_PROBE_AFTER: Duration = Duration::from_secs(5);
 const SESSION_VIDEO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(250);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
+/// A session that ends sooner counts as a failed attempt.
+const STABLE_SESSION: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 struct ReconnectBackoff {
@@ -1378,8 +1407,20 @@ impl ReconnectBackoff {
             .min(RECONNECT_MAX_DELAY)
     }
 
-    fn reset(&mut self) {
-        self.failures = 0;
+    /// How long to wait before the next attempt, after a session that lasted
+    /// `session` (None: it never opened). The next endpoint is tried at once,
+    /// except after a whole `cycle` through them without a stable session: a
+    /// server that opens sessions only to end them must not be hammered.
+    fn delay_after(&mut self, session: Option<Duration>, cycle: bool, alternate: bool) -> Duration {
+        let stable = session.is_some_and(|lasted| lasted >= STABLE_SESSION);
+        if stable {
+            self.failures = 0;
+        }
+        if alternate && (stable || !cycle) {
+            Duration::ZERO
+        } else {
+            self.next_delay()
+        }
     }
 }
 
@@ -2197,7 +2238,7 @@ async fn network_main(
         context
             .interactive_input_enabled
             .store(false, Ordering::Release);
-        let mut established = false;
+        let mut established = None;
         let endpoint = &arguments.endpoints[endpoint_index];
         let failed_transport = endpoint.url.split(':').next().unwrap_or("unknown");
         match network_session(
@@ -2220,19 +2261,12 @@ async fn network_main(
                     tracing::info!("client closed while remote transport was unavailable");
                     return Ok(());
                 }
-                if established {
-                    backoff.reset();
-                }
                 endpoint_index = (endpoint_index + 1) % arguments.endpoints.len();
                 let completed_endpoint_cycle = endpoint_index == 0;
                 let has_alternate_endpoint = arguments.endpoints.len() > 1;
-                let try_alternate_immediately =
-                    has_alternate_endpoint && (!completed_endpoint_cycle || established);
-                let delay = if try_alternate_immediately {
-                    Duration::ZERO
-                } else {
-                    backoff.next_delay()
-                };
+                let session = established.map(|opened: Instant| opened.elapsed());
+                let delay =
+                    backoff.delay_after(session, completed_endpoint_cycle, has_alternate_endpoint);
                 let next_transport = arguments.endpoints[endpoint_index]
                     .url
                     .split(':')
@@ -2243,12 +2277,12 @@ async fn network_main(
                     %error,
                     reconnect_attempt,
                     reconnect_delay_ms = delay.as_millis(),
-                    established,
+                    established = session.is_some(),
                     failed_transport,
                     next_transport,
                     "remote transport interrupted; reconnecting"
                 );
-                let message = if try_alternate_immediately {
+                let message = if delay.is_zero() {
                     format!("connection lost; trying alternate {next_transport} path")
                 } else {
                     format!(
@@ -2270,7 +2304,7 @@ async fn network_session(
     endpoint: &ConnectionEndpoint,
     context: &NetworkContext,
     receivers: &mut NetworkReceivers,
-    established: &mut bool,
+    established: &mut Option<Instant>,
 ) -> ClientResult<()> {
     let NetworkContext {
         proxy,
@@ -2413,7 +2447,7 @@ async fn network_session(
         .iter()
         .any(|capability| capability == "input.interactive.v1");
     interactive_input_enabled.store(supports_interactive_input, Ordering::Release);
-    *established = true;
+    *established = Some(Instant::now());
     tracing::info!(
         session_id = ?session_id,
         supports_interactive_input,
@@ -3116,7 +3150,6 @@ async fn network_session(
                                     remote_clipboard_generation = Some(generation);
                                     if let Some(files) = files {
                                         let file_count = files.len();
-                                        let total_bytes = files.iter().map(|file| file.byte_len).sum::<u64>();
                                         let materialized = if byte_len == packet_payload.len() as u64 {
                                             materialize_local_clipboard_files(
                                                 &files,
@@ -3136,7 +3169,7 @@ async fn network_session(
                                                     generation,
                                                     local_generation,
                                                     file_count,
-                                                    total_bytes,
+                                                    total_bytes = byte_len,
                                                     "applied host file clipboard update"
                                                 );
                                             }
@@ -4742,8 +4775,132 @@ pub(super) mod tests {
         assert_eq!(backoff.next_delay(), Duration::from_secs(4));
         assert_eq!(backoff.next_delay(), RECONNECT_MAX_DELAY);
         assert_eq!(backoff.next_delay(), RECONNECT_MAX_DELAY);
-        backoff.reset();
-        assert_eq!(backoff.next_delay(), RECONNECT_INITIAL_DELAY);
+        assert_eq!(
+            backoff.delay_after(Some(STABLE_SESSION), true, false),
+            RECONNECT_INITIAL_DELAY
+        );
+    }
+
+    #[test]
+    fn a_server_that_ends_each_session_at_once_is_not_hammered() {
+        let mut backoff = ReconnectBackoff::default();
+        let short = Some(Duration::from_millis(5));
+        let waits: Vec<_> = (1..=6)
+            .map(|attempt| backoff.delay_after(short, attempt % 2 == 0, true))
+            .collect();
+        assert_eq!(
+            waits.iter().map(Duration::as_millis).collect::<Vec<_>>(),
+            [0, 250, 0, 500, 0, 1_000]
+        );
+        // After a session that worked, the other endpoint is tried at once.
+        let stable = Some(STABLE_SESSION);
+        assert_eq!(backoff.delay_after(stable, true, true), Duration::ZERO);
+    }
+
+    /// Answers the pasteboard messages the viewer sends, so these tests need no
+    /// desktop session and never touch the person's clipboard.
+    #[cfg(target_os = "macos")]
+    mod fake_pasteboard {
+        use super::*;
+        use objc2_v5::rc::Allocated;
+        use objc2_v5::{
+            declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass,
+        };
+
+        pub struct Contents {
+            pub files: Retained<NSArray<NSObject>>,
+            pub text: Retained<NSString>,
+        }
+
+        declare_class!(
+            pub struct FakePasteboard;
+
+            // SAFETY: NSObject has no subclassing requirements, and the class
+            // does not implement Drop.
+            unsafe impl ClassType for FakePasteboard {
+                type Super = NSObject;
+                type Mutability = mutability::InteriorMutable;
+                const NAME: &'static str = "CuaViewerFakePasteboard";
+            }
+
+            impl DeclaredClass for FakePasteboard {
+                type Ivars = Contents;
+            }
+
+            unsafe impl FakePasteboard {
+                #[method(changeCount)]
+                fn change_count(&self) -> isize {
+                    7
+                }
+
+                #[method(pasteboardItems)]
+                fn items(&self) -> *mut NSObject {
+                    std::ptr::null_mut()
+                }
+
+                #[method(propertyListForType:)]
+                fn property_list(&self, _type: &NSString) -> *const NSObject {
+                    Retained::as_ptr(&self.ivars().files).cast()
+                }
+
+                /// Owned by the autorelease pool, as the system's copies are.
+                #[method(stringForType:)]
+                fn string(&self, _type: &NSString) -> *mut NSString {
+                    let text = Retained::into_raw(self.ivars().text.clone());
+                    // SAFETY: This gives the reference `into_raw` returned to the pool.
+                    unsafe { msg_send![text, autorelease] }
+                }
+            }
+        );
+
+        impl FakePasteboard {
+            pub fn new(files: Vec<Retained<NSObject>>) -> Retained<Self> {
+                let this: Allocated<Self> = Self::alloc();
+                let this = this.set_ivars(Contents {
+                    files: NSArray::from_vec(files),
+                    text: NSString::from_str(&"x".repeat(4096)),
+                });
+                // SAFETY: NSObject's initializer.
+                unsafe { msg_send_id![super(this), init] }
+            }
+
+            pub fn as_pasteboard(&self) -> &NSPasteboard {
+                // SAFETY: NSPasteboard is an opaque message receiver, and this
+                // class answers every message the code under test sends.
+                unsafe { &*(self as *const Self).cast() }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_list_with_other_things_in_it_yields_only_its_paths() {
+        // SAFETY: Both are NSObjects.
+        let not_a_path: Retained<NSObject> = unsafe { Retained::cast(NSArray::<NSString>::new()) };
+        let path: Retained<NSObject> = unsafe { Retained::cast(NSString::from_str("/tmp/a.txt")) };
+        let pasteboard = fake_pasteboard::FakePasteboard::new(vec![not_a_path, path]);
+        assert_eq!(
+            pasteboard_file_paths(pasteboard.as_pasteboard()),
+            (7, vec![PathBuf::from("/tmp/a.txt")])
+        );
+    }
+
+    /// A test's thread has no autorelease pool of its own, like the network thread.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn polling_the_clipboard_does_not_keep_every_copy() {
+        use objc2_v5::DeclaredClass as _;
+        let pasteboard = fake_pasteboard::FakePasteboard::new(Vec::new());
+        let held = || -> usize {
+            // SAFETY: Reads the count of a string the pasteboard owns.
+            unsafe { objc2_v5::msg_send![&pasteboard.ivars().text, retainCount] }
+        };
+        let before = held();
+        for _ in 0..3 {
+            let (_, text) = pasteboard_text(pasteboard.as_pasteboard());
+            assert_eq!(text.map(|text| text.len()), Some(4096));
+        }
+        assert_eq!(held(), before, "reads kept references to the text");
     }
 
     #[test]

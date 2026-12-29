@@ -65,7 +65,7 @@ export async function askPermission(): Promise<boolean> {
   return p.granted;
 }
 
-/** What `needs you` entries a Space list holds, keyed so each one notifies once. */
+/** What `needs you` entries a Space list holds, keyed so each one notifies once. A Space that is not in `membersNeeds` was not read: it says nothing yet. */
 export function needsYouIn(
   list: SpaceList,
   membersNeeds: Map<string, { seq: number; kind: "approval" | "question"; text: string }[]>,
@@ -73,7 +73,8 @@ export function needsYouIn(
   const out: { key: string; spaceName: string; payload: NeedsYouPayload; text: string }[] = [];
   for (const s of list.spaces) {
     if (s.tone !== "you") continue;
-    const needs = membersNeeds.get(s.id) ?? [];
+    const needs = membersNeeds.get(s.id);
+    if (!needs) continue;
     if (!needs.length) out.push({ key: `${s.id}#`, spaceName: s.name, payload: { spaceId: s.id, seq: null, kind: "approval" }, text: s.statusLine });
     for (const n of needs) out.push({ key: `${s.id}#${n.seq}`, spaceName: s.name, payload: { spaceId: s.id, seq: n.seq, kind: n.kind }, text: n.text });
   }
@@ -86,7 +87,8 @@ export async function postNeedsYou(n: { spaceName: string; payload: NeedsYouPayl
       title: n.spaceName,
       body: n.text,
       data: n.payload as unknown as Record<string, unknown>,
-      categoryIdentifier: n.payload.kind === "approval" ? CATEGORY : undefined,
+      // Allow and Decline answer an entry: without one they would do nothing.
+      categoryIdentifier: n.payload.kind === "approval" && n.payload.seq !== null ? CATEGORY : undefined,
       interruptionLevel: "timeSensitive",
     },
     trigger: Platform.OS === "android" ? { channelId: "needs-you" } : null,

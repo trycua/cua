@@ -184,6 +184,10 @@ function playgroundReducer(state: PlaygroundState, action: PlaygroundAction): Pl
 // =============================================================================
 
 interface PlaygroundProviderProps {
+  /**
+   * Where chats, computers and credentials come from. Keep the same object between renders:
+   * a different one can belong to another user, so it stops all agents and starts over.
+   */
   adapters: PlaygroundAdapters;
   children: ReactNode;
   /** Optional initial chats (for SSR or pre-loading) */
@@ -196,7 +200,24 @@ interface PlaygroundProviderProps {
 // Provider Component
 // =============================================================================
 
-export function PlaygroundProvider({
+const adapterKeys = new WeakMap<PlaygroundAdapters, number>();
+let nextAdapterKey = 0;
+
+function adapterKey(adapters: PlaygroundAdapters): number {
+  let key = adapterKeys.get(adapters);
+  if (key === undefined) {
+    key = nextAdapterKey++;
+    adapterKeys.set(adapters, key);
+  }
+  return key;
+}
+
+/** The key gives other adapters their own state, so nothing of the previous user carries over. */
+export function PlaygroundProvider(props: PlaygroundProviderProps) {
+  return <AdaptersPlaygroundProvider key={adapterKey(props.adapters)} {...props} />;
+}
+
+function AdaptersPlaygroundProvider({
   adapters,
   children,
   initialChats,
@@ -260,7 +281,6 @@ export function PlaygroundProvider({
 
   // Initialize from adapters
   useEffect(() => {
-    // Set when other adapters replace these: a slow answer must not show the previous user's data
     let cancelled = false;
 
     async function initialize() {
@@ -272,7 +292,8 @@ export function PlaygroundProvider({
         ]);
         if (cancelled) return;
 
-        dispatch({ type: 'SET_CHATS', payload: initialChatsRef.current ?? chats });
+        // Keep the chats that arrived from elsewhere while this was loading
+        dispatch({ type: 'MERGE_CHATS', payload: initialChatsRef.current ?? chats });
         dispatch({ type: 'SET_COMPUTERS', payload: computers });
         dispatch({ type: 'SET_MODELS', payload: models });
 

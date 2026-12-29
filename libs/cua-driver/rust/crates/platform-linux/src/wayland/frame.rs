@@ -171,12 +171,11 @@ impl DesktopFrame {
                         output.height
                     );
                 }
-                image = image::imageops::resize(
-                    &image,
-                    output.width,
-                    output.height,
-                    image::imageops::FilterType::Lanczos3,
-                );
+                image =
+                    crate::capture::pixels(crate::capture::rgba_frame(image).map_to_geometry(
+                        (output.width, output.height),
+                        image::imageops::FilterType::Lanczos3,
+                    )?)?;
             }
             let (left, top) = self.from_layout(output.x, output.y);
             image::imageops::replace(&mut canvas, &image, i64::from(left), i64::from(top));

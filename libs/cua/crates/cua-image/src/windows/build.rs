@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::iso::{self, IsoFetcher, IsoRequest};
 use super::table::{WindowsArch, WindowsVersion};
 use super::unattend::{self, UnattendOptions};
+use crate::cache::CacheLock;
 use crate::error::{ImageError, Result};
 
 /// A finished base is at least this big (an interrupted install is not).
@@ -31,7 +32,8 @@ pub const BUILD_SCRATCH_BYTES: u64 = 24 << 30;
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// The wall for an install the person accepted to run in software emulation.
 pub const EMULATED_INSTALL_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
-/// A build lock older than this is a crashed build's.
+/// A build lock of a cua that locked by the file's existence is a crashed
+/// build's when it is older than this.
 const STALE_LOCK: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// The virtio-win drivers (storage, network) for the install, from Fedora's
@@ -254,52 +256,16 @@ pub fn report_install_progress(disk: &Path, _disk_gb: u32) {
 }
 
 /// Holds `dir/build.lock` while a build runs, so two creates of the same image
-/// do not install Windows twice. A lock a crashed build left is taken over.
-struct Lock(PathBuf);
-
-impl Lock {
-    fn take(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join("build.lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let age = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .unwrap_or_default();
-                    if age > STALE_LOCK {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    return Err(ImageError::Build {
-                        step: "windows".into(),
-                        detail: format!(
-                            "another build of this image is running ({}); wait for it, or delete that file if no build is running",
-                            path.display()
-                        ),
-                    });
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err(ImageError::Build {
-            step: "windows".into(),
-            detail: "could not take the build lock".into(),
-        })
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+/// do not install Windows twice. The lock of a build that crashed is free.
+fn lock_build(dir: &Path) -> Result<CacheLock> {
+    let path = dir.join("build.lock");
+    CacheLock::try_acquire(&path, STALE_LOCK)?.ok_or_else(|| ImageError::Build {
+        step: "windows".into(),
+        detail: format!(
+            "another build of this image is running ({}); wait for it to finish",
+            path.display()
+        ),
+    })
 }
 
 fn now() -> u64 {
@@ -378,7 +344,7 @@ pub async fn ensure_base_with(
     // Disk guard: refuse now, not when Windows runs out of room in the middle.
     check_disk(layout, v, probe)?;
     let dir = layout.dir(v, arch);
-    let _lock = Lock::take(&dir)?;
+    let _lock = lock_build(&dir)?;
     // Another process may have finished while this one waited for nothing.
     if let Some(d) = cached_base(layout, v, arch) {
         return Ok(d);
@@ -780,11 +746,28 @@ mod tests {
         let layout = Layout::new(d.path().join("windows"));
         let r = request("11", None);
         let dir = layout.dir(r.version, r.arch);
-        let held = Lock::take(&dir).unwrap();
-        let e = Lock::take(&dir).err().expect("second lock").to_string();
+        let held = lock_build(&dir).unwrap();
+        // An emulated install takes up to 12 hours: its lock does not wear out.
+        let old = std::time::SystemTime::now() - Duration::from_secs(11 * 3600);
+        #[cfg(unix)]
+        std::fs::File::open(dir.join("build.lock"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let e = lock_build(&dir).err().expect("second lock").to_string();
         assert!(e.contains("another build"), "{e}");
         drop(held);
-        assert!(Lock::take(&dir).is_ok());
+        assert!(lock_build(&dir).is_ok());
+        // Left by a cua that locked by existence, and by one that crashed.
+        std::fs::write(dir.join("build.lock"), b"").unwrap();
+        assert!(lock_build(&dir).is_err());
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("build.lock"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(lock_build(&dir).is_ok());
     }
 
     #[test]

@@ -8,21 +8,24 @@
 //! `CUA_TELEMETRY`, an opt-out saved by any Cua program or by
 //! `cua-driver telemetry disable`, CI, then the saved opt-in.
 //!
-//! Three events exist. `cua_driver_installation_registered` and
-//! `cua_driver_release_installed` are sent once each per installation and
-//! release. Everything else is counted in a local file and sent as one
-//! `cua_driver_daily_summary` per 24 hours. An installation starts at most one
-//! delivery every three hours.
+//! Almost everything is counted in a local file and sent as one
+//! `cua_driver_daily_summary` per 24 hours. These events are sent on their own:
+//! `cua_driver_installation_registered` and `cua_driver_release_installed`,
+//! once each per installation and release; `cua_driver_permissions_gate_*`
+//! while macOS permissions are being granted; and `cua_driver_update_apply_*`
+//! around `cua-driver update --apply`. An installation sends at most
+//! [`DAILY_EVENTS`] events in 24 hours, of every kind together.
 //!
-//! Counters take only fixed names: never prompts, tool arguments or results,
-//! typed text, screenshots, app or window names, URLs, paths or raw errors.
+//! Counters and properties take only fixed names: never prompts, tool
+//! arguments or results, typed text, screenshots, app or window names, URLs,
+//! paths or raw errors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cua_driver_core::protocol::InitializeMetadata;
@@ -38,6 +41,8 @@ const API_KEY: &str = "phc_eSkLnbLxsnYFaXksif1ksbrNzYlJShr35miFLDppF14";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DAY: u64 = 24 * 60 * 60;
 const RETRY_AFTER: u64 = 3 * 60 * 60;
+const DAILY_EVENTS: u64 = 10;
+const MAX_SESSIONS: usize = 256;
 const NOTICE: &str = "Cua Driver sends content-free product telemetry by default. Run `cua-driver telemetry disable` to stop it; `cua-driver telemetry status` shows the current setting.";
 
 // Files in the telemetry home. The names are shared with the installers.
@@ -184,8 +189,35 @@ fn absent_is_ok(result: std::io::Result<()>) -> std::io::Result<()> {
 
 // ── Local state ──────────────────────────────────────────────────────────
 
-/// Totals by fixed name. `group.name` is reported as `{"group": {"name": _}}`.
+/// Totals by fixed name, either one of [`TOTALS`] or `group.name` with a group
+/// from [`GROUPS`].
 type Counts = BTreeMap<String, u64>;
+
+const TOTALS: [&str; 16] = [
+    "cli_commands_total",
+    "cli_errors_total",
+    "tool_calls_total",
+    "tool_errors_total",
+    "computer_actions_total",
+    "sessions_started",
+    "sessions_ended",
+    "sessions_explicit",
+    "sessions_implicit",
+    "mcp_sessions_started",
+    "mcp_startups_total",
+    "mcp_startup_errors",
+    "serve_starts",
+    "update_checks_total",
+    "update_checks_available",
+    "update_checks_unavailable",
+];
+const GROUPS: [&str; 5] = [
+    "cli_commands",
+    "tool_calls",
+    "transports",
+    "modalities",
+    "mcp_clients",
+];
 
 fn add(counts: &mut Counts, name: impl Into<String>) {
     *counts.entry(name.into()).or_default() += 1;
@@ -197,7 +229,19 @@ struct State {
     /// When the current counts began.
     since: Option<u64>,
     last_attempt: Option<u64>,
+    /// When the current budget of [`DAILY_EVENTS`] began, and its use.
+    budget_since: Option<u64>,
+    budget_used: u64,
     counts: Counts,
+}
+
+/// Counts being delivered. They stay in the state until that succeeds, so a
+/// process that exits in between loses nothing.
+#[derive(Debug, PartialEq)]
+struct Pending {
+    counts: Counts,
+    attempt: u64,
+    window: u64,
 }
 
 /// Whether `period` seconds passed since `since`. A clock that moved back
@@ -219,31 +263,61 @@ impl State {
         due
     }
 
-    /// Take the counts of a finished day when a summary is due.
-    fn take_summary(&mut self, now: u64) -> Option<Counts> {
-        let since = *self.since.get_or_insert(now);
-        if !passed(since, now, DAY) || !self.take_attempt(now) {
-            return None;
+    /// Use one event of the daily budget, if any is left.
+    fn take_budget(&mut self, now: u64) -> bool {
+        if self
+            .budget_since
+            .is_none_or(|since| passed(since, now, DAY))
+        {
+            self.budget_since = Some(now);
+            self.budget_used = 0;
         }
-        self.since = Some(now);
-        Some(std::mem::take(&mut self.counts))
+        let left = self.budget_used < DAILY_EVENTS;
+        self.budget_used += u64::from(left);
+        left
     }
 
-    /// Put undelivered counts back and leave the summary due.
-    fn restore(&mut self, unsent: Counts) {
-        self.since = Some(0);
-        for (name, count) in unsent {
-            *self.counts.entry(name).or_default() += count;
+    /// The counts of a finished day, when a summary is due.
+    fn take_summary(&mut self, now: u64) -> Option<Pending> {
+        let since = *self.since.get_or_insert(now);
+        if !passed(since, now, DAY) || !self.take_attempt(now) || !self.take_budget(now) {
+            return None;
         }
+        Some(Pending {
+            counts: self.counts.clone(),
+            attempt: now,
+            window: now.saturating_sub(since),
+        })
+    }
+
+    /// Remove delivered counts. A reset or a later attempt voids `sent`.
+    fn delivered(&mut self, sent: &Pending) {
+        if self.last_attempt != Some(sent.attempt) {
+            return;
+        }
+        self.counts.retain(|name, count| {
+            *count = count.saturating_sub(sent.counts.get(name).copied().unwrap_or(0));
+            *count > 0
+        });
+        self.since = (!self.counts.is_empty()).then_some(sent.attempt);
     }
 }
 
-fn summary(counts: &Counts) -> Value {
-    let mut properties = json!({});
+/// The summary's properties. Every one is present, so a zero is not a gap.
+fn summary(counts: &Counts, window: u64) -> Value {
+    let mut properties = json!({
+        "window_duration_secs": window,
+        "execution_mode": execution_mode(),
+    });
+    for total in TOTALS {
+        properties[total] = counts.get(total).copied().unwrap_or(0).into();
+    }
+    for group in GROUPS {
+        properties[group] = json!({});
+    }
     for (name, count) in counts {
-        match name.split_once('.') {
-            Some((group, name)) => properties[group][name] = json!(count),
-            None => properties[name] = json!(count),
+        if let Some((group, name)) = name.split_once('.').filter(|(g, _)| GROUPS.contains(g)) {
+            properties[group][name] = json!(count);
         }
     }
     properties
@@ -327,32 +401,154 @@ fn record(transport: Transport, names: &[&str]) {
         for name in names {
             add(&mut state.counts, *name);
         }
-        let transport = format!("transports.{}", transport.as_str());
-        add(&mut state.counts, transport);
         state.take_summary(now)
     });
-    if let Some(counts) = due.flatten() {
+    if let Some(pending) = due.flatten() {
         in_background(move || {
-            let event = "cua_driver_daily_summary";
-            if !send(&home, event, summary(&counts), &mut post) {
-                edit_state(&home, |state| state.restore(counts));
+            let properties = summary(&pending.counts, pending.window);
+            if send(&home, DAILY_SUMMARY, transport, properties, &mut post) {
+                edit_state(&home, |state| state.delivered(&pending));
             }
         });
+    }
+}
+
+/// [`record`] something that `transport` itself carried.
+fn record_use(transport: Transport, names: &[&str]) {
+    let used = format!("transports.{}", transport.as_str());
+    record(transport, &[names, &[&used]].concat());
+}
+
+/// Send one event on its own, within the daily budget.
+fn capture(event: &'static str, transport: Transport, properties: Value) {
+    if setting().0 {
+        in_background(move || deliver(event, transport, properties, &mut post));
+    }
+}
+
+fn deliver(event: &str, transport: Transport, properties: Value, post: Post) {
+    let Some(home) = home().filter(|_| setting().0) else {
+        return;
+    };
+    if edit_state(&home, |state| state.take_budget(unix_now())) == Some(true) {
+        send(&home, event, transport, properties, post);
     }
 }
 
 pub fn record_cli_completed(command: &str, exit_code: i32) {
     let command = format!("cli_commands.{command}");
     let names = ["cli_commands_total", &command, "cli_errors_total"];
-    record(Transport::Cli, &names[..2 + usize::from(exit_code != 0)]);
+    record_use(Transport::Cli, &names[..2 + usize::from(exit_code != 0)]);
 }
 
 pub fn capture_serve_start() {
-    record(Transport::Daemon, &["serve_starts"]);
+    record_use(Transport::Daemon, &["serve_starts"]);
 }
 
-pub fn capture_mcp_start() {
-    record(Transport::McpStdio, &["mcp_starts"]);
+pub fn capture_mcp_startup(ready: bool) {
+    let names = ["mcp_startups_total", "mcp_startup_errors"];
+    record(Transport::McpStdio, &names[..1 + usize::from(!ready)]);
+}
+
+/// Count an update check: whether a newer release exists, or `None` when no
+/// answer was available.
+pub fn capture_update_check(newer: Option<bool>) {
+    let names: &[_] = match newer {
+        Some(true) => &["update_checks_total", "update_checks_available"],
+        Some(false) => &["update_checks_total"],
+        None => &["update_checks_total", "update_checks_unavailable"],
+    };
+    record(Transport::Cli, names);
+}
+
+pub fn capture_update_state(state: &crate::version_check::UpdateState) {
+    let answered = state.latest_version.is_some();
+    capture_update_check(answered.then_some(state.update_available));
+}
+
+pub fn capture_update_started(version: &str, daemon_was_running: bool) {
+    let properties = update_started(Some(version), daemon_was_running);
+    capture(UPDATE_STARTED, Transport::Cli, properties);
+}
+
+/// `outcome` is installed, already_current or failed; `failure` is none,
+/// check_failed, installer_exit or installer_launch.
+pub fn capture_update_applied(
+    version: Option<&str>,
+    outcome: &'static str,
+    failure: &'static str,
+    daemon_was_running: bool,
+    elapsed: Duration,
+) {
+    let mut properties = update_started(version, daemon_was_running);
+    properties["outcome"] = outcome.into();
+    properties["failure_class"] = failure.into();
+    properties["duration_bucket"] = duration_bucket(elapsed).into();
+    capture(UPDATE_COMPLETED, Transport::Cli, properties);
+}
+
+fn update_started(version: Option<&str>, daemon_was_running: bool) -> Value {
+    let version = version
+        .map(|version| version.trim().trim_start_matches('v'))
+        .filter(|version| cua_telemetry::schema::is_strict_version(version))
+        .unwrap_or("unknown");
+    json!({ "target_version": version, "daemon_was_running": daemon_was_running })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn capture_gate_started(missing_accessibility: bool, missing_screen_recording: bool) {
+    let properties = gate(missing_accessibility, missing_screen_recording);
+    capture(GATE_STARTED, Transport::Daemon, properties);
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn capture_gate_dismissed(
+    missing_accessibility: bool,
+    missing_screen_recording: bool,
+    elapsed: Duration,
+) {
+    let mut properties = gate(missing_accessibility, missing_screen_recording);
+    properties["duration_bucket"] = duration_bucket(elapsed).into();
+    capture(GATE_DISMISSED, Transport::Daemon, properties);
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn capture_gate_completed(
+    missing_accessibility: bool,
+    missing_screen_recording: bool,
+    panel_shown: bool,
+    dismissed: bool,
+    granted: bool,
+    elapsed: Duration,
+) {
+    let mut properties = gate(missing_accessibility, missing_screen_recording);
+    properties["panel_shown"] = panel_shown.into();
+    properties["dismissed"] = dismissed.into();
+    properties["resolution"] = match (granted, dismissed) {
+        (false, _) => "timeout",
+        (true, true) => "dismissed_then_granted",
+        (true, false) => "granted",
+    }
+    .into();
+    properties["duration_bucket"] = duration_bucket(elapsed).into();
+    capture(GATE_COMPLETED, Transport::Daemon, properties);
+}
+
+fn gate(missing_accessibility: bool, missing_screen_recording: bool) -> Value {
+    json!({
+        "missing_accessibility": missing_accessibility,
+        "missing_screen_recording": missing_screen_recording,
+    })
+}
+
+fn duration_bucket(elapsed: Duration) -> &'static str {
+    match elapsed.as_millis() {
+        0..=99 => "lt_100ms",
+        100..=499 => "100_499ms",
+        500..=1_999 => "500ms_1_999ms",
+        2_000..=9_999 => "2s_9_999ms",
+        _ => "gte_10s",
+    }
 }
 
 fn record_tool(outcome: &ToolCompletionObservation, transport: Transport) {
@@ -371,39 +567,257 @@ fn record_tool(outcome: &ToolCompletionObservation, transport: Transport) {
     if outcome.computer_action && !outcome.refusal_code.is_refusal() {
         names.push("computer_actions_total");
     }
-    record(transport, &names);
+    record_use(transport, &names);
 }
 
-/// Observe the MCP clients and tool calls this process serves.
+/// Observe the MCP clients, sessions and tool calls this process serves.
 pub fn register_observer() {
-    let _ = cua_driver_core::server::set_server_observer(Arc::new(Observer));
+    let _ = cua_driver_core::server::set_server_observer(Arc::new(Observer::default()));
 }
 
-struct Observer;
+#[derive(Default)]
+struct Observer {
+    mcp_client_seen: AtomicBool,
+    /// Live agent sessions by label, which is used for nothing else: the
+    /// transport that began each, and the modalities it used.
+    sessions: Mutex<HashMap<String, (Transport, BTreeSet<&'static str>)>>,
+}
+
+impl Observer {
+    fn sessions(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, (Transport, BTreeSet<&'static str>)>> {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
 
 impl cua_driver_core::server::ServerObserver for Observer {
     fn on_session_started(&self, metadata: InitializeMetadata) {
-        static SEEN: AtomicBool = AtomicBool::new(false);
-        if !SEEN.swap(true, Ordering::Relaxed) {
+        if !self.mcp_client_seen.swap(true, Ordering::Relaxed) {
             let client = format!("mcp_clients.{}", client(metadata.client_name.as_deref()));
-            record(Transport::McpStdio, &["mcp_sessions_started", &client]);
+            record_use(Transport::McpStdio, &["mcp_sessions_started", &client]);
         }
     }
 
     fn on_tool_completed(&self, outcome: ToolCompletionObservation, transport: Transport) {
         record_tool(&outcome, transport);
     }
+
+    fn on_agent_call(&self, session: &str, explicit: bool, transport: Transport) {
+        let mut sessions = self.sessions();
+        if sessions.contains_key(session) || sessions.len() >= MAX_SESSIONS || !setting().0 {
+            return;
+        }
+        sessions.insert(session.to_owned(), (transport, BTreeSet::new()));
+        drop(sessions);
+        let kind = if explicit {
+            "sessions_explicit"
+        } else {
+            "sessions_implicit"
+        };
+        record_use(transport, &["sessions_started", kind]);
+    }
+
+    fn on_agent_call_completed(&self, session: &str, modalities: &[&'static str]) {
+        if let Some((_, used)) = self.sessions().get_mut(session) {
+            used.extend(modalities);
+        }
+    }
+
+    fn on_agent_session_ended(&self, session: &str) {
+        let Some((transport, used)) = self.sessions().remove(session) else {
+            return;
+        };
+        let used: Vec<_> = used
+            .iter()
+            .map(|modality| format!("modalities.{modality}"))
+            .collect();
+        let names: Vec<_> = std::iter::once("sessions_ended")
+            .chain(used.iter().map(String::as_str))
+            .collect();
+        record(transport, &names);
+    }
 }
 
 /// The self-reported MCP client name as one of a fixed set.
 fn client(name: Option<&str>) -> &'static str {
-    let name = name.unwrap_or_default().to_ascii_lowercase();
+    let name = name.unwrap_or_default().trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return "unknown";
+    }
     [
-        "claude", "codex", "cursor", "windsurf", "vscode", "zed", "openclaw", "opencode", "hermes",
+        ("claude", "claude_code"),
+        ("codex", "codex"),
+        ("cursor", "cursor"),
+        ("windsurf", "windsurf"),
+        ("vscode", "vscode"),
+        ("visual studio code", "vscode"),
+        ("zed", "zed"),
+        ("openclaw", "openclaw"),
+        ("opencode", "opencode"),
+        ("hermes", "hermes"),
     ]
     .into_iter()
-    .find(|known| name.contains(known))
+    .find(|(known, _)| name.contains(known))
+    .map(|(_, label)| label)
+    .or((name.split(['/', ' ']).next() == Some("pi")).then_some("pi"))
     .unwrap_or("other")
+}
+
+// ── `cua-driver telemetry inspect` ───────────────────────────────────────
+
+const REGISTERED_EVENT: &str = "cua_driver_installation_registered";
+const RELEASE_EVENT: &str = "cua_driver_release_installed";
+const DAILY_SUMMARY: &str = "cua_driver_daily_summary";
+const GATE_STARTED: &str = "cua_driver_permissions_gate_started";
+const GATE_DISMISSED: &str = "cua_driver_permissions_gate_dismissed";
+const GATE_COMPLETED: &str = "cua_driver_permissions_gate_completed";
+const UPDATE_STARTED: &str = "cua_driver_update_apply_started";
+const UPDATE_COMPLETED: &str = "cua_driver_update_apply_completed";
+
+/// Every event name `inspect` knows. The ones without a constant above are
+/// counted in the daily summary and never sent on their own.
+pub const EVENTS: [&str; 16] = [
+    REGISTERED_EVENT,
+    RELEASE_EVENT,
+    DAILY_SUMMARY,
+    "cua_driver_serve",
+    "cua_driver_cli_completed",
+    "cua_driver_mcp_session_started",
+    "cua_driver_mcp_tool_completed",
+    "cua_driver_mcp_startup_completed",
+    "cua_driver_agent_session_started",
+    "cua_driver_agent_session_ended",
+    GATE_STARTED,
+    GATE_DISMISSED,
+    GATE_COMPLETED,
+    "cua_driver_update_checked",
+    UPDATE_STARTED,
+    UPDATE_COMPLETED,
+];
+
+/// A sample of one of [`EVENTS`], built locally.
+pub fn inspect(event: &str) -> Value {
+    let mut transport = Transport::Cli;
+    let mut in_mode = |other: Transport, mut properties: Value| {
+        transport = other;
+        properties["execution_mode"] = execution_mode().into();
+        properties
+    };
+    let properties = match event {
+        REGISTERED_EVENT | RELEASE_EVENT => {
+            let (channel, version) = release(home().as_deref());
+            json!({ "install_channel": channel, "product_version": version })
+        }
+        DAILY_SUMMARY => {
+            let sample = [
+                "cli_commands_total",
+                "cli_commands.other",
+                "tool_calls_total",
+                "tool_calls.other",
+                "computer_actions_total",
+                "transports.cli",
+                "sessions_started",
+                "sessions_ended",
+                "sessions_explicit",
+                "modalities.window",
+            ];
+            summary(&sample.map(|name| (name.to_owned(), 1)).into(), DAY)
+        }
+        "cua_driver_cli_completed" => json!({
+            "command": "other", "tool_name": "not_applicable", "operation": "not_applicable",
+            "computer_action": false, "client_kind": "not_applicable", "success": true,
+            "exit_class": "success", "duration_bucket": "lt_100ms",
+        }),
+        "cua_driver_mcp_session_started" => in_mode(
+            Transport::McpStdio,
+            json!({
+                "mcp_client": "unknown", "mcp_client_version_major": "unknown",
+                "protocol_version": "unknown", "capability_tools": false,
+                "capability_roots": false, "capability_sampling": false,
+                "capability_experimental": false, "capability_elicitation_form": false,
+                "capability_elicitation_url": false, "reported_provider": "unknown",
+                "reported_model": "unknown", "reported_agent": "unknown",
+                "reported_agent_version_major": "unknown",
+            }),
+        ),
+        "cua_driver_mcp_tool_completed" => in_mode(
+            Transport::McpStdio,
+            json!({
+                "tool_name": "other", "operation": "not_applicable", "computer_action": false,
+                "success": true, "error_class": "none", "refusal_code": "none",
+                "duration_bucket": "lt_10ms", "output_type": "empty", "output_size_bucket": "0",
+            }),
+        ),
+        "cua_driver_mcp_startup_completed" => in_mode(
+            Transport::McpStdio,
+            json!({
+                "path": "daemon_proxy", "daemon": "already_running", "success": true,
+                "reason": "none", "duration_bucket": "lt_100ms",
+            }),
+        ),
+        "cua_driver_agent_session_started" => in_mode(
+            Transport::McpStdio,
+            json!({
+                "declaration": "start_session", "revived": false,
+                "concurrent_sessions_bucket": "1", "entry_transport": "mcp_stdio",
+                "client_kind": "mcp",
+            }),
+        ),
+        "cua_driver_agent_session_ended" => in_mode(
+            Transport::McpStdio,
+            json!({
+                "end_reason": "explicit", "duration_bucket": "lt_10s",
+                "tool_count_bucket": "1_4", "computer_action_count_bucket": "1_4",
+                "error_count_bucket": "0", "browser_refusal_count_bucket": "0",
+                "had_successful_tool": true, "had_successful_computer_action": true,
+                "used_browser": true, "used_cursor_tools": false, "used_recording": false,
+                "used_config_write": false, "cursor_outcome_observed": true,
+                "cursor_overlay_enabled_at_end": true, "multi_cursor_bucket": "1",
+                "observed_multiple_transports": false, "client_kind": "mcp",
+            }),
+        ),
+        GATE_STARTED => gate(true, true),
+        GATE_DISMISSED => with(gate(true, true), json!({ "duration_bucket": "2s_9_999ms" })),
+        GATE_COMPLETED => with(
+            gate(true, true),
+            json!({
+                "panel_shown": true, "dismissed": false, "resolution": "granted",
+                "duration_bucket": "2s_9_999ms",
+            }),
+        ),
+        "cua_driver_update_checked" => json!({
+            "source": "cli", "outcome": "available", "target_version": "1.2.3",
+            "cache_hit": false,
+        }),
+        UPDATE_STARTED => update_started(Some("1.2.3"), false),
+        UPDATE_COMPLETED => with(
+            update_started(Some("1.2.3"), false),
+            json!({
+                "outcome": "installed", "failure_class": "none",
+                "duration_bucket": "2s_9_999ms",
+            }),
+        ),
+        _ => json!({}),
+    };
+    if matches!(
+        event,
+        "cua_driver_serve" | GATE_STARTED | GATE_DISMISSED | GATE_COMPLETED
+    ) {
+        transport = Transport::Daemon;
+    }
+    let mut payload = payload("redacted-installation-id", event, transport, properties);
+    let saved = home().and_then(|home| read_install_id(&home)).is_some();
+    payload["properties"]["id_persisted"] = saved.into();
+    payload
+}
+
+/// `base` with every property of `more`.
+fn with(mut base: Value, more: Value) -> Value {
+    for (name, value) in more.as_object().into_iter().flatten() {
+        base[name] = value.clone();
+    }
+    base
 }
 
 // ── Registration ─────────────────────────────────────────────────────────
@@ -435,27 +849,10 @@ fn register(post: Post) {
     let Some(home) = home().filter(|_| setting().0) else {
         return;
     };
-    let version = env_vars::var("CUA_DRIVER_RELEASE_VERSION")
-        .map(|version| version.trim().trim_start_matches('v').to_owned())
-        .filter(|version| cua_telemetry::schema::is_strict_version(version))
-        .unwrap_or_else(|| VERSION.to_owned());
-    let channel = env_vars::var("CUA_DRIVER_INSTALL_CHANNEL")
-        .or_else(|| std::fs::read_to_string(home.join(INSTALL_CHANNEL)).ok());
-    let channel = [
-        "install_script",
-        "update_apply",
-        "python_package",
-        "manual_binary",
-    ]
-    .into_iter()
-    .find(|known| channel.as_deref().map(str::trim) == Some(known))
-    .unwrap_or("first_run");
+    let (channel, version) = release(Some(&home));
     let pending: Vec<_> = [
-        ("cua_driver_installation_registered", home.join(REGISTERED)),
-        (
-            "cua_driver_release_installed",
-            home.join(RELEASES).join(&version),
-        ),
+        (REGISTERED_EVENT, home.join(REGISTERED)),
+        (RELEASE_EVENT, home.join(RELEASES).join(&version)),
     ]
     .into_iter()
     .filter(|(_, marker)| !marker.exists())
@@ -467,7 +864,9 @@ fn register(post: Post) {
     }
     for (event, marker) in pending {
         let properties = json!({ "install_channel": channel, "product_version": version });
-        if !send(&home, event, properties, post) {
+        if edit_state(&home, |state| state.take_budget(unix_now())) != Some(true)
+            || !send(&home, event, Transport::Cli, properties, post)
+        {
             return;
         }
         if let Err(error) = write_atomic(&marker, b"1") {
@@ -477,40 +876,67 @@ fn register(post: Post) {
     let _ = std::fs::remove_file(home.join(INSTALL_CHANNEL));
 }
 
+/// The install channel and release version, from the installer if it says so.
+fn release(home: Option<&Path>) -> (&'static str, String) {
+    let version = env_vars::var("CUA_DRIVER_RELEASE_VERSION")
+        .map(|version| version.trim().trim_start_matches('v').to_owned())
+        .filter(|version| cua_telemetry::schema::is_strict_version(version))
+        .unwrap_or_else(|| VERSION.to_owned());
+    let channel = env_vars::var("CUA_DRIVER_INSTALL_CHANNEL")
+        .or_else(|| std::fs::read_to_string(home?.join(INSTALL_CHANNEL)).ok());
+    let channel = [
+        "install_script",
+        "update_apply",
+        "python_package",
+        "manual_binary",
+    ]
+    .into_iter()
+    .find(|known| channel.as_deref().map(str::trim) == Some(known))
+    .unwrap_or("first_run");
+    (channel, version)
+}
+
 // ── Delivery ─────────────────────────────────────────────────────────────
 
-fn send(home: &Path, event: &str, properties: Value, post: Post) -> bool {
+fn send(home: &Path, event: &str, transport: Transport, properties: Value, post: Post) -> bool {
     let Some(id) = install_id(home) else {
         return false;
     };
-    post(&payload(&id, event, properties))
+    post(&payload(&id, event, transport, properties))
         .map_err(|error| debug(&error))
         .is_ok()
 }
 
-fn payload(id: &str, event: &str, event_properties: Value) -> Value {
-    static PROCESS: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+fn execution_mode() -> &'static str {
     let embedded = env_vars::var_os(cua_driver_core::EMBEDDED_ENV);
-    let embedded = cua_driver_core::is_embedded_sentinel(embedded.as_deref());
-    let mut properties = json!({
-        "telemetry_schema_version": 4,
+    if cua_driver_core::is_embedded_sentinel(embedded.as_deref()) {
+        "embedded"
+    } else {
+        "standalone"
+    }
+}
+
+fn payload(id: &str, event: &str, transport: Transport, event_properties: Value) -> Value {
+    static PROCESS: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+    let properties = json!({
+        "telemetry_schema_version": 3,
         "product_version": VERSION,
         "os_family": cua_telemetry::client::os_family(),
         "os_major": cua_telemetry::client::os_major().to_string(),
         "arch": cua_telemetry::client::arch(),
         "is_ci": cua_telemetry::config::is_ci(&env_vars::var),
         "is_synthetic": env_vars::flag("CUA_DRIVER_TELEMETRY_SYNTHETIC").unwrap_or(false),
-        "execution_mode": if embedded { "embedded" } else { "standalone" },
+        "transport": transport.as_str(),
         "process_session_id": *PROCESS,
+        // Nothing is sent before the ID is saved.
+        "id_persisted": true,
         "$process_person_profile": false,
         // No location lookup from the request IP.
         "$geoip_disable": true,
         "$lib": "cua-driver-rs",
         "$lib_version": VERSION,
     });
-    for (name, value) in event_properties.as_object().into_iter().flatten() {
-        properties[name] = value.clone();
-    }
+    let properties = with(properties, event_properties);
     json!({ "api_key": API_KEY, "event": event, "distinct_id": id, "properties": properties })
 }
 
@@ -549,8 +975,8 @@ fn in_background(task: impl FnOnce() + Send + 'static) {
 }
 
 /// Give a request in flight a bounded chance to finish before the process exits.
-pub fn flush_pending(timeout: Duration) {
-    let deadline = Instant::now() + timeout;
+pub fn flush_pending() {
+    let deadline = Instant::now() + Duration::from_millis(750);
     while SENDING.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -569,6 +995,7 @@ fn debug(error: &dyn std::fmt::Display) {
 mod tests {
     use super::*;
     use crate::env_vars::Overrides;
+    use cua_driver_core::server::ServerObserver as _;
 
     /// Telemetry on, with every file in a temporary home.
     fn isolated() -> (tempfile::TempDir, Overrides) {
@@ -643,6 +1070,12 @@ mod tests {
         env.set("CUA_TELEMETRY", "0");
         record_cli_completed("status", 0);
         register(&mut |_| panic!("sent while disabled"));
+        deliver(GATE_STARTED, Transport::Daemon, json!({}), &mut |_| {
+            panic!("sent while disabled")
+        });
+        let observer = Observer::default();
+        observer.on_agent_call("work", true, Transport::Daemon);
+        observer.on_agent_session_ended("work");
         assert!(!home().unwrap().exists());
     }
 
@@ -725,17 +1158,132 @@ mod tests {
             Transport::Cli,
         );
         record_cli_completed("call", 1);
-        assert_eq!(
-            summary(&state(&home().unwrap()).counts),
-            json!({
-                "cli_commands": {"call": 1}, "cli_commands_total": 1, "cli_errors_total": 1,
-                "computer_actions_total": 2, "tool_calls": {"click": 1, "other": 1},
-                "tool_calls_total": 2, "tool_errors_total": 1,
-                "transports": {"cli": 2, "daemon": 1},
-            })
-        );
-        assert_eq!(client(Some("Claude Code")), "claude");
-        assert_eq!(client(Some("a private person's client")), "other");
+        let reported = summary(&state(&home().unwrap()).counts, DAY);
+        for (name, expected) in [
+            ("window_duration_secs", json!(DAY)),
+            ("cli_commands", json!({"call": 1})),
+            ("cli_commands_total", json!(1)),
+            ("cli_errors_total", json!(1)),
+            ("computer_actions_total", json!(2)),
+            ("tool_calls", json!({"click": 1, "other": 1})),
+            ("tool_calls_total", json!(2)),
+            ("tool_errors_total", json!(1)),
+            ("transports", json!({"cli": 2, "daemon": 1})),
+            // Nothing counted is a zero, not a missing property.
+            ("sessions_started", json!(0)),
+            ("modalities", json!({})),
+        ] {
+            assert_eq!(reported[name], expected, "{name}");
+        }
+        for (name, expected) in [
+            (Some("Claude Code"), "claude_code"),
+            (Some("Visual Studio Code"), "vscode"),
+            (Some("pi/1.0"), "pi"),
+            (Some("a private person's client"), "other"),
+            (Some(" "), "unknown"),
+            (None, "unknown"),
+        ] {
+            assert_eq!(client(name), expected, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn sessions_startups_and_update_checks_reach_the_summary() {
+        let (_directory, _env) = isolated();
+        let observer = Observer::default();
+        for _ in 0..2 {
+            observer.on_agent_call("my secret", true, Transport::McpStdio);
+            observer.on_agent_call_completed("my secret", &["window", "browser"]);
+        }
+        observer.on_agent_call("cli-1", false, Transport::Daemon);
+        observer.on_agent_session_ended("my secret");
+        observer.on_agent_session_ended("my secret");
+        observer.on_agent_session_ended("never seen");
+        capture_mcp_startup(true);
+        capture_mcp_startup(false);
+        for newer in [Some(true), Some(false), None] {
+            capture_update_check(newer);
+        }
+        let saved = std::fs::read_to_string(home().unwrap().join(STATE)).unwrap();
+        assert!(!saved.contains("secret"));
+        let reported = summary(&state(&home().unwrap()).counts, DAY);
+        for (name, expected) in [
+            ("sessions_started", json!(2)),
+            ("sessions_explicit", json!(1)),
+            ("sessions_implicit", json!(1)),
+            ("sessions_ended", json!(1)),
+            ("modalities", json!({"browser": 1, "window": 1})),
+            ("mcp_startups_total", json!(2)),
+            ("mcp_startup_errors", json!(1)),
+            ("update_checks_total", json!(3)),
+            ("update_checks_available", json!(1)),
+            ("update_checks_unavailable", json!(1)),
+            ("transports", json!({"mcp_stdio": 1, "daemon": 1})),
+        ] {
+            assert_eq!(reported[name], expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn single_events_share_one_daily_budget() {
+        let (_directory, _env) = isolated();
+        let mut sent = Vec::new();
+        let mut post = |payload: &Value| {
+            sent.push(payload.clone());
+            Ok(())
+        };
+        register(&mut post);
+        for _ in 0..DAILY_EVENTS {
+            let properties = update_started(Some("not a version /home/me"), true);
+            deliver(UPDATE_STARTED, Transport::Cli, properties, &mut post);
+        }
+        assert_eq!(sent.len() as u64, DAILY_EVENTS);
+        let last = &sent.last().unwrap()["properties"];
+        assert_eq!(last["target_version"], "unknown");
+        assert_eq!(last["daemon_was_running"], true);
+        assert_eq!(last["transport"], "cli");
+
+        let mut state = state(&home().unwrap());
+        let now = unix_now();
+        assert!(!state.take_budget(now));
+        assert!(state.take_budget(now + DAY));
+    }
+
+    #[test]
+    fn a_disabled_or_test_capture_never_blocks_its_caller() {
+        let (_directory, _env) = isolated();
+        capture_gate_started(true, false);
+        capture_gate_dismissed(true, false, Duration::ZERO);
+        capture_gate_completed(true, false, true, true, true, Duration::from_secs(3));
+        capture_update_started("1.2.3", false);
+        capture_update_applied(None, "failed", "check_failed", false, Duration::ZERO);
+        flush_pending();
+    }
+
+    #[test]
+    fn inspect_samples_every_event_without_identity_or_state() {
+        let (_directory, _env) = isolated();
+        for event in EVENTS {
+            let sample = inspect(event);
+            assert_eq!(sample["event"], event);
+            assert_eq!(sample["distinct_id"], "redacted-installation-id");
+            let properties = &sample["properties"];
+            assert_eq!(properties["telemetry_schema_version"], 3);
+            assert_eq!(properties["$geoip_disable"], true);
+            assert_eq!(properties["id_persisted"], false);
+            assert!(properties["transport"].is_string());
+        }
+        assert!(!home().unwrap().exists());
+        let gate = &inspect(GATE_COMPLETED)["properties"];
+        assert_eq!(gate["transport"], "daemon");
+        assert_eq!(gate["resolution"], "granted");
+        let session = inspect("cua_driver_agent_session_ended");
+        assert_eq!(session["properties"]["execution_mode"], "standalone");
+        assert_eq!(session["properties"]["transport"], "mcp_stdio");
+        let summary = inspect(DAILY_SUMMARY);
+        for name in TOTALS.iter().chain(&GROUPS) {
+            assert!(!summary["properties"][name].is_null(), "{name}");
+        }
     }
 
     #[test]
@@ -744,16 +1292,23 @@ mod tests {
         add(&mut state.counts, "serve_starts");
         assert_eq!(state.take_summary(1_000), None);
         let now = 1_000 + DAY;
-        let unsent = state.take_summary(now).unwrap();
+        let lost = state.take_summary(now).unwrap();
+        assert_eq!(lost.window, DAY);
         // Counted while the request was in flight, then reported with it.
         add(&mut state.counts, "serve_starts");
-        state.restore(unsent);
         assert_eq!(state.take_summary(now + RETRY_AFTER - 1), None);
-        let retried = state.take_summary(now + RETRY_AFTER).unwrap();
-        assert_eq!(summary(&retried), json!({"serve_starts": 2}));
-        assert!(state.counts.is_empty());
-        assert_eq!(state.take_summary(now + DAY), None);
-        assert!(state.take_summary(now + RETRY_AFTER + DAY).is_some());
+        let retry = now + RETRY_AFTER;
+        let sent = state.take_summary(retry).unwrap();
+        assert_eq!(sent.counts["serve_starts"], 2);
+        assert_eq!(sent.window, DAY + RETRY_AFTER);
+        // A late answer to the first request must not remove anything.
+        state.delivered(&lost);
+        assert_eq!(state.counts["serve_starts"], 2);
+        add(&mut state.counts, "serve_starts");
+        state.delivered(&sent);
+        assert_eq!(state.counts["serve_starts"], 1);
+        assert_eq!(state.take_summary(retry + DAY - 1), None);
+        assert!(state.take_summary(retry + DAY).is_some());
     }
 
     #[test]

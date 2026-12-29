@@ -30,6 +30,13 @@
     },
     {
      "default_value": false,
+     "help": "Earlier spelling of the packed surface in a runtime this process owns",
+     "hidden": true,
+     "name": "live",
+     "short_name": null
+    },
+    {
+     "default_value": false,
      "help": "Allow explicit app focus, foreground input and screen crops, in a runtime this process owns. Default delivery is background",
      "hidden": false,
      "name": "foreground",
@@ -154,6 +161,171 @@
      "repeatable": false,
      "short_name": null,
      "type": "string"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Earlier spelling of `mcp --pid`",
+   "after_help": "",
+   "arguments": [],
+   "discussion": "",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Own the runtime in this MCP process. On macOS, desktop permissions then attach to the process that launched it",
+     "hidden": false,
+     "name": "direct",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note",
+     "hidden": false,
+     "name": "text-only",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "List the full registry, including the individual browser tools",
+     "hidden": false,
+     "name": "legacy-mcp",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Earlier spelling of the packed surface in a runtime this process owns",
+     "hidden": true,
+     "name": "live",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow explicit app focus, foreground input and screen crops, in a runtime this process owns. Default delivery is background",
+     "hidden": false,
+     "name": "foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow apps focus, browser targeting and DevTools setup to bring windows forward. Computer input stays in the background",
+     "hidden": false,
+     "name": "allow-foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Run embedded in a host app: inherit its permission grants, and never prompt or relaunch. MCP then needs --direct, or the host's service through --socket. Also CUA_DRIVER_EMBEDDED=1",
+     "hidden": false,
+     "name": "embedded",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Disable the agent cursor overlay for this runtime",
+     "hidden": false,
+     "name": "no-overlay",
+     "short_name": null
+    }
+   ],
+   "hidden": true,
+   "name": "live",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Connect to a daemon on this socket or named pipe",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile",
+     "hidden": false,
+     "is_optional": true,
+     "name": "grant",
+     "possible_values": [],
+     "repeatable": true,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Default screenshot format for computer and browser. Overrides image.format for this connection",
+     "hidden": false,
+     "is_optional": true,
+     "name": "image-format",
+     "possible_values": [
+      "png",
+      "jpeg"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Default JPEG quality (1 to 95). Overrides image.quality for this connection",
+     "hidden": false,
+     "is_optional": true,
+     "name": "image-quality",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "Host bundle id label echoed in check_permissions output (embedded mode)",
+     "hidden": false,
+     "is_optional": true,
+     "name": "host-bundle-id",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "How long an idle agent cursor stays visible, in milliseconds. 0 never hides it",
+     "hidden": false,
+     "is_optional": true,
+     "name": "idle-hide-ms",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "number"
+    },
+    {
+     "default_value": null,
+     "help": "on moves the agent cursor without gliding; auto and off glide",
+     "hidden": false,
+     "is_optional": true,
+     "name": "cursor-reduced-motion",
+     "possible_values": [
+      "auto",
+      "on",
+      "off"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Serve only the live computer tool, locked to this process. Owns its runtime on every platform",
+     "hidden": false,
+     "is_optional": false,
+     "name": "pid",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
     }
    ],
    "subcommand_optional": false,
@@ -1431,6 +1603,55 @@
      "subcommands": []
     },
     {
+     "abstract": "Print a sample of an event. Sends nothing",
+     "after_help": "Examples:\n  # See what the daily summary contains\n  cua-driver telemetry inspect cua_driver_daily_summary",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Event name",
+       "hidden": false,
+       "is_optional": false,
+       "name": "EVENT",
+       "possible_values": [
+        "cua_driver_installation_registered",
+        "cua_driver_release_installed",
+        "cua_driver_daily_summary",
+        "cua_driver_serve",
+        "cua_driver_cli_completed",
+        "cua_driver_mcp_session_started",
+        "cua_driver_mcp_tool_completed",
+        "cua_driver_mcp_startup_completed",
+        "cua_driver_agent_session_started",
+        "cua_driver_agent_session_ended",
+        "cua_driver_permissions_gate_started",
+        "cua_driver_permissions_gate_dismissed",
+        "cua_driver_permissions_gate_completed",
+        "cua_driver_update_checked",
+        "cua_driver_update_apply_started",
+        "cua_driver_update_apply_completed"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "The sample has the properties the event carries, with fixed example values and no installation ID. Most of these are only ever counted in cua_driver_daily_summary.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit JSON. The output is always JSON",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "inspect",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
      "abstract": "Erase the installation ID and event markers. Keeps the preference",
      "after_help": "Examples:\n  # Erase the installation ID\n  cua-driver telemetry reset-id",
      "arguments": [],
@@ -1457,10 +1678,374 @@
    ]
   },
   {
-   "abstract": "Check permissions, the desktop backend, the daemon and screen capture",
-   "after_help": "Examples:\n  # Run the checks\n  cua-driver doctor\n  # Emit the report as JSON\n  cua-driver doctor --json",
+   "abstract": "Check for an update and optionally apply it",
+   "after_help": "Examples:\n  # Check and print the install command\n  cua-driver update\n  # Install the latest release\n  cua-driver update --apply",
    "arguments": [],
-   "discussion": "Exits non-zero when any check is an error.",
+   "discussion": "--apply runs the canonical installer script for this platform, pinned to the version the check found. A Driver that pacman, pip or a host app installed reports how to update it instead.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Download and install the latest release when one is available",
+     "hidden": false,
+     "name": "apply",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Emit the structured update-state payload",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "update",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Check whether a newer cua-driver release is available",
+   "after_help": "Examples:\n  # Check for a newer release\n  cua-driver check-update\n  # Check now, as JSON\n  cua-driver check-update --json --no-cache",
+   "arguments": [],
+   "discussion": "Read-only. Exits non-zero only when the lookup fails and no cached answer can stand in.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit a machine-readable JSON payload",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Skip the 1-hour on-disk cache and look up the latest release again",
+     "hidden": false,
+     "name": "no-cache",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "check-update",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Inspect or change the stable/nightly update channel",
+   "after_help": "Examples:\n  # Show the selected release channel\n  cua-driver channel",
+   "arguments": [],
+   "discussion": "Selection is persistent but never installs by itself; use cua-driver update --apply after changing it. Without a subcommand, shows the channels.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit machine-readable channel state",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "channel",
+   "options": [],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Show the selected and current release channels. The default subcommand",
+     "after_help": "Examples:\n  # Show the channels as JSON\n  cua-driver channel status --json",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable channel state",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "status",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Save stable or nightly as the update channel",
+     "after_help": "Examples:\n  # Follow nightly builds (then run update --apply)\n  cua-driver channel set nightly",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Release channel",
+       "hidden": false,
+       "is_optional": false,
+       "name": "channel",
+       "possible_values": [
+        "stable",
+        "nightly"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable channel state",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "set",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Connect Claude Code, Codex, Cursor and Factory Droid to Cua Driver",
+   "after_help": "Examples:\n  # Connect every agent found on this computer\n  cua-driver connect\n  # Show what would change for Claude Code\n  cua-driver connect claude --dry-run\n  # Print the result for each agent as JSON\n  cua-driver connect --json\n  # Switch agents that use another Cua Driver to this one\n  cua-driver connect --replace",
+   "arguments": [
+    {
+     "default_value": null,
+     "help": "Connect only these agents (claude, codex, cursor or droid). Default: every agent found",
+     "hidden": false,
+     "is_optional": true,
+     "name": "clients",
+     "possible_values": [],
+     "repeatable": true,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "discussion": "Registers one server named cua-driver with each agent found (through the agent's own CLI, or by merging into Cursor's or Droid's mcp.json without touching other entries) and installs the skill pack. For Droid it also rates each action tool medium in ~/.factory/settings.json, so `droid exec --auto medium` runs them. An agent already connected, including under the older Claude Code name cua-computer-use, is left alone, so it is safe to run again. An agent whose cua-driver server launches a different Cua Driver, such as the one inside Cua Spaces, is reported and left as is unless --replace is given. One agent failing does not stop the others; the exit code is non-zero only when an agent was found and none could be connected.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Show what would be connected without changing anything",
+     "hidden": false,
+     "name": "dry-run",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Switch an agent that uses another Cua Driver, such as the one inside Cua Spaces, to this one",
+     "hidden": false,
+     "name": "replace",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Emit machine-readable output",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "connect",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Same as naming the agent. Repeat for several",
+     "hidden": false,
+     "is_optional": true,
+     "name": "client",
+     "possible_values": [],
+     "repeatable": true,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Print the MCP setup for one client and install its skill pack",
+   "after_help": "Examples:\n  # Print a generic mcpServers entry\n  cua-driver mcp-config\n  # Print setup for Codex and install its skill pack\n  cua-driver mcp-config codex\n  # Print setup for Codex only\n  cua-driver mcp-config --client codex --no-skills",
+   "arguments": [
+    {
+     "default_value": null,
+     "help": "Client to print configuration for",
+     "hidden": false,
+     "is_optional": true,
+     "name": "client",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "discussion": "Clients: claude, codex, cursor, antigravity, openclaw, opencode, hermes, pi, prime-agent, qwen, droid, zcode and deepseek-harness. Without one, prints a generic mcpServers entry. A named client also gets the cua-driver skill pack (not qwen, droid or zcode, which have no skills folder), and one line on stderr says where.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Do not install the cua-driver skill pack for the client",
+     "hidden": false,
+     "name": "no-skills",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "mcp-config",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Same as naming the client",
+     "hidden": false,
+     "is_optional": true,
+     "name": "client",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Install, update, inspect, or remove the optional agent skill pack",
+   "after_help": "Examples:\n  # Report skill-pack state\n  cua-driver skills",
+   "arguments": [],
+   "discussion": "Without a subcommand, reports the state of the pack and its links.",
+   "flags": [],
+   "hidden": false,
+   "name": "skills",
+   "options": [],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Fetch the versioned skill pack and link detected agents",
+     "after_help": "Examples:\n  # Install the skill pack and link detected agents\n  cua-driver skills install\n  # Install the latest skill pack from main\n  cua-driver skills install --from main",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Keep platform-specific skill files for every platform",
+       "hidden": false,
+       "name": "all-platforms",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Re-fetch the skill pack even when a local copy exists",
+       "hidden": false,
+       "name": "force",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "install",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Fetch from the main branch instead of the tagged release",
+       "hidden": false,
+       "is_optional": true,
+       "name": "from",
+       "possible_values": [
+        "main"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Refresh the local skill pack and links",
+     "after_help": "Examples:\n  # Refresh the skill pack and links\n  cua-driver skills update",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Keep platform-specific skill files for every platform",
+       "hidden": false,
+       "name": "all-platforms",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "update",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Fetch from the main branch instead of the tagged release",
+       "hidden": false,
+       "is_optional": true,
+       "name": "from",
+       "possible_values": [
+        "main"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Remove agent skill links",
+     "after_help": "Examples:\n  # Remove the links and the local copy\n  cua-driver skills uninstall --all",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Also delete the local skill-pack copy",
+       "hidden": false,
+       "name": "all",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "uninstall",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Report local skill-pack and per-agent link state. The default subcommand",
+     "after_help": "Examples:\n  # Report skill-pack and link state\n  cua-driver skills status",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "status",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Print the local skill-pack path",
+     "after_help": "Examples:\n  # Print the skill-pack path\n  cua-driver skills path",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "path",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Check permissions, the desktop backend, the daemon and screen capture",
+   "after_help": "Examples:\n  # Run the checks\n  cua-driver doctor\n  # Emit the report as JSON\n  cua-driver doctor --json\n  # Make macOS forget extra copies of the app (deletes no files)\n  cua-driver doctor --fix",
+   "arguments": [],
+   "discussion": "Exits non-zero when any check is an error. On macOS it also warns about other copies of CuaDriver.app that macOS can launch instead of the installed one.",
    "flags": [
     {
      "default_value": false,
@@ -1468,10 +2053,71 @@
      "hidden": false,
      "name": "json",
      "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "On macOS, make LaunchServices forget every other copy of CuaDriver.app. No files are deleted",
+     "hidden": false,
+     "name": "fix",
+     "short_name": null
     }
    ],
    "hidden": false,
    "name": "doctor",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Alias of `cua-driver doctor`",
+   "after_help": "Examples:\n  # Run the checks\n  cua-driver test\n  # Emit the report as JSON\n  cua-driver test --json",
+   "arguments": [],
+   "discussion": "Runs the same probes with the same exit code. The installers call it as their last step.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit the report as JSON",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "On macOS, make LaunchServices forget every other copy of CuaDriver.app. No files are deleted",
+     "hidden": false,
+     "name": "fix",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "test",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Alias of `cua-driver doctor`",
+   "after_help": "Examples:\n  # Print the report to paste into an issue\n  cua-driver diagnose\n  # Emit the report as JSON\n  cua-driver diagnose --json",
+   "arguments": [],
+   "discussion": "Prints the same report.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit the report as JSON",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "On macOS, make LaunchServices forget every other copy of CuaDriver.app. No files are deleted",
+     "hidden": false,
+     "name": "fix",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "diagnose",
    "options": [],
    "subcommand_optional": false,
    "subcommands": []
@@ -1719,6 +2365,26 @@
    ]
   },
   {
+   "abstract": "Emit a stable JSON description of the CLI surface",
+   "after_help": "Examples:\n  # Print the CLI surface as JSON\n  cua-driver manifest --pretty",
+   "arguments": [],
+   "discussion": "Consumers can use this instead of hardcoding launch arguments such as the MCP invocation.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Pretty-print JSON",
+     "hidden": false,
+     "name": "pretty",
+     "short_name": "p"
+    }
+   ],
+   "hidden": false,
+   "name": "manifest",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
    "abstract": "Output machine-readable CLI and MCP documentation JSON",
    "after_help": "Examples:\n  # Print the CLI documentation JSON\n  cua-driver dump-docs --type cli --pretty",
    "arguments": [],
@@ -1778,7 +2444,7 @@
   },
   {
    "code": 2,
-   "meaning": "Invalid input: tool arguments that are not valid JSON."
+   "meaning": "Invalid input: tool arguments that are not valid JSON, or an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`."
   },
   {
    "code": 64,

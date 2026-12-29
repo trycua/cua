@@ -44,13 +44,17 @@ ARG OMARCHY_KEYRING_SHA256=9f45936fb1e0a13c6a7b5b15bcd27673465f8c51a8f68b8e1a6d4
 # cua-hyprland-plugin (Omarchy edge) pins the exact versions it was linked
 # against (glibc, hyprland, aquamarine, libgcc, ...), and Arch moves past them:
 # glibc went from 2.44+r24 to r50 on 2026-09-27, then the plugin was rebuilt
-# against r50 on 2026-09-29. A fixed date broke both times. `auto` (the
-# default) resolves the day from the plugin itself (files/arch-snapshot.sh):
-# the newest archive day, up to two weeks before its build, that serves every
-# version it pins. A YYYY/MM/DD date pins that day; empty builds from
+# against r50 on 2026-09-29. A fixed date broke both times. Omarchy's other
+# builds are tied to Arch the same way, by soname: hyprland 0.57.2-32 needs
+# libhyprgraphics.so=8-64, which Arch only shipped that same day, 2026-12-28.
+# `auto` (the default) resolves the day from the packages this file installs
+# (files/arch-snapshot.sh): the newest archive day that satisfies every
+# dependency in their closure. A YYYY/MM/DD date pins that day; empty builds from
 # mirror.omarchy.org. The Omarchy edge repo has no snapshots and is not
 # pinned. The finished guest keeps Omarchy's own edge mirrorlist either way.
 ARG ARCH_SNAPSHOT_DATE=auto
+# Installed together with files/packages.desktop, and what `auto` resolves for.
+ARG OMARCHY_EDGE_PACKAGES="omarchy-dev omarchy-settings-dev cua-driver-bin cua-hyprland-plugin"
 # Package downloads. archive.archlinux.org is the only host that keeps old
 # package versions (there is no public mirror of it we can rely on), and it is
 # sometimes slow enough that pacman's built-in downloader gives up ("Operation
@@ -74,12 +78,13 @@ RUN [ "$TARGETARCH" = amd64 ] || { echo "Omarchy is x86_64 only (got $TARGETARCH
 COPY omarchy/files/pacman-edge.conf /etc/pacman.conf
 COPY omarchy/files/pacman-build-xfer.conf /tmp/pacman-build-xfer.conf
 COPY omarchy/files/arch-snapshot.sh /tmp/arch-snapshot.sh
+COPY omarchy/files/packages.desktop /tmp/packages.desktop
 RUN --mount=type=cache,id=omarchy-pacman-pkg,target=/var/cache/pacman/pkg,sharing=locked \
     sed -i -e '/^DownloadUser = alpm$/d' -e '/^\[options\]/a Include = /tmp/pacman-build-xfer.conf' /etc/pacman.conf \
  && echo 'Server = https://mirror.omarchy.org/$repo/os/$arch' >/etc/pacman.d/mirrorlist.omarchy \
  && if [ "$ARCH_SNAPSHOT_DATE" = auto ]; then \
-      ARCH_SNAPSHOT_DATE=$(sh /tmp/arch-snapshot.sh) || exit 1; \
-      echo "Arch archive day for cua-hyprland-plugin: $ARCH_SNAPSHOT_DATE"; fi \
+      ARCH_SNAPSHOT_DATE=$(sh /tmp/arch-snapshot.sh $OMARCHY_EDGE_PACKAGES $(grep -v '^#' /tmp/packages.desktop)) || exit 1; \
+      echo "Arch archive day for Omarchy edge: $ARCH_SNAPSHOT_DATE"; fi \
  && rm -f /tmp/arch-snapshot.sh \
  && if [ -n "$ARCH_SNAPSHOT_DATE" ]; then \
       echo "Server = https://archive.archlinux.org/repos/$ARCH_SNAPSHOT_DATE/\$repo/os/\$arch" >/etc/pacman.d/mirrorlist; \
@@ -102,11 +107,10 @@ RUN --mount=type=cache,id=omarchy-pacman-pkg,target=/var/cache/pacman/pkg,sharin
 # Omarchy edge (omarchy-dev + omarchy-settings-dev, what the edge channel
 # installs) with its cua-driver packages, and the desktop set. qemu-user builds
 # (amd64 on an arm64 host) occasionally fail a download or a hook; retry.
-COPY omarchy/files/packages.desktop /tmp/packages.desktop
 RUN --mount=type=cache,id=omarchy-pacman-pkg,target=/var/cache/pacman/pkg,sharing=locked \
     set -eu; \
     pacman -Syu --noconfirm; \
-    pkgs="omarchy-dev omarchy-settings-dev cua-driver-bin cua-hyprland-plugin $(grep -v '^#' /tmp/packages.desktop | xargs)"; \
+    pkgs="$OMARCHY_EDGE_PACKAGES $(grep -v '^#' /tmp/packages.desktop | xargs)"; \
     for attempt in 1 2 3; do pacman -S --noconfirm --needed $pkgs && break; \
       [ "$attempt" = 3 ] && exit 1; echo "pacman attempt $attempt failed; retrying" >&2; sleep 5; done; \
     if [ "$OMARCHY_PACKAGES" = full ]; then \

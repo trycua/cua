@@ -987,8 +987,16 @@ pub fn cmd_clean(
         return Ok(0);
     }
     if let Some(days) = older_than {
-        let cutoff = chrono::Local::now().naive_local() - chrono::Duration::days(days);
-        sessions.retain(|s| created_of(Path::new(&s.path)) < cutoff);
+        // A negative age would match every session, the newest ones too.
+        if days < 0 {
+            return Err(CuaError::InvalidArgument(
+                "--older-than must be 0 or more days".into(),
+            ));
+        }
+        // Nothing is older than an age the calendar cannot hold.
+        let cutoff = chrono::Duration::try_days(days)
+            .and_then(|age| chrono::Local::now().naive_local().checked_sub_signed(age));
+        sessions.retain(|s| cutoff.is_some_and(|c| created_of(Path::new(&s.path)) < c));
     }
     if sessions.is_empty() {
         line(out, "No sessions match the criteria.");
@@ -1004,11 +1012,15 @@ pub fn cmd_clean(
             return Ok(1);
         }
     }
-    let mut n = 0;
+    let (mut n, mut failed) = (0, 0);
     for s in &sessions {
         let p = PathBuf::from(&s.path);
-        if std::fs::remove_dir_all(&p).is_ok() {
-            n += 1;
+        match std::fs::remove_dir_all(&p) {
+            Ok(()) => n += 1,
+            Err(e) => {
+                eprintln!("Could not delete {}/{}: {e}", s.machine, s.session);
+                failed += 1;
+            }
         }
         let _ = std::fs::remove_file(p.with_file_name(format!("{}.zip", s.session)));
         if let Some(m) = p.parent()
@@ -1020,7 +1032,7 @@ pub fn cmd_clean(
         }
     }
     line(out, format!("Deleted {n} session(s)."));
-    Ok(0)
+    Ok(i32::from(failed > 0))
 }
 
 #[cfg(test)]
@@ -1576,6 +1588,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(is_listening(s.port).await, Ok(false));
+    }
+
+    #[test]
+    fn clean_keeps_every_session_when_the_age_makes_no_sense() {
+        let _env = util::test_env::isolated();
+        let session = root().join("box/20260101-000000");
+        std::fs::create_dir_all(&session).unwrap();
+        let mut out = Vec::new();
+        assert!(cmd_clean(Some(-1), None, true, &mut out).is_err());
+        assert_eq!(cmd_clean(Some(i64::MAX), None, true, &mut out).unwrap(), 0);
+        // More days than the calendar has, though not than a duration.
+        assert_eq!(
+            cmd_clean(Some(1_000_000_000), None, true, &mut out).unwrap(),
+            0
+        );
+        assert!(session.exists());
+        assert_eq!(cmd_clean(Some(0), None, true, &mut out).unwrap(), 0);
+        assert!(!session.exists());
     }
 
     #[tokio::test]

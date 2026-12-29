@@ -40,6 +40,7 @@ from typing import Any, Optional
 
 from cua_sandbox._paths import cua_home, guard_write
 from cua_sandbox._qemu_args import opt_value
+from cua_sandbox._threads import acquire
 
 logger = logging.getLogger(__name__)
 
@@ -421,22 +422,12 @@ async def open_connection(
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """:func:`asyncio.open_connection` for the UNIX socket ``path``."""
     # In a thread: Winsock's connect() can block.
-    dial = asyncio.ensure_future(asyncio.to_thread(connect, path, _DIAL_TIMEOUT))
-    try:
-        sock = await asyncio.shield(dial)
-    except asyncio.CancelledError:
-        dial.add_done_callback(_close_dialled)  # The thread goes on without us.
-        raise
+    sock = await acquire(connect, path, _DIAL_TIMEOUT, discard=socket.socket.close)
     try:
         return await asyncio.open_connection(sock=sock)
     except BaseException:
         sock.close()
         raise
-
-
-def _close_dialled(dial: asyncio.Future[socket.socket]) -> None:
-    if not dial.cancelled() and dial.exception() is None:
-        dial.result().close()
 
 
 def local_socket(host: str, port: Optional[int]) -> Optional[str]:

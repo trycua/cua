@@ -55,7 +55,7 @@ pub struct VirtualPointerHover {
 #[derive(Clone, Debug)]
 pub struct HoverPopup {
     pub popup: PopupWindow,
-    pub png: Option<Vec<u8>>,
+    pub image: Option<cua_driver_core::image_utils::RgbaFrame>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -101,14 +101,15 @@ fn ensure_hover_master_for_session(
 }
 
 /// Crop of `popup`'s screen rectangle, bounded.
-fn crop_popup(popup: &PopupWindow) -> Option<Vec<u8>> {
-    crate::capture::screenshot_root_region_png(
+fn crop_popup(popup: &PopupWindow) -> Option<cua_driver_core::image_utils::RgbaFrame> {
+    crate::capture::screenshot_root_region_image_with_overlay_report(
         popup.x,
         popup.y,
         popup.width.min(MAX_CROP_SIDE),
         popup.height.min(MAX_CROP_SIDE),
     )
     .ok()
+    .map(|(frame, _)| frame)
 }
 
 /// New popups the hover may have caused: not the driver's own cursor windows,
@@ -195,7 +196,7 @@ fn dwell_and_observe(
         .filter(|popup| !crate::overlay::is_overlay_title(&popup.title))
         .cloned()
         .map(|popup| HoverPopup {
-            png: crop_popup(&popup),
+            image: crop_popup(&popup),
             popup,
         })
         .collect();

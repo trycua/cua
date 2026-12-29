@@ -274,12 +274,9 @@ fn take(window: &Window, request: ShotRequest) -> anyhow::Result<WindowShot> {
     let (pid, id) = (window.target.pid.0, window.target.window.0);
     // A preview asks the compositor to scale the image down where it can.
     if request.image_only && request.cap > 0 && window.x11.is_none() {
-        if let Some((png, width, height)) = wayland::preview_window(id, pid, request.cap) {
+        if let Some(pixels) = wayland::preview_window(id, pid, request.cap) {
             return Ok(WindowShot {
-                pixels: RawCapture {
-                    image: cua_driver_core::image_utils::CapturedImage::Png(png),
-                    native: (width, height),
-                },
+                pixels,
                 extent: Extent::Unplaced,
                 composited: false,
                 overlay: None,

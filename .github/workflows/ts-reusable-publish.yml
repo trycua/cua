@@ -63,9 +63,12 @@ jobs:
 
       - name: Verify version consistency
         if: inputs.version != ''
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
         run: |
-          EXPECTED_VERSION="${{ inputs.version }}"
-          ACTUAL_VERSION=$(node -p "require('./${{ inputs.package_dir }}/package.json').version")
+          EXPECTED_VERSION="$INPUT_VERSION"
+          ACTUAL_VERSION=$(node -p 'require("./" + process.env.INPUT_PACKAGE_DIR + "/package.json").version')
 
           if [ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]; then
             echo "ERROR: Version mismatch!"
@@ -89,8 +92,10 @@ jobs:
       - name: Install dependencies
         if: steps.verify-version.outputs.should_publish == 'true' || steps.check-version.outputs.changed == 'true'
         working-directory: ./${{ inputs.package_dir }}
+        env:
+          INPUT_PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
-          if [ "${{ inputs.package_manager }}" = "bun" ]; then
+          if [ "$INPUT_PACKAGE_MANAGER" = "bun" ]; then
             bun install --frozen-lockfile
           else
             pnpm install --frozen-lockfile
@@ -99,8 +104,10 @@ jobs:
       - name: Build package
         if: steps.verify-version.outputs.should_publish == 'true' || steps.check-version.outputs.changed == 'true'
         working-directory: ./${{ inputs.package_dir }}
+        env:
+          INPUT_PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
-          if [ "${{ inputs.package_manager }}" = "bun" ]; then
+          if [ "$INPUT_PACKAGE_MANAGER" = "bun" ]; then
             # Bun doesn't support --if-present, check if build script exists
             if grep -q '"build"' package.json; then
               bun run build
@@ -113,11 +120,12 @@ jobs:
         if: steps.verify-version.outputs.should_publish == 'true' || steps.check-version.outputs.changed == 'true'
         working-directory: ./${{ inputs.package_dir }}
         run: |
-          if [ "${{ inputs.package_manager }}" = "pnpm" ]; then
+          if [ "$INPUT_PACKAGE_MANAGER" = "pnpm" ]; then
             # pnpm rewrites workspace protocol dependencies to registry semver ranges.
             pnpm publish --access public --provenance --no-git-checks
           else
             npm publish --access public --provenance
           fi
         env:
+          INPUT_PACKAGE_MANAGER: ${{ inputs.package_manager }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

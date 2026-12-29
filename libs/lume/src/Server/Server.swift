@@ -178,7 +178,17 @@ final class Server: @unchecked Sendable {
                     guard let name = params["name"] else {
                         return HTTPResponse(statusCode: .badRequest, body: "Missing VM name")
                     }
-                    return try await self.handleSuspendVM(name: name)
+                    var options = SuspendVMRequest()
+                    if let body = request.body, !body.isEmpty {
+                        // Without its storage, the request would suspend the VM
+                        // of that name that runs from another one.
+                        guard
+                            let decoded = try? JSONDecoder().decode(
+                                SuspendVMRequest.self, from: body)
+                        else { return .badRequest(message: "Invalid request body") }
+                        options = decoded
+                    }
+                    return try await self.handleSuspendVM(name: name, storage: options.storage)
                 }),
             Route(
                 method: "POST", path: "/lume/vms/:name/rename",

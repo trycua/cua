@@ -194,3 +194,35 @@ func executeFailsWhenPeerClosesBeforeHandshake() async throws {
         }
     }
 }
+
+@Test("Input that ended is reported once instead of keeping a CPU busy", .timeLimit(.minutes(5)))
+func endedInputStopsTheSource() async throws {
+    var fds: [Int32] = [-1, -1]
+    try #require(pipe(&fds) == 0)
+    defer { close(fds[0]) }
+    let received = NIOLockedValueBox(Data())
+    let ends = NIOLockedValueBox(0)
+    let queueLabel = NIOLockedValueBox("")
+    let (stopped, stop) = AsyncStream.makeStream(of: Void.self)
+    let source = SSHInput.forward(
+        fds[0],
+        onData: { data in received.withLockedValue { $0.append(data) } },
+        onEnd: {
+            queueLabel.withLockedValue { $0 = String(cString: __dispatch_queue_get_label(nil)) }
+            let count = ends.withLockedValue { $0 += 1; return $0 }
+            if count > 1 { stop.finish() }
+        })
+    // Runs once the source has stopped for good, so every end was counted by then.
+    source.setCancelHandler { stop.finish() }
+    defer { source.cancel() }
+
+    #expect(write(fds[1], "exit\n", 5) == 5)
+    close(fds[1])
+    // No deadline of its own: a busy machine may take long to get here.
+    for await _ in stopped {}
+
+    #expect(ends.withLockedValue { $0 } == 1)
+    #expect(received.withLockedValue { $0 } == Data("exit\n".utf8))
+    // Blocked work on the shared global queues would hold up the input.
+    #expect(!queueLabel.withLockedValue { $0 }.hasPrefix("com.apple.root."))
+}

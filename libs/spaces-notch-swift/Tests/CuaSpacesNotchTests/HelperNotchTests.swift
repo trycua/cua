@@ -3,7 +3,7 @@
 
 import AppKit
 @testable import CuaSpacesNotchHelper
-import CuaSpacesNotchUI
+@testable import CuaSpacesNotchUI
 import Foundation
 import Testing
 
@@ -297,6 +297,106 @@ struct HelperNotchTests {
         #expect(n.receive(.windowUnder(id: 8, x: 2000, y: 10, below: nil)))
         #expect(sink.messages == [.windowUnder(id: 7, window: 4242), .windowUnder(id: 8, window: nil)])
         #expect(asked?.0 == 2000 && asked?.2 == nil)
+    }
+
+    /// A panel that never goes on screen.
+    final class OffscreenPanel: NotchPanel {
+        var key = false
+        var onScreen = false
+        override var isKeyWindow: Bool { key }
+        override func makeKey() { key = true }
+        override func orderFrontRegardless() { onScreen = true }
+        override func orderOut(_ sender: Any?) {
+            onScreen = false
+            key = false
+        }
+    }
+
+    final class Clicks {
+        var handler: (@MainActor () -> Void)?
+    }
+
+    /// A notch with an offscreen panel and hand-made clicks in other apps.
+    func panelNotch() throws -> (HelperNotch, Sink, OffscreenPanel, Clicks) {
+        let sink = Sink()
+        let panel = OffscreenPanel()
+        let clicks = Clicks()
+        let n = HelperNotch(emit: { sink.messages.append($0) })
+        n.newPanel = { panel }
+        n.watchClicks = { clicks.handler = $0; return clicks }
+        n.unwatchClicks = { _ in clicks.handler = nil }
+        #expect(n.receive(try HostMessage.decode(try Fixtures.lines("host-messages.jsonl")[0])))
+        return (n, sink, panel, clicks)
+    }
+
+    /// The fixture's state, far from any real pointer.
+    func farState(_ phase: NotchData.Phase) throws -> HostState {
+        var s = try fixtureState()
+        s.view.phase = phase
+        s.dragging = false
+        s.layout?.stageFrame = .init(x: -90_000, y: -90_000, width: 680, height: 296)
+        return s
+    }
+
+    /// Electron restarts a crashed helper and sends the open state first: the
+    /// view starts open and never steps there, yet a click outside closes it.
+    @Test func aNotchThatStartsOpenIsDismissedByAClickOutside() throws {
+        let (n, sink, _, clicks) = try panelNotch()
+        n.receive(.state(try farState(.tiles)))
+        sink.messages = []
+        clicks.handler?()
+        #expect(sink.messages == [.event(.dismiss)])
+        n.receive(.state(try farState(.closed)))
+        #expect(clicks.handler == nil, "closed: clicks are no longer watched")
+        n.receive(.state(try farState(.tiles)))
+        #expect(clicks.handler != nil)
+        var hidden = try farState(.tiles)
+        hidden.shown = false
+        n.receive(.state(hidden))
+        #expect(clicks.handler == nil, "hidden: clicks are no longer watched")
+    }
+
+    /// The search made the panel key; closed, it must not keep swallowing
+    /// what is typed into the app in front.
+    @Test func closingGivesTheKeyboardBackAndKeepsThePanelUp() throws {
+        let (n, _, panel, _) = try panelNotch()
+        n.receive(.state(try farState(.tiles)))
+        n.takeKeyboard()
+        var searching = try farState(.tiles)
+        searching.query = "a"
+        n.receive(.state(searching))
+        #expect(panel.isKeyWindow, "still open: the search keeps the keyboard")
+        n.receive(.state(try farState(.closed)))
+        #expect(!panel.isKeyWindow)
+        #expect(panel.onScreen)
+    }
+
+    /// The system moves the panel as a display goes and comes back. The
+    /// screens are the same again, so Electron sends no new layout.
+    @Test func thePanelReturnsToItsLayoutAfterADisplayChange() throws {
+        let (n, _, panel, _) = try panelNotch()
+        n.receive(.state(try farState(.closed)))
+        let placed = NSRect(x: -90_000, y: -90_000, width: 680, height: 296)
+        #expect(panel.frame == placed)
+        panel.setFrame(NSRect(x: -80_000, y: -80_000, width: 680, height: 296), display: false)
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        #expect(panel.frame == placed)
+    }
+
+    /// A link's path is not a file the person dropped.
+    @Test func onlyFilesAreDroppedOnATile() throws {
+        let (n, sink) = try notch()
+        let tile = try fixtureState().view.tiles[0]
+        let link = try #require(URL(string: "https://example.com/etc/hosts"))
+        let file = URL(fileURLWithPath: "/tmp/a b.txt")
+        sink.messages = []
+        #expect(!n.accept([link], on: tile))
+        #expect(sink.messages.isEmpty)
+        #expect(n.accept([link, file], on: tile))
+        #expect(sink.messages == [.action(.drop(spaceId: "local:aurora", paths: ["/tmp/a b.txt"]))])
+        var closed = tile
+        closed.dropTarget = false
+        #expect(!n.accept([file], on: closed))
     }
 
     @Test func theSelftestPasses() {

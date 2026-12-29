@@ -602,6 +602,19 @@ async def test_fork_a_running_sandbox(backend):
     assert len(got) == 2 and all(isinstance(r, Exception) for r in got)
 
 
+async def test_a_fork_is_recorded_with_the_network_limits_it_has(backend):
+    sb = await _sandbox(backend, network={"deny_out": ["0.0.0.0/0"], "allow_out": ["1.1.1.1"]})
+    [fork] = await sb.fork()
+    held = await fork.get_info()
+    # another process only has the record
+    listed = await AsyncSandbox.get_info(fork.sandbox_id)
+    again = await (await AsyncSandbox.connect(fork.sandbox_id)).get_info()
+    assert held.allow_internet_access is False
+    for info in (listed, again):
+        assert info.allow_internet_access is False
+        assert info.network == held.network and info.network
+
+
 async def test_list_order(backend):
     a, b = await _sandbox(backend), await _sandbox(backend)
     for i, sb in enumerate((a, b)):
@@ -738,12 +751,12 @@ def test_git_status_parsing():
     from e2b.sandbox_async.git import parse_status
 
     st = parse_status(
-        "## main...origin/main [ahead 2, behind 1]\n"
-        " M changed.py\n"
-        "A  added.py\n"
-        "R  old.py -> new.py\n"
-        "UU both.py\n"
-        "?? new.txt\n"
+        "## main...origin/main [ahead 2, behind 1]\0"
+        " M changed.py\0"
+        "A  added.py\0"
+        "R  new.py\0old.py\0"
+        "UU both.py\0"
+        "?? new.txt\0"
     )
     assert (st.current_branch, st.upstream, st.ahead, st.behind, st.detached) == (
         "main",
@@ -757,9 +770,9 @@ def test_git_status_parsing():
     assert by["added.py"].staged and by["new.py"].renamed_from == "old.py"
     assert by["both.py"].status == "conflict" and st.has_conflicts
     assert st.untracked_count == 1 and st.staged_count == 3
-    fresh = parse_status("## No commits yet on main\n?? a.txt\n")
+    fresh = parse_status("## No commits yet on main\0?? a.txt\0")
     assert fresh.current_branch == "main" and fresh.has_untracked
-    assert parse_status("## HEAD (no branch)\n").detached
+    assert parse_status("## HEAD (no branch)\0").detached
 
 
 async def test_git_runs_git_commands(backend):

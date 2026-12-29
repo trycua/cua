@@ -243,13 +243,15 @@ pub struct SetupOptions {
     /// before (an earlier choice, or an earlier version's default, is never
     /// changed by setting up again).
     pub provide_spaces: Option<bool>,
-    /// Provided Spaces at once (`None`: [`crate::provided::DEFAULT_MAX_SPACES`]).
+    /// Provided Spaces at once (0: no limit). `None` for this and the limits
+    /// below: what the machine already has when it was set up before, else
+    /// [`crate::provided::DEFAULT_MAX_SPACES`] and no other limit.
     pub max_spaces: Option<u32>,
-    /// Memory the provided Spaces may use in total, in GB (`None`/0: no limit).
+    /// Memory the provided Spaces may use in total, in GB (0: no limit).
     pub max_memory_gb: Option<u32>,
-    /// Disk the provided Spaces may use in total, in GB (`None`/0: no limit).
+    /// Disk the provided Spaces may use in total, in GB (0: no limit).
     pub max_disk_gb: Option<u32>,
-    /// How long a provided Space may run, in minutes (`None`/0: no limit).
+    /// How long a provided Space may run, in minutes (0: no limit).
     pub max_run_minutes: Option<u32>,
     /// The `cua` CLI the driver starts the host's cua daemon with when it
     /// is not running (default: this executable when it is `cua`, else
@@ -483,6 +485,39 @@ pub struct HostPolicy {
     /// (CUA-2602). Written by the cua daemon; read by cua-spacesd.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<ShareEdgeJoin>,
+}
+
+impl HostPolicy {
+    /// This new policy with what setting up again does not change: the limits
+    /// of the machine's `earlier` policy, unless `opts` names others, and its
+    /// owner's share links and edges.
+    fn keeping(mut self, earlier: Option<&HostPolicy>, opts: &SetupOptions) -> Self {
+        if let Some(e) = earlier {
+            self.max_spaces = e.max_spaces;
+            self.max_macos_vms = e.max_macos_vms;
+            self.max_memory_gb = e.max_memory_gb;
+            self.max_disk_gb = e.max_disk_gb;
+            self.max_run_minutes = e.max_run_minutes;
+            if e.owner == self.owner {
+                self.edges = e.edges.clone();
+                if e.shares {
+                    self.shares = true;
+                    self.shares_gateway = self.shares_gateway.or(e.shares_gateway.clone());
+                }
+            }
+        }
+        for (limit, asked) in [
+            (&mut self.max_spaces, opts.max_spaces),
+            (&mut self.max_memory_gb, opts.max_memory_gb),
+            (&mut self.max_disk_gb, opts.max_disk_gb),
+            (&mut self.max_run_minutes, opts.max_run_minutes),
+        ] {
+            if let Some(asked) = asked {
+                *limit = asked;
+            }
+        }
+        self
+    }
 }
 
 /// One share edge to join (see [`HostPolicy::edges`]).
@@ -1831,6 +1866,9 @@ impl Host {
             install_driver(opts.driver_bin.as_deref(), &config.driver_bin).await?;
             check_libraries(&config.driver_bin)?;
         }
+        // What `cua host config` and the daemon set on this machine before (a
+        // policy that cannot be read is replaced by a new one).
+        let earlier = self.policy().ok().flatten();
         match &opts.mode {
             HostMode::Relay { url } => {
                 let relay = RelayClient::new(url)?;
@@ -1880,13 +1918,11 @@ impl Host {
                         sharing: true,
                         share_desktop: opts.share_desktop,
                         provide_spaces,
-                        max_spaces: opts
-                            .max_spaces
-                            .unwrap_or(crate::provided::DEFAULT_MAX_SPACES),
+                        max_spaces: crate::provided::DEFAULT_MAX_SPACES,
                         max_macos_vms: crate::provided::MACOS_VM_LICENSE_LIMIT,
-                        max_memory_gb: opts.max_memory_gb.unwrap_or(0),
-                        max_disk_gb: opts.max_disk_gb.unwrap_or(0),
-                        max_run_minutes: opts.max_run_minutes.unwrap_or(0),
+                        max_memory_gb: 0,
+                        max_disk_gb: 0,
+                        max_run_minutes: 0,
                         spaces_daemon: Some(self.spaces_daemon(opts.cua_bin.as_deref())),
                         direct: None,
                         tailnet_identity: false,
@@ -1894,7 +1930,8 @@ impl Host {
                         shares: true,
                         shares_gateway: Some(self.shares_gateway()),
                         edges: Vec::new(),
-                    },
+                    }
+                    .keeping(earlier.as_ref(), &opts),
                 )?;
                 // Leftovers of earlier removals the relay missed go now (this
                 // one is live and is never touched), so re-enabling cannot
@@ -1925,12 +1962,7 @@ impl Host {
                 policy.share_desktop = opts.share_desktop;
                 policy.provide_spaces = provide_spaces;
                 policy.dedicated = opts.dedicated;
-                if let Some(m) = opts.max_spaces {
-                    policy.max_spaces = m;
-                }
-                policy.max_memory_gb = opts.max_memory_gb.unwrap_or(0);
-                policy.max_disk_gb = opts.max_disk_gb.unwrap_or(0);
-                policy.max_run_minutes = opts.max_run_minutes.unwrap_or(0);
+                policy = policy.keeping(earlier.as_ref(), &opts);
                 if opts.tailnet {
                     // The tailnet's identity: this machine's tailnet user
                     // owns it, `--allow` names other tailnet users.
@@ -2596,20 +2628,24 @@ impl Host {
     /// stops the service.
     pub async fn stop_sharing(&self) -> Result<HostStatus> {
         let mut config = self.require_config()?;
-        match (&config.relay_url, &config.machine_id) {
+        match (config.relay_url.clone(), config.machine_id.clone()) {
             (Some(url), Some(id)) => {
                 // The local policy first: even if the relay is unreachable the
                 // driver refuses relayed clients from now on.
                 self.set_policy_sharing(false)?;
+                // And the owner's choice, which a later sign-in brings
+                // sharing back from: a stop the relay missed is still a stop.
+                config.sharing = false;
+                write_json(&self.paths.config(), &config)?;
                 let token = read_secret(&self.paths.machine_token())?;
-                RelayClient::new(url)?.stop_sharing(&token, id).await?;
+                RelayClient::new(&url)?.stop_sharing(&token, &id).await?;
             }
             _ => {
                 self.manager_for_config(&config).stop()?;
+                config.sharing = false;
+                write_json(&self.paths.config(), &config)?;
             }
         }
-        config.sharing = false;
-        write_json(&self.paths.config(), &config)?;
         self.status().await
     }
 
@@ -2853,7 +2889,7 @@ impl Host {
         }
         let relay = RelayClient::new(&url)?;
         let token = tokens.access_token().await?;
-        let mut kept = self.registrations();
+        let mut kept = self.registrations()?;
         // The registration being left, kept for its account.
         if !policy.owner.is_empty()
             && let (Some(id), Ok(machine_token)) = (
@@ -2957,9 +2993,15 @@ impl Host {
         policy.owner_email = reg.machine.owner.email.clone();
         policy.allow = vec![];
         policy.viewers = vec![];
+        // The share edges are in the previous owner's cloud, joined with
+        // their tokens.
+        let edges = std::mem::take(&mut policy.edges);
         // Still paused (not sharing) until the service is up.
         policy.sharing = false;
         write_json(&self.paths.policy(), &policy)?;
+        for old in &edges {
+            let _ = std::fs::remove_file(&old.token_file);
+        }
         config.machine_id = Some(reg.machine.id.clone());
         write_json(&self.paths.config(), &config)?;
         // Committed: the active registration is not kept; the others are
@@ -2977,12 +3019,11 @@ impl Host {
     }
 
     /// The registrations of this computer under accounts that are not the
-    /// signed-in one (`<home>/host/registrations.json`, 0600).
-    fn registrations(&self) -> Registrations {
-        read_secret(&self.paths.dir.join(REGISTRATIONS_FILE))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    /// signed-in one (`<home>/host/registrations.json`, 0600). A file that
+    /// can't be read is an error, never none: saving over it would lose the
+    /// only tokens that can retire those computers.
+    fn registrations(&self) -> Result<Registrations> {
+        Ok(read_json(&self.paths.dir.join(REGISTRATIONS_FILE))?.unwrap_or_default())
     }
 
     fn save_registrations(&self, kept: &Registrations) -> Result<()> {
@@ -3527,7 +3568,15 @@ impl Host {
         // Its registrations under other accounts go too: nothing of this
         // computer stays listed anywhere.
         if let Some(url) = &config.relay_url {
-            for r in self.registrations().values() {
+            let kept = match self.registrations() {
+                // Uninstalling goes on without them.
+                Err(e) if uninstalling => {
+                    tracing::warn!("this computer's other registrations stay listed: {e}");
+                    Registrations::default()
+                }
+                kept => kept?,
+            };
+            for r in kept.values() {
                 want(url, &r.machine_id, r.machine_token.clone());
             }
         }
@@ -3566,11 +3615,15 @@ impl Host {
         self.paths.driver_data.join(PENDING_REMOVALS_FILE)
     }
 
+    fn try_pending_removals(&self) -> Result<Vec<PendingRemoval>> {
+        Ok(read_json(&self.pending_removals_path())?.unwrap_or_default())
+    }
+
     fn read_pending_removals(&self) -> Vec<PendingRemoval> {
-        read_json(&self.pending_removals_path())
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        self.try_pending_removals().unwrap_or_else(|e| {
+            tracing::warn!("the pending relay removals can't be read: {e}");
+            Vec::new()
+        })
     }
 
     fn save_pending_removals(&self, pending: &[PendingRemoval]) -> Result<()> {
@@ -3587,11 +3640,11 @@ impl Host {
 
     /// Reads, changes with `f` and saves the pending removals as one step in
     /// this process, so a removal queued while others are being finished is
-    /// never written over.
+    /// never written over. Neither is a file that can't be read.
     fn update_pending_removals(&self, f: impl FnOnce(&mut Vec<PendingRemoval>)) -> Result<()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pending = self.read_pending_removals();
+        let mut pending = self.try_pending_removals()?;
         f(&mut pending);
         self.save_pending_removals(&pending)
     }

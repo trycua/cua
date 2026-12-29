@@ -333,6 +333,37 @@ struct UnattendedSetupTests {
         #expect(SystemSSHClient.connectTimeoutSeconds(for: -5) == 10)
     }
 
+    @Test("A guest user name is never read as an ssh option that runs a command on the host")
+    func userNameIsNotAnSSHOption() throws {
+        let marker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lume-ssh-option-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let process = SystemSSHClient(
+            host: "127.0.0.1", port: 1, user: "-oProxyCommand=touch \(marker.path) #"
+        ).makeExecuteProcess(command: "localhost", askpassPath: "/usr/bin/false", timeout: 5)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus != 0)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @Test("A setup file with a wait that cannot run is refused", arguments: [
+        "retry_delay: 9223372036854775807", "retry_delay: 99999999999", "retry_delay: -1",
+        "timeout: 9223372036854775807", "timeout: -1",
+    ])
+    func impossibleHealthCheckWaits(line: String) throws {
+        func yaml(_ line: String) -> String {
+            "boot_commands: []\nboot_wait: 0\nhealth_check:\n  type: ssh\n  \(line)\n"
+        }
+        #expect(throws: UnattendedConfigError.self) {
+            try UnattendedConfig.parse(yaml: yaml(line))
+        }
+        #expect(try UnattendedConfig.parse(yaml: yaml("retry_delay: 5")).healthCheck?.retryDelay == 5)
+    }
+
     @Test("HealthCheckRunner falls back to system SSH on NIO connection failure and timeout")
     func healthCheckFallsBackToSystemSSH() async throws {
         let nioCalls = NIOLockedValueBox(0)

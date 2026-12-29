@@ -16,8 +16,8 @@ export function useLoadChatMessages(onError?: (message: string, chatId: string) 
   const load = useCallback(
     async (chat: Chat): Promise<boolean> => {
       const { persistence } = adapters;
-      // A chat with a run in progress is newer in memory than in storage
-      if (!persistence.loadChat || agentRuns.get(chat.id)) return false;
+      // A chat that has had a run can be newer in memory than in storage: a save can be slow or fail
+      if (!persistence.loadChat || agentRuns.hasRun(chat.id)) return false;
 
       if (!chat.messages?.length) agentRuns.unloadedChats.add(chat.id);
       setLoadingChatId(chat.id);

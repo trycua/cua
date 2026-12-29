@@ -172,3 +172,34 @@ describe("starting and waiting", () => {
     expect(app.enroll).toMatchObject({ state: "pending", code: "4821" });
   });
 });
+
+describe("an answer from the relay that comes after the account left", () => {
+  const pending = () => new Response(JSON.stringify({ error: "this device is pending" }), { status: 403 });
+  const device = (state: string, code?: string) =>
+    new Response(JSON.stringify({ device: { id: "dev_0123456789abcdef01234567", name: "x", state, code_expires: 9 }, ...(code ? { code } : {}) }));
+
+  it("does not wipe what the next account saved, or put a refusal over it", async () => {
+    relay.mockImplementation(async (url: string) => (url.endsWith("/session") ? pending() : device("pending", "4821")));
+    await start();
+    await signInAs("ada");
+    await waitFor(() => expect(app.enroll).toMatchObject({ state: "pending", code: "4821" }));
+    // She checks again, and her session ends while the relay is still being asked.
+    let late!: (r: Response) => void;
+    relay.mockImplementationOnce(() => new Promise<Response>((r) => (late = r)));
+    let checking!: Promise<void>;
+    await act(async () => void (checking = app.recheckEnrollment()));
+    await act(() => (session as unknown as Saver).save(null));
+    await waitFor(() => expect(app.stage).toBe("signed-out"));
+    relay.mockImplementation(async () => new Response(JSON.stringify({ session: "s1", expires_at: 9_999_999_999 })));
+    await signInAs("ben");
+    await waitFor(() => expect(app.stage).toBe("ready"));
+    await AsyncStorage.setItem(slot("outbox"), fakeSealer.seal("Ben's unsent message", "outbox"));
+    await act(async () => {
+      late(new Response(JSON.stringify({ session: "ada", expires_at: 9_999_999_999 })));
+      await checking;
+    });
+    expect(await AsyncStorage.getItem(slot("outbox"))).not.toBeNull();
+    expect(app.enroll).toEqual({ state: "enrolled" });
+    expect(app.stage).toBe("ready");
+  });
+});

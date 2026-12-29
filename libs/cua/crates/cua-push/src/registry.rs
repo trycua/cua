@@ -318,10 +318,20 @@ fn valid_device(d: &str) -> bool {
 
 /// A device token as the operating system gives it: hex for APNs, a long
 /// token string for others. Printable, no spaces, a sane length.
-fn valid_token(t: &str) -> bool {
+fn valid_token(platform: Platform, t: &str) -> bool {
     (TOKEN_MIN..=TOKEN_MAX).contains(&t.len())
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_:.=/+".contains(&b))
+        && match platform {
+            Platform::Ios => is_apns_token(t),
+            Platform::Android => t
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_:.=/+".contains(&b)),
+        }
+}
+
+/// Whether `t` can go in the path of a request to Apple: letters and digits
+/// only, so it names a device there and never another path.
+pub(crate) fn is_apns_token(t: &str) -> bool {
+    !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 impl Registry {
@@ -415,7 +425,7 @@ impl Registry {
         bound: bool,
     ) -> Result<Registration, RegistryError> {
         let token = token.trim();
-        if !valid_token(token) {
+        if !valid_token(platform, token) {
             return Err(RegistryError::Invalid(
                 "token: the device token the system gave the app".into(),
             ));
@@ -623,6 +633,42 @@ mod tests {
         reg(&r, "b", 3, 1).unwrap();
         assert_eq!(r.phones("b").len(), 1);
         assert_eq!(r.phones("b")[0].id, dev(3));
+    }
+
+    /// Apple's token becomes part of a URL path; other systems' are sent in a
+    /// body and have punctuation of their own.
+    #[test]
+    fn an_apple_token_that_is_a_path_is_refused() {
+        let r = Registry::in_memory();
+        let register = |platform, token: &str| {
+            r.register(
+                "acct",
+                &dev(1),
+                platform,
+                token,
+                "",
+                false,
+                "",
+                None,
+                "en",
+                true,
+            )
+        };
+        for token in [
+            "../../4/broadcasts/apps/ai.cua.spaces.mobile".to_string(),
+            format!("{}/..", tok(1)),
+            format!("{}:x", tok(1)),
+        ] {
+            assert!(
+                matches!(
+                    register(Platform::Ios, &token),
+                    Err(RegistryError::Invalid(_))
+                ),
+                "{token}"
+            );
+        }
+        assert!(register(Platform::Ios, &tok(1)).is_ok());
+        assert!(register(Platform::Android, &format!("{}:APA91b-_x", tok(1))).is_ok());
     }
 
     #[test]

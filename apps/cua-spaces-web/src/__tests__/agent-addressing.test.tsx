@@ -200,6 +200,20 @@ describe("the composer's chip", () => {
     expect(box.value).toBe("@ev");
   });
 
+  it("keeps what is typed while a message is being sent", async () => {
+    let sent!: () => void;
+    const { container } = render(<Composer {...props} onSend={() => new Promise<void>((r) => (sent = r))} />);
+    const box = container.querySelector<HTMLTextAreaElement>("[data-composer]")!;
+    fireEvent.change(box, { target: { value: "first", selectionStart: 5 } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.change(box, { target: { value: "first and second", selectionStart: 16 } });
+    await act(async () => sent());
+    expect(box.value).toBe("and second");
+    fireEvent.keyDown(box, { key: "Enter" });
+    await act(async () => sent());
+    expect(box.value).toBe("");
+  });
+
   it("fills the box and focuses it from its handle, once", () => {
     const ref = createRef<ComposerHandle>();
     const { container } = render(<Composer {...props} composerRef={ref} />);

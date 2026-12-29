@@ -33,6 +33,8 @@ export interface KeyValue {
 export interface SealedStore {
   /** Values are really kept (a sealer is linked). */
   readonly available: boolean;
+  /** `close` was called: the account this store was for has left. */
+  readonly closed: boolean;
   /** The value, or null when there is none (or it can never be opened again). Rejects when it cannot be read right now. */
   get(slot: string): Promise<string | null>;
   set(slot: string, value: string): Promise<void>;
@@ -85,6 +87,9 @@ export function createSealedStore(opts: { sealer?: Sealer | null; storage?: KeyV
   const writing = new Set<Promise<void>>();
   return {
     available: sealer !== null,
+    get closed() {
+      return closed;
+    },
     async get(slot) {
       if (!sealer || closed) return null;
       const sealed = await kv.getItem(ns + slot);

@@ -87,24 +87,33 @@ jobs:
 
       - name: Set version
         id: set-version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          echo "VERSION=${{ inputs.version }}" >> $GITHUB_ENV
-          echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
+          # A line break here would add a variable of its own to every later step.
+          [[ "$INPUT_VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || { echo "::error::invalid package version" >&2; exit 1; }
+          echo "VERSION=${INPUT_VERSION}" >> $GITHUB_ENV
+          echo "version=${INPUT_VERSION}" >> $GITHUB_OUTPUT
 
       - name: Verify version consistency
+        env:
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           # Install toml parser
           pip install toml
 
           # Verify version matches using script (exits with error if mismatch)
           python ${GITHUB_WORKSPACE}/.github/scripts/get_pyproject_version.py \
-            ${GITHUB_WORKSPACE}/${{ inputs.package_dir }}/pyproject.toml \
-            ${{ inputs.version }}
+            "${GITHUB_WORKSPACE}/${INPUT_PACKAGE_DIR}/pyproject.toml" \
+            "$INPUT_VERSION"
 
       - name: Initialize PDM in package directory
+        env:
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
         run: |
           # Make sure we're working with a properly initialized PDM project
-          cd ${{ inputs.package_dir }}
+          cd "$INPUT_PACKAGE_DIR"
 
           # Create pdm.lock if it doesn't exist
           if [ ! -f "pdm.lock" ]; then
@@ -114,13 +123,15 @@ jobs:
 
       - name: Build and publish
         env:
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
+          INPUT_BASE_PACKAGE_NAME: ${{ inputs.base_package_name }}
           PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
         run: |
-          cd ${{ inputs.package_dir }}
+          cd "$INPUT_PACKAGE_DIR"
           # Build with PDM
           pdm build
 
-          echo "Publishing ${{ inputs.base_package_name }} ${VERSION}"
+          echo "Publishing ${INPUT_BASE_PACKAGE_NAME} ${VERSION}"
 
           # Install and use twine directly instead of PDM publish
           echo "Installing twine for direct publishing..."

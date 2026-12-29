@@ -2,7 +2,7 @@
 # _install-rust.sh — private helper invoked by libs/cua-driver/scripts/install.sh
 # (the canonical user-facing installer).
 #
-# Downloads the latest cua-driver-rs release tarball from GitHub Releases
+# Downloads the latest Cua Driver release tarball from GitHub Releases
 # and drops the binary into ~/.local/bin (or a path given via --bin-dir /
 # CUA_DRIVER_RS_INSTALL_DIR). Sudo-free.
 #
@@ -18,16 +18,23 @@
 #   --channel <name>     persist and install the latest stable or nightly release
 #   --require-signature  fail unless the archive's Sigstore bundle verifies
 #                        with cosign (needs cosign on PATH)
+#   --no-connect         do not connect Claude Code, Codex and Cursor to Cua
+#                        Driver (and skip the permission guide); same as
+#                        CUA_DRIVER_NO_CONNECT=1
 #   --no-permissions     do not open the macOS permission guide; same as
 #                        CUA_DRIVER_NO_PERMISSIONS=1
+#   --no-test            do not run `cua-driver test` at the end; same as
+#                        CUA_DRIVER_NO_TEST=1
 #
-# After installing on macOS from a terminal outside CI, this script runs
-# `cua-driver permissions grant` (opens the permission guide and waits). A
-# failure there never fails the install. Run it as
+# After installing, this script runs `cua-driver connect` (connects every
+# supported agent found on the computer, installs the skill pack), then on
+# macOS, when run from a terminal outside CI, `cua-driver permissions grant`
+# (opens the permission guide and waits), then `cua-driver test`. Each step
+# is skipped when the installed binary does not have it yet, and a failing
+# step never fails the install. Run it as
 # `/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"` so the
 # terminal stays attached; with `curl ... | bash` there is no terminal for
-# the permission guide and that step is skipped. To connect your agents, run
-# `cua connect setup --cua-driver`.
+# the permission guide and that step is skipped.
 #
 # Every download is checked against the release's SHA256SUMS (or the older
 # checksums.txt); releases from CHECKSUMS_REQUIRED_FROM on must publish one.
@@ -145,7 +152,9 @@ HOME_DIR="${CUA_DRIVER_RS_HOME:-$HOME/.cua-driver}"
 # install is staged so a single rooted home (~/.cua-driver) is left behind.
 LEGACY_HOME_DIR="$HOME/.cua-driver-rs"
 NO_MODIFY_PATH="${CUA_DRIVER_RS_NO_MODIFY_PATH:-0}"
+NO_CONNECT="${CUA_DRIVER_NO_CONNECT:-0}"
 NO_PERMISSIONS="${CUA_DRIVER_NO_PERMISSIONS:-0}"
+NO_TEST="${CUA_DRIVER_NO_TEST:-0}"
 # Post-install GC: how many per-version release dirs to retain. Validated
 # below as a non-negative integer; 0 means "never GC". The dir that
 # `current` resolves to is always preserved regardless of cutoff.
@@ -181,7 +190,9 @@ while [[ $# -gt 0 ]]; do
             CHANNEL_ARG="$2"; CHANNEL_EXPLICIT=1; shift 2 ;;
         --channel=*) CHANNEL_ARG="${1#*=}"; CHANNEL_EXPLICIT=1; shift ;;
         --require-signature) REQUIRE_SIGNATURE=1; shift ;;
+        --no-connect) NO_CONNECT=1; shift ;;
         --no-permissions) NO_PERMISSIONS=1; shift ;;
+        --no-test) NO_TEST=1; shift ;;
         --) shift ;;
         *) printf 'error: unknown option: %s\n' "$1" >&2; exit 2 ;;
     esac
@@ -430,7 +441,7 @@ acquire_install_lock() {
     local waited=0
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
         if (( waited == 0 )); then
-            log "another cua-driver-rs install is already in progress (lock at $LOCK_DIR); waiting..."
+            log "another Cua Driver install is already in progress (lock at $LOCK_DIR); waiting..."
         fi
         sleep "$LOCK_POLL_INTERVAL_SECONDS"
         waited=$((waited + LOCK_POLL_INTERVAL_SECONDS))
@@ -731,7 +742,7 @@ case "$OS-$ARCH_RAW" in
     Linux-aarch64|Linux-arm64)       LABEL="linux-arm64"   ; TARGET="aarch64-unknown-linux-gnu" ;;
     *)
         err "unsupported platform: $OS / $ARCH_RAW"
-        err "  cua-driver-rs ships prebuilts for: darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64."
+        err "  Cua Driver ships prebuilts for: darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64."
         err "  Windows users: install via install.ps1 (irm https://cua.ai/driver/install.ps1 | iex)."
         exit 1
         ;;
@@ -760,7 +771,7 @@ done
 # asset — see the recovery at the download step below.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-CUA_DRIVER_RS_BAKED_VERSION="0.88.0" # published-installer-version
+CUA_DRIVER_RS_BAKED_VERSION="0.88.1" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a macOS archive published unsigned) are
@@ -927,7 +938,7 @@ case "$SELECTED_CHANNEL" in
     nightly) SELECTED_TAG_PREFIX="$NIGHTLY_TAG_PREFIX" ;;
     *)
         err "invalid release channel '$SELECTED_CHANNEL' in $CHANNEL_STATE_FILE; expected stable or nightly"
-        err "  repair by running the installer again with --channel stable"
+        err "  repair with: cua-driver channel set stable"
         exit 1
         ;;
 esac
@@ -965,7 +976,6 @@ else
     log "resolving latest $SELECTED_CHANNEL release via GitHub API"
     if ! API_VERSION="$(resolve_latest_version_from_api)"; then
         err "no release matching ${SELECTED_TAG_PREFIX}* found on $REPO"
-        err "  (cua-driver-rs is a BETA-stage cross-platform port; releases may not be published yet.)"
         exit 1
     fi
     TAG="${SELECTED_TAG_PREFIX}${API_VERSION}"
@@ -1408,7 +1418,7 @@ DAEMONS_STOPPED_BEFORE_SWAP=0
 if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
     if [[ ! -w "/Applications" ]]; then
         err "/Applications is not writable. Re-run this installer in a shell where it is, or grant write access."
-        err "  Without the .app bundle, \`cua-driver-rs mcp\` from an IDE terminal will not auto-relaunch into a TCC-correct daemon."
+        err "  Without the .app bundle, \`cua-driver mcp\` from an IDE terminal will not auto-relaunch into a TCC-correct daemon."
         exit 1
     fi
     if ! command -v codesign >/dev/null 2>&1; then
@@ -1695,6 +1705,12 @@ if [[ "$DAEMONS_STOPPED_BEFORE_SWAP" != "1" ]]; then
     show_cua_driver_daemon_survivors
 fi
 
+# Agent skill pack: NOT auto-linked. The install script never touches
+# ~/.claude/skills/, ~/.agents/skills/, etc. Run `cua-driver skills
+# install` after install to fetch + symlink the skill pack from the
+# matching GitHub release. The post-install hint below points at the
+# verb.
+
 # --- Record consent-aware install telemetry -----------------------------
 #
 # Telemetry is default-on, but the binary applies the same effective consent
@@ -1728,7 +1744,7 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
         PATH_LINE=$(printf 'export PATH="%s:$PATH"' "$BIN_DIR")
         if ! grep -Fqx "$PATH_LINE" "$SHELL_RC" 2>/dev/null; then
             {
-                printf '\n# Added by cua-driver-rs installer — see https://github.com/trycua/cua\n'
+                printf '\n# Added by the Cua Driver installer — see https://github.com/trycua/cua\n'
                 printf '%s\n' "$PATH_LINE"
             } >> "$SHELL_RC"
             log "appended PATH update to $SHELL_RC — open a new shell or run \`source $SHELL_RC\`"
@@ -1738,7 +1754,7 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
 fi
 
 echo ""
-echo "cua-driver-rs $VERSION installed."
+echo "Cua Driver $VERSION installed."
 echo ""
 print_shadow_warning
 
@@ -1763,19 +1779,55 @@ if [[ "${REPLACED_SWIFT:-0}" == "1" ]]; then
     echo ""
 fi
 
+# Connect the user's agents, grant permissions and run the self-test, so one
+# paste leaves Cua Driver ready to use. Every call uses the absolute path
+# ($BIN_DIR may not be on this shell's PATH yet) and is guarded so an older
+# binary without `connect` / `test` falls back to the hints below. A failing
+# step never fails the install.
+driver_has_command() {
+    # From 0.88, `--help` lists one command per line. Before, it printed one
+    # "Subcommands:" line, and older binaries do not list the new ones (and
+    # exit 0 for any argument, so the exit code says nothing).
+    "$BIN_LINK" --help 2>&1 | grep -E "^Subcommands:.*(: |, )$1(,|\$)|^  $1( |\$)" >/dev/null 2>&1
+}
+
+CONNECTED_AGENT=""
+if [[ "$NO_CONNECT" != "1" ]] && driver_has_command connect; then
+    CONNECT_OUT="$("$BIN_LINK" connect 2>/dev/null)" && CONNECT_RC=0 || CONNECT_RC=$?
+    [[ -n "$CONNECT_OUT" ]] && printf '%s\n' "$CONNECT_OUT"
+    if [[ "$CONNECT_RC" == "0" ]]; then
+        for _agent in "Claude Code" "Codex" "Cursor"; do
+            if printf '%s\n' "$CONNECT_OUT" | grep -E "^$_agent: (already )?connected\$" >/dev/null; then
+                CONNECTED_AGENT="$_agent"
+                break
+            fi
+        done
+    fi
+fi
+
 # The permission guide needs a person at a terminal: stdin and stdout attached
-# and no CI. `curl ... | bash` has no terminal on stdin, so it skips this. It
-# never fails the install.
-if [[ "$NO_PERMISSIONS" != "1" && "$(uname -s)" == "Darwin" && -t 0 && -t 1 && -z "${CI:-}" ]]; then
+# and no CI. `curl ... | bash` has no terminal on stdin, so it skips this.
+if [[ "$NO_CONNECT" != "1" && "$NO_PERMISSIONS" != "1" && "$(uname -s)" == "Darwin" && -t 0 && -t 1 && -z "${CI:-}" ]]; then
     echo ""
     echo "Next, turn on the two switches Cua Driver needs. A guide window will help."
     "$BIN_LINK" permissions grant || echo "Permissions are not finished. Run later: $BIN_LINK permissions grant"
 fi
 
+if [[ "$NO_TEST" != "1" ]] && driver_has_command test; then
+    echo ""
+    "$BIN_LINK" test || echo "The test did not pass. Run it again later: $BIN_LINK test"
+fi
+
+if [[ -n "$CONNECTED_AGENT" ]]; then
+    echo ""
+    echo "Done. Ask $CONNECTED_AGENT (restart it first if it is open): \"Use Cua Driver to open TextEdit and write a haiku.\""
+    exit 0
+fi
+
 # Unified post-install hints come from a single shared text file so the
 # 4 Rust installers (this script + install.ps1 + install-local.sh +
 # install-local.ps1) never drift. The .txt holds the OS-agnostic bulk
-# (agent setup / permissions / docs link) with {{BINARY}}
+# (Try-it / skill pack / MCP setup / docs link) with {{BINARY}}
 # placeholders; OS-specific bits (autostart / TCC) stay inline below
 # in each installer where they're per-shell natural.
 HINTS_URL="https://cua.ai/driver/post-install-hints.txt"
@@ -1786,7 +1838,7 @@ else
     # Network fetch failed — print a one-line essentials fallback so the
     # user always gets enough to recover, even if hint-text fetching is
     # blocked. Skip everything else.
-    echo "Next steps: cua connect setup --cua-driver  |  $BIN_LINK permissions grant  |  $BIN_LINK doctor"
+    echo "Next steps: $BIN_LINK permissions grant  |  $BIN_LINK connect  |  $BIN_LINK list-tools"
     echo "Docs: https://github.com/trycua/cua/tree/main/libs/cua-driver/rust"
 fi
 

@@ -532,6 +532,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             detail::USD_PER_HOUR.into(),
             format!("{:.4}", offer.usd_per_hour),
         );
+        conn.stamp(&mut rec);
         // 2. Recorded before the cloud call.
         if let Err(e) = self.store.record(rec.clone()) {
             self.forget_machine(&machine).await;
@@ -606,6 +607,8 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 rec.extra.extend(r.extra.clone());
                 rec.clone()
             } else {
+                let mut r = r;
+                conn.stamp(&mut r);
                 r
             };
             all.push(r);
@@ -671,7 +674,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             .record_of(id)?
             .ok_or_else(|| Error::NotFound(format!("{}:{id}", self.api.name())))?;
         // Where it was made: the link may point elsewhere by now.
-        let there = conn.at(&rec);
+        let there = conn.reach(&rec)?;
         match self.api.describe(&there, &rec).await? {
             Some((state, _)) => Ok(self.instance(&rec, status_of(&state), &there)),
             None => Err(Error::NotFound(format!("{}:{id}", self.api.name()))),
@@ -687,7 +690,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
         let mut places = vec![conn.clone()];
         for r in records
             .iter()
-            .filter(|r| r.provider == self.api.name())
+            .filter(|r| r.provider == self.api.name() && conn.reaches(r))
             .filter(runs)
         {
             let there = conn.at(r);
@@ -731,7 +734,11 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
         };
         // Asked where it was made. In any other region the cloud answers "not
         // there", which would forget a machine that still runs and bills.
-        if let Err(e) = self.api.delete(&conn.at(&rec), &rec, &owner).await {
+        let deleted = match conn.reach(&rec) {
+            Ok(there) => self.api.delete(&there, &rec, &owner).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = deleted {
             self.store.audit(audit::of_resource(
                 "resource_deleted",
                 &rec,
@@ -795,7 +802,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
         let rec = self
             .record_of(id)?
             .ok_or_else(|| Error::NotFound(format!("{}:{id}", self.api.name())))?;
-        self.api.stop(&conn.at(&rec), &rec, &owner).await?;
+        self.api.stop(&conn.reach(&rec)?, &rec, &owner).await?;
         self.store
             .modify(&rec, |x| x.state = "stopped".into())
             .map(|_| ())
@@ -808,7 +815,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
         let mut rec = self
             .record_of(id)?
             .ok_or_else(|| Error::NotFound(format!("{}:{id}", self.api.name())))?;
-        let there = conn.at(&rec);
+        let there = conn.reach(&rec)?;
         self.api.start(&there, &rec, &owner).await?;
         if !rec.machine.is_empty() {
             self.relay

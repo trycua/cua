@@ -15,6 +15,7 @@ from typing import Any
 
 from ..agent_options import web_agent_options
 from .file_lock import file_lock
+from .onet import write_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -110,8 +111,8 @@ def _make_submit_tool(output_path: Path, result_holder: list):
         if not entry.get("name"):
             return {"content": [{"type": "text", "text": "ERROR: entry.name is required"}]}
 
-        with file_lock(output_path), open(output_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, default=str) + "\n")
+        with file_lock(output_path):
+            write_jsonl([entry], output_path)
 
         result_holder.append(entry)
         return {

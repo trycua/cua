@@ -460,7 +460,12 @@ class RemoteDesktopSession:
 
     async def __aenter__(self) -> "RemoteDesktopSession":
         """Async context manager entry - initialize and start the session."""
-        await self.start()
+        try:
+            await self.start()
+        except BaseException:
+            # __aexit__ does not run: release what start() already opened.
+            await self.close()
+            raise
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
@@ -951,9 +956,14 @@ class RemoteDesktopSession:
 
         elif isinstance(action, ScrollAction):
             clicks = max(1, abs(action.amount) // 100)
-            if action.direction == "up":
-                clicks = -clicks
-            await sb.mouse.scroll(self._width // 2, self._height // 2, scroll_x=0, scroll_y=clicks)
+            x, y = self._scroll_point(action)
+            # In the SDK a positive scroll_y scrolls up, a positive scroll_x right.
+            await sb.mouse.scroll(
+                x,
+                y,
+                scroll_x={"right": clicks, "left": -clicks}.get(action.direction, 0),
+                scroll_y={"up": clicks, "down": -clicks}.get(action.direction, 0),
+            )
 
         elif isinstance(action, TypeAction):
             await sb.keyboard.type(action.text)
@@ -972,6 +982,11 @@ class RemoteDesktopSession:
 
         else:
             raise NotImplementedError(f"Action type not supported: {type(action).__name__}")
+
+    def _scroll_point(self, action: ScrollAction) -> tuple[int, int]:
+        if action.x is None or action.y is None:
+            return self._width // 2, self._height // 2
+        return action.x, action.y
 
     async def _execute_legacy_action(self, action: Action) -> None:
         """Actions over the cua-computer interface (0.2.x mapping)."""
@@ -994,7 +1009,9 @@ class RemoteDesktopSession:
             await iface.move_cursor(action.x, action.y)
         elif isinstance(action, ScrollAction):
             clicks = max(1, abs(action.amount) // 100)
-            await iface.move_cursor(self._width // 2, self._height // 2)
+            if action.direction not in ("up", "down"):
+                raise NotImplementedError("computer-server cannot scroll sideways")
+            await iface.move_cursor(*self._scroll_point(action))
             if action.direction == "up":
                 await iface.scroll_up(clicks)
             else:
@@ -1101,8 +1118,8 @@ class RemoteDesktopSession:
             self._initialized = False
             try:
                 await computer.stop()
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001 - closing never masks the task's outcome
+                logger.warning("could not stop the computer: %s", e)
             if self._sandbox is None:
                 return
         if self._sandbox is not None and self._attached:
@@ -1117,14 +1134,14 @@ class RemoteDesktopSession:
             self._initialized = False
             try:
                 await lifecycle.aclose()
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001 - closing never masks the task's outcome
+                logger.warning("could not release the sandbox; it may still be running: %s", e)
             return
         if self._sandbox is not None:
             try:
                 await self._sandbox.disconnect()
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001 - closing never masks the task's outcome
+                logger.warning("could not disconnect from the sandbox: %s", e)
             self._sandbox = None
             self._initialized = False
 

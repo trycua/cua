@@ -53,7 +53,7 @@ pub enum ApprovalAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRow {
-    /// Row key: `<app>|<site>`, `<app>|files`, or `import:<n>`.
+    /// Row key: `<app>|<site>`, the app's files key, or `import:<n>`.
     pub key: String,
     /// The site, or the app for files and imports.
     pub title: String,
@@ -104,7 +104,7 @@ pub struct ApprovalView {
 }
 
 fn rows(o: &KeyvaultOverview, state: &ApprovalState) -> Vec<ApprovalRow> {
-    use super::vault::{KvKind, site_of};
+    use super::vault::{KvKind, files_key, site_of};
     let Some(p) = o.pending.iter().find(|p| p.id == state.request_id) else {
         return vec![];
     };
@@ -114,7 +114,7 @@ fn rows(o: &KeyvaultOverview, state: &ApprovalState) -> Vec<ApprovalRow> {
         let is_file = KvKind::from_wire(&i.kind) == KvKind::File;
         let (key, title) = if is_file {
             (
-                format!("{}|files", i.provider_id),
+                files_key(&i.provider_id),
                 format!("{} files", i.app_display),
             )
         } else {
@@ -302,5 +302,61 @@ pub fn approve_command(o: &KeyvaultOverview, state: &ApprovalState) -> Option<Kv
 pub fn deny_command(state: &ApprovalState) -> KvCommand {
     KvCommand::Deny {
         request_id: state.request_id.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A site can be a bare host named `files`: it and the app's files stay
+    /// two rows, so ticking one never approves the other.
+    #[test]
+    fn a_site_named_files_is_not_the_apps_files() {
+        let item = |id: &str, kind: &str, domain: Option<&str>| {
+            serde_json::json!({
+                "id": id, "kind": kind, "provider_id": "chrome",
+                "app_display": "Google Chrome", "domain": domain, "key": id,
+                "policy": {"ttl_secs": 60, "unattended": false},
+                "created_ms": 1, "updated_ms": 1, "rev": 1, "record_digest": "",
+            })
+        };
+        let pending = serde_json::json!([{
+            "id": "req-1",
+            "caller": {
+                "pid": 1, "uid": 501, "signing": {"kind": "unsigned"},
+                "first_party": false, "os_verified": false,
+            },
+            "caller_fp": "fp", "caller_display": "an app",
+            "request": {"selectors": [], "targets": ["dev-1"]},
+            "items": [
+                item("cookie", "cookie", Some("files")),
+                item("bookmarks", "file", None),
+            ],
+            "created_ms": 1,
+        }]);
+        let o = KeyvaultOverview {
+            availability: "ready".into(),
+            pending: serde_json::from_value(pending).unwrap(),
+            ..Default::default()
+        };
+        let sheet = open("req-1");
+        let rows = view(&o, &sheet).rows;
+        assert_eq!(rows.len(), 2, "{rows:#?}");
+        let site = rows.iter().find(|r| r.title == "files").unwrap();
+        let ticked = reduce(
+            &o,
+            &sheet,
+            &ApprovalAction::Toggle {
+                key: site.key.clone(),
+            },
+        );
+        assert_eq!(
+            approve_command(&o, &ticked),
+            Some(KvCommand::Approve {
+                request_id: "req-1".into(),
+                items: Some(vec!["cookie".into()]),
+            })
+        );
     }
 }

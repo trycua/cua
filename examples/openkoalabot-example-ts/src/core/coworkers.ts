@@ -5,8 +5,8 @@
  * semantics as the Swift sample's `BotStoreRoutineRunner` and
  * `BotStoreGroupMessenger`:
  *
- * - a routine for a Bot mid-turn is refused (the slot is skipped), never
- *   interrupted; a Bot with a thread that takes a message gets a new turn on
+ * - a routine for a Bot mid-turn, or one whose status cannot be read, is
+ *   refused (the slot is skipped), never interrupted or hired twice; a Bot with a thread that takes a message gets a new turn on
  *   it; otherwise the Bot is hired with the routine's text;
  * - a group member without a thread is hired for the group; one with a
  *   thread gets the framed message (or refuses, and the group shows it).
@@ -44,6 +44,11 @@ export class BotStoreRoutineRunner implements RoutineRunner {
       return { kind: "refused", reason: `${bot.name} is mid-turn; the slot was skipped` }
     }
     try {
+      // A failed probe says nothing about the run. Only a run the Space no
+      // longer lists is gone; any other may still be working.
+      if (t && t.state === "unknown" && (await this.store.space.agentList()).some((r) => r.runId === t.runId)) {
+        return { kind: "refused", reason: `${bot.name}'s status could not be read; the slot was skipped` }
+      }
       if (t && t.acceptsMessage) {
         const d = await t.send(text)
         return d.accepted ? { kind: "started", runId: t.runId } : { kind: "refused", reason: d.reason }

@@ -599,6 +599,17 @@ impl ServerContext {
         let local = self
             .local_addr()
             .ok_or_else(|| "the driver is not listening yet".to_string())?;
+        let mut join = cua_relay::client::JoinConfig::new(
+            relay_url.to_owned(),
+            machine_token.to_owned(),
+            machine_id.to_owned(),
+            local,
+        );
+        join.version = env!("CARGO_PKG_VERSION").into();
+        join.heartbeat = std::time::Duration::from_secs(5);
+        // Before the policy is written: an earlier attachment reads that file, and
+        // must not answer to the new owner when these keys are refused.
+        join.account.pin_jwks_json(jwks_json)?;
         let policy = self.share_policy_path();
         if let Some(dir) = policy.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -611,15 +622,6 @@ impl ServerContext {
         });
         write_private(&policy, body.to_string().as_bytes())
             .map_err(|e| format!("{}: {e}", policy.display()))?;
-        let mut join = cua_relay::client::JoinConfig::new(
-            relay_url.to_owned(),
-            machine_token.to_owned(),
-            machine_id.to_owned(),
-            local,
-        );
-        join.version = env!("CARGO_PKG_VERSION").into();
-        join.heartbeat = std::time::Duration::from_secs(5);
-        join.account.pin_jwks_json(jwks_json)?;
         *join.account.owner.write().expect("owner") = Some(owner.to_owned());
         self.inner
             .auth
@@ -812,6 +814,35 @@ mod tests {
             None,
         );
         assert_eq!(host(&local).media_udp_port, 3222);
+    }
+
+    /// An earlier attachment keeps reading the policy file.
+    #[test]
+    fn a_refused_attach_leaves_the_share_policy_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ServerContext::new(
+            ServerConfig {
+                data_dir: dir.path().to_path_buf(),
+                ..ServerConfig::default()
+            },
+            None,
+        );
+        ctx.set_local_addr("127.0.0.1:3211".parse().unwrap());
+        let before = r#"{"owner":"alice","sharing":true}"#;
+        std::fs::write(ctx.share_policy_path(), before).unwrap();
+        ctx.attach_relay(
+            "https://relay.example",
+            "token",
+            "machine-1",
+            "not keys",
+            "mallory",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(ctx.share_policy_path()).unwrap(),
+            before
+        );
     }
 
     #[test]

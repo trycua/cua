@@ -357,7 +357,8 @@ struct Chosen {
 struct Member {
     name: String,
     secret: String,
-    footprint_mb: u64,
+    /// Measured memory (MiB); `None` when its runtime can't say (a VM).
+    footprint_mb: Option<u64>,
     /// The agent stack of the shape's harnesses is in it already.
     prepared: bool,
 }
@@ -544,6 +545,16 @@ impl Shape {
             BackendKind::Container => CONTAINER_FOOTPRINT_MB,
             _ => self.template.memory_mb,
         })
+    }
+
+    /// The memory (MiB) `m` holds: as measured, else the estimate.
+    fn held_by(&self, m: &Member) -> u64 {
+        m.footprint_mb.unwrap_or_else(|| self.estimate_mb())
+    }
+
+    /// The memory (MiB) its ready members hold.
+    fn held_mb(&self) -> u64 {
+        self.members.iter().map(|m| self.held_by(m)).sum()
     }
 }
 
@@ -767,6 +778,38 @@ fn canonical_of(
     })
 }
 
+/// Where two shapes ([`canonical_of`]) differ, as names only (`arch`,
+/// `env.API_KEY`): the values hold a Space's credentials and stay out of logs.
+fn differing(a: &serde_json::Value, b: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    fn walk(at: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+        if a == b {
+            return;
+        }
+        let (Value::Object(x), Value::Object(y)) = (a, b) else {
+            out.push(at.to_string());
+            return;
+        };
+        let names: std::collections::BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+        for k in names {
+            let at = if at.is_empty() {
+                k.clone()
+            } else {
+                format!("{at}.{k}")
+            };
+            walk(
+                &at,
+                x.get(k).unwrap_or(&Value::Null),
+                y.get(k).unwrap_or(&Value::Null),
+                out,
+            );
+        }
+    }
+    let mut out = Vec::new();
+    walk("", a, b, &mut out);
+    out
+}
+
 /// Whether the member is ready by every check `want` waits for: a probe on
 /// a port is covered by one on the same port that is at least as strict (an
 /// HTTP check also means the port accepts connections).
@@ -959,7 +1002,7 @@ impl WarmPool {
         for s in shapes.values() {
             st.members += s.members.len() as u32;
             st.starting += s.starting;
-            st.memory_mb += s.members.iter().map(|m| m.footprint_mb).sum::<u64>();
+            st.memory_mb += s.held_mb();
         }
         let busiest = shapes
             .values()
@@ -1299,7 +1342,10 @@ impl WarmPool {
                 "warm-pools: a warm Space does not serve this create"
             );
             if a != b {
-                tracing::debug!(member = %a, want = %b, "warm-pools: the shapes differ");
+                tracing::debug!(
+                    fields = differing(&a, &b).join(", "),
+                    "warm-pools: the shapes differ"
+                );
             }
         }
     }
@@ -1723,8 +1769,8 @@ impl WarmPool {
                 Ok(m) => {
                     s.failures = 0;
                     s.failed_at = None;
-                    if s.footprint_mb.is_none() || m.footprint_mb > 0 {
-                        s.footprint_mb = Some(m.footprint_mb);
+                    if m.footprint_mb.is_some() {
+                        s.footprint_mb = m.footprint_mb;
                     }
                     s.members.push(m);
                     self.undefer(key);
@@ -1771,10 +1817,7 @@ impl WarmPool {
             shapes
                 .values()
                 .filter(|s| same_memory(s.backend, backend))
-                .map(|s| {
-                    s.members.iter().map(|m| m.footprint_mb).sum::<u64>()
-                        + u64::from(s.starting) * s.estimate_mb()
-                })
+                .map(|s| s.held_mb() + u64::from(s.starting) * s.estimate_mb())
                 .sum()
         };
         let (pct, held) = if one_warm_home && held == 0 {
@@ -2271,7 +2314,7 @@ impl WarmPool {
             self.inner.starting.lock().unwrap().remove(&name);
             return Err("the pool closed".to_string());
         }
-        let footprint_mb = self.inner.host.used_mb(backend, &name).await.unwrap_or(0);
+        let footprint_mb = self.measured_mb(backend, &name).await;
         if let Some(s) = self.inner.shapes.lock().unwrap().get_mut(key) {
             // The boot alone: preparing and saving are measured on their own.
             s.boot_s = ewma(s.boot_s, booted.as_secs_f64());
@@ -2283,7 +2326,7 @@ impl WarmPool {
             claimable_after_start_s = self.inner.epoch.elapsed().as_secs_f64().round() as u64,
             prepared_for = %prepare.join(","),
             from = saved.as_ref().map_or("the image", |(t, _)| t.as_str()),
-            footprint_mb,
+            ?footprint_mb,
             "warm-pool member ready"
         );
         // The saved filesystem is built beside the members, never from one
@@ -2486,11 +2529,14 @@ impl WarmPool {
                         .values_mut()
                         .filter(|s| same_memory(s.backend, b) && !s.members.is_empty())
                         .max_by_key(|s| s.estimate_mb())
-                        .and_then(|s| s.members.pop().map(|m| (s.rt.clone(), m)))
+                        .and_then(|s| {
+                            let m = s.members.pop()?;
+                            Some((s.rt.clone(), s.held_by(&m), m))
+                        })
                 };
-                let Some((rt, m)) = victim else { break };
+                let Some((rt, held, m)) = victim else { break };
                 tracing::info!(member = %m.name, "warm pool: memory is short; removing a member");
-                short = short.saturating_sub(m.footprint_mb.max(1));
+                short = short.saturating_sub(held.max(1));
                 self.discard(rt, m.name.clone());
             }
         }
@@ -2545,12 +2591,7 @@ impl WarmPool {
                 continue;
             }
             let _ = self.inner.leases.write_lease(&r.name, self.inner.pid);
-            let footprint_mb = self
-                .inner
-                .host
-                .used_mb(r.backend, &r.name)
-                .await
-                .unwrap_or(0);
+            let footprint_mb = self.measured_mb(r.backend, &r.name).await;
             let mut shapes = self.inner.shapes.lock().unwrap();
             let shape = shapes.entry(r.key.clone()).or_insert_with(|| {
                 let mut s = Shape::new(r.template.clone(), r.backend, rt.clone());
@@ -2570,8 +2611,8 @@ impl WarmPool {
                 }
                 s
             });
-            if footprint_mb > 0 {
-                shape.footprint_mb = Some(footprint_mb);
+            if footprint_mb.is_some() {
+                shape.footprint_mb = footprint_mb;
             }
             tracing::info!(member = %r.name, "warm pool: adopted a member");
             shape.members.push(Member {
@@ -2581,6 +2622,12 @@ impl WarmPool {
                 prepared: r.prepared,
             });
         }
+    }
+
+    /// What member `name` uses (MiB), when its runtime can say.
+    async fn measured_mb(&self, backend: BackendKind, name: &str) -> Option<u64> {
+        let used = self.inner.host.used_mb(backend, name).await;
+        used.filter(|mb| *mb > 0)
     }
 
     fn held_off(&self) -> bool {
@@ -2638,7 +2685,7 @@ impl WarmPool {
             }
             removed += 1;
             cpu -= i64::from(cpus) * 1000;
-            mem -= m.footprint_mb.max(memory_mb) as i64;
+            mem -= m.footprint_mb.unwrap_or(0).max(memory_mb) as i64;
         }
         if removed > 0 {
             *self.inner.held_off_until.lock().unwrap() = Some(Instant::now() + HOLD_OFF);
@@ -3115,6 +3162,8 @@ mod tests {
         prepared: Mutex<Vec<Vec<String>>>,
         fail_prepare: AtomicBool,
         prepare_ms: std::sync::atomic::AtomicU64,
+        /// The runtime can't say what a member uses (every VM).
+        unmeasured: AtomicBool,
         /// The runtime is not up and waking it takes a minute (the built-in Linux runtime installing and booting).
         runtime_down: AtomicBool,
         wake_ms: std::sync::atomic::AtomicU64,
@@ -3138,6 +3187,7 @@ mod tests {
                 prepared: Mutex::new(vec![]),
                 fail_prepare: AtomicBool::new(false),
                 prepare_ms: Default::default(),
+                unmeasured: AtomicBool::new(false),
                 runtime_down: AtomicBool::new(false),
                 wake_ms: Default::default(),
                 wakes: Default::default(),
@@ -3210,7 +3260,7 @@ mod tests {
             Some(*self.memory.lock().unwrap())
         }
         async fn used_mb(&self, _: BackendKind, _: &str) -> Option<u64> {
-            Some(400)
+            (!self.unmeasured.load(SeqCst)).then_some(400)
         }
         async fn wake(&self, _: BackendKind) {
             self.wakes.fetch_add(1, SeqCst);
@@ -3286,6 +3336,26 @@ mod tests {
         let rt: Arc<dyn VmmRuntime> = f.rt.clone();
         f.pool
             .observe(s, BackendKind::Container, true, rt, Instant::now(), start_s);
+    }
+
+    /// A VM's memory is not measured: each member still counts, at the memory
+    /// it was given, against the share of the machine the pool may hold.
+    #[tokio::test]
+    async fn members_that_are_not_measured_count_against_the_memory_share() {
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        f.host.unmeasured.store(true, SeqCst);
+        let rt: Arc<dyn VmmRuntime> = f.rt.clone();
+        let s = spec("warm", "t");
+        let key = f.pool.keep(&s, BackendKind::Qemu, true, rt, 6).unwrap();
+        f.pool.refill(&key).await;
+        // 15 percent of 96 GiB holds three of 4 GiB.
+        assert_eq!(f.rt.members().len(), 3);
+        assert_eq!(f.pool.status().memory_mb, 3 * 4096);
+        // Short of memory by less than one member: one goes, not all.
+        let floor = memory_floor_mb(96 * 1024);
+        f.host.memory.lock().unwrap().available_mb = floor - 1024;
+        f.pool.shrink_under_pressure().await;
+        assert_eq!(f.pool.status().members, 2);
     }
 
     #[test]
@@ -4149,6 +4219,41 @@ mod tests {
                 Some(vec!["claude-code".into(), "openai-codex".into()]),
             )
             .unwrap()
+    }
+
+    /// Why a warm Space did not fit goes to the log without the values of the
+    /// environment, which hold credentials.
+    #[tokio::test]
+    async fn a_miss_is_explained_without_the_values_of_the_environment() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        keep_warm_space(&f, &spec("one", "t").env("OLD_KEY", "member-value")).await;
+        let want = template_of(&spec("two", "t").env("API_KEY", "wanted-value"));
+        let log = Log::default();
+        let to = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || to.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            f.pool.explain_miss("own", &want, BackendKind::Container);
+        });
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("the shapes differ"), "{text}");
+        for value in ["member-value", "wanted-value"] {
+            assert!(!text.contains(value), "{value} is in the log: {text}");
+        }
+        assert!(text.contains("env.API_KEY, env.OLD_KEY"), "{text}");
     }
 
     /// Waits until shape `key` holds `n` ready members.

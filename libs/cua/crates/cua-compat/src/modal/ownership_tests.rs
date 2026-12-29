@@ -449,7 +449,7 @@ async fn synced(x: &Fx, partial: Arc<std::sync::atomic::AtomicBool>) -> Arc<VolS
             files.sort();
             files.truncate(if broken { 1 } else { files.len() });
             for (p, d) in files {
-                out.push_str(&format!("{}\t{}\t1.0\n", &p[5..], d.len()));
+                out.push_str(&format!("{}\t1.0\t{}\0", d.len(), &p[5..]));
             }
             // What the script's own handling makes of a failing `find`.
             let code = i32::from(broken && !line.contains("|| true"));
@@ -491,6 +491,158 @@ async fn a_failed_listing_does_not_delete_the_volumes_files() {
     assert!(client.run(rm).await.unwrap().success());
     s.push().await;
     assert!(!x.mock.volume.lock().await.contains_key("modal-volumes/v/b"));
+}
+
+/// A volume whose files could not all be deleted stays: its folder is not
+/// free for the next volume of that name, another key's even.
+#[tokio::test]
+async fn a_volume_that_could_not_be_emptied_is_kept() {
+    let x = fixture();
+    let (a, b) = (caller("modal_a"), caller("modal_b"));
+    let id = volume(&x, &a, "data", "main").await.unwrap();
+    let store = x.m.db.read(|d| d.volumes[&id].store.clone());
+    let file = format!("modal-volumes/{store}/secret");
+    let who = Identity::default();
+    x.mock
+        .volume_write(&who, &file, b"s".to_vec())
+        .await
+        .unwrap();
+    x.mock.volume_delete_fails.store(true, Ordering::SeqCst);
+    let gone = || pb::VolumeDeleteRequest {
+        volume_id: id.clone(),
+        ..Default::default()
+    };
+    assert!(x.api().h_volume_delete(req(&a, gone())).await.is_err());
+    let other = volume(&x, &b, "data", "main").await.unwrap();
+    let theirs = x.m.db.read(|d| d.volumes[&other].store.clone());
+    assert_ne!(theirs, store, "another key's volume got the files");
+    x.mock.volume_delete_fails.store(false, Ordering::SeqCst);
+    x.api().h_volume_delete(req(&a, gone())).await.unwrap();
+    assert!(!x.mock.volume.lock().await.contains_key(&file));
+}
+
+/// Ephemeral objects outlive the 300 s between their client's heartbeats, and
+/// are deleted, the volume's files too, when those stop.
+#[tokio::test]
+async fn ephemeral_objects_last_as_long_as_their_client() {
+    let x = fixture();
+    let c = caller("modal_test");
+    let kind = pb::ObjectCreationType::Ephemeral as i32;
+    let v = pb::VolumeGetOrCreateRequest {
+        object_creation_type: kind,
+        ..Default::default()
+    };
+    let v = x.api().h_volume_get_or_create(req(&c, v)).await.unwrap();
+    let v = v.into_inner().volume_id;
+    let q = pb::DictGetOrCreateRequest {
+        object_creation_type: kind,
+        ..Default::default()
+    };
+    let dict = x.api().h_dict_get_or_create(req(&c, q)).await.unwrap();
+    let dict = dict.into_inner().dict_id;
+    let q = pb::QueueGetOrCreateRequest {
+        object_creation_type: kind,
+        ..Default::default()
+    };
+    let queue = x.api().h_queue_get_or_create(req(&c, q)).await.unwrap();
+    let queue = queue.into_inner().queue_id;
+    let last_seen = |ago: f64| {
+        x.m.db.write(|d| {
+            let at = now_s() - ago;
+            d.volumes.get_mut(&v).unwrap().heartbeat_at = at;
+            d.dicts.get_mut(&dict).unwrap().heartbeat_at = at;
+            d.queues.get_mut(&queue).unwrap().heartbeat_at = at;
+        })
+    };
+    let left = || {
+        x.m.db.read(|d| {
+            [
+                d.volumes.contains_key(&v),
+                d.dicts.contains_key(&dict),
+                d.queues.contains_key(&queue),
+            ]
+        })
+    };
+    last_seen(310.0);
+    x.m.reap().await;
+    assert_eq!(left(), [true; 3], "deleted between two heartbeats");
+    last_seen(3600.0);
+    x.m.reap().await;
+    assert_eq!(left(), [false; 3], "kept after its client left");
+    assert!(x.mock.volume.lock().await.is_empty());
+}
+
+/// A Function container still writes to its volumes: they are not deleted
+/// under it.
+#[tokio::test]
+async fn a_volume_a_function_container_mounts_is_not_deleted() {
+    let x = fixture();
+    let c = caller("modal_test");
+    let id = volume(&x, &c, "data", "main").await.unwrap();
+    x.app(&c, "ap-1");
+    x.function(&c, "fu-1", "ap-1");
+    x.m.db.write(|d| {
+        let def = pb::Function {
+            volume_mounts: vec![pb::VolumeMount {
+                volume_id: id.clone(),
+                mount_path: "/data".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        d.functions.get_mut("fu-1").unwrap().definition = enc(&def);
+    });
+    x.container("fu-1", "ta-1");
+    let gone = || pb::VolumeDeleteRequest {
+        volume_id: id.clone(),
+        ..Default::default()
+    };
+    let e = x.api().h_volume_delete(req(&c, gone())).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+    x.m.fns.lock().unwrap().queues.clear();
+    x.api().h_volume_delete(req(&c, gone())).await.unwrap();
+}
+
+/// A renamed environment keeps what is in it and takes no other's place.
+#[tokio::test]
+async fn an_environment_is_renamed_with_what_is_in_it() {
+    let x = fixture();
+    let c = caller("modal_test");
+    for name in ["dev", "prod"] {
+        let q = pb::EnvironmentCreateRequest {
+            name: name.into(),
+            ..Default::default()
+        };
+        x.api().h_environment_create(req(&c, q)).await.unwrap();
+    }
+    let id = volume(&x, &c, "data", "dev").await.unwrap();
+    let rename = |to: &str| pb::EnvironmentUpdateRequest {
+        current_name: "dev".into(),
+        name: Some(to.into()),
+        ..Default::default()
+    };
+    for taken in ["prod", "main"] {
+        let r = x.api().h_environment_update(req(&c, rename(taken))).await;
+        assert_eq!(r.unwrap_err().code(), tonic::Code::AlreadyExists, "{taken}");
+    }
+    let r = x.api().h_environment_update(req(&c, rename("test"))).await;
+    assert_eq!(r.unwrap().into_inner().name, "test");
+    assert_eq!(volume(&x, &c, "data", "test").await.unwrap(), id);
+}
+
+#[tokio::test]
+async fn a_volume_is_not_renamed_to_what_is_no_name() {
+    let x = fixture();
+    let c = caller("modal_test");
+    let id = volume(&x, &c, "data", "main").await.unwrap();
+    for name in ["", "a/b", "../x"] {
+        let r = pb::VolumeRenameRequest {
+            volume_id: id.clone(),
+            name: name.into(),
+        };
+        let e = x.api().h_volume_rename(req(&c, r)).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument, "{name:?}");
+    }
 }
 
 /// A change the guest makes during `reload` is still committed.

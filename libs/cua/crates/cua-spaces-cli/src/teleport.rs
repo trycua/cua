@@ -481,8 +481,14 @@ async fn push_through_keyvault(
                 .join(", ")
         );
     }
+    // A Chromium variant (Microsoft Edge) is captured from its own profile.
+    let app = if cua_teleport::layout::chrome::is_edge(&args.app.app) {
+        &args.app.app
+    } else {
+        &manifest.provider_id
+    };
     let spec = cua_keyvault::broker::ImportSpec {
-        app: manifest.provider_id.clone(),
+        app: app.clone(),
         profile: args.app.profile.clone(),
         sites: vec![],
         whole_app: true,
@@ -493,8 +499,13 @@ async fn push_through_keyvault(
         passwords: false,
         password_domains: None,
     };
+    let options = cua_keyvault::broker::DeliveryOptions {
+        close_running_app: false,
+        relay_plaintext_ack: args.relay_plaintext_ack,
+    };
+    let launch = !args.no_launch;
     let outcome = client
-        .import_and_teleport_launching(spec, sandbox.to_string(), false, !args.no_launch, |_| {})
+        .import_and_teleport_with_options(spec, sandbox.to_string(), false, launch, options, |_| {})
         .await
         .map_err(|e| CuaError::PermissionDenied(format!("{}: {e}", manifest.provider_id)))?;
     let delivery = outcome.deliveries.first().cloned().unwrap_or_default();

@@ -177,6 +177,14 @@ impl VideoDecoder {
         }
     }
 
+    /// Drops the decoder's references. One that cannot be reset would go on
+    /// from them, so it is closed; the next keyframe opens another.
+    fn reset_h264(&mut self) {
+        if self.h264.as_mut().is_some_and(|d| d.reset().is_err()) {
+            self.h264 = None;
+        }
+    }
+
     fn decode_h264(
         &mut self,
         frame: EncodedVideo<'_>,
@@ -185,9 +193,7 @@ impl VideoDecoder {
     ) -> Result<VideoOutcome, String> {
         if self.codec_epoch != Some(frame.codec_epoch) {
             self.codec_epoch = Some(frame.codec_epoch);
-            if let Some(decoder) = self.h264.as_mut() {
-                decoder.reset().map_err(|error| error.to_string())?;
-            }
+            self.reset_h264();
             self.waiting_for_keyframe = true;
         }
         if gap && !frame.keyframe && !self.waiting_for_keyframe {
@@ -227,7 +233,7 @@ impl VideoDecoder {
             }
             Ok(None) => Ok(VideoOutcome::Pending),
             Err(_) => {
-                let _ = decoder.reset();
+                self.reset_h264();
                 self.waiting_for_keyframe = true;
                 self.last_request = Some(now);
                 self.retry = KEYFRAME_RETRY_MIN;
@@ -480,6 +486,55 @@ mod tests {
             VideoOutcome::Frame(_)
         ));
         assert!(decoder.backend().is_some());
+    }
+
+    /// A decoder whose session is gone: it neither resets nor decodes.
+    struct Stuck;
+
+    impl cua_media_codec::video::VideoDecoder for Stuck {
+        fn backend(&self) -> cua_media_codec::types::Backend {
+            cua_media_codec::types::Backend::OpenH264
+        }
+        fn codec(&self) -> VideoCodec {
+            VideoCodec::H264
+        }
+        fn decode(
+            &mut self,
+            _: &[u8],
+            _: u64,
+        ) -> cua_media_codec::error::Result<Option<cua_media_codec::types::DecodedFrame>> {
+            Err(cua_media_codec::error::CodecError::Audio("stuck".into()))
+        }
+        fn reset(&mut self) -> cua_media_codec::error::Result<()> {
+            Err(cua_media_codec::error::CodecError::Audio("stuck".into()))
+        }
+    }
+
+    #[test]
+    fn a_decoder_that_cannot_be_reset_is_replaced() {
+        let stream = h264_stream(2);
+        let stuck = |codec_epoch| VideoDecoder {
+            h264: Some(Box::new(Stuck)),
+            codec_epoch: Some(codec_epoch),
+            retry: KEYFRAME_RETRY_MIN,
+            ..VideoDecoder::default()
+        };
+        // On a new epoch: its first keyframe is shown.
+        let mut decoder = stuck(0);
+        assert!(matches!(
+            decoder.decode(encoded(0, true, &stream[0].1)),
+            Ok(VideoOutcome::Frame(_))
+        ));
+        // After a failed frame: the keyframe that was asked for is shown.
+        let mut decoder = stuck(1);
+        assert_eq!(
+            decoder.decode(encoded(0, true, &stream[0].1)),
+            Ok(VideoOutcome::NeedKeyframe)
+        );
+        assert!(matches!(
+            decoder.decode(encoded(1, true, &stream[0].1)),
+            Ok(VideoOutcome::Frame(_))
+        ));
     }
 
     #[test]

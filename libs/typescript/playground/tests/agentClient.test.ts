@@ -68,6 +68,14 @@ describe('createAgentResponse', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each([408, 409])('does not take %i as proof that the step did not run', async (code) => {
+    fetchMock.mockResolvedValue(status(code));
+    const error = await run().catch((e) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(AgentRequestRejectedError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it.each([429, 503])('retries %i with the same idempotency key', async (code) => {
     fetchMock.mockResolvedValueOnce(status(code)).mockResolvedValueOnce(status(200));
     const onRetry = vi.fn();

@@ -294,7 +294,7 @@ def evaluate_val(model, plans, torch, F, processor=None) -> float:
     element's argmax must match one of that element's gold actions, and the
     task counts only if every element does. No augmentation."""
     if not plans:
-        return 0.0
+        raise ValueError("no validation examples to evaluate")
     model.eval()
     rng = random.Random(0)
     correct = 0
@@ -366,6 +366,11 @@ def train(args: argparse.Namespace) -> None:
     if not train_plans:
         raise SystemExit(
             f"no trainable examples found in {args.train} (no task had a contested element)"
+        )
+    if not val_plans:
+        # Every epoch would tie, so the first would be kept as the "best".
+        raise SystemExit(
+            f"no usable validation examples found in {args.val} (no task had a contested element)"
         )
     contested = sum(len(p["groups"]) for p in train_plans) / len(train_plans)
     print(

@@ -105,11 +105,11 @@ impl FakeProvider {
         self.account.lock().unwrap().calls.clone()
     }
 
-    /// Whether `r` is there for `conn` to `verb`: like a regional cloud API,
-    /// what lives in another region is not there.
+    /// Whether `r` is there for `conn` to `verb`: like a real cloud API, what
+    /// lives in another region or project is not there.
     fn guard(&self, conn: &Connection, r: &Resource, owner: &str, verb: &str) -> Result<bool> {
         let a = self.account.lock().unwrap();
-        match a.resources.get(&r.id).filter(|x| in_region(x, conn)) {
+        match a.resources.get(&r.id).filter(|x| is_there(x, conn)) {
             Some(x) if model::is_ours(&x.tags, owner) => Ok(true),
             Some(_) => Err(Error::Cloud(format!(
                 "refusing to {verb} {}: not tagged as this Cua owner's",
@@ -120,9 +120,11 @@ impl FakeProvider {
     }
 }
 
-/// Whether `r` lives where `conn` asks (one with no region, anywhere).
-fn in_region(r: &Resource, conn: &Connection) -> bool {
-    r.region.is_empty() || conn.region.is_empty() || r.region == conn.region
+/// Whether `r` lives where `conn` asks (one with no region or project,
+/// anywhere).
+fn is_there(r: &Resource, conn: &Connection) -> bool {
+    let matches = |a: &str, b: &str| a.is_empty() || b.is_empty() || a == b;
+    matches(&r.region, &conn.region) && matches(&r.project, &conn.project)
 }
 
 #[async_trait]
@@ -262,7 +264,7 @@ impl CloudApi for FakeProvider {
         a.calls.push(format!("describe {}", r.id));
         Ok(a.resources
             .get(&r.id)
-            .filter(|x| in_region(x, conn))
+            .filter(|x| is_there(x, conn))
             .map(|x| (x.state.clone(), x.tags.clone())))
     }
 
@@ -330,7 +332,7 @@ impl CloudApi for FakeProvider {
             }
             a.resources
                 .values()
-                .filter(|r| model::is_ours(&r.tags, owner) && in_region(r, conn))
+                .filter(|r| model::is_ours(&r.tags, owner) && is_there(r, conn))
                 .cloned()
                 .collect()
         };

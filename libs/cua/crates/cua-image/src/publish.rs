@@ -374,26 +374,15 @@ async fn child(
     })
 }
 
-async fn existing_digest(
-    client: &RegistryClient,
-    repo: &str,
-    tags: &[String],
-    tag: &str,
-) -> Result<Option<String>> {
-    if !tags.iter().any(|t| t == tag) {
-        return Ok(None);
+/// The digest `tag` has now, or `None` when the registry says there is no such
+/// tag (or repository). Any other answer is an error: what may not be replaced
+/// must not look free because the registry was busy.
+async fn existing_digest(client: &RegistryClient, repo: &str, tag: &str) -> Result<Option<String>> {
+    match client.manifest_bytes(&format!("{repo}:{tag}")).await {
+        Ok((_, digest)) => Ok(Some(digest)),
+        Err(ImageError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
     }
-    Ok(Some(
-        client.manifest_bytes(&format!("{repo}:{tag}")).await?.1,
-    ))
-}
-
-async fn list_tags(client: &RegistryClient, repo: &str) -> Vec<String> {
-    // A repository that does not exist yet has no tags.
-    client
-        .list_tags(&format!("{repo}:latest"))
-        .await
-        .unwrap_or_default()
 }
 
 /// Push the immutable pins (refusing any that exist). Nothing moves here.
@@ -410,9 +399,8 @@ pub async fn publish(
         ));
     }
     let tags = series_tags(&spec.series, &spec.stamp);
-    let existing = list_tags(client, &spec.repo).await;
     for pin in [&tags.primary_pin, &tags.containerdisk_pin] {
-        let have = existing_digest(client, &spec.repo, &existing, pin).await?;
+        let have = existing_digest(client, &spec.repo, pin).await?;
         check_tag(&spec.repo, pin, have.as_deref(), None, false).map_err(ImageError::Registry)?;
     }
     let mut disks = Vec::new();
@@ -493,13 +481,12 @@ pub async fn promote(
     record: &PublishRecord,
     dry_run: bool,
 ) -> Result<Vec<String>> {
-    let existing = list_tags(client, &record.repo).await;
     let mut moved = Vec::new();
     for p in [&record.containerdisk, &record.primary] {
         let pin_ref = format!("{}:{}", record.repo, p.pin);
         let (body, digest) = client.manifest_bytes(&pin_ref).await?;
         verify(&digest, &p.digest)?;
-        let have = existing_digest(client, &record.repo, &existing, &p.moving).await?;
+        let have = existing_digest(client, &record.repo, &p.moving).await?;
         check_tag(
             &record.repo,
             &p.moving,

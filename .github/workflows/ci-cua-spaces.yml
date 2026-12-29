@@ -201,8 +201,10 @@ jobs:
     if: ${{ !failure() && !cancelled() && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--'))) && needs.quick.outputs.skip != 'true' }}
     name: vitest + typecheck
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
       # The models call the shared app core (libs/cua/crates/cua-spaces-app-core)
       # as wasm, built by scripts/build-core-wasm.mjs before test and build.
       - name: Install Rust and the wasm32 target

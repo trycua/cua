@@ -8,6 +8,7 @@ Example - Defining an app:
     # cua_bench/apps/godot.py
     from cua_bench.apps import App, install, launch
     from cua_bench.apps._download import posix_install, run_install
+    from cua_bench.apps._shell import posix_path
 
     class Godot(App):
         name = "godot"
@@ -27,11 +28,11 @@ Example - Defining an app:
                     "ln -sf ~/Desktop/Godot_v*_linux.x86_64 ~/Desktop/Godot"
                 )
 
-        @launch("linux", "windows")
+        @launch("linux")
         async def launch_editor(self, *, project_path=None):
-            cmd = "~/Desktop/Godot" if self.platform == "linux" else "godot"
+            cmd = "~/Desktop/Godot"
             if project_path:
-                cmd += f" --editor --path {project_path}"
+                cmd += f" --editor --path {posix_path(project_path)}"
             await self.session.run_command(f"{cmd} &")
 
 Example - Using in a task:

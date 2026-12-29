@@ -1364,9 +1364,27 @@ async fn fork(
         Err(r) => return r,
     };
     let cp = format!("fork-{}-{}", &r.id[..8], &crate::auth::new_token()[..8]);
-    if let Err(e) = d.backend.checkpoint(&r.identity(), &r.cua_name, &cp).await {
-        return backend_error(e);
+    d.store.hold_checkpoint(&cp, &key.id()).await;
+    let out = fork_from(&d, &key, &r, &cp, b.get("name").and_then(Value::as_str)).await;
+    // The fork, when it runs, holds it too.
+    if d.store.release_checkpoint(&cp).await {
+        crate::state::delete_checkpoint(&d.store, d.backend.as_ref(), &r.identity(), &cp).await;
     }
+    match out {
+        Ok(f) => ok_json(sandbox_dto(&d, &f)),
+        Err(e) => backend_error(e),
+    }
+}
+
+/// Takes the checkpoint `cp` of `r` and starts a sandbox from it.
+async fn fork_from(
+    d: &Arc<Daytona>,
+    key: &KeyEntry,
+    r: &Record,
+    cp: &str,
+    name: Option<&str>,
+) -> Result<Record, BackendError> {
+    d.backend.checkpoint(&r.identity(), &r.cua_name, cp).await?;
     let mut extra = Map::new();
     for k in [
         "user",
@@ -1386,13 +1404,13 @@ async fn fork(
             extra.insert(k.into(), v.clone());
         }
     }
-    if let Some(n) = b.get("name").and_then(Value::as_str) {
+    if let Some(n) = name {
         extra.insert("name".into(), json!(n));
     }
     extra.insert("parentId".into(), json!(r.id));
     let labels = string_map(r.extra.get("labels"));
     let n = New {
-        source: Source::Checkpoint(cp.clone()),
+        source: Source::Checkpoint(cp.to_string()),
         snapshot: r.template_id.clone(),
         env: r.env_vars.clone(),
         internet: r.internet,
@@ -1406,22 +1424,15 @@ async fn fork(
             desktop: labels.get("cua.desktop").is_none_or(|v| v != "false"),
         },
         extra,
-        held: Some(cp.clone()),
+        held: Some(cp.to_string()),
         extras: CreateExtras::default(),
     };
-    match start_sandbox(&d, &key, n, false).await {
-        Ok(f) => match restore_egress(&d, &f).await {
-            Ok(()) => ok_json(sandbox_dto(&d, &f)),
-            Err(e) => {
-                d.kill(&f.id).await;
-                backend_error(e)
-            }
-        },
-        Err(e) => {
-            let _ = d.backend.delete_checkpoint(&r.identity(), &cp).await;
-            backend_error(e)
-        }
+    let f = start_sandbox(d, key, n, false).await?;
+    if let Err(e) = restore_egress(d, &f).await {
+        d.kill(&f.id).await;
+        return Err(e);
     }
+    Ok(f)
 }
 
 /// `PUT /api/sandbox/{id}/labels` `{labels}`.

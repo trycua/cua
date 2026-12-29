@@ -48,6 +48,8 @@ struct State {
     /// Offset one past the newest byte.
     end: u64,
     capacity: u64,
+    /// No more output is taken ([`Output::seal`]).
+    sealed: bool,
     /// SHA-256 of every byte pushed, in offset order (exec ledger only).
     digest: Option<Sha256>,
 }
@@ -98,6 +100,7 @@ impl Output {
                 start: 0,
                 end: 0,
                 capacity: capacity.max(1),
+                sealed: false,
                 digest: digest.then(Sha256::new),
             }),
             progress,
@@ -114,13 +117,16 @@ impl Output {
             .map(|d| hex::encode(d.clone().finalize()))
     }
 
-    /// Appends output. Never blocks on subscribers.
+    /// Appends output. Never blocks on subscribers. Discarded once sealed.
     pub fn push(&self, kind: OutKind, data: Bytes) {
         if data.is_empty() {
             return;
         }
         let end = {
             let mut state = self.state.lock().expect("ring lock");
+            if state.sealed {
+                return;
+            }
             let offset = state.end;
             state.end += data.len() as u64;
             if let Some(digest) = state.digest.as_mut() {
@@ -163,8 +169,16 @@ impl Output {
         self.progress.send_modify(|p| p.end = end);
     }
 
+    /// Fixes the output as it is: its end and digest no longer change.
+    /// Something the process left behind can hold its pipes and write for
+    /// ever, and nobody following the output would reach its end.
+    pub fn seal(&self) {
+        self.state.lock().expect("ring lock").sealed = true;
+    }
+
     /// Marks the output complete.
     pub fn close(&self) {
+        self.seal();
         self.progress.send_modify(|p| p.closed = true);
     }
 
@@ -297,6 +311,20 @@ mod tests {
             hex::encode(Sha256::digest(b"hello world"))
         );
         assert!(Output::new(4).sha256().is_none());
+    }
+
+    #[test]
+    fn sealed_output_takes_no_more() {
+        let ring = Output::with_digest(1024);
+        ring.push(OutKind::Stdout, Bytes::from_static(b"counted"));
+        ring.close();
+        ring.push(OutKind::Stdout, Bytes::from_static(b"late"));
+        assert_eq!(ring.bounds(), (0, 7));
+        assert_eq!(ring.progress().end, 7);
+        assert_eq!(
+            ring.sha256().unwrap(),
+            hex::encode(Sha256::digest(b"counted"))
+        );
     }
 
     #[tokio::test]

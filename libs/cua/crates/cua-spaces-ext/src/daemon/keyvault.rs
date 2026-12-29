@@ -31,9 +31,10 @@ use crate::daemon::site_login::{SpaceDriver, fill_with_driver};
 use crate::teleport::{AppSessions, TeleportScope};
 use base64::Engine as _;
 use cua_keyvault::broker::{
-    AccessRequest, Backend, Broker, BrokerConfig, Captured, CookieFilter, DeliveryOutcome,
-    DomainInventory, ImportSpec, Inventory, LoginFill, LoginFilled, PasswordImportSpec, Readiness,
-    Selector, Target, TargetEnd, TeleportRequest, TeleportStage, UserPresence,
+    AccessRequest, Backend, Broker, BrokerConfig, Captured, CookieFilter, DeliveryOptions,
+    DeliveryOutcome, DomainInventory, ImportSpec, Inventory, LoginFill, LoginFilled,
+    PasswordImportSpec, Readiness, Selector, Target, TargetEnd, TeleportRequest, TeleportStage,
+    UserPresence,
 };
 use cua_keyvault::caller::{CallerIdentity, Signing};
 use cua_keyvault::model::{ItemKind, LoginRecord, PayloadEntry};
@@ -254,8 +255,10 @@ impl DaemonBackend {
     /// Exports `app`'s selection into vault payload entries: `override_paths`
     /// exactly (any provider, e.g. a direct teleport's own consent-screen
     /// selection routed through [`Backend::capture`] via
-    /// [`cua_keyvault::broker::ImportSpec::paths`]) when given, else the
-    /// existing login-only default. The provider filters at the source;
+    /// [`cua_keyvault::broker::ImportSpec::paths`]) when given (an empty one
+    /// exports nothing), else the login-only default. An app that marks
+    /// nothing as its default is refused: what it offers beyond that is the
+    /// user's to pick, item by item. The provider filters at the source;
     /// values never leave sealed form.
     fn export_entries(
         &self,
@@ -276,25 +279,26 @@ impl DaemonBackend {
         let manifest = sessions
             .manifest(app, TeleportScope::Full)
             .map_err(|e| backend_err("read manifest", e))?;
-        let paths: Vec<String> = if let Some(p) = override_paths {
-            p.to_vec()
-        } else {
+        let paths: Vec<String> = match override_paths {
+            Some([]) => {
+                let scope = scope_str(TransferScope::FullProfile).to_string();
+                return Ok((scope, manifest.display_name, vec![]));
+            }
+            Some(p) => p.to_vec(),
             // The smallest teleport that still leaves an in-Space agent signed
             // in; never the whole profile by default (design 5.7).
-            let mut paths: Vec<String> = manifest
+            None => manifest
                 .login_only_selection()
                 .into_iter()
                 .map(|i| i.relative_path)
-                .collect();
-            if paths.is_empty() {
-                paths = manifest
-                    .items
-                    .iter()
-                    .map(|i| i.relative_path.clone())
-                    .collect();
-            }
-            paths
+                .collect(),
         };
+        if paths.is_empty() {
+            return Err(KvError::Invalid(format!(
+                "{} marks nothing to import by default; pick the items to import",
+                manifest.display_name
+            )));
+        }
         let approval = manifest
             .approving("vault-import", &paths, true)
             .map_err(|e| backend_err("mint approval", e))?;
@@ -812,14 +816,14 @@ impl Backend for DaemonBackend {
             // re-encrypts them under its own.
             if spec.passwords && spec.confirm_passwords {
                 // The review's choice of passwords, else those of the
-                // chosen sites.
-                let sites: Vec<String> = spec
-                    .password_domains
-                    .clone()
-                    .or_else(|| spec.domains.clone())
-                    .unwrap_or_default();
-                for l in self.site_logins_for(&spec.app, spec.profile.clone(), &sites)? {
-                    keep(&mut out, &display, &scope, record::password_record(&l)?);
+                // chosen sites. A choice of no site reads none: to the
+                // reader an empty list is every site.
+                let sites = spec.password_domains.as_ref().or(spec.domains.as_ref());
+                if sites.is_none_or(|s| !s.is_empty()) {
+                    let sites = sites.map(Vec::as_slice).unwrap_or_default();
+                    for l in self.site_logins_for(&spec.app, spec.profile.clone(), sites)? {
+                        keep(&mut out, &display, &scope, record::password_record(&l)?);
+                    }
                 }
             }
             for n in exported.records {
@@ -906,43 +910,26 @@ impl Backend for DaemonBackend {
         entries: Vec<PayloadEntry>,
         expires_ms: u64,
     ) -> KvResult<DeliveryOutcome> {
-        self.deliver_with_progress(
+        self.deliver_with_options(
             target,
             provider_id,
             scope,
             entries,
             expires_ms,
             Arc::new(|_| {}),
+            false,
+            DeliveryOptions::default(),
         )
         .await
     }
 
     /// Packs, uploads (with bytes) and imports, telling `stage` each step.
-    async fn deliver_with_progress(
-        &self,
-        target: &Target,
-        provider_id: &str,
-        scope: &str,
-        entries: Vec<PayloadEntry>,
-        expires_ms: u64,
-        stage: cua_keyvault::broker::StageSink,
-    ) -> KvResult<DeliveryOutcome> {
-        self.deliver_launching(
-            target,
-            provider_id,
-            scope,
-            entries,
-            expires_ms,
-            stage,
-            false,
-        )
-        .await
-    }
-
-    /// [`Self::deliver_with_progress`], with the receiver launching the app
-    /// afterwards (`launch`) and reporting whether it did.
+    /// The receiver launches the app afterwards (`launch`) and reports
+    /// whether it did. `options` reach the upload as the user chose them: it
+    /// seals to the Space when it can, and refuses an unsealed relay
+    /// delivery the user did not accept.
     #[allow(clippy::too_many_arguments)]
-    async fn deliver_launching(
+    async fn deliver_with_options(
         &self,
         target: &Target,
         provider_id: &str,
@@ -951,6 +938,7 @@ impl Backend for DaemonBackend {
         expires_ms: u64,
         stage: cua_keyvault::broker::StageSink,
         launch: bool,
+        options: DeliveryOptions,
     ) -> KvResult<DeliveryOutcome> {
         let space = self.open_target(target).await?;
         stage(TeleportStage::Packing);
@@ -996,6 +984,8 @@ impl Backend for DaemonBackend {
             &sha,
             &SendOptions {
                 launch_after: launch,
+                close_running_app: options.close_running_app,
+                relay_plaintext_ack: options.relay_plaintext_ack,
                 expires_at_ms: expires_ms,
                 // Every delivery through here was authorized by the broker.
                 broker_grant: Some("keyvault".into()),

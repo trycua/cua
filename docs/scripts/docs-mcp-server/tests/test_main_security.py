@@ -1209,3 +1209,56 @@ def test_query_code_db_enforces_readonly_and_limits(server_env, monkeypatch):
             "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3) "
             "SELECT x FROM r"
         )
+
+
+def test_health_endpoint_answers_the_container_health_check(server_env):
+    with TestClient(server_env.main.app) as client:
+        response = client.get("/health")
+    assert (response.status_code, response.text) == (200, "ok")
+
+
+def test_modal_endpoint_serves_the_hardened_tools(server_env, monkeypatch):
+    """modal_app.web() must not carry its own, unchecked copy of the query tools."""
+
+    class _Anything:
+        def __call__(self, *args, **_kwargs):
+            # Used both as a decorator and as a factory of decorators.
+            return args[0] if args and callable(args[0]) else self
+
+        def __getattr__(self, _name):
+            return self
+
+    fake_modal = ModuleType("modal")
+    for name in ("App", "Image", "Volume", "Secret", "Cron", "concurrent", "asgi_app"):
+        setattr(fake_modal, name, _Anything())
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    monkeypatch.setitem(sys.modules, "docs_mcp_server", server_env.main)
+    monkeypatch.setenv("DOCS_DB_PATH", "restored after the test")
+    monkeypatch.setenv("CODE_DB_PATH", "restored after the test")
+    spec = importlib.util.spec_from_file_location("modal_app", SERVER_DIR.parent / "modal_app.py")
+    modal_app = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modal_app)
+
+    refreshed = []
+    monkeypatch.setattr(
+        server_env.docs_index, "copy_generation", lambda *args: refreshed.append(args)
+    )
+    created = []
+    real_create_app = server_env.main.create_app
+    monkeypatch.setattr(
+        server_env.main,
+        "create_app",
+        lambda **kwargs: created.append(kwargs) or real_create_app(**kwargs),
+    )
+    app = modal_app.web()
+    assert created == [{"transport": "sse"}]
+    assert {"/sse", "/messages", "/health"} <= {route.path for route in app.routes}
+
+    # Its docs queries refresh from the volume, then run under the same limits.
+    assert server_env.main.query_docs_db("SELECT COUNT(*) AS c FROM pages") == [{"c": 2}]
+    assert len(refreshed) == 1
+
+    with TestClient(app) as client:
+        response = client.post("/messages/", headers={"Origin": "https://evil.example"})
+        assert response.status_code == 403
+        assert "access-control-allow-origin" not in response.headers

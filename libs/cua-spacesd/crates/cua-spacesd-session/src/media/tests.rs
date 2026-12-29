@@ -361,6 +361,20 @@ struct FakeAudio {
     sinks: Mutex<Vec<Arc<dyn AudioFrameSink>>>,
     /// `start` fails, as capture does with no reachable sound server.
     unavailable: std::sync::atomic::AtomicBool,
+    /// Media times of the microphone packets that got through.
+    heard: Arc<Mutex<Vec<u64>>>,
+}
+
+struct FakeMicrophone(Arc<Mutex<Vec<u64>>>);
+
+impl AudioUplinkSink for FakeMicrophone {
+    fn on_frame(&self, frame: AudioFrame) {
+        self.0.lock().unwrap().push(frame.pts_us);
+    }
+
+    fn set_muted(&self, _: bool) {}
+
+    fn close(&self) {}
 }
 
 struct FakeAudioLease;
@@ -401,6 +415,14 @@ impl AudioProvider for AudioProviderImpl {
         }
         self.0.sinks.lock().unwrap().push(sink);
         Ok(Arc::new(FakeAudioLease))
+    }
+
+    fn open_uplink(
+        &self,
+        _: &AudioTrackConfig,
+        _: &str,
+    ) -> Result<Option<Arc<dyn AudioUplinkSink>>, ProviderError> {
+        Ok(Some(Arc::new(FakeMicrophone(self.0.heard.clone()))))
     }
 }
 
@@ -1354,6 +1376,116 @@ async fn audio_tracks_follow_session_opened_and_take_priority_over_video() {
     assert_eq!(denied.len(), 1);
 }
 
+/// Opens a session with a microphone and returns it with its uplink track id.
+async fn open_with_microphone(fixture: &Fixture) -> (OpenedMedia, u16) {
+    let mut request = desktop_audio(vec![]);
+    request.uplink = Some(UplinkRequest {
+        config: request.config.clone(),
+        virtual_source_name: "Microphone".into(),
+        permitted: Ok(()),
+    });
+    let mut with_microphone = params(display());
+    with_microphone.audio = Some(request);
+    let opened = open(fixture, with_microphone).await;
+    let uplink = opened.audio.as_ref().unwrap().uplink.clone().unwrap();
+    assert!(uplink.granted, "{:?}", uplink.denied_reason);
+    (opened, uplink.track_id)
+}
+
+fn microphone_packet(track_id: u16, sequence: u32, pts_us: u64) -> Vec<u8> {
+    cua_media_transport::audio::encode_audio_packet(
+        &cua_media_transport::audio::AudioPacketHeader {
+            discontinuity: false,
+            dtx: false,
+            track_id,
+            sequence,
+            pts_us,
+            frame_samples: 960,
+            config_epoch: 1,
+        },
+        &[0; 960 * 4],
+    )
+}
+
+/// The web client numbers its packets from a random start each time the
+/// microphone is switched on, often behind where it left off.
+#[tokio::test]
+async fn a_microphone_switched_on_again_is_heard() {
+    let fixture = fixture();
+    let (opened, track_id) = open_with_microphone(&fixture).await;
+    let mut viewer = opened.session.attach().unwrap();
+    viewer.handle_binary(&microphone_packet(track_id, 3_000_000_000, 20_000));
+    for muted in [true, false] {
+        viewer
+            .handle(ClientMessage::AudioUplinkState { track_id, muted })
+            .await;
+    }
+    viewer.handle_binary(&microphone_packet(track_id, 1_000_000_000, 40_000));
+    viewer.handle_binary(&microphone_packet(track_id, 1_000_000_001, 60_000));
+    // Late and repeated packets are still dropped.
+    viewer.handle_binary(&microphone_packet(track_id, 1_000_000_000, 40_000));
+    viewer.handle_binary(&microphone_packet(track_id, 1_000_000_001, 60_000));
+    assert_eq!(
+        *fixture.audio.heard.lock().unwrap(),
+        [20_000, 40_000, 60_000]
+    );
+    let stats = viewer.stats().audio_tracks;
+    let uplink = stats.iter().find(|track| track.track_id == track_id);
+    let uplink = uplink.unwrap();
+    assert_eq!((uplink.packets_lost, uplink.packets_late), (0, 2));
+}
+
+/// The session outlives its socket. The page that comes back may be a new one,
+/// with a new sequence and a new clock.
+#[tokio::test]
+async fn a_microphone_is_heard_after_a_reconnect() {
+    let fixture = fixture();
+    let (opened, track_id) = open_with_microphone(&fixture).await;
+    let mut viewer = opened.session.attach().unwrap();
+    viewer.handle_binary(&microphone_packet(track_id, 3_000_000_000, 90_000_000));
+    drop(viewer);
+    let mut viewer = opened.session.attach().unwrap();
+    viewer.handle_binary(&microphone_packet(track_id, 1_000_000_000, 20_000));
+    assert_eq!(*fixture.audio.heard.lock().unwrap(), [90_000_000, 20_000]);
+}
+
+/// Streams for `duration` to a viewer whose acknowledgements take `rtt`.
+async fn stream_acked(fixture: &Fixture, viewer: &mut Viewer, rtt: Duration, duration: Duration) {
+    let until = tokio::time::Instant::now() + duration;
+    while tokio::time::Instant::now() < until {
+        fixture.capture.emit(true, 640, 480, 1);
+        let sent = videos(&drain(viewer));
+        tokio::time::sleep(rtt).await;
+        if let Some(packet) = sent.last() {
+            viewer
+                .handle(ClientMessage::FrameAck(FrameAck {
+                    session_id: WindowSessionId(String::new()),
+                    sequence: packet.sequence(),
+                    decode_us: None,
+                    decode_queue: None,
+                }))
+                .await;
+        }
+    }
+}
+
+/// A path that became longer (another network, a relay) is not a full one.
+#[tokio::test(start_paused = true)]
+async fn the_bitrate_recovers_after_the_round_trip_grew_for_good() {
+    let fixture = fixture();
+    let opened = open(&fixture, params(display())).await;
+    let mut viewer = opened.session.attach().unwrap();
+    let (near, far) = (Duration::from_millis(10), Duration::from_millis(400));
+    stream_acked(&fixture, &mut viewer, near, Duration::from_secs(5)).await;
+    let before = viewer.stats().encoder_bitrate_kbps.unwrap();
+    stream_acked(&fixture, &mut viewer, far, Duration::from_secs(12)).await;
+    let cut = viewer.stats().encoder_bitrate_kbps.unwrap();
+    assert!(cut < before, "a jump counts as congestion at first");
+    stream_acked(&fixture, &mut viewer, far, Duration::from_secs(180)).await;
+    let after = viewer.stats().encoder_bitrate_kbps.unwrap();
+    assert!(after > cut, "{before} -> {cut} -> {after} kbit/s");
+}
+
 #[tokio::test]
 async fn stats_report_health_fields() {
     let fixture = fixture();
@@ -1666,7 +1798,8 @@ async fn keys_are_released_when_the_last_socket_that_typed_goes_away() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(fixture.input.released.load(Ordering::SeqCst), 0);
     drop(second);
-    for _ in 0..200 {
+    // Slow deliveries of other tests hold the process-wide pointer lock.
+    for _ in 0..1000 {
         if fixture.input.released.load(Ordering::SeqCst) == 1 {
             return;
         }

@@ -714,6 +714,16 @@ struct Account {
     keys: KeysFile,
 }
 
+/// `None` when there is no such file. One that is there but cannot be read is
+/// an error: a pool opened without it would lose what it holds.
+fn if_present<T>(opened: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match opened {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Cuts `path` back to `len` bytes (a torn or untrusted tail).
 fn truncate(path: &Path, len: u64) -> std::io::Result<()> {
     let f = std::fs::OpenOptions::new().write(true).open(path)?;
@@ -756,14 +766,14 @@ impl Account {
         };
         std::fs::create_dir_all(&dir)?;
         crate::storage::sweep_temps(&dir, 0)?;
-        if let Ok(raw) = std::fs::read(dir.join("lease.json")) {
+        if let Some(raw) = if_present(std::fs::read(dir.join("lease.json")))? {
             a.lease = serde_json::from_slice(&raw)
                 .map_err(|e| std::io::Error::other(format!("pool lease: {e}")))?;
         }
         a.head = a.lease.snapshot_seq;
         a.head_hash = a.lease.snapshot_hash.clone();
         let terminal_path = dir.join("terminal.txt");
-        if let Ok(raw) = std::fs::read(&terminal_path) {
+        if let Some(raw) = if_present(std::fs::read(&terminal_path))? {
             // A torn last key (a crash mid-write) was never acknowledged.
             let good = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
             if good < raw.len() {
@@ -778,7 +788,7 @@ impl Account {
             a.terminal_file_bytes = good as u64;
         }
         let log_path = dir.join("log.jsonl");
-        if let Ok(file) = std::fs::File::open(&log_path) {
+        if let Some(file) = if_present(std::fs::File::open(&log_path))? {
             let mut reader = std::io::BufReader::new(file);
             let mut line = Vec::new();
             let mut good = 0u64;
@@ -825,10 +835,8 @@ impl Account {
             }
             a.log_file_bytes = good;
         }
-        if let Ok(raw) = std::fs::read(dir.join("snapshot.bin")) {
-            a.snapshot = Some(raw);
-        }
-        if let Ok(raw) = std::fs::read(dir.join("keys.json")) {
+        a.snapshot = if_present(std::fs::read(dir.join("snapshot.bin")))?;
+        if let Some(raw) = if_present(std::fs::read(dir.join("keys.json")))? {
             a.keys = serde_json::from_slice(&raw)
                 .map_err(|e| std::io::Error::other(format!("pool keys: {e}")))?;
         }
@@ -2228,6 +2236,43 @@ mod mailbox_tests {
                 relay: Budget::new(account),
             },
         })
+    }
+
+    /// The log follows the snapshot the lease names: read without it, all of
+    /// the log looks broken.
+    #[cfg(unix)]
+    #[test]
+    fn a_pool_file_that_cannot_be_read_loses_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let lease = json!({"epoch": 3, "snapshot_seq": 7, "snapshot_hash": "h7"});
+        std::fs::write(file("lease.json"), lease.to_string()).unwrap();
+        std::fs::write(file("snapshot.bin"), "sealed").unwrap();
+        std::fs::write(file("terminal.txt"), "job-1\n").unwrap();
+        let entry = json!({"seq": 8, "epoch": 3, "kind": "note", "at": 1, "prev": "h7",
+                           "hash": "h8", "data": null, "body": null});
+        std::fs::write(file("log.jsonl"), format!("{entry}\n")).unwrap();
+        let open = || {
+            let mailbox = mailbox(1024, &Budget::new(1024));
+            let dir = Some(dir.path().to_path_buf());
+            Account::open(dir, TTL_DEFAULT, Arc::default(), mailbox)
+        };
+        assert_eq!(open().unwrap().head, 8);
+        for name in ["lease.json", "snapshot.bin", "terminal.txt", "log.jsonl"] {
+            let mode =
+                |mode| std::fs::set_permissions(file(name), std::fs::Permissions::from_mode(mode));
+            mode(0o000).unwrap();
+            // Root reads it all the same.
+            if std::fs::read(file(name)).is_err() {
+                assert!(open().is_err(), "{name}");
+            }
+            mode(0o600).unwrap();
+            let pool = open().unwrap();
+            assert_eq!((pool.head, pool.entries.len()), (8, 1), "{name}");
+            assert_eq!(pool.snapshot.as_deref(), Some(&b"sealed"[..]));
+            assert_eq!(pool.terminal.len(), 1);
+        }
     }
 
     fn used(b: &Arc<Budget>) -> usize {

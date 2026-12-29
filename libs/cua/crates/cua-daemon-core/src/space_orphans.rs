@@ -133,16 +133,9 @@ impl Known {
         let rd = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                return Err(format!(
-                    "a Space record folder could not be read ({})",
-                    e.kind()
-                ));
-            }
+            Err(e) => return Err(unread_folder(e)),
         };
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for p in entries {
+        for p in every_entry(rd.map(|e| e.map(|e| e.path())))? {
             if p.is_dir() {
                 if depth == 0 {
                     return Err("Space records are nested too deep to read".into());
@@ -164,6 +157,22 @@ impl Known {
                 .iter()
                 .any(|b| b.len() >= n.len() && b.windows(n.len()).any(|w| w == n))
     }
+}
+
+fn unread_folder(e: std::io::Error) -> String {
+    format!("a Space record folder could not be read ({})", e.kind())
+}
+
+/// All of a folder's `entries`, sorted. One that can't be read is an error: it
+/// may be the record that names an instance about to be judged.
+fn every_entry(
+    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut all = entries
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(unread_folder)?;
+    all.sort();
+    Ok(all)
 }
 
 /// The verdict on one listed instance.
@@ -438,6 +447,19 @@ mod tests {
         )
         .unwrap();
         d
+    }
+
+    /// A folder listing that breaks off part way is not a full view.
+    #[test]
+    fn a_record_folder_read_in_part_is_an_error() {
+        let ok = |p: &str| Ok(PathBuf::from(p));
+        assert_eq!(
+            every_entry([ok("b"), ok("a")].into_iter()).unwrap(),
+            [PathBuf::from("a"), PathBuf::from("b")]
+        );
+        let cut = [ok("a"), Err(std::io::ErrorKind::TimedOut.into())];
+        let e = every_entry(cut.into_iter()).unwrap_err();
+        assert!(e.contains("folder could not be read"), "{e}");
     }
 
     #[test]

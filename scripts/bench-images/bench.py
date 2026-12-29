@@ -230,7 +230,11 @@ def sha256_file(path: Path, chunk: int = 8 << 20) -> str:
 
 def _download(url: str, dest: Path, headers: dict[str, str]) -> None:
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers=headers)
+    req = urllib.request.Request(url, headers={k: v for k, v in headers.items() if k != "Authorization"})
+    # Hugging Face redirects downloads to a CDN: the token is for the first
+    # host only, and urllib would send an ordinary header to every host.
+    if "Authorization" in headers:
+        req.add_unredirected_header("Authorization", headers["Authorization"])
     with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
         shutil.copyfileobj(r, f, 8 << 20)
     tmp.replace(dest)

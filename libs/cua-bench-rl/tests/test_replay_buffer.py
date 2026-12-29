@@ -1,6 +1,10 @@
 """What the replay buffer keeps: no failed episodes, one copy per screenshot, bounded bytes."""
 
 import multiprocessing as mp
+import sys
+import threading
+from types import ModuleType
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -149,7 +153,7 @@ def loader(monkeypatch):
 def run(loader, *actions):
     loader._gather_env_ret()
     for action in actions:
-        loader._action_queues[0].put((0, action, None))
+        loader._send_action(0, action, None)
         loader._gather_env_ret()
 
 
@@ -161,7 +165,7 @@ def test_loader_drops_failed_episodes_and_goes_on(loader):
     assert loader.running_outcome_reward() == 0
     run_more = ["go", "win"]
     for action in run_more:
-        loader._action_queues[0].put((0, action, None))
+        loader._send_action(0, action, None)
         loader._gather_env_ret()
     assert len(loader.replay) == 2
     assert loader.running_outcome_reward() == pytest.approx(0.01)
@@ -189,9 +193,57 @@ def test_loader_reports_a_dead_worker(loader):
         loader._gather_env_ret()
 
 
+@pytest.mark.parametrize("wait", [lambda loader: loader.sample_from_buffer(1), next])
+def test_loader_does_not_wait_for_a_result_nobody_will_send(loader, wait):
+    loader = loader()
+    loader._gather_env_ret()
+    loader._env_states[0].clear()
+    errors = []
+
+    def target():
+        try:
+            wait(loader)
+        except RuntimeError as error:
+            errors.append(str(error))
+
+    waiter = threading.Thread(target=target, daemon=True)
+    waiter.start()
+    waiter.join(timeout=5)
+    assert errors and "async_step" in errors[0]
+
+
+def test_loader_refuses_a_sample_larger_than_the_buffer(loader):
+    loader = loader()
+    loader.replay.capacity = 2
+    with pytest.raises(ValueError, match="replay capacity"):
+        loader.sample_from_buffer(3)
+
+
 def test_worker_process_function_reports_errors():
     results = mp.Queue()
     env_worker_process({"broken": True}, mp.Queue(), results, 3, ScriptedEnv)
     worker_id, ret, _ = results.get(timeout=5)
     assert worker_id == 3
     assert "bad config" in ret["worker_error"]
+
+
+def test_image_prompts_keep_all_three_position_axes(monkeypatch):
+    torch = pytest.importorskip("torch")
+    axes = torch.arange(12).reshape(3, 4)
+    verl = ModuleType("verl.models.transformers.qwen2_vl")
+    verl.get_rope_index = lambda *args, **kwargs: axes
+    for name in ("verl", "verl.models", "verl.models.transformers"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, verl.__name__, verl)
+    ids = torch.ones(1, 4, dtype=torch.long)
+    monkeypatch.setattr(
+        dataloader_module, "tokenize_and_postprocess_data", lambda **kwargs: (ids, ids)
+    )
+
+    loader = MultiTurnDataloader.__new__(MultiTurnDataloader)
+    loader._is_multi_modal = True
+    loader._tokenizer = loader._processor = MagicMock()
+    loader._processor.image_processor.return_value = {"image_grid_thw": None}
+    loader._max_prompt_length = 4
+    (row,) = loader._preprocess_batch([(0, {"obs": "look"}, {})], False, use_prev_obs=False)
+    assert torch.equal(row["position_ids"], axes)

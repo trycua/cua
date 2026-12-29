@@ -746,6 +746,24 @@ async def test_copy_follows_dockers_placement_rules(backend, tmp_path):
     assert files["/glob/main.py"] == b"M"
 
 
+@pytest.mark.parametrize("src", [".", "./"])
+async def test_copy_of_the_whole_context_keeps_its_directories(backend, tmp_path, src):
+    (tmp_path / "src" / "sub").mkdir(parents=True)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "main.py").write_text("top")
+    (tmp_path / "src" / "main.py").write_text("src")
+    (tmp_path / "src" / "sub" / "deep.txt").write_text("deep")
+    (tmp_path / "docs" / "main.py").write_text("docs")
+    t = Template(file_context_path=tmp_path).from_base_image().copy(src, "/app")
+    machine = await _copy_machine(backend, tmp_path, t)
+    assert machine.files == {
+        "/app/main.py": b"top",
+        "/app/src/main.py": b"src",
+        "/app/src/sub/deep.txt": b"deep",
+        "/app/docs/main.py": b"docs",
+    }
+
+
 async def test_copy_applies_ignore_patterns_mode_owner_and_links(backend, tmp_path):
     (tmp_path / "d").mkdir()
     (tmp_path / "d" / "keep.txt").write_text("k")
@@ -781,6 +799,27 @@ async def test_copy_can_follow_symlinks(backend, tmp_path):
     )
     machine = await _copy_machine(backend, tmp_path, t)
     assert machine.files["/f"] == b"R"
+
+
+async def test_copy_keeps_every_name_of_a_hard_linked_file(backend, tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "a.sh").write_text("same")
+    os.chmod(tmp_path / "d" / "a.sh", 0o755)
+    os.link(tmp_path / "d" / "a.sh", tmp_path / "d" / "b.sh")  # as pnpm, uv and git clone do
+    t = Template(file_context_path=tmp_path).from_base_image().copy("d", "/o")
+    machine = await _copy_machine(backend, tmp_path, t)
+    assert machine.files == {"/o/a.sh": b"same", "/o/b.sh": b"same"}
+    assert {"chmod 755 /o/a.sh", "chmod 755 /o/b.sh"} <= set(ran(machine))
+
+
+async def test_the_chown_of_a_copied_link_leaves_the_file_it_names_alone(backend, tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "f").write_text("f")
+    os.symlink("/etc/shadow", tmp_path / "d" / "ln")
+    t = Template(file_context_path=tmp_path).from_base_image().copy("d", "/o", user="bob")
+    commands = ran(await _copy_machine(backend, tmp_path, t))
+    assert "chown -h bob /o/ln" in commands and "chown bob /o/ln" not in commands
+    assert "chown bob /o/f" in commands
 
 
 async def test_the_chown_of_a_copy_defaults_to_the_current_user(backend, tmp_path):

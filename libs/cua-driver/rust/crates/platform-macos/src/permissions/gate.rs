@@ -24,6 +24,7 @@
 //! `CUA_DRIVER_RS_PERMISSIONS_PANEL=0` keeps the terminal text only.
 
 use std::io::Write;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -171,7 +172,7 @@ pub fn open_system_settings_for(permission: MissingPermission) -> Result<()> {
     Ok(())
 }
 
-/// Knobs for [`run_if_needed`].  Defaults are tuned for an interactive
+/// Knobs for [`run_if_needed_with_observer`].  Defaults are tuned for an interactive
 /// `serve` startup; CI callers should set `opt_out = true` (either via
 /// the `--no-permissions-gate` flag or the env-var honored by
 /// [`GateOpts::from_env_and_flag`]).
@@ -255,13 +256,105 @@ impl GateOpts {
     }
 }
 
+const GATE_START_ENV: &str = "CUA_DRIVER_RS_GATE_START_UNIX";
+const GATE_TELEMETRY_START_MILLIS_ENV: &str = "CUA_DRIVER_RS_GATE_TELEMETRY_START_MILLIS";
+
+/// This process's gate episode, from the first missing permission on.
+static EPISODE: Mutex<Option<GateTelemetryContext>> = Mutex::new(None);
+
+fn episode() -> MutexGuard<'static, Option<GateTelemetryContext>> {
+    EPISODE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GateTelemetryContext {
+    pub engaged: bool,
+    pub missing_accessibility: bool,
+    pub missing_screen_recording: bool,
+    pub panel_shown: bool,
+    pub dismissed: bool,
+    pub elapsed: Duration,
+}
+
+/// Bounded progress signals emitted while an interactive permissions-gate
+/// episode is in flight. The binary owns telemetry delivery; this platform
+/// module reports only content-free state transitions plus the existing
+/// bounded gate context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateProgress {
+    Started,
+    Dismissed,
+}
+
 fn has_internal_arg(value: &str) -> bool {
     std::env::args_os().any(|arg| arg == value)
 }
 
-/// Walk the user through the missing permissions, or do nothing when every
-/// switch is on.
-pub fn run_if_needed(opts: GateOpts) -> Result<()> {
+/// Return only the bounded state needed by the binary's telemetry layer.
+pub fn telemetry_context() -> GateTelemetryContext {
+    let context = episode().unwrap_or_default();
+    let started = std::env::var(GATE_START_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok());
+    let telemetry_started = std::env::var(GATE_TELEMETRY_START_MILLIS_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u128>().ok());
+    let elapsed = telemetry_started
+        .and_then(|started| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|now| Duration::from_millis(now.as_millis().saturating_sub(started) as u64))
+        })
+        .unwrap_or_default();
+    GateTelemetryContext {
+        engaged: context.engaged && started.is_some(),
+        elapsed,
+        ..context
+    }
+}
+
+/// Record the first missing permissions seen. Returns whether this call
+/// began the episode, so its start is reported once.
+fn begin_gate_episode(initial: PermissionsStatus) -> bool {
+    let mut episode = episode();
+    let begins = episode.is_none();
+    episode.get_or_insert(GateTelemetryContext {
+        engaged: !initial.all_granted(),
+        missing_accessibility: !initial.accessibility,
+        missing_screen_recording: !initial.screen_recording,
+        ..GateTelemetryContext::default()
+    });
+    if std::env::var_os(GATE_START_ENV).is_none() {
+        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            std::env::set_var(GATE_START_ENV, now.as_secs().to_string());
+            std::env::set_var(GATE_TELEMETRY_START_MILLIS_ENV, now.as_millis().to_string());
+        }
+    }
+    begins
+}
+
+/// Initialize the environment-backed gate timestamps before the daemon starts
+/// any background threads. A returned `Started` transition belongs to this
+/// first probe and should be delivered before the caller performs other startup work.
+pub fn prepare_telemetry_context(opt_out: bool) -> Option<(GateProgress, GateTelemetryContext)> {
+    if opt_out || std::env::var_os(GATE_START_ENV).is_some() {
+        return None;
+    }
+    let initial = fresh_status();
+    if !initial.all_granted() {
+        begin_gate_episode(initial);
+        return Some((GateProgress::Started, telemetry_context()));
+    }
+    None
+}
+
+/// Run the gate while reporting bounded progress transitions to `observer`.
+/// `Dismissed` is reported as soon as the native panel returns that outcome.
+pub fn run_if_needed_with_observer<F>(opts: GateOpts, mut observer: F) -> Result<()>
+where
+    F: FnMut(GateProgress, GateTelemetryContext),
+{
     if opts.opt_out {
         tracing::debug!("permissions gate skipped (opt_out=true)");
         return Ok(());
@@ -276,6 +369,9 @@ pub fn run_if_needed(opts: GateOpts) -> Result<()> {
             present_finished_if_available();
         }
         return Ok(());
+    }
+    if begin_gate_episode(initial) {
+        observer(GateProgress::Started, telemetry_context());
     }
 
     let missing = missing_from_status(initial);
@@ -294,7 +390,16 @@ pub fn run_if_needed(opts: GateOpts) -> Result<()> {
     }
 
     // The guide window when it can show; otherwise the terminal text.
-    match present_panel_if_available(initial, already_requested, &opts) {
+    let presentation = present_panel_if_available(initial, already_requested, &opts);
+    let dismissed = presentation == PanelPresentation::ShownDismissed;
+    if let Some(episode) = episode().as_mut() {
+        episode.panel_shown |= presentation != PanelPresentation::NotShown;
+        episode.dismissed |= dismissed;
+    }
+    if dismissed {
+        observer(GateProgress::Dismissed, telemetry_context());
+    }
+    match presentation {
         PanelPresentation::ShownAllGranted => return Ok(()),
         PanelPresentation::ShownDismissed => {
             // "Not Now": keep waiting quietly so a later grant still
@@ -343,7 +448,7 @@ fn request_in_helper(permission: MissingPermission, wait: bool) {
 }
 
 /// Outcome of a guide-window attempt. Drives the rest of
-/// [`run_if_needed`].
+/// [`run_if_needed_with_observer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelPresentation {
     /// The window could not show (turned off, bare binary, no display).
@@ -408,7 +513,7 @@ fn panel_hooks(raise_prompts: bool) -> crate::permissions::panel::PanelHooks {
 /// elapses.  Emits a status line every `opts.status_interval` while
 /// waiting so the user has feedback.
 ///
-/// Exposed separately from [`run_if_needed`] for callers that want to
+/// Exposed separately from [`run_if_needed_with_observer`] for callers that want to
 /// drive the wait phase manually (e.g. tests that pre-skip the banner).
 ///
 /// macOS caches negative `AXIsProcessTrusted()` and
@@ -633,6 +738,36 @@ mod tests {
         crate::permissions::test_env_lock()
     }
 
+    fn clear_telemetry_env() {
+        for name in [GATE_START_ENV, GATE_TELEMETRY_START_MILLIS_ENV] {
+            std::env::remove_var(name);
+        }
+        *episode() = None;
+    }
+
+    #[test]
+    fn telemetry_context_is_bounded_for_one_gate_episode() {
+        let _guard = env_lock();
+        clear_telemetry_env();
+        std::env::set_var(GATE_START_ENV, "1");
+        std::env::set_var(GATE_TELEMETRY_START_MILLIS_ENV, "1");
+        *episode() = Some(GateTelemetryContext {
+            engaged: true,
+            missing_accessibility: true,
+            panel_shown: true,
+            dismissed: true,
+            ..GateTelemetryContext::default()
+        });
+
+        let context = telemetry_context();
+        assert!(context.engaged);
+        assert!(context.missing_accessibility);
+        assert!(!context.missing_screen_recording);
+        assert!(context.panel_shown);
+        assert!(context.dismissed);
+        clear_telemetry_env();
+    }
+
     #[test]
     fn wait_after_timeout_picks_up_a_late_grant() {
         let interactive = GateOpts {
@@ -676,7 +811,31 @@ mod tests {
             also_raise_prompts: false,
             open_settings: false,
         };
-        assert!(run_if_needed(opts).is_ok());
+        let mut observed = Vec::new();
+        assert!(run_if_needed_with_observer(opts, |progress, _| {
+            observed.push(progress);
+        })
+        .is_ok());
+        assert!(observed.is_empty());
+    }
+
+    #[test]
+    fn gate_episode_keeps_the_first_missing_permission_snapshot() {
+        let _guard = env_lock();
+        clear_telemetry_env();
+        let start = |accessibility| {
+            begin_gate_episode(PermissionsStatus {
+                accessibility,
+                screen_recording: false,
+            })
+        };
+        assert!(start(false), "the first missing permission starts it");
+        assert!(!start(true), "a started episode must not repeat start");
+
+        let context = telemetry_context();
+        assert!(context.missing_accessibility);
+        assert!(context.missing_screen_recording);
+        clear_telemetry_env();
     }
 
     #[test]

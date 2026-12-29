@@ -158,21 +158,38 @@ fn file(home: &Path) -> std::path::PathBuf {
     home.join("elastic").join("prewarm.json")
 }
 
-/// The prewarms of `home` (expired ones included until they are ended).
-pub fn load(home: &Path) -> Vec<Prewarm> {
-    std::fs::read(file(home))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// The prewarms of `home` (expired ones included until they are ended). A
+/// record that cannot be read is an error, never "none": machines are kept
+/// for what it lists.
+pub fn load(home: &Path) -> Result<Vec<Prewarm>> {
+    let p = file(home);
+    let bad = |e: &dyn std::fmt::Display| {
+        Error::Io(std::io::Error::other(format!("{}: {e}", p.display())))
+    };
+    match std::fs::read(&p) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| bad(&e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(bad(&e)),
+    }
 }
 
-fn save(home: &Path, all: &[Prewarm]) -> Result<()> {
+/// Changes the saved prewarms as they are now, one change at a time across
+/// this home's processes. What was read before a wait may be old by now.
+fn update(home: &Path, change: impl FnOnce(&mut Vec<Prewarm>)) -> Result<()> {
     let p = file(home);
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(p.with_extension("lock"))?;
+    lock.lock()?;
+    let mut all = load(home)?;
+    change(&mut all);
     let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(all)?)?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&all)?)?;
     std::fs::rename(&tmp, &p)?;
     Ok(())
 }
@@ -234,6 +251,8 @@ impl Spaces {
     /// when the budget, quotas or pins cannot fit it; nothing is bought then.
     pub async fn prewarm(&self, r: PrewarmRequest) -> Result<Prewarm> {
         let ttl = validate(&r)?;
+        // Nothing is bought for a prewarm that could not be recorded.
+        load(self.home_dir())?;
         let on = match r.on.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
             None | Some("auto") => On::Auto,
             Some(o) => On::parse_or_host(o).map_err(|e| Error::invalid(e.message))?,
@@ -348,9 +367,7 @@ impl Spaces {
             )));
         }
         pw.ready = pw.placements.iter().map(|p| p.ready).sum();
-        let mut all = load(self.home_dir());
-        all.push(pw.clone());
-        save(self.home_dir(), &all)?;
+        update(self.home_dir(), |all| all.push(pw.clone()))?;
         Ok(pw)
     }
 
@@ -407,7 +424,7 @@ impl Spaces {
     /// The prewarms of this home, with how many are ready on each machine
     /// now (machines that do not answer keep their last count).
     pub async fn prewarms(&self) -> Result<Vec<Prewarm>> {
-        let mut all = load(self.home_dir());
+        let mut all = load(self.home_dir())?;
         let t = now();
         for p in all.iter_mut().filter(|p| p.expires_at > t) {
             for i in 0..p.placements.len() {
@@ -424,14 +441,12 @@ impl Spaces {
     /// Ends prewarm `id`: its pools and their ready Spaces go. `false`: no
     /// such prewarm.
     pub async fn remove_prewarm(&self, id: &str) -> Result<bool> {
-        let all = load(self.home_dir());
+        let all = load(self.home_dir())?;
         let Some(p) = all.iter().find(|p| p.id == id).cloned() else {
             return Ok(false);
         };
         self.end_prewarm(&p).await;
-        let mut all = load(self.home_dir());
-        all.retain(|x| x.id != id);
-        save(self.home_dir(), &all)?;
+        update(self.home_dir(), |all| all.retain(|x| x.id != id))?;
         Ok(true)
     }
 
@@ -448,13 +463,16 @@ impl Spaces {
     /// Ends the prewarms past their TTL (the daemon's reconcile loop).
     pub async fn prewarm_reconcile(&self) -> Result<u32> {
         let t = now();
-        let all = load(self.home_dir());
-        let (done, live): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| p.expires_at <= t);
+        let mut done = load(self.home_dir())?;
+        done.retain(|p| p.expires_at <= t);
         for p in &done {
             self.end_prewarm(p).await;
         }
         if !done.is_empty() {
-            save(self.home_dir(), &live)?;
+            // Ending them asked other machines: one may have been added.
+            update(self.home_dir(), |all| {
+                all.retain(|p| !done.iter().any(|d| d.id == p.id))
+            })?;
         }
         Ok(done.len() as u32)
     }
@@ -606,9 +624,9 @@ mod tests {
         let r = s.set_warm_on("local", &p.request(3)).await.unwrap();
         assert_eq!(r.ready, 3);
         p.expires_at = now() - 1;
-        save(dir.path(), &[p.clone()]).unwrap();
+        update(dir.path(), |all| all.push(p.clone())).unwrap();
         assert_eq!(s.prewarm_reconcile().await.unwrap(), 1);
-        assert!(load(dir.path()).is_empty());
+        assert!(load(dir.path()).unwrap().is_empty());
         assert_eq!(
             *pools.0.lock().unwrap(),
             vec![
@@ -619,11 +637,11 @@ mod tests {
         // A live one is listed and removed on request.
         let mut q = pw("pw-def456", "this machine", 2, now() + 3600);
         q.placements[0].machine = "local".into();
-        save(dir.path(), &[q]).unwrap();
+        update(dir.path(), |all| all.push(q)).unwrap();
         assert_eq!(s.prewarms().await.unwrap()[0].ready, 2);
         assert!(s.remove_prewarm("pw-def456").await.unwrap());
         assert!(!s.remove_prewarm("pw-def456").await.unwrap());
-        assert!(load(dir.path()).is_empty());
+        assert!(load(dir.path()).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -642,6 +660,59 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("cannot be placed"), "{e}");
-        assert!(load(dir.path()).is_empty());
+        assert!(load(dir.path()).unwrap().is_empty());
+    }
+
+    /// A prewarm made while an expired one's pools are being removed stays
+    /// on the list.
+    #[tokio::test]
+    async fn a_prewarm_made_while_others_end_is_kept() {
+        struct Slow(std::path::PathBuf);
+        impl LocalPools for Slow {
+            fn set_warm<'a>(
+                &'a self,
+                _: &'a pb::SetHostWarmRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<pb::SetHostWarmResponse>> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    let new = pw("pw-new", "this machine", 1, now() + 3600);
+                    update(&self.0, |all| all.push(new))?;
+                    Ok(pb::SetHostWarmResponse::default())
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = Spaces::builder().home(dir.path()).build();
+        s.set_local_pools(Some(Arc::new(Slow(dir.path().into()))));
+        let mut old = pw("pw-old", "this machine", 1, now() - 1);
+        old.placements[0].machine = "local".into();
+        update(dir.path(), |all| all.push(old)).unwrap();
+        assert_eq!(s.prewarm_reconcile().await.unwrap(), 1);
+        let left: Vec<String> = load(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(left, ["pw-new"]);
+    }
+
+    /// A record that cannot be read is not "no prewarms": nothing is written
+    /// over it, and nothing new is started on top of it.
+    #[tokio::test]
+    async fn a_damaged_record_of_prewarms_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Spaces::builder().home(dir.path()).build();
+        let p = file(dir.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"[{\"id\": \"pw-a").unwrap();
+        let e = update(dir.path(), |all| {
+            all.push(pw("pw-new", "this machine", 1, now() + 60))
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("prewarm.json"), "{e}");
+        assert!(s.prewarms().await.is_err());
+        assert!(s.remove_prewarm("pw-a").await.is_err());
+        assert!(s.prewarm_reconcile().await.is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"[{\"id\": \"pw-a");
     }
 }

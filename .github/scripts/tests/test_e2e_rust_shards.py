@@ -69,25 +69,23 @@ def test_desktop_jobs_read_the_shared_cache_without_competing_for_writes(platfor
         assert cache["save-if"] == "false"
         assert cache["fast-link"] == "${{ " + quick + " }}"
     builds = [s for s in jobs["desktop-build"]["steps"] if s.get("uses") == "./.github/actions/rust-cache"]
+    driver, tests = builds
+    # Windows PRs have a separate action that provides the fast driver.
+    condition = "matrix.part == 'driver'"
     if platform == "windows":
-        driver, tests = builds
-        assert driver["if"] == "matrix.part == 'driver' && github.event_name != 'pull_request'"
-        assert driver["with"]["shared-key"] == (
-            "${{ (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}"
-        )
-        assert driver["with"]["fast-link"] == "${{ " + quick + " }}"
-        assert driver["with"]["save-if"] == "false"
-        assert tests["if"] == "matrix.part == 'tests'"
-        assert tests["with"]["shared-key"] == "cua-driver-e2e-shared"
-        assert "fast-link" not in tests["with"]
-    else:
-        build = builds[0]["with"]
-        assert build["shared-key"] == (
-            "${{ matrix.part == 'driver' && (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}"
-        )
-        assert build["fast-link"] == "${{ " + quick + " }}"
-        assert "matrix.part == 'tests'" in build["save-if"]
+        condition += " && github.event_name != 'pull_request'"
+    assert driver["if"] == condition
+    assert driver["with"]["shared-key"] == (
+        "${{ (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}"
+    )
+    assert driver["with"]["fast-link"] == "${{ " + quick + " }}"
+    assert driver["with"]["save-if"] == "false"
+    assert tests["if"] == "matrix.part == 'tests'"
+    assert tests["with"]["shared-key"] == "cua-driver-e2e-shared"
+    assert "fast-link" not in tests["with"]
+    assert "needs.source.outputs.sha == github.sha" in tests["with"]["save-if"]
     for event in ("pull_request", "merge_group"):
+        assert f"github.event_name != '{event}'" in tests["with"]["save-if"]
         assert f"github.event_name != '{event}'" in jobs["certify"]["if"]
 
 

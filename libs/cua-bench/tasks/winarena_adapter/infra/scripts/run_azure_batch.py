@@ -12,11 +12,15 @@ import base64
 import json
 import logging
 import os
+import re
+import shlex
+import signal
+import sys
 import time
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import azure.batch.models as batchmodels
 
@@ -56,8 +60,20 @@ def load_config() -> Dict[str, Any]:
     return config
 
 
-def load_args_as_dict() -> Dict[str, Any]:
-    """Parse command line arguments"""
+def parse_bool(text: str) -> bool:
+    """An argparse type for true/false."""
+    try:
+        return {"true": True, "false": False}[text.lower()]
+    except KeyError:
+        raise argparse.ArgumentTypeError(f"expected true or false, got {text!r}") from None
+
+
+def load_args(argv: Optional[List[str]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Parse command line arguments.
+
+    Returns:
+        All arguments, and only those that were given (not left at their default)
+    """
     parser = argparse.ArgumentParser(description="Run Windows Arena benchmark on Azure Batch")
 
     # Experiment parameters (same as run_azure.py)
@@ -87,17 +103,30 @@ def load_args_as_dict() -> Dict[str, Any]:
     )
     parser.add_argument(
         "--auto_cleanup",
-        type=lambda x: x.lower() == "true",
+        type=parse_bool,
         default=True,
         help="Delete pool after job completion",
     )
 
     # Batch experiment management
     parser.add_argument("--experiments_json", help="Path to JSON file with multiple experiments")
-    parser.add_argument("--update_json", action="store_true", help="Update experiments JSON")
+    parser.add_argument(
+        "--update_json",
+        action="store_true",
+        help="Write the given arguments into every experiment of --experiments_json, run nothing",
+    )
 
-    args, _ = parser.parse_known_args()
-    return vars(args)
+    args = vars(parser.parse_args(argv))
+    # argparse leaves an attribute that is already there alone unless it is given.
+    unset = object()
+    given = vars(parser.parse_args(argv, argparse.Namespace(**dict.fromkeys(args, unset))))
+    given = {key: value for key, value in given.items() if value is not unset}
+    if args["update_json"]:
+        if not args["experiments_json"]:
+            parser.error("--update_json needs --experiments_json")
+        if "exp_name" in given:
+            parser.error("--exp_name would give every experiment the same name")
+    return args, given
 
 
 def load_experiments(json_path: str) -> Dict[str, Any]:
@@ -137,6 +166,94 @@ def create_blob_client(azure_config: Dict[str, Any]) -> BlobServiceClient:
         f"EndpointSuffix=core.windows.net"
     )
     return BlobServiceClient.from_connection_string(connection_string)
+
+
+# ============================================================================
+# Secrets
+# ============================================================================
+
+
+def task_secrets(azure_config: Dict[str, Any]) -> Dict[str, str]:
+    """The environment variables of a task that only the task may see."""
+    secrets = {"AZURE_STORAGE_SAS": azure_config.get("AZURE_STORAGE_SAS", "")}
+    if azure_config.get("OPENAI_API_KEY"):
+        secrets["OPENAI_API_KEY"] = azure_config["OPENAI_API_KEY"]
+    elif azure_config.get("AZURE_API_KEY") and azure_config.get("AZURE_ENDPOINT"):
+        secrets["AZURE_API_KEY"] = azure_config["AZURE_API_KEY"]
+        secrets["AZURE_ENDPOINT"] = azure_config["AZURE_ENDPOINT"]
+    else:
+        raise ValueError(
+            "Either OPENAI_API_KEY or both AZURE_API_KEY and AZURE_ENDPOINT must be provided"
+        )
+    return secrets
+
+
+def secrets_blob(blob_service: BlobServiceClient, azure_config: Dict[str, Any], job_id: str) -> Any:
+    """The blob with the secrets of a job, in the input container the nodes mount.
+
+    Everything in a task (command line, environment settings, resource file URLs)
+    is shown to everyone who can read the job. Reading this blob takes access to
+    the storage account.
+    """
+    return blob_service.get_blob_client(
+        container=azure_config["AZURE_STORAGE_CONTAINER_INPUT"], blob=secrets_path(job_id)
+    )
+
+
+def secrets_path(job_id: str) -> str:
+    """Name of the secrets blob, which is also its path under the mount."""
+    return f".cua-secrets/{job_id}.env"
+
+
+def secrets_script(secrets: Dict[str, str]) -> bytes:
+    """``secrets`` as a shell script that exports them."""
+    return "".join(f"export {k}={shlex.quote(v)}\n" for k, v in secrets.items()).encode()
+
+
+# ============================================================================
+# Waiting and Cleanup
+# ============================================================================
+
+#: Failed reads in a row after which a wait gives up. One dropped connection
+#: must not end (and delete) a run of many hours.
+MAX_POLL_FAILURES = 5
+DELETE_ATTEMPTS = 5
+
+
+def poll(read: Callable[[], Any], what: str, interval: float, timeout: timedelta) -> Iterator[Any]:
+    """Yield ``read()`` every ``interval`` seconds; TimeoutError after ``timeout``."""
+    deadline = time.monotonic() + timeout.total_seconds()
+    failures = 0
+    while time.monotonic() < deadline:
+        try:
+            value = read()
+        except Exception as e:
+            failures += 1
+            if failures >= MAX_POLL_FAILURES:
+                raise
+            logging.warning(f"Cannot read {what} ({failures}/{MAX_POLL_FAILURES}): {e}")
+        else:
+            failures = 0
+            yield value
+        time.sleep(interval)
+    raise TimeoutError(f"Gave up waiting for {what} after {timeout}")
+
+
+def delete_resource(what: str, delete: Callable[[], Any]) -> bool:
+    """Delete something, with retries. Returns whether it is gone (or going)."""
+    for attempt in range(1, DELETE_ATTEMPTS + 1):
+        try:
+            delete()
+            logging.info(f"Deleted {what}")
+            return True
+        except Exception as e:
+            text = f"{type(e).__name__} {e}"
+            if re.search(r"(Pool|Job|Blob|Resource)NotFound|(Pool|Job)BeingDeleted", text):
+                return True
+            logging.warning(f"Cannot delete {what} ({attempt}/{DELETE_ATTEMPTS}): {e}")
+            if attempt < DELETE_ATTEMPTS:
+                time.sleep(2**attempt)
+    return False
 
 
 # ============================================================================
@@ -298,53 +415,39 @@ def wait_for_pool_ready(
 
     logging.info(f"Waiting for pool {pool_id} to be ready...")
 
-    start_time = datetime.now()
-    timeout = timedelta(minutes=timeout_minutes)
-
-    while datetime.now() - start_time < timeout:
+    def read() -> Tuple[Any, List[Any]]:
         pool = batch_client.pool.get(pool_id)
+        steady = pool.allocation_state == batchmodels.AllocationState.steady
+        return pool, list(batch_client.compute_node.list(pool_id)) if steady else []
 
+    for pool, nodes in poll(read, f"pool {pool_id}", 30, timedelta(minutes=timeout_minutes)):
         logging.info(
             f"Pool allocation state: {pool.allocation_state}, "
             f"dedicated nodes: {pool.current_dedicated_nodes}/{pool.target_dedicated_nodes}"
         )
+        if pool.allocation_state != batchmodels.AllocationState.steady:
+            continue
 
-        if pool.allocation_state == batchmodels.AllocationState.steady:
-            nodes = list(batch_client.compute_node.list(pool_id))
-            ready_nodes = [
-                n
-                for n in nodes
-                if n.state
-                in [batchmodels.ComputeNodeState.idle, batchmodels.ComputeNodeState.running]
-            ]
+        # Neither is going to change, and the other nodes are billed meanwhile.
+        if pool.resize_errors:
+            reasons = "; ".join(f"{e.code}: {e.message}" for e in pool.resize_errors)
+            raise RuntimeError(f"Pool {pool_id} did not get its nodes: {reasons}")
+        failed_nodes = [
+            n for n in nodes if n.state == batchmodels.ComputeNodeState.start_task_failed
+        ]
+        if failed_nodes:
+            for node in failed_nodes:
+                info = node.start_task_info and node.start_task_info.failure_info
+                logging.error(f"  Node {node.id}: {info.message if info else 'Unknown error'}")
+            raise RuntimeError(f"The start task failed on {len(failed_nodes)} nodes of {pool_id}")
 
-            if len(ready_nodes) >= target_nodes:
-                logging.info(f"Pool {pool_id} is ready with {len(ready_nodes)} nodes")
-                return True
+        ready = (batchmodels.ComputeNodeState.idle, batchmodels.ComputeNodeState.running)
+        ready_nodes = [n for n in nodes if n.state in ready]
+        if len(ready_nodes) >= target_nodes:
+            logging.info(f"Pool {pool_id} is ready with {len(ready_nodes)} nodes")
+            return True
 
-            # Check for failed nodes
-            failed_nodes = [
-                n for n in nodes if n.state == batchmodels.ComputeNodeState.start_task_failed
-            ]
-            if failed_nodes:
-                logging.error(f"Found {len(failed_nodes)} nodes with start task failures")
-                for node in failed_nodes:
-                    logging.error(
-                        f"  Node {node.id}: {node.start_task_info.failure_info.message if node.start_task_info and node.start_task_info.failure_info else 'Unknown error'}"
-                    )
-
-        time.sleep(30)
-
-    raise TimeoutError(f"Pool {pool_id} did not become ready in {timeout_minutes} minutes")
-
-
-def delete_pool(batch_client: BatchServiceClient, pool_id: str):
-    """Delete a pool"""
-    try:
-        batch_client.pool.delete(pool_id)
-        logging.info(f"Pool {pool_id} deletion initiated")
-    except batchmodels.BatchErrorException as e:
-        logging.warning(f"Failed to delete pool {pool_id}: {e}")
+    raise AssertionError("unreachable: poll() raises when time is up")
 
 
 # ============================================================================
@@ -360,7 +463,9 @@ def create_job(batch_client: BatchServiceClient, job_id: str, pool_id: str):
     job = batchmodels.JobAddParameter(
         id=job_id,
         pool_info=batchmodels.PoolInformation(pool_id=pool_id),
-        on_all_tasks_complete=batchmodels.OnAllTasksComplete.terminate_job,
+        # A job without tasks counts as complete: terminate_job here could end it
+        # before its tasks are added. See finish_job_with_its_tasks().
+        on_all_tasks_complete=batchmodels.OnAllTasksComplete.no_action,
         on_task_failure=batchmodels.OnTaskFailure.no_action,
     )
 
@@ -374,13 +479,14 @@ def create_job(batch_client: BatchServiceClient, job_id: str, pool_id: str):
             raise
 
 
-def delete_job(batch_client: BatchServiceClient, job_id: str):
-    """Delete a job"""
-    try:
-        batch_client.job.delete(job_id)
-        logging.info(f"Job {job_id} deleted")
-    except batchmodels.BatchErrorException as e:
-        logging.warning(f"Failed to delete job {job_id}: {e}")
+def finish_job_with_its_tasks(batch_client: BatchServiceClient, job_id: str):
+    """End the job when its tasks end; call this once they are all added."""
+    batch_client.job.patch(
+        job_id,
+        batchmodels.JobPatchParameter(
+            on_all_tasks_complete=batchmodels.OnAllTasksComplete.terminate_job
+        ),
+    )
 
 
 # ============================================================================
@@ -412,25 +518,12 @@ def generate_container_sas_url(
     return f"https://{azure_config['AZURE_STORAGE_ACCOUNT_NAME']}.blob.core.windows.net/{container_name}?{sas_token}"
 
 
-def create_resource_files(
-    azure_config: Dict[str, Any], input_container: str, blob_prefix: str = ""
-) -> list:
-    """Create resource files specification for downloading input data"""
-
-    container_url = generate_container_sas_url(azure_config, input_container, permissions="rl")
-
-    return [
-        batchmodels.ResourceFile(
-            storage_container_url=container_url, blob_prefix=blob_prefix, file_path="input"
-        )
-    ]
-
-
 def create_output_files(azure_config: Dict[str, Any], exp_name: str, worker_id: int) -> list:
     """Create output file upload specification"""
 
+    # Shown to everyone who can read the task: it must not open other results.
     container_url = generate_container_sas_url(
-        azure_config, azure_config["AZURE_STORAGE_CONTAINER_OUTPUT"], permissions="rwdl"
+        azure_config, azure_config["AZURE_STORAGE_CONTAINER_OUTPUT"], permissions="w"
     )
 
     return [
@@ -480,7 +573,8 @@ def create_task(
 
     logging.info(f"Creating task {task_id} (worker {worker_id}/{num_workers})...")
 
-    # Environment variables
+    # Environment variables. Everyone who can read the task can read them, so the
+    # secrets come from secrets_blob() instead.
     env_settings = [
         batchmodels.EnvironmentSetting(name="WORKER_ID", value=str(worker_id)),
         batchmodels.EnvironmentSetting(name="NUM_WORKERS", value=str(num_workers)),
@@ -492,33 +586,7 @@ def create_task(
         batchmodels.EnvironmentSetting(
             name="AZURE_STORAGE_CONTAINER", value=azure_config["AZURE_STORAGE_CONTAINER_INPUT"]
         ),
-        batchmodels.EnvironmentSetting(
-            name="AZURE_STORAGE_SAS", value=azure_config.get("AZURE_STORAGE_SAS", "")
-        ),
     ]
-
-    # Add API key environment variables
-    if "OPENAI_API_KEY" in azure_config:
-        env_settings.append(
-            batchmodels.EnvironmentSetting(
-                name="OPENAI_API_KEY", value=azure_config["OPENAI_API_KEY"]
-            )
-        )
-    elif "AZURE_API_KEY" in azure_config and "AZURE_ENDPOINT" in azure_config:
-        env_settings.extend(
-            [
-                batchmodels.EnvironmentSetting(
-                    name="AZURE_API_KEY", value=azure_config["AZURE_API_KEY"]
-                ),
-                batchmodels.EnvironmentSetting(
-                    name="AZURE_ENDPOINT", value=azure_config["AZURE_ENDPOINT"]
-                ),
-            ]
-        )
-    else:
-        raise ValueError(
-            "Either OPENAI_API_KEY or both AZURE_API_KEY and AZURE_ENDPOINT must be provided"
-        )
 
     # Container settings with privileged mode for NET_ADMIN capability
     # Mount the blobfuse mount point into the container
@@ -536,47 +604,50 @@ def create_task(
         working_directory=batchmodels.ContainerWorkingDirectory.task_working_directory,
     )
 
-    # Command line - the script to run inside the container
-    # Note: The winarena image has entrypoint ["/bin/bash", "-c"], so we need to wrap
-    # the entire script in quotes so it gets passed as a single argument to bash -c
-    # The container's working directory is the task working directory (via taskWorkingDirectory setting)
-    # Using semicolons instead of newlines for command separation
+    # The script that runs inside the container. It is encoded as a whole, so no
+    # shell on the way (the node's, or the image's entrypoint ["/bin/bash", "-c"])
+    # expands or splits any of it.
+    result_dir = f"agent_outputs/{exp_name}"
+    client = [
+        "python",
+        "run.py",
+        *("--agent_name", config["agent"]),
+        *("--worker_id", str(worker_id)),
+        *("--num_workers", str(num_workers)),
+        *("--test_all_meta_path", config["json_name"]),
+        *("--model", config["model_name"]),
+        *("--som_origin", config["som_origin"]),
+        *("--a11y_backend", config["a11y_backend"]),
+        *("--emulator_ip", "172.30.0.2"),
+    ]
+    script = f"""set -e
+echo 'Starting Windows Arena task for worker {worker_id}...'
+echo 'Timestamp:' $(date)
+echo 'Working directory:' $(pwd)
+. {shlex.quote(f"/mnt/input/{secrets_path(job_id)}")}
+echo 'Mount contents (/mnt/input):'
+ls -la /mnt/input/ 2>/dev/null || echo 'Mount empty or not accessible'
+# azcopy, because blobfuse has I/O issues with large files
+echo 'Downloading storage files using azcopy (this may take a few minutes)...'
+mkdir -p /storage
+azcopy copy "https://${{AZURE_STORAGE_ACCOUNT}}.blob.core.windows.net/${{AZURE_STORAGE_CONTAINER}}/storage/*?${{AZURE_STORAGE_SAS}}" /storage/ --recursive
+echo 'Storage contents:'
+ls -la /storage/ 2>/dev/null || echo 'Storage empty or not accessible'
+mkdir -p ./{result_dir}
+echo 'Testing NET_ADMIN capability...'
+ip link add dummy0 type dummy 2>/dev/null && echo 'NET_ADMIN: OK' || echo 'NET_ADMIN: FAILED'
+ip link delete dummy0 2>/dev/null || true
+echo 'Starting Windows VM...'
+/entry_setup.sh
+echo 'Running benchmark client...'
+cd /client
+{shlex.join(client)} --result_dir "$AZ_BATCH_TASK_WORKING_DIR/{result_dir}"
+echo 'Task completed successfully'
+"""
+    encoded_script = base64.b64encode(script.encode()).decode()
+    # From a file: a program that reads stdin would eat a piped script.
     command_line = (
-        '"set -e; '
-        f"echo 'Starting Windows Arena task for worker {worker_id}...'; "
-        "echo 'Timestamp:' $(date); "
-        "echo 'Working directory:' $(pwd); "
-        # Display mount contents
-        "echo 'Mount contents (/mnt/input):'; "
-        "ls -la /mnt/input/ 2>/dev/null || echo 'Mount empty or not accessible'; "
-        # Download storage files using azcopy (blobfuse has I/O issues with large files)
-        "echo 'Downloading storage files using azcopy (this may take a few minutes)...'; "
-        "mkdir -p /storage; "
-        'azcopy copy "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_STORAGE_CONTAINER}/storage/*?${AZURE_STORAGE_SAS}" /storage/ --recursive; '
-        "echo 'Storage contents:'; "
-        "ls -la /storage/ 2>/dev/null || echo 'Storage empty or not accessible'; "
-        # Create output directory
-        f"mkdir -p ./agent_outputs/{exp_name}; "
-        # Test NET_ADMIN capability
-        "echo 'Testing NET_ADMIN capability...'; "
-        "ip link add dummy0 type dummy 2>/dev/null && echo 'NET_ADMIN: OK' || echo 'NET_ADMIN: FAILED'; "
-        "ip link delete dummy0 2>/dev/null || true; "
-        # Start VM
-        "echo 'Starting Windows VM...'; "
-        "/entry_setup.sh; "
-        # Run benchmark
-        "echo 'Running benchmark client...'; "
-        f"cd /client && python run.py "
-        f"--agent_name {config['agent']} "
-        f"--worker_id {worker_id} "
-        f"--num_workers {num_workers} "
-        f"--result_dir $AZ_BATCH_TASK_WORKING_DIR/agent_outputs/{exp_name} "
-        f"--test_all_meta_path {config['json_name']} "
-        f"--model {config['model_name']} "
-        f"--som_origin {config['som_origin']} "
-        f"--a11y_backend {config['a11y_backend']} "
-        "--emulator_ip 172.30.0.2; "
-        "echo 'Task completed successfully'\""
+        f'"echo {encoded_script} | base64 -d > /tmp/cua-task.sh && exec bash /tmp/cua-task.sh"'
     )
 
     # No resource files needed - using blobfuse mount instead
@@ -612,37 +683,31 @@ def create_task(
 
 
 def wait_for_tasks_complete(
-    batch_client: BatchServiceClient, job_id: str, timeout_hours: int = 12
+    batch_client: BatchServiceClient, job_id: str, num_tasks: int, timeout_hours: int = 12
 ) -> bool:
-    """Wait for all tasks in job to complete"""
+    """Wait for the ``num_tasks`` tasks of a job; returns whether all succeeded"""
 
     logging.info(f"Waiting for job {job_id} tasks to complete...")
 
-    start_time = datetime.now()
-    timeout = timedelta(hours=timeout_hours)
+    def read() -> List[Any]:
+        return list(batch_client.task.list(job_id))
 
-    while datetime.now() - start_time < timeout:
-        tasks = list(batch_client.task.list(job_id))
-
+    for tasks in poll(read, f"job {job_id}", 60, timedelta(hours=timeout_hours)):
         completed = [t for t in tasks if t.state == batchmodels.TaskState.completed]
         running = [t for t in tasks if t.state == batchmodels.TaskState.running]
-        failed = [t for t in completed if t.execution_info and t.execution_info.exit_code != 0]
+        failed = [t for t in completed if not t.execution_info or t.execution_info.exit_code != 0]
 
         logging.info(
-            f"Tasks: {len(completed)}/{len(tasks)} completed, {len(running)} running, {len(failed)} failed"
+            f"Tasks: {len(completed)}/{num_tasks} completed, {len(running)} running, {len(failed)} failed"
         )
 
-        if len(completed) == len(tasks):
-            if failed:
-                logging.warning(f"{len(failed)} tasks failed:")
-                for t in failed:
-                    exit_code = t.execution_info.exit_code if t.execution_info else "N/A"
-                    logging.warning(f"  Task {t.id}: exit code {exit_code}")
-            return len(failed) == 0
+        if len(completed) >= num_tasks:
+            for t in failed:
+                exit_code = t.execution_info.exit_code if t.execution_info else "N/A"
+                logging.warning(f"  Task {t.id} failed: exit code {exit_code}")
+            return not failed
 
-        time.sleep(60)
-
-    raise TimeoutError(f"Job {job_id} did not complete in {timeout_hours} hours")
+    raise AssertionError("unreachable: poll() raises when time is up")
 
 
 def get_task_output(
@@ -650,8 +715,8 @@ def get_task_output(
 ) -> str:
     """Retrieve task output file content"""
     try:
-        stream = batch_client.file.get_from_task(job_id, task_id, filename)
-        return stream.read().decode("utf-8")
+        chunks = batch_client.file.get_from_task(job_id, task_id, filename)
+        return b"".join(chunks).decode("utf-8", errors="replace")
     except Exception as e:
         return f"Error retrieving {filename}: {e}"
 
@@ -662,7 +727,14 @@ def get_task_output(
 
 
 def launch_experiment(config: Dict[str, Any]) -> bool:
-    """Launch a single experiment on Azure Batch"""
+    """Run a single experiment on Azure Batch.
+
+    Returns:
+        Whether every worker succeeded
+
+    Raises:
+        RuntimeError: Something of this run could not be deleted
+    """
 
     # Load Azure configuration
     azure_config = load_config()
@@ -682,12 +754,17 @@ def launch_experiment(config: Dict[str, Any]) -> bool:
     if missing_keys:
         raise ValueError(f"Missing required configuration keys: {missing_keys}")
 
+    secrets = task_secrets(azure_config)
+    exp_name = config["exp_name"]
+    # It ends up in ids (at most 64 characters) and in paths.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,35}", exp_name):
+        raise ValueError(f"exp_name must be 1 to 35 of A-Z a-z 0-9 _ -, got {exp_name!r}")
+
     # Create clients
     batch_client = create_batch_client(azure_config)
 
     # Generate unique IDs
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-    exp_name = config["exp_name"]
     pool_id = f"winarena-pool-{exp_name}-{timestamp}"
     job_id = f"winarena-job-{exp_name}-{timestamp}"
 
@@ -695,9 +772,13 @@ def launch_experiment(config: Dict[str, Any]) -> bool:
     pool_node_count = config.get("pool_node_count") or num_workers
     vm_size = config.get("pool_vm_size", "Standard_D4s_v3")
 
+    blob = secrets_blob(create_blob_client(azure_config), azure_config, job_id)
     success = False
 
     try:
+        # Before the pool: its nodes see the mount as it was when they started
+        blob.upload_blob(secrets_script(secrets))
+
         # Create pool
         create_pool(
             batch_client=batch_client,
@@ -728,8 +809,10 @@ def launch_experiment(config: Dict[str, Any]) -> bool:
                 azure_config=azure_config,
             )
 
+        finish_job_with_its_tasks(batch_client, job_id)
+
         # Wait for completion
-        success = wait_for_tasks_complete(batch_client, job_id)
+        success = wait_for_tasks_complete(batch_client, job_id, num_workers)
 
         # Print task outputs for debugging
         for worker_id in range(num_workers):
@@ -738,34 +821,51 @@ def launch_experiment(config: Dict[str, Any]) -> bool:
             output = get_task_output(batch_client, job_id, task_id)
             logging.info(output[:5000] if len(output) > 5000 else output)
 
-        return success
-
     except Exception as e:
         logging.error(f"Experiment failed: {e}")
         traceback.print_exc()
-        return False
 
     finally:
-        # Cleanup
+        logging.info("Cleaning up resources...")
+        steps = [(f"secrets blob {blob.blob_name}", blob.delete_blob)]
         if config.get("auto_cleanup", True):
-            logging.info("Cleaning up resources...")
-            delete_job(batch_client, job_id)
-            delete_pool(batch_client, pool_id)
+            # The pool first: it is what costs money.
+            steps = [
+                (f"pool {pool_id}", lambda: batch_client.pool.delete(pool_id)),
+                (f"job {job_id}", lambda: batch_client.job.delete(job_id)),
+                *steps,
+            ]
+        # Every step runs, whatever happens to the others.
+        leftovers = [what for what, delete in steps if not delete_resource(what, delete)]
+        if leftovers:
+            logging.error(
+                f"COULD NOT DELETE {', '.join(leftovers)}. Delete them by hand: "
+                "a pool is billed until it is gone."
+            )
+
+    if leftovers:
+        raise RuntimeError(f"could not delete {', '.join(leftovers)}")
+    return success
 
 
-def launch_batch(experiments: Dict[str, Any], json_path: str):
-    """Launch multiple experiments sequentially"""
+def launch_batch(experiments: Dict[str, Any], json_path: str) -> bool:
+    """Launch multiple experiments sequentially.
 
+    Returns:
+        Whether all of them are done. One that failed runs again next time.
+    """
+
+    all_done = True
     for exp_name, config in experiments.items():
         # Skip internal metadata keys
         if exp_name.startswith("_"):
             continue
 
-        if config.get("_done", False) or "_stop_time" in config:
+        if config.get("_done", "_stop_time" in config):
             logging.info(f"Skipping completed experiment: {exp_name}")
             continue
 
-        if "_start_time" in config and "_stop_time" not in config:
+        if "_start_time" in config and "_done" not in config:
             response = (
                 input(f"Experiment '{exp_name}' was already started. Continue? (yes/no/skip): ")
                 .strip()
@@ -773,30 +873,37 @@ def launch_batch(experiments: Dict[str, Any], json_path: str):
             )
             if response == "skip":
                 logging.info(f"Skipping experiment: {exp_name}")
+                all_done = False
                 continue
             elif response != "yes":
                 logging.info("Aborting...")
-                return
+                return False
 
         logging.info(f"\n{'='*60}")
         logging.info(f"Launching experiment: {exp_name}")
         logging.info(f"{'='*60}\n")
 
+        for key in ("_done", "_stop_time", "_error"):
+            config.pop(key, None)
         config["_start_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
         save_experiments(experiments, json_path)
 
         try:
-            success = launch_experiment(config)
-            config["_stop_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            config["_done"] = success
+            config["_done"] = launch_experiment(config)
+            if not config["_done"]:
+                config["_error"] = "the experiment failed; see the log"
         except Exception as e:
             logging.error(f"Experiment {exp_name} failed: {e}")
             traceback.print_exc()
+            config["_done"] = False
             config["_error"] = str(e)
+        config["_stop_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        all_done = all_done and config["_done"]
 
         save_experiments(experiments, json_path)
 
-    logging.info("\nAll experiments completed.")
+    logging.info("\nAll experiments completed." if all_done else "\nNot all experiments completed.")
+    return all_done
 
 
 # ============================================================================
@@ -822,30 +929,31 @@ def setup_logging():
     return os.path.join(log_directory, log_filename)
 
 
-def main():
+def main() -> int:
+    args, given = load_args()
+
+    # Without a handler SIGTERM ends Python at once, and the pool stays (billed).
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     log_file = setup_logging()
     logging.info(f"Logging to: {log_file}")
 
-    args = load_args_as_dict()
+    if not args["experiments_json"]:
+        return 0 if launch_experiment(args) else 1
 
-    if args.get("experiments_json"):
-        json_path = args["experiments_json"]
-        experiments = load_experiments(json_path)
+    json_path = args["experiments_json"]
+    experiments = load_experiments(json_path)
+    if not args["update_json"]:
+        return 0 if launch_batch(experiments, json_path) else 1
 
-        if args.get("update_json"):
-            # Update experiments with CLI args
-            for exp_name, config in experiments.items():
-                if not exp_name.startswith("_"):
-                    for key, value in args.items():
-                        if key not in ["experiments_json", "update_json"] and value is not None:
-                            config[key] = value
-            save_experiments(experiments, json_path)
-            logging.info(f"Updated {json_path} with CLI arguments")
-        else:
-            launch_batch(experiments, json_path)
-    else:
-        launch_experiment(args)
+    for exp_name, config in experiments.items():
+        if not exp_name.startswith("_"):
+            config.update(
+                {k: v for k, v in given.items() if k not in ("experiments_json", "update_json")}
+            )
+    save_experiments(experiments, json_path)
+    logging.info(f"Updated {json_path} with CLI arguments")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

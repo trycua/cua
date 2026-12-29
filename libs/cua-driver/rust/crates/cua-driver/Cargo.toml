@@ -28,6 +28,8 @@ cua-driver-contract = { path = "../cua-driver-contract" }
 cua-driver-live = { path = "../cua-driver-live" }
 cua-driver-sdk = { path = "../cua-driver-sdk" }
 cursor-overlay = { path = "../cursor-overlay" }
+# Shared agent detection and MCP registration for `cua-driver connect`.
+cua-agent-setup = { path = "../../../../cua/crates/cua-agent-setup" }
 async-trait = "0.1"
 base64 = { workspace = true }
 uuid = { workspace = true }
@@ -41,10 +43,12 @@ ureq = { version = "3", features = ["json"] }
 # is used; no sender.
 cua-telemetry = { path = "../../../../cua/crates/cua-telemetry", default-features = false }
 semver = "1"
-# `cua-driver perception install` unpacks a .tar.gz bundle.
+# `perception install` and `skills install` unpack .tar.gz archives.
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
 sha2 = { workspace = true }
+# Edits Codex's config.toml in place for `connect --replace`.
+toml_edit = "0.25"
 ring = "0.17"
 image = { workspace = true }
 # RFB client for `permissions vnc`: VNC password (DES) and Apple Remote
@@ -103,6 +107,7 @@ jsonschema = { version = "0.46", default-features = false }
 tokio = { workspace = true, features = ["full"] }
 base64 = { workspace = true }
 tempfile = "3"
+serde_yaml_ng = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Private session and accessibility buses for the AT-SPI listener tests: the

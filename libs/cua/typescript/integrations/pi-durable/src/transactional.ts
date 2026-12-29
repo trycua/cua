@@ -18,8 +18,9 @@
  * read and written with its file transfer. What it tracks: regular files
  * (content and mode) and symbolic links (target). What it does not: empty
  * directories, ownership, timestamps, extended attributes, special files,
- * and file names containing a backslash or a newline (a workspace with one is
- * refused, not silently dropped).
+ * and file names containing a backslash or a newline. A workspace with such a
+ * name, or with a file or directory that cannot be read, is refused: leaving
+ * the file out of the image would make the next `reconcile` delete it.
  */
 
 import { createHash } from "node:crypto"
@@ -62,7 +63,7 @@ export type ImageState = {
   blobs?: Record<string, string>
 }
 
-/** The Space cannot do transactional mode (missing tools, or a file name the scan cannot represent). */
+/** The Space cannot do transactional mode (missing tools, or a file the scan cannot represent or read). */
 export class TransactionalUnsupported extends Error {
   override readonly name = "TransactionalUnsupported"
 }
@@ -155,11 +156,56 @@ function parseStat(stdout: string): Manifest {
   return entries
 }
 
+/** Most scans of a workspace whose files are being replaced while it is scanned. */
+const MAX_SCANS = 3
+
 /**
- * The manifest of `root`: a bounded stat pass first (so a huge tree is
- * refused before anything is hashed), then one hashing pass.
+ * The manifest of `root`. A file that cannot be read is a
+ * `TransactionalUnsupported`, never a missing entry.
  */
 export async function scan(spacesd: SpacesdLike, root: string, limits: TransactionalLimits): Promise<Manifest> {
+  for (let i = 0; i < MAX_SCANS; i++) {
+    const { entries, unhashed } = await scanOnce(spacesd, root, limits)
+    if (!(await replaced(spacesd, root, unhashed))) return entries
+  }
+  throw new Error("the workspace kept changing while it was being scanned")
+}
+
+/**
+ * Whether any of `paths`, which the hashing pass did not read, is there after
+ * all (it was replaced during the scan). One that is there and cannot be read
+ * throws; one that vanished between the passes is simply not there.
+ */
+async function replaced(spacesd: SpacesdLike, root: string, paths: readonly string[]): Promise<boolean> {
+  let found = false
+  const lines = paths.map((path, i) => {
+    const at = quote(`./${path}`)
+    return `if [ -L ${at} ]; then echo here; elif [ -e ${at} ]; then if sha256sum -- ${at} >/dev/null 2>&1; then echo here; else echo ${i}; fi; fi`
+  })
+  for (const batch of batches(lines)) {
+    const check = await probe(spacesd, [`cd ${quote(root)} || exit 3`, ...batch, "exit 0"].join("\n"))
+    failFor(check.code, root, check.stderr || check.error)
+    for (const line of check.stdout.split("\n")) {
+      if (line === "") continue
+      if (line !== "here") {
+        throw new TransactionalUnsupported(`${paths[Number(line)]} cannot be read in the Space (exclude it, or make it readable)`)
+      }
+      found = true
+    }
+  }
+  return found
+}
+
+/**
+ * A bounded stat pass first (so a huge tree is refused before anything is
+ * hashed), then one hashing pass. `unhashed` are the paths the second pass did
+ * not find or could not read; they are not in `entries`.
+ */
+async function scanOnce(
+  spacesd: SpacesdLike,
+  root: string,
+  limits: TransactionalLimits,
+): Promise<{ entries: Manifest; unhashed: string[] }> {
   const { maxFiles, maxBytes } = limits
   const list = finder(limits.exclude, "fl")
   const header = [
@@ -169,8 +215,10 @@ export async function scan(spacesd: SpacesdLike, root: string, limits: Transacti
     "nl=$(printf '\\nx'); nl=${nl%x}",
     `bad=$(${list} | head -n ${maxFiles + 1} | grep -F -e "$bs" | head -n 1)`,
     `[ -z "$bad" ] || exit 11`,
-    `bad=$(find . ${pruneExpression(limits.exclude)}\\( -type f -o -type l \\) -path "*$nl*" -print | head -n 1)`,
-    `[ -z "$bad" ] || exit 11`,
+    // This walks the whole tree, so what `find` cannot list shows here too, as a message instead of a path.
+    `bad=$(LC_ALL=C find . ${pruneExpression(limits.exclude)}\\( -type f -o -type l \\) -path "*$nl*" -print 2>&1 | ` +
+      "LC_ALL=C sed -e '/No such file or directory$/d' -e '/^find: warning:/d' | head -n 1)",
+    `case "$bad" in "") ;; ./*) exit 11 ;; *) printf '%s\\n' "$bad" >&2; exit 13 ;; esac`,
   ]
   const stat = await probe(
     spacesd,
@@ -186,7 +234,7 @@ export async function scan(spacesd: SpacesdLike, root: string, limits: Transacti
   if (bytes > maxBytes) {
     throw new TransactionalLimitExceeded("bytes", `workspace holds ${bytes} bytes, over the limit of ${maxBytes}`)
   }
-  if (entries.size === 0) return entries
+  if (entries.size === 0) return { entries, unhashed: [] }
   const hashing = await probe(
     spacesd,
     [
@@ -213,9 +261,9 @@ export async function scan(spacesd: SpacesdLike, root: string, limits: Transacti
     const entry = entries.get(path)
     if (entry) entry.h = hash
   }
-  // A file that vanished between the passes is simply not there.
-  for (const [path, entry] of entries) if (entry.h === "") entries.delete(path)
-  return entries
+  const unhashed = [...entries].filter(([, entry]) => entry.h === "").map(([path]) => path)
+  for (const path of unhashed) entries.delete(path)
+  return { entries, unhashed }
 }
 
 function parseHash(line: string): { path: string; hash: string } {
@@ -228,6 +276,7 @@ function failFor(code: number | undefined, root: string, detail: string | undefi
   if (code === 0) return
   if (code === 11) throw new TransactionalUnsupported("the workspace has a file name containing a backslash or a newline")
   if (code === 12) throw new TransactionalUnsupported("the Space lacks find, stat, xargs or sha256sum")
+  if (code === 13) throw new TransactionalUnsupported(`the workspace cannot be listed (${(detail ?? "").trim()})`)
   if (code === 3) throw new Error(`workspace ${root} does not exist in the Space`)
   throw new Error(`workspace scan failed (${code ?? "no exit status"}): ${detail ?? ""}`)
 }

@@ -160,7 +160,10 @@ pub trait DecodedFrameSink: Send + Sync {
     fn on_event(&self, event: MediaEvent);
 }
 
-/// Receives decoded audio. Must return quickly.
+/// Receives decoded audio. Must return quickly. The end of a track
+/// (`audio_track_state` with `state: "ended"`) and of the session (`closed`)
+/// reach [`DecodedFrameSink::on_event`], on the same thread and after the
+/// last [`PcmSink::on_pcm`] of that track.
 #[uniffi::export(with_foreign)]
 pub trait PcmSink: Send + Sync {
     /// One decoded (or concealed) audio frame.
@@ -173,11 +176,78 @@ pub(crate) struct Decoding {
     frames: Arc<dyn DecodedFrameSink>,
     pcm: Option<Arc<dyn PcmSink>>,
     video: Mutex<cua_media_client::decode::VideoDecoder>,
-    audio: Mutex<cua_media_client::decode::AudioDecoders>,
+    audio: Mutex<TrackDecoders>,
     keyframe: Mutex<KeyframeTarget>,
     decoder_logged: std::sync::atomic::AtomicBool,
     /// The session's counters (hardware vs software decode for telemetry).
     session: Mutex<Option<std::sync::Weak<MediaSession>>>,
+}
+
+/// The audio decoders of the session's tracks, each released when its track
+/// ends. A Space starts and ends tracks as apps come and go, so decoders kept
+/// past the end would fill the track limit and silence every later track.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[derive(Default)]
+struct TrackDecoders(std::collections::HashMap<u16, cua_media_client::decode::AudioDecoders>);
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+impl TrackDecoders {
+    /// Applies an `audio_config` message.
+    fn configure(&mut self, json: &str) -> std::result::Result<(), String> {
+        use cua_media_client::v2::MAX_AUDIO_TRACKS;
+        let payload = payload_of(json)?;
+        if payload["direction"] == "up" {
+            return Ok(());
+        }
+        let id = track_id(&payload).ok_or("audio_config without a track_id")?;
+        if self.0.len() >= MAX_AUDIO_TRACKS && !self.0.contains_key(&id) {
+            return Err(format!(
+                "audio track {id} is over the limit of {MAX_AUDIO_TRACKS}"
+            ));
+        }
+        let mut decoder = cua_media_client::decode::AudioDecoders::new();
+        decoder.configure_json(json)?;
+        self.0.insert(id, decoder);
+        Ok(())
+    }
+
+    /// Applies an `audio_track_state` message.
+    fn track_state(&mut self, json: &str) {
+        let Ok(payload) = payload_of(json) else {
+            return;
+        };
+        if payload["state"] == "ended"
+            && let Some(id) = track_id(&payload)
+        {
+            self.0.remove(&id);
+        }
+    }
+
+    /// Decodes one packet; nothing for a track that is not configured.
+    fn decode(
+        &mut self,
+        packet: cua_media_client::decode::EncodedAudio<'_>,
+    ) -> Vec<cua_media_client::decode::PcmFrame> {
+        self.0
+            .get_mut(&packet.track_id)
+            .map(|decoder| decoder.decode(packet))
+            .unwrap_or_default()
+    }
+}
+
+/// The payload of a control message.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn payload_of(json: &str) -> std::result::Result<serde_json::Value, String> {
+    let mut message: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    Ok(match message.get_mut("payload") {
+        Some(payload) => payload.take(),
+        None => message,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn track_id(payload: &serde_json::Value) -> Option<u16> {
+    payload["track_id"].as_u64()?.try_into().ok()
 }
 
 /// Where keyframe requests go. Frames can reach the decoder before
@@ -260,7 +330,7 @@ impl Decoding {
             frames,
             pcm,
             video: Mutex::new(cua_media_client::decode::VideoDecoder::new()),
-            audio: Mutex::new(cua_media_client::decode::AudioDecoders::new()),
+            audio: Mutex::new(TrackDecoders::default()),
             keyframe: Mutex::new(KeyframeTarget::default()),
             decoder_logged: std::sync::atomic::AtomicBool::new(false),
             session: Mutex::new(None),
@@ -363,10 +433,11 @@ impl FrameSink for Decoding {
     fn on_event(&self, event: MediaEvent) {
         match event.kind.as_str() {
             "audio_config" => {
-                if let Err(message) = self.audio.lock().unwrap().configure_json(&event.json) {
+                if let Err(message) = self.audio.lock().unwrap().configure(&event.json) {
                     self.error(message);
                 }
             }
+            "audio_track_state" => self.audio.lock().unwrap().track_state(&event.json),
             "session_opened" => {
                 let id = serde_json::from_str::<serde_json::Value>(&event.json)
                     .ok()
@@ -597,6 +668,108 @@ mod decoded_tests {
         drop(decoding);
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
         ticker.await.unwrap();
+    }
+
+    fn control(kind: &str, payload: serde_json::Value) -> MediaEvent {
+        MediaEvent {
+            kind: kind.into(),
+            json: serde_json::json!({"type": kind, "payload": payload}).to_string(),
+        }
+    }
+
+    fn pcm_config(track_id: u16) -> MediaEvent {
+        control(
+            "audio_config",
+            serde_json::json!({"track_id":track_id,"config_epoch":1,"direction":"down",
+                "codec":"pcm_s16le","sample_rate_hz":48000,"channels":2,"frame_ms":20,
+                "bitrate_kbps":1536,"fec":false,"dtx":false,"opus_pre_skip":0,
+                "source":{"source_id":"app","kind":"app"}}),
+        )
+    }
+
+    fn pcm_packet(track_id: u16, sequence: u32) -> AudioPacket {
+        AudioPacket {
+            track_id,
+            sequence,
+            pts_us: u64::from(sequence) * 20_000,
+            frame_samples: 960,
+            config_epoch: 1,
+            discontinuity: false,
+            dtx: false,
+            data: vec![1; 960 * 2 * 2],
+        }
+    }
+
+    /// Apps that play sound come and go: far more tracks than the limit in
+    /// one session, each ended before the next, and every one is heard.
+    #[test]
+    fn ended_audio_tracks_make_room_for_new_ones() {
+        let sink = Arc::new(Collect::default());
+        let decoding = Decoding::new(sink.clone(), Some(sink.clone()));
+        for id in 1..=300 {
+            decoding.on_event(pcm_config(id));
+            decoding.on_audio(pcm_packet(id, 1));
+            decoding.on_event(control(
+                "audio_track_state",
+                serde_json::json!({"track_id": id, "state": "ended", "reason": "app exited"}),
+            ));
+        }
+        let events = sink.events.lock().unwrap();
+        let errors: Vec<_> = events.iter().filter(|e| e.kind == "decode_error").collect();
+        assert!(errors.is_empty(), "{:?}", errors.first());
+        let heard: Vec<u16> = sink
+            .pcm
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.track_id)
+            .collect();
+        assert_eq!(heard, (1..=300).collect::<Vec<u16>>());
+    }
+
+    /// The listener is told that a track ended, and hears nothing of it
+    /// afterwards. Other tracks and other states are not affected.
+    #[test]
+    fn an_ended_audio_track_is_reported_and_stays_silent() {
+        let sink = Arc::new(Collect::default());
+        let decoding = Decoding::new(sink.clone(), Some(sink.clone()));
+        let state = |state: &str| {
+            control(
+                "audio_track_state",
+                serde_json::json!({"track_id": 1, "state": state}),
+            )
+        };
+        let heard = || -> Vec<(u16, u32)> {
+            let pcm = sink.pcm.lock().unwrap();
+            pcm.iter().map(|p| (p.track_id, p.sequence)).collect()
+        };
+        decoding.on_event(pcm_config(1));
+        decoding.on_event(pcm_config(2));
+        decoding.on_event(state("silent"));
+        decoding.on_audio(pcm_packet(1, 1));
+        assert_eq!(heard(), [(1, 1)]);
+        decoding.on_event(state("ended"));
+        assert_eq!(*sink.events.lock().unwrap().last().unwrap(), state("ended"));
+        decoding.on_audio(pcm_packet(1, 2));
+        decoding.on_audio(pcm_packet(2, 1));
+        assert_eq!(heard(), [(1, 1), (2, 1)]);
+        // The same id can be used again.
+        decoding.on_event(pcm_config(1));
+        decoding.on_audio(pcm_packet(1, 1));
+        assert_eq!(heard(), [(1, 1), (2, 1), (1, 1)]);
+    }
+
+    /// Without an end, the number of tracks stays bounded.
+    #[test]
+    fn audio_tracks_that_never_end_are_limited() {
+        let sink = Arc::new(Collect::default());
+        let decoding = Decoding::new(sink.clone(), None);
+        for id in 1..=300 {
+            decoding.on_event(pcm_config(id));
+        }
+        let events = sink.events.lock().unwrap();
+        let refused = events.iter().filter(|e| e.kind == "decode_error").count();
+        assert_eq!(refused, 300 - cua_media_client::v2::MAX_AUDIO_TRACKS);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

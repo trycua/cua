@@ -73,7 +73,7 @@ public final class WindowDragWatcher: ObservableObject {
     public var targetAt: ((Double, Double) -> String?)?
     /// Drop zones by Space id, each reporting its current frame in global
     /// top-left screen points (``TeleportDropZone`` registers itself).
-    private var zones: [String: () -> CGRect?] = [:]
+    private var zones: [String: (owner: ObjectIdentifier?, frame: () -> CGRect?)] = [:]
     /// Off in tests, which must not read a real window.
     var capturesThumbnails = true
     private let teleport: Teleport
@@ -106,7 +106,19 @@ public final class WindowDragWatcher: ObservableObject {
     /// Makes a region a drop target for `spaceID`: a window released inside
     /// `frame()` (global top-left points) commits to that Space.
     public func registerZone(_ spaceID: String, frame: @escaping () -> CGRect?) {
-        zones[spaceID] = frame
+        zones[spaceID] = (nil, frame)
+    }
+
+    /// ``registerZone(_:frame:)`` for a view that takes its zone back with
+    /// ``unregisterZone(_:owner:)``.
+    func registerZone(_ spaceID: String, owner: AnyObject, frame: @escaping () -> CGRect?) {
+        zones[spaceID] = (ObjectIdentifier(owner), frame)
+    }
+
+    /// Removes `owner`'s zone, unless another view has registered the Space
+    /// since (two views that swapped Spaces).
+    func unregisterZone(_ spaceID: String, owner: AnyObject) {
+        if zones[spaceID]?.owner == ObjectIdentifier(owner) { zones[spaceID] = nil }
     }
 
     public func unregisterZone(_ spaceID: String) {
@@ -116,7 +128,7 @@ public final class WindowDragWatcher: ObservableObject {
     /// The Space whose zone holds a global top-left point, if any.
     public func zone(at x: Double, _ y: Double) -> String? {
         let p = CGPoint(x: x, y: y)
-        return zones.first { $0.value()?.contains(p) == true }?.key
+        return zones.first { $0.value.frame()?.contains(p) == true }?.key
     }
 
     func handle(_ e: TeleportWindowDragEvent) {

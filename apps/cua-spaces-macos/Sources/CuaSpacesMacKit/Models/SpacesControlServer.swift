@@ -284,9 +284,10 @@ public final class SpacesControlServer: @unchecked Sendable {
                                      attributes: [.posixPermissions: 0o600]) else {
             throw CocoaError(.fileWriteUnknown)
         }
-        do {
-            _ = try fileManager.replaceItemAt(url, withItemAt: temporary)
-        } catch {
+        // rename(2), not `replaceItemAt`: that one gives the new file the old
+        // one's permissions, which may let others read the token.
+        guard rename(temporary.path, url.path) == 0 else {
+            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             try? fileManager.removeItem(at: temporary)
             throw error
         }

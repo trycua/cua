@@ -3,7 +3,7 @@
 
 import * as Haptics from "expo-haptics";
 import { useCallback, useRef, useState } from "react";
-import { FlatList, Platform, Pressable, TextInput, View, type TextInputSelectionChangeEvent } from "react-native";
+import { Alert, FlatList, Platform, Pressable, TextInput, View, type TextInputSelectionChangeEvent } from "react-native";
 
 import { sendModeView } from "../../core/phone";
 import { useTheme } from "../../theme/theme";
@@ -37,10 +37,11 @@ export interface ComposerProps {
   /** The message this one replies to. */
   replyingTo?: { author: string; text: string } | null;
   onCancelReply?(): void;
-  onSend(text: string, how: SendHow): void;
+  /** Posts the text. A post that rejects puts the text back in the box. */
+  onSend(text: string, how: SendHow): void | Promise<void>;
   onStop(): void;
   /** "Use this screen": post with the Space's desktop as what the reader is looking at. */
-  onSendWithScreen(text: string): void;
+  onSendWithScreen(text: string): void | Promise<void>;
   initialText?: string;
 }
 
@@ -101,12 +102,23 @@ export function Composer(p: ComposerProps) {
     },
     [text, sel.start],
   );
+  /** Empties the box and posts what was in it; a post that fails comes back, before anything typed since. */
+  const post = async (deliver: (text: string) => void | Promise<void>) => {
+    const sent = text.trim();
+    voice.finish();
+    setText("");
+    setHeight(36);
+    try {
+      await deliver(sent);
+    } catch (e) {
+      setText((now) => (now.trim() ? `${sent}\n${now}` : sent));
+      Alert.alert("Could not send the message", e instanceof Error ? e.message : String(e));
+    }
+  };
   const send = (how: SendHow) => {
     if (!hasText) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    p.onSend(text.trim(), how);
-    setText("");
-    setHeight(36);
+    void post((t) => p.onSend(t, how));
   };
 
   if (p.readOnly) {
@@ -145,11 +157,7 @@ export function Composer(p: ComposerProps) {
       {
         label: "Send with this screen",
         run: () => {
-          if (hasText) {
-            p.onSendWithScreen(text.trim());
-            setText("");
-            setHeight(36);
-          }
+          if (hasText) void post(p.onSendWithScreen);
         },
       },
     ];

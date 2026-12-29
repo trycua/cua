@@ -322,6 +322,26 @@ test("closing a dedicated thread deletes the Space it created", async () => {
   assert.deepEqual(spaces.deleted, [space.id()])
 })
 
+test("a dedicated thread asks for its Space with every option the binding requires", async () => {
+  const space = scriptedSpace(["running"])
+  const spaces = scriptedSpaces(space)
+  const asked = []
+  const create = spaces.create
+  spaces.create = (options) => {
+    asked.push(options)
+    return create(options)
+  }
+  const start = (placement) => startThread(spaces, { agent: "claude-code", prompt: "go", placement: { type: "dedicated", ...placement } })
+  await start({})
+  await start({ image: "ubuntu:24.04", on: "local", kind: "vm", runtime: "auto" })
+  // The binding reads these without a default: a missing one fails the create.
+  const required = { env: new Map(), services: new Map(), labels: new Map(), volumes: [], durable: false, reuse: false }
+  assert.deepEqual(asked, [
+    { ...required, wait: true },
+    { ...required, wait: true, image: "ubuntu:24.04", on: "local", kind: "vm", runtime: "auto" },
+  ])
+})
+
 const keptThread = (space) =>
   new Thread({ runId: "run-1", agent: "claude-code", space, spaces: scriptedSpaces(space), isolation: "space", deleteOnClose: false })
 

@@ -44,7 +44,7 @@ pub use extra::*;
 pub use native::{
     AppList, AppNames, DesktopDetail, Display, Distorted, ImageLimits, LaunchBy, Monitor, Monitors,
     OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated, WindowDetail,
-    WindowInventory, WindowRecord, WindowScope,
+    WindowInput, WindowInventory, WindowRecord, WindowScope,
 };
 pub use outcome::{notes, Changes, DeliveryOutcome, Did, ElementName, Place};
 pub use permissions::*;
@@ -214,5 +214,18 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// the keys queue behind it; without one it waits [`FOCUS_CLICK_SETTLE`].
     async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {
         tokio::time::sleep(FOCUS_CLICK_SETTLE).await;
+    }
+
+    /// Whether background keyboard input reaches its window without using the
+    /// shared desktop input queue. An OS that says yes also gives every window
+    /// a [`Self::window_turn`].
+    fn independent_window_input(&self, _input: WindowInput) -> bool {
+        false
+    }
+
+    /// What physical actions on this window take turns on: the same key for a
+    /// top-level window and its children.
+    fn window_turn(&self, _window_id: u64) -> Option<u64> {
+        None
     }
 }

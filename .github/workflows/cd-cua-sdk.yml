@@ -101,13 +101,16 @@ jobs:
         run: .github/scripts/check_spacesd_published.sh "$CUA_RELEASE_REPOSITORY"
       - id: v
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/cua-sdk-v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/cua-sdk-v}"
             PUBLISH=true
           else
-            VERSION="${{ inputs.version }}"
-            PUBLISH="${{ inputs.publish }}"
+            VERSION="$INPUT_VERSION"
+            PUBLISH="$INPUT_PUBLISH"
           fi
           # Signed artifacts carry the workflow ref in their Sigstore
           # identity, and the installers accept only a release tag: publish

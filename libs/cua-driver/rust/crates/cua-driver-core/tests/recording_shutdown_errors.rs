@@ -4,7 +4,7 @@
 use std::{path::Path, process::Command, sync::Arc};
 
 use cua_driver_core::{
-    image_utils::{CapturedImage, RgbaFrame},
+    image_utils::RgbaFrame,
     recording::{
         tools::{get_recording_state, start_recording, stop_recording},
         RecordingSession,
@@ -185,11 +185,12 @@ fn run_in_child_process(test_name: &str, mode: &str) {
 async fn record_with_encoder(output_dir: &Path) -> (Value, Value) {
     set_video_backend(|output_path| {
         ffmpeg::record(output_path, 30, || {
-            Ok(CapturedImage::Rgba(RgbaFrame {
+            Ok(RgbaFrame {
                 width: 4,
                 height: 2,
-                rgba: vec![0; 4 * 2 * 4],
-            }))
+                format: Default::default(),
+                pixels: vec![0; 4 * 2 * 4],
+            })
         })
     });
     let session = Arc::new(RecordingSession::new());

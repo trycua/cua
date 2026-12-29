@@ -53,7 +53,6 @@ on:
       - ".github/workflows/e2e-rust-linux.yml"
       - ".github/workflows/e2e-rust-windows.yml"
       - ".github/workflows/cd-cua-perception-review-supplied-inputs.yml"
-      - ".github/workflows/authorized-live-jev-use-demo.yml"
       - ".github/workflows/review-cua-perception-candidates.yml"
       - "docs/release-backfill-runbook.md"
       - "libs/cua-driver/scripts/**"
@@ -81,7 +80,7 @@ on:
       - ".github/release-state/**"
       - "AGENTS.md"
       - ".github/CONTRIBUTING.md"
-      - "docs/content/docs/reference/cua-driver/**"
+      - "docs/content/docs/cua-driver/reference/**"
       - "libs/cua-driver/examples/action-read-overlap/**"
       - "examples/python/3_osworld_local.py"
       - "examples/python/osworld-image/**"
@@ -101,6 +100,14 @@ on:
       - "libs/lume/scripts/**"
       - "libs/lume/src/Main.swift"
       - "scripts/docs-generators/config.json"
+      # The offline-suites job.
+      - "libs/lumier/**"
+      - "libs/qemu-docker/**"
+      - "scripts/images/tests/test_qemu_docker_qmp.py"
+      - "tests/integration/sandbox_cli/**"
+      - "tests/pytest.ini"
+      - "examples/agents-in-sandboxes/**"
+      - "libs/cua/python/src/cua/_native.py"
 
   merge_group:
 concurrency:
@@ -172,6 +179,38 @@ jobs:
         shell: powershell
         run: '& ./libs/cua-driver/scripts/tests/install-common-windows-regression.ps1'
 
+  # Suites that need no build, VM, container or secret: stand-ins on PATH
+  # replace curl, QEMU and the guest tools.
+  offline-suites:
+    needs: [quick, driver-release]
+    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' && needs.driver-release.outputs.metadata_only != 'true' }}
+    name: Container scripts, CLI helper and example tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependency
+        run: python -m pip install "pytest>=9.0.3,<10"
+      - name: Test the Lumier container scripts
+        run: python -m unittest discover -s libs/lumier/tests -v
+      # Two of these tests skip without PowerShell, so a runner without it fails here.
+      - name: Test the QEMU container and guest setup scripts
+        run: |
+          pwsh --version
+          python -m unittest discover -s libs/qemu-docker/tests -v
+      - name: Test that the QEMU control socket stays private
+        run: python -m unittest discover -s scripts/images/tests -p test_qemu_docker_qmp.py -v
+      # Only this file: the other sandbox_cli tests start real sandboxes.
+      - name: Test the sandbox listing helper of the CLI tests
+        run: python -m pytest -v tests/integration/sandbox_cli/test_ls_names.py
+      - name: Test the agents in sandboxes example
+        run: python -m pytest -v examples/agents-in-sandboxes/tests
+
   test:
     needs: [quick, driver-release]
     if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
@@ -181,6 +220,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5

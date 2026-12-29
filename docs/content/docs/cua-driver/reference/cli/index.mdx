@@ -19,7 +19,7 @@ Run `cua-driver <command> --help` for the build you have.
 
 ### Serve and configure
 
-Serve MCP and call tools from the shell; run the daemon; grant permissions and diagnose; configure the driver and telemetry. [Reference](/cua-driver/reference/cli/serve-and-configure).
+Serve MCP and call tools from the shell; connect agents; run the daemon; grant permissions and diagnose; update and configure the driver. [Reference](/cua-driver/reference/cli/serve-and-configure).
 
 | Command | Description |
 | --- | --- |
@@ -27,6 +27,15 @@ Serve MCP and call tools from the shell; run the daemon; grant permissions and d
 | <span id="cua-driver-list-tools"></span>[`cua-driver list-tools`](/cua-driver/reference/cli/serve-and-configure#cua-driver-list-tools) | List every registered MCP tool with a one-line description. |
 | <span id="cua-driver-describe"></span>[`cua-driver describe`](/cua-driver/reference/cli/serve-and-configure#cua-driver-describe) | Print a tool's full description and JSON input schema. |
 | <span id="cua-driver-call"></span>[`cua-driver call`](/cua-driver/reference/cli/serve-and-configure#cua-driver-call) | Invoke an MCP tool through the running daemon. |
+| <span id="cua-driver-connect"></span>[`cua-driver connect`](/cua-driver/reference/cli/serve-and-configure#cua-driver-connect) | Connect Claude Code, Codex, Cursor and Factory Droid to Cua Driver. |
+| <span id="cua-driver-mcp-config"></span>[`cua-driver mcp-config`](/cua-driver/reference/cli/serve-and-configure#cua-driver-mcp-config) | Print the MCP setup for one client and install its skill pack. |
+| <span id="cua-driver-skills"></span>[`cua-driver skills`](/cua-driver/reference/cli/serve-and-configure#cua-driver-skills) | Install, update, inspect, or remove the optional agent skill pack. |
+| <span id="cua-driver-skills-install"></span>[`cua-driver skills install`](/cua-driver/reference/cli/serve-and-configure#cua-driver-skills-install) | Fetch the versioned skill pack and link detected agents. |
+| <span id="cua-driver-skills-update"></span>[`cua-driver skills update`](/cua-driver/reference/cli/serve-and-configure#cua-driver-skills-update) | Refresh the local skill pack and links. |
+| <span id="cua-driver-skills-uninstall"></span>[`cua-driver skills uninstall`](/cua-driver/reference/cli/serve-and-configure#cua-driver-skills-uninstall) | Remove agent skill links. |
+| <span id="cua-driver-skills-status"></span>[`cua-driver skills status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-skills-status) | Report local skill-pack and per-agent link state. |
+| <span id="cua-driver-skills-path"></span>[`cua-driver skills path`](/cua-driver/reference/cli/serve-and-configure#cua-driver-skills-path) | Print the local skill-pack path. |
+| <span id="cua-driver-manifest"></span>[`cua-driver manifest`](/cua-driver/reference/cli/serve-and-configure#cua-driver-manifest) | Emit a stable JSON description of the CLI surface. |
 | <span id="cua-driver-dump-docs"></span>[`cua-driver dump-docs`](/cua-driver/reference/cli/serve-and-configure#cua-driver-dump-docs) | Output machine-readable CLI and MCP documentation JSON. |
 | <span id="cua-driver-serve"></span>[`cua-driver serve`](/cua-driver/reference/cli/serve-and-configure#cua-driver-serve) | Run Cua Driver as a long-running daemon. |
 | <span id="cua-driver-stop"></span>[`cua-driver stop`](/cua-driver/reference/cli/serve-and-configure#cua-driver-stop) | Ask the running daemon to exit gracefully. |
@@ -55,6 +64,8 @@ Serve MCP and call tools from the shell; run the daemon; grant permissions and d
 | <span id="cua-driver-kwin-capture-on"></span>[`cua-driver kwin-capture on`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture-on) | Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks. |
 | <span id="cua-driver-kwin-capture-off"></span>[`cua-driver kwin-capture off`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture-off) | Turn it off, remove the desktop entry and unload the Cua KWin helper. |
 | <span id="cua-driver-doctor"></span>[`cua-driver doctor`](/cua-driver/reference/cli/serve-and-configure#cua-driver-doctor) | Check permissions, the desktop backend, the daemon and screen capture. |
+| <span id="cua-driver-diagnose"></span>[`cua-driver diagnose`](/cua-driver/reference/cli/serve-and-configure#cua-driver-diagnose) | Alias of `cua-driver doctor`. |
+| <span id="cua-driver-test"></span>[`cua-driver test`](/cua-driver/reference/cli/serve-and-configure#cua-driver-test) | Alias of `cua-driver doctor`. |
 | <span id="cua-driver-config"></span>[`cua-driver config`](/cua-driver/reference/cli/serve-and-configure#cua-driver-config) | Read or change persistent driver configuration. |
 | <span id="cua-driver-config-show"></span>[`cua-driver config show`](/cua-driver/reference/cli/serve-and-configure#cua-driver-config-show) | Print the full config. |
 | <span id="cua-driver-config-get"></span>[`cua-driver config get`](/cua-driver/reference/cli/serve-and-configure#cua-driver-config-get) | Print one config key. |
@@ -64,7 +75,13 @@ Serve MCP and call tools from the shell; run the daemon; grant permissions and d
 | <span id="cua-driver-telemetry-enable"></span>[`cua-driver telemetry enable`](/cua-driver/reference/cli/serve-and-configure#cua-driver-telemetry-enable) | Persistently enable telemetry. |
 | <span id="cua-driver-telemetry-disable"></span>[`cua-driver telemetry disable`](/cua-driver/reference/cli/serve-and-configure#cua-driver-telemetry-disable) | Persistently disable every telemetry request. |
 | <span id="cua-driver-telemetry-status"></span>[`cua-driver telemetry status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-telemetry-status) | Show the effective setting and where it comes from. |
+| <span id="cua-driver-telemetry-inspect"></span>[`cua-driver telemetry inspect`](/cua-driver/reference/cli/serve-and-configure#cua-driver-telemetry-inspect) | Print a sample of an event. |
 | <span id="cua-driver-telemetry-reset-id"></span>[`cua-driver telemetry reset-id`](/cua-driver/reference/cli/serve-and-configure#cua-driver-telemetry-reset-id) | Erase the installation ID and event markers. |
+| <span id="cua-driver-update"></span>[`cua-driver update`](/cua-driver/reference/cli/serve-and-configure#cua-driver-update) | Check for an update and optionally apply it. |
+| <span id="cua-driver-check-update"></span>[`cua-driver check-update`](/cua-driver/reference/cli/serve-and-configure#cua-driver-check-update) | Check whether a newer cua-driver release is available. |
+| <span id="cua-driver-channel"></span>[`cua-driver channel`](/cua-driver/reference/cli/serve-and-configure#cua-driver-channel) | Inspect or change the stable/nightly update channel. |
+| <span id="cua-driver-channel-status"></span>[`cua-driver channel status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-channel-status) | Show the selected and current release channels. |
+| <span id="cua-driver-channel-set"></span>[`cua-driver channel set`](/cua-driver/reference/cli/serve-and-configure#cua-driver-channel-set) | Save stable or nightly as the update channel. |
 | <span id="cua-driver-version"></span>[`cua-driver version`](/cua-driver/reference/cli/serve-and-configure#cua-driver-version) | Print the version. |
 
 ### Perception and recording
@@ -94,5 +111,5 @@ Perception and trajectory recording. [Reference](/cua-driver/reference/cli/perce
 | --- | --- |
 | `0` | Success. |
 | `1` | Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` exits with the daemon's result code (1 on a tool error). |
-| `2` | Invalid input: tool arguments that are not valid JSON. |
+| `2` | Invalid input: tool arguments that are not valid JSON, or an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`. |
 | `64` | Usage error: an unknown or missing command, option or value, or conflicting options. |

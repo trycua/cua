@@ -1420,7 +1420,10 @@ public func FfiConverterTypeKeyvaultClient_lower(_ value: KeyvaultClient) -> UIn
 
 
 /**
- * Receives decoded audio. Must return quickly.
+ * Receives decoded audio. Must return quickly. The end of a track
+ * (`audio_track_state` with `state: "ended"`) and of the session (`closed`)
+ * reach [`DecodedFrameSink::on_event`], on the same thread and after the
+ * last [`PcmSink::on_pcm`] of that track.
  */
 public protocol PcmSink: AnyObject, Sendable {
 
@@ -1431,7 +1434,10 @@ public protocol PcmSink: AnyObject, Sendable {
 
 }
 /**
- * Receives decoded audio. Must return quickly.
+ * Receives decoded audio. Must return quickly. The end of a track
+ * (`audio_track_state` with `state: "ended"`) and of the session (`closed`)
+ * reach [`DecodedFrameSink::on_event`], on the same thread and after the
+ * last [`PcmSink::on_pcm`] of that track.
  */
 open class PcmSinkImpl: PcmSink, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -46962,7 +46968,7 @@ public func FfiConverterTypeKvAppRow_lower(_ value: KvAppRow) -> RustBuffer {
 
 public struct KvApprovalRow: Equatable, Hashable {
     /**
-     * Row key: `<app>|<site>`, `<app>|files`, or `import:<n>`.
+     * Row key: `<app>|<site>`, the app's files key, or `import:<n>`.
      */
     public var key: String
     /**
@@ -46998,7 +47004,7 @@ public struct KvApprovalRow: Equatable, Hashable {
     // declare one manually.
     public init(
         /**
-         * Row key: `<app>|<site>`, `<app>|files`, or `import:<n>`.
+         * Row key: `<app>|<site>`, the app's files key, or `import:<n>`.
          */key: String,
         /**
          * The site, or the app for files and imports.

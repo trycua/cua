@@ -21,9 +21,9 @@
 //!   firewall rule) go only with `all` and only once no Cua instance is
 //!   left.
 //! - A record whose resource the cloud no longer has is forgotten, but only
-//!   when the cloud was asked in the record's own region ([`in_scope`]):
-//!   a listing covers one connection's region, so a record from another
-//!   region (an elastic host placed elsewhere) is "not seen", never "gone".
+//!   when the cloud was asked where the record lives ([`Connection::at`]:
+//!   its region, zone and project, in the account it was made in). A record
+//!   from a place that did not answer is "not seen", never "gone".
 //!   The automatic sweep never forgets a record at all.
 //! - Dry run by default: nothing is deleted.
 
@@ -79,6 +79,16 @@ fn delete_rank(resource_type: &str) -> u8 {
     }
 }
 
+/// The name of the machine `r` was made for, when it is one of the parts
+/// every Azure machine has of its own (`<machine>-nic`, `<machine>-ip`).
+fn machine_of_part(r: &Resource) -> Option<&str> {
+    match r.resource_type.as_str() {
+        "nic" => r.name.strip_suffix("-nic"),
+        "public_ip" => r.name.strip_suffix("-ip"),
+        _ => None,
+    }
+}
+
 /// The sweeper's decision for `r`, as the cloud shows it with `tags`,
 /// given this home's `records`. Pure, so the rules are tested directly.
 pub fn verdict(
@@ -125,6 +135,23 @@ pub fn verdict(
         .map(|x| x.expires)
         .filter(|e| *e > 0)
         .unwrap_or_else(|| model::tag_expires(tags));
+    // An Azure machine's own interface and address (a static address is
+    // billed): they go with their machine, or like one when it is gone.
+    if let Some(machine) = machine_of_part(r) {
+        let theirs = records.iter().find(|x| {
+            x.provider == r.provider && x.resource_type == "instance" && x.name == machine
+        });
+        return match theirs {
+            _ if scope == Scope::All => del("--all"),
+            Some(x) if x.state != "failed" => keep("part of a machine"),
+            _ if expires > 0 && now >= expires => del("expired"),
+            Some(_) => del("a failed create left it"),
+            None if r.created > 0 && now.saturating_sub(r.created) < GRACE_SECS => {
+                keep("being created elsewhere")
+            }
+            None => orphan("its machine is gone"),
+        };
+    }
     let shared = !matches!(r.resource_type.as_str(), "instance" | "sandbox");
     if shared {
         return if scope == Scope::All && !instances_left {
@@ -211,29 +238,21 @@ pub async fn sweep_provider(
             .collect())
     };
     let records = read()?;
-    // Every region this home recorded something in, and the connection's:
-    // a host or group made in another region is listed (and deleted) there,
-    // never taken for gone because the connection's region does not have it.
-    let mut regions: Vec<String> = vec![conn.region.clone()];
-    for r in &records {
-        if !r.region.is_empty() && !conn.covers(&r.region) && !regions.contains(&r.region) {
-            regions.push(r.region.clone());
+    // The connection's own place, and every other one this home recorded
+    // something in: what was made in another region, zone or project is
+    // listed (and deleted) there, never taken for gone because the
+    // connection's own place does not have it.
+    let mut places: Vec<Connection> = vec![conn.clone()];
+    for r in records.iter().filter(|r| conn.reaches(r)) {
+        let there = conn.at(r);
+        if !places.iter().any(|p| p.same_place(&there)) {
+            places.push(there);
         }
     }
-    let conns: Vec<Connection> = regions
-        .iter()
-        .map(|region| {
-            let mut c = conn.clone();
-            if *region != conn.region {
-                c.region = region.clone();
-                c.zone = String::new();
-            }
-            c
-        })
-        .collect();
-    let mut listed: Vec<Resource> = Vec::new();
+    // Each resource with the place it was listed in.
+    let mut listed: Vec<(Resource, &Connection)> = Vec::new();
     let mut swept: Vec<&Connection> = Vec::new();
-    for c in &conns {
+    for (i, c) in places.iter().enumerate() {
         match provider.list_owned(c, &owner).await {
             Ok(rows) => {
                 swept.push(c);
@@ -241,35 +260,33 @@ pub async fn sweep_provider(
                     if r.region.is_empty() {
                         r.region = c.region.clone();
                     }
-                    if !listed.iter().any(|x| same(x, &r)) {
-                        listed.push(r);
+                    if !listed.iter().any(|(x, _)| same(x, &r)) {
+                        listed.push((r, c));
                     }
                 }
             }
-            // The connection's own region must answer; another recorded
-            // region that does not is only left unchecked.
-            Err(e) if c.region == conn.region => return Err(e),
-            Err(e) => tracing::warn!(region = c.region, "not swept: {e}"),
+            // The connection's own place must answer; another recorded one
+            // that does not is only left unchecked.
+            Err(e) if i == 0 => return Err(e),
+            Err(e) => tracing::warn!(
+                region = c.region,
+                zone = c.zone,
+                project = c.project,
+                "not swept: {e}"
+            ),
         }
     }
-    let conn_for = |region: &str| -> &Connection {
-        swept
-            .iter()
-            .copied()
-            .find(|c| c.region == region)
-            .unwrap_or(conn)
-    };
     let t = now();
-    let instances_left = listed.iter().any(|r| {
+    let instances_left = listed.iter().any(|(r, _)| {
         matches!(r.resource_type.as_str(), "instance" | "sandbox")
             && !verdict(r, &r.tags, &owner, &records, scope, true, t).delete
             && r.state != "terminated"
     });
     let mut out = Vec::new();
     // Instances and sandboxes first, shared resources after them.
-    let mut ordered: Vec<&Resource> = listed.iter().collect();
-    ordered.sort_by_key(|r| delete_rank(&r.resource_type));
-    for r in ordered {
+    let mut ordered: Vec<(&Resource, &Connection)> = listed.iter().map(|(r, c)| (r, *c)).collect();
+    ordered.sort_by_key(|(r, _)| delete_rank(&r.resource_type));
+    for (r, place) in ordered {
         if r.state == "terminated" {
             continue;
         }
@@ -315,7 +332,7 @@ pub async fn sweep_provider(
             reason: v.reason.clone(),
         };
         if v.delete && !dry_run {
-            match provider.delete(conn_for(&r.region), r, &owner).await {
+            match provider.delete(place, r, &owner).await {
                 Ok(()) => {
                     item.action = "deleted".into();
                     store.audit(audit::of_resource(
@@ -373,18 +390,21 @@ pub async fn sweep_provider(
         if rec.id.is_empty() && t.saturating_sub(rec.created) < GRACE_SECS {
             continue;
         }
-        if listed.iter().any(|r| same(rec, r)) {
+        if listed.iter().any(|(r, _)| same(rec, r)) {
             continue;
         }
         // Not in the listing. Gone only if the cloud, asked where the
         // record says it lives, says so; otherwise it is simply not seen
         // and stays recorded. The automatic sweep forgets nothing, so it
         // does not ask.
-        let scoped = swept.iter().any(|c| in_scope(rec, c));
+        let there = conn.at(rec);
+        let scoped = conn.reaches(rec)
+            && (!rec.region.is_empty() || in_scope(rec, conn))
+            && swept.iter().any(|c| c.same_place(&there));
         let gone = scope != Scope::Auto
             && scoped
             && (rec.id.is_empty()
-                || match provider.describe(conn_for(&rec.region), rec).await {
+                || match provider.describe(&there, rec).await {
                     Ok(None) => true,
                     Ok(Some((state, _))) => state == "terminated",
                     Err(_) => false,
@@ -414,7 +434,16 @@ pub async fn sweep_provider(
                 reason: "no longer in the cloud".into(),
             });
         } else if !rec.id.is_empty() || scope != Scope::Auto {
-            let reason = if !scoped {
+            let reason = if !conn.reaches(rec) {
+                format!(
+                    "made in account {}, and this connection is to {}: not checked, left alone",
+                    rec.extra
+                        .get(model::ACCOUNT)
+                        .map(String::as_str)
+                        .unwrap_or_default(),
+                    conn.account
+                )
+            } else if !scoped {
                 format!(
                     "recorded in {}, which did not answer (this connection is in {}): not checked, left alone",
                     if rec.region.is_empty() {
@@ -438,9 +467,12 @@ pub async fn sweep_provider(
     Ok(out)
 }
 
+/// The same resource: by id, or by the name Cua chose, in the same project
+/// (each has its own shared network, all of one name).
 pub(crate) fn same(a: &Resource, b: &Resource) -> bool {
     a.provider == b.provider
         && a.resource_type == b.resource_type
+        && (a.project.is_empty() || b.project.is_empty() || a.project == b.project)
         && ((!a.id.is_empty() && a.id == b.id) || (!a.name.is_empty() && a.name == b.name))
 }
 

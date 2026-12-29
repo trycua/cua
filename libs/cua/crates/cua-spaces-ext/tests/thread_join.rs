@@ -1395,3 +1395,46 @@ async fn signing_out_removes_the_accounts_connected_agents() {
             .starts_with("Ada signed out of Cua")
     );
 }
+
+/// Another account signing in ends what the last one let in: its connected
+/// agents and its teams' admins. The same account with a new name does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_account_ends_what_the_last_one_let_in_and_a_new_name_does_not() {
+    use cua_spaces_ext::thread::policy::Role;
+    let fx = setup().await;
+    let (m, _) = join(&fx).await;
+    member_call(
+        &fx,
+        &m,
+        "thread_join",
+        json!({"space": fx.space, "name": "Hermes"}),
+    )
+    .await
+    .unwrap();
+    let p = fx.spaces.persistent();
+    let teammate = Caller::Relay {
+        account: "acct_team".into(),
+        name: Some("Tess".into()),
+        role: "shared".into(),
+    };
+    p.set_team_admins(["acct_team".to_string()].into());
+    assert_eq!(p.role_of(&teammate), Role::Admin);
+
+    let renamed = Author {
+        name: "Ada Lovelace".into(),
+        ..ada()
+    };
+    assert!(p.owner_changed(&ada(), &renamed).await.unwrap().is_empty());
+    assert_eq!(p.role_of(&teammate), Role::Admin);
+    member_call(&fx, &m, "thread_read", json!({"space": fx.space}))
+        .await
+        .unwrap();
+
+    let other = Author {
+        id: "acct_other".into(),
+        name: "Olu".into(),
+        ..ada()
+    };
+    assert_eq!(p.owner_changed(&ada(), &other).await.unwrap(), ["hermes"]);
+    assert_eq!(p.role_of(&teammate), Role::Member);
+}

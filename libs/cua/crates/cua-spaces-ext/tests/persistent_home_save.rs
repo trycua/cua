@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use cua_spaces::Spaces;
 use cua_spaces_ext::persistent::{AgentSpec, Persistent};
+use cua_spaces_ext::thread::{Author, Draft, EntryKind, TaskState, TaskTo};
 use cua_spaces_ext::{SpacesDrive as _, SpacesPersistent as _};
 use cua_spacesd_client::Command;
 use cua_spacesd_client::testing::{MockAuth, MockServer};
@@ -177,6 +178,43 @@ impl Fx {
         let mut all: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         f(&mut all[0]);
         std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
+    }
+
+    /// Pauses (or removes) `ada` in the middle of the next start: as its
+    /// home comes back, or as its runner is launched.
+    async fn interrupt_start(&self, removed: bool, launching: bool) {
+        let agents = self.home.path().join("persistent/agents.json");
+        let answer = self.srv.state.script_handler.lock().unwrap().clone();
+        let answer = answer.unwrap();
+        let space = self.p.get("ada").unwrap().space;
+        let space = self.spaces.space(&space).await.unwrap();
+        *self.srv.state.script_handler.lock().unwrap() = Some(Arc::new(move |state, line| {
+            let launch = line.strip_suffix("/launch.sh");
+            if launch.is_some() == launching {
+                let mut all: Vec<Value> =
+                    serde_json::from_slice(&std::fs::read(&agents).unwrap()).unwrap();
+                if removed {
+                    all.clear();
+                } else {
+                    all[0]["paused"] = json!(true);
+                }
+                std::fs::write(&agents, serde_json::to_vec(&all).unwrap()).unwrap();
+            }
+            if let Some(dir) = launch {
+                // Someone follows the run: stopping it ends this too.
+                let run = dir.rsplit('/').next().unwrap();
+                let view = Command::new("sleep")
+                    .arg("600000")
+                    .tag(format!("cua-agent/{run}/view"));
+                let guest = space.spacesd().unwrap();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        guest.spawn(view).await.unwrap().detach();
+                    })
+                });
+            }
+            answer(state, line)
+        }));
     }
 
     /// Makes the current run one that works on a mounted volume, which this
@@ -399,4 +437,82 @@ async fn a_paused_agent_forgets_how_its_run_kept_the_home() {
     // A resume fills it again.
     fx.p.resume("ada", None).await.unwrap();
     assert!(fx.dir().join("new.md").exists() && list.exists());
+}
+
+/// A pause that stops part-way is not done: pausing again finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pausing_again_finishes_a_pause_that_failed() {
+    let fx = Fx::new().await;
+    fx.write("new.md", "new");
+    *fx.fault.lock().unwrap() = Fault::ListingCut;
+    let e = fx.p.pause("ada").await.unwrap_err().to_string();
+    assert!(e.contains("incomplete"), "{e}");
+    // Nothing starts it meanwhile.
+    assert!(fx.p.get("ada").unwrap().paused);
+    assert!(fx.p.start("ada", "hello").await.is_err());
+    *fx.fault.lock().unwrap() = Fault::None;
+    let again = fx.p.pause("ada").await.unwrap();
+    assert_eq!(again.saved.map(|t| t.files), Some(1));
+    assert_eq!(fx.stored("new.md").await.as_deref(), Some("new"));
+    assert_eq!(fx.p.get("ada").unwrap().last_error, None);
+    // Once it is done, pausing again has nothing to do.
+    assert!(fx.p.pause("ada").await.unwrap().saved.is_none());
+}
+
+/// The agent is paused, or removed, while its run is still starting: no run
+/// is left working where nothing supervises it. Before the runner is launched
+/// it is not launched; after that it is stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_starts_as_its_agent_is_paused_or_removed_is_stopped() {
+    for (removed, launching) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("removed {removed}, launching {launching}");
+        let fx = Fx::new().await;
+        let before = fx.p.get("ada").unwrap();
+        let state = &fx.srv.state;
+        let (started, signals) = (state.started_processes().len(), state.signals().len());
+        fx.interrupt_start(removed, launching).await;
+        let e = match fx.p.start("ada", "hello").await {
+            Ok(d) => panic!("{case}: {d:?} was left running"),
+            Err(e) => e.to_string(),
+        };
+        let want = if removed { "ada" } else { "paused" };
+        assert!(e.contains(want), "{case}: {e}");
+        let launched = state.started_processes()[started..]
+            .iter()
+            .any(|p| p.tag.starts_with("cua-agent/"));
+        assert_eq!(launched, launching, "{case}");
+        let stopped = state.signals().len() > signals;
+        assert_eq!(stopped, launching, "{case}");
+        if !removed {
+            assert_eq!(fx.p.get("ada").unwrap().run_id, before.run_id, "{case}");
+        }
+    }
+}
+
+/// A task whose agent is paused while its run starts waits for the resume; it
+/// does not fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_waits_when_its_agent_is_paused_as_it_starts() {
+    let fx = Fx::new().await;
+    let space = fx.p.get("ada").unwrap().space;
+    fx.edit_record(|r| {
+        r.as_object_mut().unwrap().remove("run_id");
+    });
+    let store = fx.p.thread_store(&space);
+    let mut task = Draft::new(Author::owner(), EntryKind::Message, "@ada look at this");
+    task.mentions = vec!["ada".into()];
+    task.task = Some(TaskTo {
+        to: "ada".into(),
+        session: None,
+    });
+    let seq = store.append(task).unwrap().seq;
+    fx.interrupt_start(false, true).await;
+    Box::pin(fx.p.tick()).await;
+    assert!(fx.p.get("ada").unwrap().paused);
+    assert_eq!(
+        store.fold().unwrap().tasks[&seq].state,
+        TaskState::Queued,
+        "{:?}",
+        fx.p.get("ada").unwrap()
+    );
 }

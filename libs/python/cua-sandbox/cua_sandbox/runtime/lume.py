@@ -14,7 +14,6 @@ import logging
 import math
 import os
 import plistlib
-import shlex
 import sys
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Iterable, Optional
@@ -177,6 +176,30 @@ def _parse_created_at(vm: dict) -> Optional[float]:
 
 def _has_lume() -> bool:
     return _lume_path() is not None
+
+
+async def _lume_ssh(name: str, command: str) -> None:
+    """Run ``command`` in the VM ``name``; it does not outlive a timeout or a
+    cancelled caller. Raises when it fails. Every local user can read
+    ``command``: no secrets in it."""
+    proc = await asyncio.create_subprocess_exec(
+        _lume_path() or "lume",
+        "ssh",
+        name,
+        "--",
+        command,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        code = await asyncio.wait_for(proc.wait(), timeout=30)
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        raise
+    if code != 0:
+        raise RuntimeError(f"A command in Lume VM {name!r} failed (exit {code})")
 
 
 class LumeRuntime(NativeRuntime):
@@ -501,7 +524,14 @@ class LumeRuntime(NativeRuntime):
                 f"'{checkpoint_name}' does not look like a checkpoint "
                 f"(expected 'cua-base-' or '{self._CHECKPOINT_PREFIX}' prefix)"
             )
-        await self.delete(checkpoint_name)
+        # By the same server that made and lists it, which need not be this Mac's.
+        lume_url = f"http://{self.lume_host}:{self.lume_port}"
+        async with self._client(timeout=60) as client:
+            resp = await client.delete(f"{lume_url}/lume/vms/{checkpoint_name}")
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"Lume could not delete checkpoint '{checkpoint_name}': {_resp_detail(resp)}"
+            )
 
     # ── Internal pull helper ──────────────────────────────────────────────────
 
@@ -663,21 +693,11 @@ class LumeRuntime(NativeRuntime):
                 await _set_agent_env(executor, env_items)
                 # Reload via lume ssh from the host — bootout from inside the
                 # guest would kill the daemon that is executing this command.
-                lume_bin = _lume_path() or "lume"
                 reload_cmd = (
                     _SPACESD_AGENT_SH + 'launchctl bootout "gui/$(id -u)/$L" 2>/dev/null; '
                     'launchctl bootstrap "gui/$(id -u)" "$P"'
                 )
-                proc = await asyncio.create_subprocess_exec(
-                    lume_bin,
-                    "ssh",
-                    info.name,
-                    "--",
-                    reload_cmd,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await asyncio.wait_for(proc.wait(), timeout=30)
+                await _lume_ssh(info.name, reload_cmd)
                 # The driver restarted: reconnect once it answers again.
                 executor = await LayerExecutor.for_sandbox(
                     info.native, os_type=image.os_type, ready_timeout=self.env_ready_timeout
@@ -688,13 +708,16 @@ class LumeRuntime(NativeRuntime):
             await executor.execute_layers(list(image._layers))
 
     async def _deliver_vnc_config(self, name: str, lume_url: str) -> None:
-        """Write the current VNC port/password into ~/.vnc.env inside the VM.
+        """Write the current VNC port into ~/.vnc.env inside the VM.
 
         Lume v0.3.x doesn't auto-deliver VNC config via VirtioFS, so the noVNC
         proxy (websockify) inside the VM may use a stale cached port from a
-        previous run.  We push the live values via `lume ssh` and restart
+        previous run.  We push the live port via `lume ssh` and restart
         websockify so noVNC always connects to the correct VNC endpoint.
         cua-spacesd captures the display natively and needs no VNC config.
+
+        The password stays on this host. websockify only forwards bytes and does
+        not need it, and every local user can read a command line.
         """
         try:
             async with self._client(timeout=10) as client:
@@ -706,31 +729,18 @@ class LumeRuntime(NativeRuntime):
                 # Parse vnc://:PASSWORD@HOST:PORT
                 import re
 
-                m = re.match(r"vnc://:([^@]*)@[^:]+:(\d+)", vnc_url)
+                m = re.match(r"vnc://:[^@]*@[^:]+:(\d+)", vnc_url)
                 if not m:
                     return
-                password, port = m.group(1), m.group(2)
-            vnc_env = shlex.quote(f"VNC_PORT={port}\nVNC_PASSWORD={password}")
+                port = m.group(1)
             # Write vnc.env and kill websockify so supervisord revives it with
             # the new config.  launchctl/supervisorctl restarts are unreliable
             # from a non-GUI SSH session, so pkill is more reliable.
-            proc = await asyncio.create_subprocess_exec(
-                _lume_path() or "lume",
-                "ssh",
+            await _lume_ssh(
                 name,
-                "--",
-                f"printf %s {vnc_env} > ~/.vnc.env && "
+                f"echo VNC_PORT={port} > ~/.vnc.env && "
                 "pkill -f 'python.*websockify' 2>/dev/null || true",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
             )
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=30)
-            except BaseException:
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-                raise
             logger.info(f"Delivered VNC config to '{name}' (port {port})")
         except Exception as exc:
             logger.debug(f"VNC config delivery skipped for '{name}': {exc}")
@@ -756,11 +766,21 @@ class LumeRuntime(NativeRuntime):
         try:
             async with self._client(timeout=10) as client:
                 resp = await client.get(f"{lume_url}/lume/vms")
-                vms = resp.json()
-                if isinstance(vms, dict):
-                    vms = vms.get("vms", [])
-        except Exception:
-            return []
+        except httpx.ConnectError:
+            return []  # no server runs, so no VM does
+        # An error of the server does not mean that there are no VMs.
+        except httpx.HTTPError as error:
+            raise RuntimeError(f"Lume could not list its VMs: {error!r}") from error
+        if resp.status_code != 200:
+            raise RuntimeError(f"Lume could not list its VMs: HTTP {resp.status_code}")
+        try:
+            vms = resp.json()
+        except ValueError as error:
+            raise RuntimeError("Lume did not answer with a list of VMs") from error
+        if isinstance(vms, dict):
+            vms = vms.get("vms")
+        if not isinstance(vms, list):
+            raise RuntimeError("Lume did not answer with a list of VMs")
         result = []
         for vm in vms:
             raw = vm.get("status", "").lower()

@@ -5,8 +5,9 @@ import { Monitor, Send, StopCircle } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import type { Computer, Model, ModelProvider, VM } from '../../types';
-import { isVM } from '../../types';
+import { getComputerId, isVM } from '../../types';
 import { parseHttpUrl } from '../../utils/endpointUrl';
+import { isSendKey } from '../../utils/keyboard';
 import { ComputerSelector } from './ComputerSelector';
 import { ModelSelector } from './ModelSelector';
 import { MobileInputBar } from './MobileInputBar';
@@ -142,7 +143,11 @@ export function ChatInput({
 }: ChatInputProps) {
   // Lock model/computer selection after first message, but only if they're set
   const isModelLocked = hasMessages && !!selectedModel;
-  const isComputerLocked = hasMessages && !!selectedComputer;
+  // A chat whose sandbox was removed can only continue in another one
+  const isComputerLocked =
+    hasMessages &&
+    !!selectedComputer &&
+    computers.some((c) => getComputerId(c) === getComputerId(selectedComputer));
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     onInputChange(e.target.value);
@@ -151,9 +156,9 @@ export function ChatInput({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (isSendKey(e)) {
       e.preventDefault();
-      onSendMessage();
+      if (!sendDisabled) onSendMessage();
     }
   };
 

@@ -268,7 +268,7 @@ def build_jobs(
             raise FileNotFoundError(f"Task not found (no main.py): {task_path}")
         variants = _task_variants(task_path)
         index = getattr(args, "variant_id", 0) or 0
-        if index >= len(variants):
+        if not 0 <= index < len(variants):
             raise ValueError(f"--variant-id {index} out of range ({len(variants)} variants)")
         selected = [(task_path, index, variants[index])]
     else:
@@ -414,6 +414,8 @@ def _cmd_execute(args, kind: str) -> int:
 
     agent_display = opts.label
     output_dir.mkdir(parents=True, exist_ok=True)
+    # From an earlier run in the same --output-dir.
+    (output_dir / "summary.json").unlink(missing_ok=True)
     # Before the run is listed anywhere, so `cb prune` never sees it unowned.
     process.record(output_dir)
     for job in jobs:
@@ -719,8 +721,9 @@ def _rows(sessions: list[dict]) -> list[dict]:
     from cua_bench.sessions import session_status
 
     rows = []
+    processes: dict = {}
     for session in sessions:
-        info = session_status(session)
+        info = session_status(session, processes)
         rows.append(
             {
                 "session_id": session.get("session_id", "?"),
@@ -850,6 +853,7 @@ def cmd_watch(args) -> int:
 def cmd_stop(args) -> int:
     from cua_bench.sessions import manager, process
     from cua_bench.sessions.process import State
+    from cua_bench.sessions.status import read_result
 
     run_id = args.run_id
     run_dir = _get_run_output_dir(run_id)
@@ -889,9 +893,17 @@ def cmd_stop(args) -> int:
             return 1
     elif state is State.GONE:
         print(f"{GREY}The process of run {run_id} is already gone; nothing to signal.{RESET}")
-    for session in sessions:
-        if session.get("status") not in FINAL:
-            manager.update_session(session["session_id"], {"status": "cancelled"})
+    # Read again: variants went on finishing until the process was gone.
+    for session in _run_sessions(run_id):
+        if session.get("status") in FINAL:
+            continue
+        result = read_result(session) if session.get("status") != "queued" else None
+        if result is not None and result.get("status") in FINAL:
+            fields = ("status", "reward")
+            update = {k: result[k] for k in fields if result.get(k) is not None}
+        else:
+            update = {"status": "cancelled"}
+        manager.update_session(session["session_id"], update)
     print(f"{GREEN}✓ Run stopped{RESET}")
     return 0
 

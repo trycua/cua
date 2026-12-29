@@ -59,6 +59,7 @@ jobs:
     if: ${{ !failure() && !cancelled() && (!startsWith(github.head_ref, 'release-please--branches--')) && needs.quick.outputs.skip != 'true' }}
     name: Test ${{ matrix.package }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     strategy:
       fail-fast: false # Test all packages even if one fails
@@ -67,10 +68,18 @@ jobs:
           - core
           - som
           - cua-e2b
+          - bench-ui
+          - cua-sandbox-apps
+        include:
+          # The one test in this file opens a real window; the runner has no display.
+          - package: bench-ui
+            pytest-args: --ignore=tests/test_port_detection.py
 
     steps:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -103,7 +112,7 @@ jobs:
         run: |
           cd libs/python/${{ matrix.package }}
           if [ -d tests ]; then
-            python -m pytest tests/ -v --tb=short --cov --cov-report=term --cov-report=xml \
+            python -m pytest tests/ -v --tb=short ${{ matrix.pytest-args }} --cov --cov-report=term --cov-report=xml \
               --durations=25 --durations-min=1.0 --junitxml="$RUNNER_TEMP/pytest-${{ matrix.package }}.xml"
           else
             echo "No tests directory found, skipping tests"
@@ -139,6 +148,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/linux-rust-prep
 
@@ -194,15 +205,17 @@ jobs:
   summary:
     name: Test Summary
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs: [quick, test, cua-sandbox]
     if: ${{ !cancelled() && needs.quick.outputs.skip != 'true' }}
 
     steps:
       - name: Check test results
+        env:
+          LANES: ${{ toJSON(needs) }}
         run: |
-          if [ "${{ needs.test.result }}" == "failure" ] || [ "${{ needs.cua-sandbox.result }}" == "failure" ]; then
-            echo "❌ Some tests failed. Please check the logs above."
-            exit 1
-          else
-            echo "✅ All tests passed!"
-          fi
+          # A cancelled or timed-out lane is not a pass, and neither is a failed
+          # `quick`, which skips the tests.
+          bad=$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key)=\(.value.result)"' <<< "$LANES")
+          if [[ -n "$bad" ]]; then echo "::error::lanes not green: $bad"; exit 1; fi
+          echo "All applicable tests passed."

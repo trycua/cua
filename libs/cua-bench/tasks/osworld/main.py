@@ -36,7 +36,6 @@ import asyncio
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -184,8 +183,9 @@ class OSWorldAdapter(BenchAdapter):
         server = await ep.host_port("server")
         chromium = await ep.host_port(CHROMIUM_PORT)
         vlc = await ep.host_port(VLC_PORT)
-        cache = os.path.join(tempfile.gettempdir(), "cua-bench-osworld-cache")
-        env = OSWorldEnv(de, server, chromium, vlc, cache, self.width, self.height)
+        # Upstream caches by task id, so runs of one task must not share a cache:
+        # they would grade each other's files.
+        env = OSWorldEnv(de, server, chromium, vlc, ep.scratch_dir(), self.width, self.height)
         env.set_task(task.metadata["osworld"])
         return env
 

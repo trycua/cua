@@ -45,14 +45,19 @@ export async function uploadBlob(
   );
   const uploadId = begin.uploadId;
   const chunk = Math.max(64 * 1024, Math.min(begin.maxChunkBytes || DEFAULT_CHUNK, 4 * 1024 * 1024));
-  let offset = Number(begin.receivedBytes);
   try {
+    let offset = Number(begin.receivedBytes);
     while (offset < blob.size) {
       if (signal?.aborted) throw new DOMException("aborted", "AbortError");
       const end = Math.min(blob.size, offset + chunk);
       const data = new Uint8Array(await blob.slice(offset, end).arrayBuffer());
       const response = await api.files.uploadChunk({ uploadId, offset: BigInt(offset), data }, { signal });
-      offset = Number(response.receivedBytes);
+      const received = Number(response.receivedBytes);
+      // Every chunk moves the upload on. A server that says otherwise would be sent the same bytes forever.
+      if (!(received > offset && received <= blob.size)) {
+        throw new Error(`the upload of ${path} is stuck: ${received} of ${blob.size} bytes received after sending from ${offset}`);
+      }
+      offset = received;
       onProgress?.({ path, done: offset, total: blob.size });
     }
     await beforeCommit?.();

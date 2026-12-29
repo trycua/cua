@@ -12,8 +12,10 @@ from __future__ import annotations
 import secrets
 import shlex
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Dict, Iterable, List, Literal, Optional, Tuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+from e2b.exceptions import GitUpstreamException
 
 GitResetMode = Literal["soft", "mixed", "hard", "merge", "keep"]
 
@@ -96,11 +98,13 @@ class GitBranches:
 
 
 def parse_status(porcelain: str) -> GitStatus:
-    """`git status --porcelain=v1 --branch` output."""
+    """`git status --porcelain=v1 --branch -z` output: NUL-terminated entries
+    with the names as they are (without `-z` git quotes and escapes them)."""
     st = GitStatus(None, None, 0, 0, False, [])
-    for line in porcelain.splitlines():
-        if line.startswith("## "):
-            head = line[3:]
+    entries = iter(porcelain.split("\0"))
+    for entry in entries:
+        if entry.startswith("## "):
+            head = entry[3:]
             if head.startswith("HEAD (no branch)"):
                 st.detached = True
                 continue
@@ -120,12 +124,11 @@ def parse_status(porcelain: str) -> GitStatus:
                 elif part.startswith("behind "):
                     st.behind = int(part[7:])
             continue
-        if len(line) < 4:
+        if len(entry) < 4:
             continue
-        x, y, rest = line[0], line[1], line[3:]
-        renamed_from = None
-        if " -> " in rest:
-            renamed_from, rest = rest.split(" -> ", 1)
+        x, y, name = entry[0], entry[1], entry[3:]
+        # The old name of a rename or copy is the next entry.
+        renamed_from = next(entries, None) if x in "RC" or y in "RC" else None
         if "U" in (x, y) or (x, y) in (("A", "A"), ("D", "D")):
             status = "conflict"
         elif x == "?":
@@ -134,7 +137,7 @@ def parse_status(porcelain: str) -> GitStatus:
             status = _STATUS.get(x if x != " " else y, "modified")
         st.file_status.append(
             GitFileStatus(
-                name=rest,
+                name=name,
                 status=status,
                 index_status=x,
                 working_tree_status=y,
@@ -218,6 +221,7 @@ class Git:
         cwd=None,
         timeout=None,
         request_timeout=None,
+        config: Iterable[str] = (),
     ):
         """`_git`, logging in to the host of `url` as `username`."""
         parts = urlsplit(url)
@@ -227,6 +231,8 @@ class Git:
         # The empty value drops the configured helpers, which would answer
         # first and would store what this one says.
         argv = ["git", "-c", f"{helper}=", "-c", f"{helper}={_HELPER}"]
+        for setting in config:
+            argv += ["-c", setting]
         argv += [*(["-C", path] if path else []), *args]
         return await self._commands._run_with_input(
             "IFS= read -r CUA_GIT_USERNAME && IFS= read -r CUA_GIT_PASSWORD || exit 1\n"
@@ -386,7 +392,7 @@ class Git:
         self, path: str, envs=None, user=None, cwd=None, timeout=None, request_timeout=None
     ) -> GitStatus:
         r = await self._git(
-            ["status", "--porcelain=v1", "--branch"],
+            ["status", "--porcelain=v1", "--branch", "-z"],
             path,
             envs,
             user,
@@ -544,6 +550,28 @@ class Git:
         ]
         return await self._git(args, path, envs, user, cwd, timeout, request_timeout)
 
+    async def _push_url(self, path, remote, *rest) -> str:
+        """Where git pushes to for `remote`: its `pushurl`, or else its `url`."""
+        if not await self.remote_get(path, remote, *rest):
+            raise ValueError(f"remote {remote!r} not found")
+        r = await self._git(["remote", "get-url", "--push", remote], path, *rest)
+        return r.stdout.strip()
+
+    async def _tracked(self, path, remote, *rest) -> Tuple[str, str]:
+        """The remote and the ref there that `git pull [remote]` merges."""
+        r = await self._git(["branch", "--show-current"], path, *rest)
+        branch = r.stdout.strip()
+        if not branch:
+            raise GitUpstreamException("no branch is checked out: pass `branch` to pull")
+        name = await self.get_config(f"branch.{branch}.remote", "local", path, *rest)
+        ref = await self.get_config(f"branch.{branch}.merge", "local", path, *rest)
+        if not name or not ref or remote not in (None, name):
+            where = f" on remote {remote!r}" if remote else ""
+            raise GitUpstreamException(
+                f"branch {branch!r} has no upstream{where}: pass `branch` to pull"
+            )
+        return name, ref
+
     async def _with_remote_auth(
         self, op, path, remote, username, password, envs, user, cwd, timeout, request_timeout, extra
     ):
@@ -552,7 +580,11 @@ class Git:
             return await self._git(
                 [op, remote, *extra], path, envs, user, cwd, timeout, request_timeout
             )
-        url = await self.remote_get(path, remote, envs, user, cwd, timeout, request_timeout)
+        rest = (envs, user, cwd, timeout, request_timeout)
+        if op == "push":
+            url = await self._push_url(path, remote, *rest)
+        else:
+            url = await self.remote_get(path, remote, *rest)
         if not url:
             raise ValueError(f"remote {remote!r} not found")
         clean, _, _ = _split_credentials(url)
@@ -584,15 +616,23 @@ class Git:
         request_timeout=None,
     ):
         extra = [*([branch] if branch else [])]
-        if set_upstream and branch and not (username or password):
-            return await self._git(
-                ["push", "-u", remote or "origin", branch],
+        if set_upstream and branch:
+            name = remote or "origin"
+            rest = (envs, user, cwd, timeout, request_timeout)
+            if not (username or password):
+                return await self._git(["push", "-u", name, branch], path, *rest)
+            # By the name of the remote: git tracks no branch of a bare URL.
+            url = await self._push_url(path, name, *rest)
+            clean, _, _ = _split_credentials(url)
+            return await self._git_with_auth(
+                ["push", "-u", name, branch],
+                clean,
+                username,
+                password,
                 path,
-                envs,
-                user,
-                cwd,
-                timeout,
-                request_timeout,
+                *rest,
+                # Credentials stored in the URL would be used instead of the given ones.
+                config=[f"remote.{name}.pushurl={clean}"] if clean != url else [],
             )
         return await self._with_remote_auth(
             "push",
@@ -624,6 +664,12 @@ class Git:
         extra = [*([branch] if branch else [])]
         if not remote and not branch and not (username or password):
             return await self._git(["pull"], path, envs, user, cwd, timeout, request_timeout)
+        if not branch and (username or password):
+            # Pulled by its URL, a remote gives its default branch if none is named.
+            remote, ref = await self._tracked(
+                path, remote, envs, user, cwd, timeout, request_timeout
+            )
+            extra = [ref]
         return await self._with_remote_auth(
             "pull",
             path,

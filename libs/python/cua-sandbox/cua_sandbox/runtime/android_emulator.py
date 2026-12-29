@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import platform as _plat
+import re
 import shutil
 import socket
 import stat
@@ -37,8 +38,8 @@ from typing import IO, Optional
 from urllib.parse import urlsplit
 
 from cua_sandbox import sandbox_state
-from cua_sandbox._atomic import atomic_file, publish, staging_dir
-from cua_sandbox._download import STALL_TIMEOUT, save_response
+from cua_sandbox._atomic import atomic_file, publish, publish_dir, staging_dir
+from cua_sandbox._download import STALL_TIMEOUT, loggable_url, save_response
 from cua_sandbox._emulator_discovery import (
     EmulatorEndpoint,
     find_endpoint,
@@ -56,6 +57,7 @@ from cua_sandbox.runtime._twa_manifest import (
     validate_twa_manifest,
 )
 from cua_sandbox.runtime.base import Runtime, RuntimeInfo
+from cua_sandbox.transport._adb import GUEST_ENV, with_image_env
 
 logger = logging.getLogger(__name__)
 
@@ -182,25 +184,6 @@ def _extract_zip(archive: Path, dest: Path) -> None:
         zf.extractall(dest)
 
 
-def _publish_dir(staged: Path, dest: Path, marker: Path) -> None:
-    """Give the finished directory ``staged`` the name ``dest``.
-
-    ``marker`` is a relative path that every complete directory has. A ``dest``
-    without it is an unfinished install and is replaced; one with it was put
-    there by another process meanwhile and is kept.
-    """
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        if (dest / marker).exists():
-            return
-        if os.path.lexists(dest):
-            dest.rename(staged.with_name(f"{staged.name}.replaced"))
-        staged.rename(dest)
-    except OSError:
-        if not (dest / marker).exists():
-            raise
-
-
 def _install_cmdline_tools(sdk: Path, sdkmanager: str) -> None:
     """Install the pinned command-line tools as ``cmdline-tools/latest``.
 
@@ -226,7 +209,7 @@ def _install_cmdline_tools(sdk: Path, sdkmanager: str) -> None:
             raise RuntimeError(f"{sdkmanager} not found in {name}")
         for script in (tools / "bin").iterdir():  # zipfile drops the file modes
             script.chmod(0o755)
-        _publish_dir(tools, sdk / "cmdline-tools" / "latest", marker)
+        publish_dir(tools, sdk / "cmdline-tools" / "latest", marker)
 
 
 def _ensure_sdk() -> Path:
@@ -445,10 +428,7 @@ def _reusable_avd(name: str, env: dict) -> bool:
     """
     directory = _avd_dir(name)
     if sandbox_state._state_path(name).exists():
-        raise RuntimeError(
-            f"A sandbox named {name!r} already exists; delete it first with "
-            f"Sandbox.delete({name!r}), or use another name"
-        )
+        raise sandbox_state.name_taken(name)
     if not any(os.path.lexists(p) for p in (directory, directory.with_suffix(".ini"))):
         return False
     if not _owns_avd(name):
@@ -542,7 +522,7 @@ def _bubblewrap_bin(npm: str, env: dict) -> Path:
             raise RuntimeError(f"bubblewrap {BUBBLEWRAP_VERSION} has no {binary}")
         _adapt_bubblewrap(install / "node_modules")
         _pin_gradle(packages / "core")
-        _publish_dir(install, root, binary)
+        publish_dir(install, root, binary)
     return root / binary
 
 
@@ -573,8 +553,8 @@ def _check_apk_url(url: str) -> None:
     ):
         return
     raise ValueError(
-        f"Refusing to download an APK over an insecure connection: {url}. Use https:// "
-        "(for a server on this machine, set CUA_ALLOW_LOCALHOST_HTTP_APK=1)."
+        f"Refusing to download an APK over an insecure connection: {loggable_url(url)}. "
+        "Use https:// (for a server on this machine, set CUA_ALLOW_LOCALHOST_HTTP_APK=1)."
     )
 
 
@@ -585,7 +565,10 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
         _check_apk_url(newurl)
         # The localhost opt-in is for URLs the caller chose, not for a remote server.
         if req.type == "https" and urlsplit(newurl).scheme.lower() != "https":
-            raise ValueError(f"Refusing an insecure redirect from {req.full_url} to {newurl}")
+            raise ValueError(
+                f"Refusing an insecure redirect from {loggable_url(req.full_url)} "
+                f"to {loggable_url(newurl)}"
+            )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -826,7 +809,6 @@ class AndroidEmulatorRuntime(Runtime):
         # Write image env vars to a persistent file so every subsequent
         # adb shell command (including those from the transport) can source it.
         if image._env:
-            import re
             import shlex
 
             lines = []
@@ -841,7 +823,7 @@ class AndroidEmulatorRuntime(Runtime):
                     "Setting the environment variables",
                     "push",
                     str(exports),
-                    "/data/local/tmp/.cua_env",
+                    GUEST_ENV,
                     timeout=10,
                 )
 
@@ -896,7 +878,8 @@ class AndroidEmulatorRuntime(Runtime):
             elif lt == "run":
                 cmd = layer["command"]
                 logger.info(f"Running: {cmd}")
-                run_adb(f"The run step {cmd!r}", "shell", cmd, timeout=60)
+                # With the image's env, as later commands of the sandbox have it.
+                run_adb(f"The run step {cmd!r}", "shell", with_image_env(cmd), timeout=60)
             else:
                 raise ValueError(f"{lt} is not supported on the Android emulator")
 
@@ -1024,7 +1007,6 @@ class AndroidEmulatorRuntime(Runtime):
 
         # ── 3. Determine package ID and cache directory ──────────────────────
         if not package_name:
-            import re
 
             host = urlparse(manifest_url).hostname or ""
             parts = [p for p in reversed(host.split(".")) if p]
@@ -1139,7 +1121,7 @@ class AndroidEmulatorRuntime(Runtime):
         twa_manifest = cache_dir / "twa-manifest.json"
         twa_manifest.unlink(missing_ok=True)
 
-        logger.info(f"Generating twa-manifest.json for {manifest_url} …")
+        logger.info(f"Generating twa-manifest.json for {loggable_url(manifest_url)} …")
         init_result = subprocess.run(
             [
                 node,
@@ -1156,7 +1138,9 @@ class AndroidEmulatorRuntime(Runtime):
             timeout=60,
         )
         if init_result.returncode != 0:
-            raise RuntimeError(f"_bw_init.js failed for {manifest_url}:\n{init_result.stderr}")
+            raise RuntimeError(
+                f"_bw_init.js failed for {loggable_url(manifest_url)}:\n{init_result.stderr}"
+            )
         # The website controls these values and Gradle runs what they render to.
         # Check them again here, on the file bubblewrap is about to read.
         fetch_url = manifest_url.replace("10.0.2.2", "127.0.0.1").replace("10.0.3.2", "127.0.0.1")
@@ -1215,8 +1199,6 @@ class AndroidEmulatorRuntime(Runtime):
         if not apk_path.lower().startswith(("http://", "https://")):
             return Path(apk_path)
 
-        import re
-
         _check_apk_url(apk_path)
 
         cache = cua_home() / "cua-sandbox" / "apk-cache"
@@ -1225,7 +1207,7 @@ class AndroidEmulatorRuntime(Runtime):
         url_hash = hashlib.sha256(apk_path.encode()).hexdigest()[:8]
         local = cache / f"{url_hash}_{filename}"
         if not local.exists():
-            logger.info(f"Downloading APK: {apk_path}")
+            logger.info(f"Downloading APK: {loggable_url(apk_path)}")
             opener = urllib.request.build_opener(_SecureRedirects)
             with tempfile.TemporaryDirectory(dir=cache) as tmp:
                 partial = Path(tmp) / "download"
@@ -1292,7 +1274,8 @@ class AndroidEmulatorRuntime(Runtime):
                 try:
                     alive = (
                         subprocess.run(
-                            ["pgrep", "-f", f"qemu.*-avd {name}"],
+                            # The whole name: "box" is not running because "box-2" is.
+                            ["pgrep", "-f", f"qemu.*-avd {re.escape(name)}( |$)"],
                             capture_output=True,
                         ).returncode
                         == 0

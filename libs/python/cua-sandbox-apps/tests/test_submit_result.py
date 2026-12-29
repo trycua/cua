@@ -110,10 +110,29 @@ def test_the_scripts_of_an_early_exit_are_not_saved(submit, monkeypatch, tmp_pat
 def test_only_a_bounded_number_of_icons_is_copied(submit, monkeypatch):
     copied = []
 
-    async def extract_icon(sb, path, output_dir):
+    async def extract_icon(sb, path, *_):
         copied.append(path)
 
     monkeypatch.setattr(creator_agent, "_extract_icon", extract_icon)
     metadata = {**RESULT["metadata"], "icon_paths": [f"/{i}.png" for i in range(10_000)]}
     assert submit.run(metadata=metadata).startswith("OK")
     assert 0 < len(copied) <= 100
+
+
+def test_the_transcript_is_converted_off_the_event_loop(tmp_path, monkeypatch):
+    import threading
+
+    async def query(**kwargs):
+        return
+        yield
+
+    threads = []
+    monkeypatch.setattr(creator_agent, "make_sandbox_tools", lambda **kwargs: [])
+    monkeypatch.setattr(creator_agent, "create_sdk_mcp_server", lambda **kwargs: {})
+    monkeypatch.setattr(creator_agent, "query", query)
+    monkeypatch.setattr(
+        creator_agent, "_save_transcript", lambda *args: threads.append(threading.get_ident())
+    )
+    entry = {"id": "app", "name": "App"}
+    asyncio.run(creator_agent.create_app_installer(entry, "linux", tmp_path / "apps"))
+    assert len(threads) == 1 and threads[0] != threading.get_ident()

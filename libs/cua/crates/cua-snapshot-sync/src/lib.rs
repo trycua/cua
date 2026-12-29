@@ -100,6 +100,18 @@ pub struct FileEntry {
     pub mode: u32,
 }
 
+impl FileEntry {
+    /// Where it goes in a materialized checkpoint, relative to its
+    /// directory.
+    pub(crate) fn place(&self) -> String {
+        match &self.dir {
+            Some(d) => format!("{d}/{}", self.name),
+            // Files outside a directory may share a name (disk layers).
+            None => format!("{}/{}-{}", store::TOP_DIR, self.id, self.name),
+        }
+    }
+}
+
 /// A checkpoint as a set of files plus the state that ties them together.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -163,7 +175,9 @@ impl Manifest {
 
     /// Bytes of all its files.
     pub fn size(&self) -> u64 {
-        self.files.iter().map(|f| f.size).sum()
+        self.files
+            .iter()
+            .fold(0, |n, f| u64::saturating_add(n, f.size))
     }
 
     /// Its distinct file contents (a file listed twice is copied once).
@@ -174,16 +188,26 @@ impl Manifest {
             .collect()
     }
 
-    /// Checks that ids, names and hashes are well formed (a manifest from
+    /// Checks that its name, ids, file names and hashes are well formed (a manifest from
     /// another machine is data: nothing in it may name a path outside the
-    /// directory it is materialized in).
+    /// directory it is materialized in, no two files may land on one path,
+    /// and its sizes must add up).
     pub fn validate(&self) -> Result<()> {
+        store::valid_name(&self.name)?;
         let mut ids = std::collections::BTreeSet::new();
+        // Where everything lands ([`store::Store::materialize`]), in lower
+        // case: the disks of macOS and Windows do not tell case apart.
+        let mut places = std::collections::BTreeSet::from([store::TOP_DIR.to_string()]);
         for d in &self.dirs {
             if !ids.insert(d.clone()) || !valid_id(d) {
                 return Err(Error::Invalid(format!("bad directory id {d:?}")));
             }
+            if !places.insert(d.to_ascii_lowercase()) {
+                return Err(Error::Invalid(format!("directory id {d:?} is taken")));
+            }
         }
+        let mut sizes = BTreeMap::new();
+        let mut total = 0u64;
         for f in &self.files {
             if !ids.insert(f.id.clone()) || !valid_id(&f.id) {
                 return Err(Error::Invalid(format!("bad file id {:?}", f.id)));
@@ -198,6 +222,8 @@ impl Manifest {
                 || f.name == "."
                 || f.name == ".."
                 || f.name.contains('\0')
+                // On Windows `C:x` in a directory is a path on drive C.
+                || (f.dir.is_some() && f.name.contains(':'))
             {
                 return Err(Error::Invalid(format!("bad file name {:?}", f.name)));
             }
@@ -209,7 +235,29 @@ impl Manifest {
                     f.id
                 )));
             }
+            if !places.insert(f.place().to_lowercase()) {
+                return Err(Error::Invalid(format!(
+                    "{} has the place of another file ({:?})",
+                    f.id, f.name
+                )));
+            }
+            if *sizes.entry(f.sha256.as_str()).or_insert(f.size) != f.size {
+                return Err(Error::Invalid(format!(
+                    "{} has two sizes for one content",
+                    f.id
+                )));
+            }
+            total = total
+                .checked_add(f.size)
+                .ok_or_else(|| Error::Invalid("its files are too big to add up".into()))?;
         }
+        let backing: BTreeMap<&str, &str> = self
+            .files
+            .iter()
+            .filter_map(|f| Some((f.id.as_str(), f.qcow2_backing.as_deref()?)))
+            .collect();
+        // Files whose chain is known to end.
+        let mut ends = std::collections::BTreeSet::new();
         for f in &self.files {
             if let Some(b) = &f.qcow2_backing
                 && !self.files.iter().any(|g| &g.id == b)
@@ -219,6 +267,15 @@ impl Manifest {
                     f.id
                 )));
             }
+            let mut chain = std::collections::BTreeSet::new();
+            let mut at = Some(f.id.as_str());
+            while let Some(id) = at.filter(|id| !ends.contains(id)) {
+                if !chain.insert(id) {
+                    return Err(Error::Invalid(format!("{} is backed by itself", f.id)));
+                }
+                at = backing.get(id).copied();
+            }
+            ends.append(&mut chain);
         }
         Ok(())
     }
@@ -327,6 +384,10 @@ mod tests {
     #[test]
     fn hostile_manifests_are_refused() {
         for bad in [
+            |m: &mut Manifest| m.name = "../../etc/passwd".into(),
+            |m: &mut Manifest| m.name = "/etc/passwd".into(),
+            |m: &mut Manifest| m.name = "..".into(),
+            |m: &mut Manifest| m.name = String::new(),
             |m: &mut Manifest| m.files[0].name = "../../etc/passwd".into(),
             |m: &mut Manifest| m.files[0].name = "..".into(),
             |m: &mut Manifest| m.files[0].dir = Some("d9".into()),
@@ -334,9 +395,45 @@ mod tests {
             |m: &mut Manifest| m.files[0].sha256 = "Z".repeat(64),
             |m: &mut Manifest| m.files[1].id = "f0".into(),
             |m: &mut Manifest| m.files[1].id = "../x".into(),
+            |m: &mut Manifest| m.name = "../w0".into(),
+            // A path on another drive, on Windows.
+            |m: &mut Manifest| m.files[0].name = "C:x".into(),
+            // Sizes that do not add up, or two for one content.
+            |m: &mut Manifest| m.files[0].size = u64::MAX,
+            |m: &mut Manifest| m.files[1].sha256 = "a".repeat(64),
+            // Disks backed by themselves.
+            |m: &mut Manifest| m.files[1].qcow2_backing = Some("f1".into()),
+            |m: &mut Manifest| m.files[0].qcow2_backing = Some("f1".into()),
         ] {
             let mut m = manifest();
             bad(&mut m);
+            let e = Manifest::from_bytes(&m.to_bytes()).unwrap_err();
+            assert!(matches!(e, Error::Invalid(_)), "{e}");
+        }
+        // Two files on one path, where the second would replace the first.
+        let twin = |dir: Option<&str>, id: &str, name: &str| FileEntry {
+            id: id.into(),
+            sha256: "c".repeat(64),
+            size: 1,
+            dir: dir.map(Into::into),
+            name: name.into(),
+            qcow2_backing: None,
+            mode: 0o600,
+        };
+        for (dirs, f) in [
+            (vec!["d0"], twin(Some("d0"), "f2", "state.mig")),
+            (vec!["d0"], twin(Some("d0"), "f2", "STATE.mig")),
+            (vec!["d0", "D0"], twin(None, "f2", "x")),
+            (vec!["d0"], twin(None, "F1", "disk.qcow2")),
+            // The directory of the files outside a directory.
+            (
+                vec!["d0", "files"],
+                twin(Some("files"), "f2", "f1-disk.qcow2"),
+            ),
+        ] {
+            let mut m = manifest();
+            m.dirs = dirs.into_iter().map(Into::into).collect();
+            m.files.push(f);
             let e = Manifest::from_bytes(&m.to_bytes()).unwrap_err();
             assert!(matches!(e, Error::Invalid(_)), "{e}");
         }

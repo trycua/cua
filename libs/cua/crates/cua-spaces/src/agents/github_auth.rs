@@ -154,7 +154,8 @@ pub struct Plan {
 /// Why no sign-in can be used, in the words the person is shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unavailable {
-    /// The person switched this host off.
+    /// The person switched this host off, or whether they did can't be read:
+    /// nothing is sent there, with this sign-in or any other.
     Off(String),
     /// Nothing is signed in.
     Nothing(String),
@@ -865,14 +866,42 @@ impl<'k> GithubAuth<'k> {
         self
     }
 
-    fn choices(&self) -> Choices {
+    /// What the person chose. An error when it is there but can't be read:
+    /// that is not the same as nothing switched off.
+    fn choices(&self) -> Result<Choices> {
         if let Some(c) = self.mem.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-            return c;
+            return Ok(c);
         }
-        self.keys
-            .aux_load(SETTINGS_NAME)
+        match self.keys.aux_load(SETTINGS_NAME)? {
+            Some(b) => Ok(serde_json::from_slice(&b)?),
+            None => Ok(Choices::default()),
+        }
+    }
+
+    /// What the person chose, to change it. A store that can't be read now is
+    /// an error; one that holds nothing usable starts over with what the
+    /// person chooses.
+    fn choices_to_change(&self) -> Result<Choices> {
+        if let Some(c) = self.mem.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return Ok(c);
+        }
+        let saved = self.keys.aux_load(SETTINGS_NAME)?;
+        Ok(saved
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default())
+    }
+
+    /// The choice for `host`, for the uses that need it switched on.
+    fn choice_if_on(&self, host: &str) -> std::result::Result<HostChoice, Unavailable> {
+        let mut c = self.choices().map_err(|e| {
+            tracing::warn!(host, error = %e, "the GitHub choices can't be read: taken as turned off");
+            Unavailable::Off(host.into())
+        })?;
+        let choice = c.hosts.remove(host).unwrap_or_default();
+        if choice.off {
+            return Err(Unavailable::Off(host.into()));
+        }
+        Ok(choice)
     }
 
     fn save_choices(&self, c: Choices) -> Result<()> {
@@ -969,10 +998,7 @@ impl<'k> GithubAuth<'k> {
 
     /// The sign-in that would be used for `host`, without reading a token (for a card).
     pub fn plan(&self, host: &str) -> std::result::Result<Plan, Unavailable> {
-        let choice = self.choices().hosts.remove(host).unwrap_or_default();
-        if choice.off {
-            return Err(Unavailable::Off(host.into()));
-        }
+        let choice = self.choice_if_on(host)?;
         let info = self.gh_info();
         let accounts = self
             .gh_accounts(&info, Some(host))
@@ -1000,10 +1026,7 @@ impl<'k> GithubAuth<'k> {
     /// The token for `host`, read now. Call it when an approved action runs, use the
     /// token for that call and drop it: nothing here keeps it.
     pub fn token(&self, host: &str) -> std::result::Result<Resolved, Unavailable> {
-        let choice = self.choices().hosts.remove(host).unwrap_or_default();
-        if choice.off {
-            return Err(Unavailable::Off(host.into()));
-        }
+        let choice = self.choice_if_on(host)?;
         let info = self.gh_info();
         let accounts = self
             .gh_accounts(&info, Some(host))
@@ -1027,9 +1050,10 @@ impl<'k> GithubAuth<'k> {
         Err(Unavailable::Nothing(host.into()))
     }
 
-    /// Whether the person switched `host` off.
+    /// Whether `host` must not be used: the person switched it off, or
+    /// whether they did can't be read.
     pub fn is_off(&self, host: &str) -> bool {
-        self.choices().hosts.get(host).is_some_and(|h| h.off)
+        self.choice_if_on(host).is_err()
     }
 
     /// The report of what is signed in on this computer (no network, no token).
@@ -1040,7 +1064,10 @@ impl<'k> GithubAuth<'k> {
     }
 
     fn report(&self, gh: GhInfo, by_host: BTreeMap<String, Vec<GhAccount>>) -> Report {
-        let choices = self.choices();
+        let (choices, readable) = match self.choices() {
+            Ok(c) => (c, true),
+            Err(_) => (Choices::default(), false),
+        };
         let ident = self
             .identity
             .lock()
@@ -1064,7 +1091,11 @@ impl<'k> GithubAuth<'k> {
             .map(|host| {
                 let choice = choices.hosts.get(&host).cloned().unwrap_or_default();
                 let accounts = by_host.get(&host).cloned().unwrap_or_default();
-                let (winner, sources) = self.walk(&host, &choice, &accounts);
+                let (mut winner, mut sources) = self.walk(&host, &choice, &accounts);
+                if !readable {
+                    winner = Some(Offer::Blocked(Unavailable::Off(host.clone())));
+                    sources.iter_mut().for_each(|s| s.used = false);
+                }
                 let (source, login, env_name, problem) = match &winner {
                     Some(Offer::Found {
                         source,
@@ -1081,8 +1112,12 @@ impl<'k> GithubAuth<'k> {
                         .then(|| id.and_then(|i| i.login.clone()))
                         .flatten()
                 });
-                let enabled = !choice.off;
-                let line = if !enabled {
+                let enabled = readable && !choice.off;
+                let line = if !readable {
+                    format!(
+                        "Cua can't read your GitHub choices, so it will not use {host}: turn it on again to use it"
+                    )
+                } else if !enabled {
                     "Turned off: Cua will not use GitHub on this host".to_string()
                 } else {
                     match &winner {
@@ -1128,7 +1163,7 @@ impl<'k> GithubAuth<'k> {
                     login: if enabled { login } else { None },
                     env_name,
                     line,
-                    problem: enabled && (problem || id.is_some_and(|i| i.refused)),
+                    problem: !readable || enabled && (problem || id.is_some_and(|i| i.refused)),
                     warning,
                     accounts: accounts
                         .iter()
@@ -1254,7 +1289,7 @@ impl<'k> GithubAuth<'k> {
                 )));
             }
         }
-        let mut c = self.choices();
+        let mut c = self.choices_to_change()?;
         let e = c.hosts.entry(host.into()).or_default();
         e.account = login.map(String::from);
         self.save_choices(c)?;
@@ -1266,7 +1301,7 @@ impl<'k> GithubAuth<'k> {
         if !valid_host(host) {
             return Err(Error::InvalidArgument("that is not a host name".into()));
         }
-        let mut c = self.choices();
+        let mut c = self.choices_to_change()?;
         c.hosts.entry(host.into()).or_default().off = !on;
         self.save_choices(c)?;
         Ok(self.status())

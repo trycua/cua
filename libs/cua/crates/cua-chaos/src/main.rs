@@ -178,6 +178,11 @@ fn seeds(s: &str) -> Result<Vec<u64>, String> {
             a.parse().map_err(|_| "bad range")?,
             b.parse().map_err(|_| "bad range")?,
         );
+        if a >= b {
+            return Err(format!(
+                "no seeds in '{s}': the range is from..to, without to"
+            ));
+        }
         return Ok((a..b).collect());
     }
     s.split(',')
@@ -337,5 +342,18 @@ fn go(cmd: Cmd) -> Result<i32, String> {
             println!("{} seed(s), {failed} failed", all.len());
             Ok(i32::from(failed > 0))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seeds;
+
+    #[test]
+    fn a_range_without_seeds_is_an_error_not_a_pass() {
+        assert_eq!(seeds("1..4"), Ok(vec![1, 2, 3]));
+        assert_eq!(seeds("7"), Ok(vec![7]));
+        assert!(seeds("20..1").is_err());
+        assert!(seeds("5..5").is_err());
     }
 }

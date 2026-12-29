@@ -15,13 +15,12 @@ from __future__ import annotations
 
 import json
 import os
-import select
 import subprocess
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import arms  # noqa: E402
+from recorder import McpStdioClient  # noqa: E402
 
 
 def _node_repl_env() -> dict[str, str]:
@@ -42,65 +41,28 @@ def codex_cu_live_check(timeout: float = 40.0) -> tuple[bool, str]:
     node_repl = arms.CODEX_APP_RESOURCES / "cua_node/bin/node_repl"
     if not node_repl.exists():
         return False, f"node_repl missing: {node_repl}"
-    proc = subprocess.Popen(
-        [str(node_repl)],
-        env=_node_repl_env(),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        bufsize=1,
+    code = (
+        'globalThis.sky = (await import("@oai/sky")).sky;'
+        "const apps = await sky.list_apps();"
+        "nodeRepl.write(String(apps.length));"
     )
-
-    def send(message: dict) -> None:
-        assert proc.stdin
-        proc.stdin.write(json.dumps(message) + "\n")
-        proc.stdin.flush()
-
-    def recv(wait: float) -> dict | None:
-        assert proc.stdout
-        ready, _, _ = select.select([proc.stdout], [], [], wait)
-        return json.loads(proc.stdout.readline()) if ready else None
-
+    client = None
     try:
-        send(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "cdb-pilot-preflight", "version": "1"},
-                },
-            }
+        client = McpStdioClient([str(node_repl)], _node_repl_env())
+        reply = client.request(
+            "tools/call", {"name": "js", "arguments": {"code": code}}, timeout=timeout
         )
-        if recv(20) is None:
-            return False, "node_repl did not answer initialize"
-        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        code = (
-            'globalThis.sky = (await import("@oai/sky")).sky;'
-            "const apps = await sky.list_apps();"
-            "nodeRepl.write(String(apps.length));"
-        )
-        send(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "js", "arguments": {"code": code}},
-            }
-        )
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            reply = recv(deadline - time.monotonic())
-            if reply and reply.get("id") == 2:
-                result = reply.get("result", {})
-                text = " ".join(c.get("text", "") for c in result.get("content", []))
-                return (not result.get("isError"), text[:300])
-        return False, f"sky.list_apps() did not answer within {timeout:.0f}s"
+    except (OSError, RuntimeError, TimeoutError) as error:
+        step = "initialize" if client is None else "sky.list_apps()"
+        return False, f"node_repl did not answer {step}: {error}"
     finally:
-        proc.terminate()
+        if client is not None:
+            client.close()
+    if "error" in reply:
+        return False, str(reply["error"])[:300]
+    result = reply.get("result") or {}
+    text = " ".join(c.get("text", "") for c in result.get("content", []))
+    return not result.get("isError"), text[:300]
 
 
 def cua_driver_live_check() -> tuple[bool, str]:

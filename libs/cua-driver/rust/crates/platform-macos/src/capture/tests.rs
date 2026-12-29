@@ -90,18 +90,47 @@ fn screencapturekit_answers_first_and_what_is_after_it_only_on_an_error() {
 
 #[test]
 fn a_hung_screencapturekit_is_not_followed_by_another_blocking_capture() {
-    for hang in [Timeout, Stalled] {
-        let (image, attempts) = HERE.run(&[(Screencapturekit, 100, hang)]);
-        assert_eq!(image, None);
-        assert_eq!(
-            attempts,
-            [
-                (Screencapturekit, hang),
-                (Screencapture, SkippedBudget),
-                (Skylight, SkippedBudget)
-            ]
-        );
-    }
+    // A prior stalled SCK worker skips both remaining backends.
+    let (image, attempts) = HERE.run(&[(Screencapturekit, 100, Stalled)]);
+    assert_eq!(image, None);
+    assert_eq!(
+        attempts,
+        [
+            (Screencapturekit, Stalled),
+            (Screencapture, SkippedBudget),
+            (Skylight, SkippedBudget)
+        ]
+    );
+
+    // A running on-Space SCK capture that times out leaves SKYLIGHT_NEEDS (1 s)
+    // for SkyLight while still skipping the `screencapture` subprocess.
+    let (image, attempts) = HERE.run(&[(Screencapturekit, 9_000, Timeout), (Skylight, 900, Done)]);
+    assert_eq!(image, Some(Skylight));
+    assert_eq!(
+        attempts,
+        [
+            (Screencapturekit, Timeout),
+            (Screencapture, SkippedBudget),
+            (Skylight, Done)
+        ]
+    );
+
+    // When remaining budget is at or below SKYLIGHT_NEEDS, SCK gets the full
+    // share and exhausting it leaves no time for fallback.
+    let brief = Route {
+        budget: 800,
+        ..HERE
+    };
+    let (image, attempts) = brief.run(&[(Screencapturekit, 9_000, Timeout)]);
+    assert_eq!(image, None);
+    assert_eq!(
+        attempts,
+        [
+            (Screencapturekit, Timeout),
+            (Screencapture, SkippedBudget),
+            (Skylight, SkippedBudget)
+        ]
+    );
 }
 
 #[test]
@@ -196,9 +225,39 @@ fn a_skipped_shared_display_attempt_is_reported_without_marking_timeout() {
 }
 
 #[test]
-fn shared_display_timeout_skips_native_fallback_and_marks_timed_out() {
+fn shared_display_timeout_hands_off_while_budget_remains_and_skips_when_exhausted() {
+    // Sub-budget timeout at 3 s of a 5 s deadline hands off cleanly to native
+    // fallback, capping SCK to 1 s so SkyLight keeps its 1 s reserve.
     let start = Instant::now();
     let deadline = start + Duration::from_secs(5);
+    let after_shared = start + Duration::from_millis(3_000);
+    let recorder = ShotRecorder::new();
+    let skip = shared_display::skip_attempt(shared_display::SkipReason::TimedOut, 3_000);
+    recorder.record(skip.clone());
+    let mut observed_sck_deadline = None;
+    let (taken, attempts) = route_after_shared_display(
+        false,
+        true,
+        deadline,
+        || after_shared,
+        Some(skip),
+        |backend, given_deadline| {
+            assert_eq!(backend, Screencapturekit);
+            observed_sck_deadline = Some(given_deadline);
+            Ok("sck")
+        },
+        &recorder,
+    );
+    assert_eq!(taken, Some("sck"));
+    assert_eq!(observed_sck_deadline, Some(deadline - SKYLIGHT_NEEDS));
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
+    assert_eq!(attempts[0].outcome, SkippedBudget);
+    assert_eq!(attempts[1].backend, Screencapturekit.name());
+    assert_eq!(attempts[1].outcome, Done);
+
+    // When the outer deadline itself is already exhausted, native routing is
+    // skipped and `failure` classifies the capture as `timed_out`.
     let recorder = ShotRecorder::new();
     let stage = recorder.begin(shared_display::BACKEND_NAME);
     assert_eq!(
@@ -214,9 +273,9 @@ fn shared_display_timeout_skips_native_fallback_and_marks_timed_out() {
         false,
         true,
         deadline,
-        || start,
+        || deadline,
         Some(skip),
-        |backend, _| panic!("native backend {backend:?} must not run after shared_display timeout"),
+        |backend, _| panic!("native backend {backend:?} must not run after deadline expired"),
         &recorder,
     );
     assert!(taken.is_none());
@@ -226,6 +285,74 @@ fn shared_display_timeout_skips_native_fallback_and_marks_timed_out() {
     assert_eq!(recorder.attempts().len(), 1);
     let refused = failure(7, false, &attempts, Duration::from_millis(5_000));
     assert_eq!(refused.fault().unwrap().reason, Some("timed_out"));
+}
+
+#[test]
+fn shared_display_budget_skip_does_not_mask_native_backend_errors() {
+    let shared_skip = || shared_display::skip_attempt(shared_display::SkipReason::TimedOut, 3_000);
+    let native_errors = vec![
+        shared_skip(),
+        ShotAttempt {
+            backend: Screencapturekit.name(),
+            ms: 15,
+            outcome: Error,
+            retake: false,
+            detail: Some("window closed".to_owned()),
+        },
+        ShotAttempt {
+            backend: Skylight.name(),
+            ms: 5,
+            outcome: Error,
+            retake: false,
+            detail: Some("permission denied".to_owned()),
+        },
+    ];
+    let failed = failure(7, false, &native_errors, Duration::from_millis(3_020));
+    let failed = failed.fault().unwrap();
+    assert_eq!(failed.reason, None);
+    assert_eq!(
+        failed.detail,
+        "window 7 capture failed: shared_display: timed_out; screencapturekit: window closed; skylight: permission denied"
+    );
+
+    let native_timeout = vec![
+        shared_skip(),
+        ShotAttempt {
+            backend: Screencapturekit.name(),
+            ms: 1_000,
+            outcome: Timeout,
+            retake: false,
+            detail: Some("timed out".to_owned()),
+        },
+    ];
+    let timed_out = failure(7, false, &native_timeout, Duration::from_millis(4_000));
+    assert_eq!(timed_out.fault().unwrap().reason, Some("timed_out"));
+
+    let native_budget_skip = vec![
+        shared_skip(),
+        ShotAttempt {
+            backend: Screencapturekit.name(),
+            ms: 0,
+            outcome: SkippedBudget,
+            retake: false,
+            detail: Some("capture deadline expired".to_owned()),
+        },
+    ];
+    let budget_skipped = failure(7, false, &native_budget_skip, Duration::from_millis(5_000));
+    assert_eq!(budget_skipped.fault().unwrap().reason, Some("timed_out"));
+
+    let only_disabled = vec![
+        shared_skip(),
+        ShotAttempt {
+            backend: Screencapture.name(),
+            ms: 0,
+            outcome: Disabled,
+            retake: false,
+            detail: Some("disabled".to_owned()),
+        },
+    ];
+    let disabled_only = failure(7, false, &only_disabled, Duration::from_millis(3_000));
+    assert_eq!(disabled_only.fault().unwrap().reason, Some("timed_out"));
 }
 
 #[test]
@@ -263,7 +390,7 @@ fn shared_display_non_timeout_skip_falls_back_to_screencapturekit_with_remaining
             &recorder,
         );
         assert_eq!(taken, Some("sck"));
-        assert_eq!(observed_deadline, Some(deadline));
+        assert_eq!(observed_deadline, Some(deadline - SKYLIGHT_NEEDS));
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
         assert_eq!(attempts[0].outcome, expected_outcome);
@@ -364,9 +491,18 @@ fn test_window_description(window_id: u32) -> WindowDescription {
     windows::fixture(window_id, 42, 0, [10.0, 20.0, 800.0, 600.0])
 }
 
-fn captured_png(window_id: u32, bytes: &[u8]) -> coalesce::CapturedWindow {
+fn test_frame(bytes: &[u8]) -> RgbaFrame {
+    RgbaFrame {
+        width: bytes.len() as u32,
+        height: 1,
+        format: Default::default(),
+        pixels: bytes.iter().flat_map(|&byte| [byte, 0, 0, 255]).collect(),
+    }
+}
+
+fn captured_window(window_id: u32, bytes: &[u8]) -> coalesce::CapturedWindow {
     coalesce::CapturedWindow {
-        image: CapturedImage::Png(bytes.to_vec()),
+        image: test_frame(bytes),
         native_size: (800, 600),
         verified_window: test_window_description(window_id),
     }
@@ -396,7 +532,7 @@ fn sck_busy_waits_and_skips_screencapture_while_stalled_and_timeout_skip_all() {
         |backend, share_deadline| match backend {
             Screencapturekit => run_with_busy_wait(
                 share_deadline,
-                SKYLIGHT_NEEDS,
+                sck_busy_wait_reserve(share_deadline, deadline, false),
                 || clock.get(),
                 |_, _| Err::<SckWaiter, _>((Miss::new(Busy, "capture already in flight"), Some(1))),
                 |_, _| panic!("must not wait on channel when start returns Busy"),
@@ -417,13 +553,13 @@ fn sck_busy_waits_and_skips_screencapture_while_stalled_and_timeout_skip_all() {
             Skylight => {
                 sky_calls.set(sky_calls.get() + 1);
                 clock.set(t0 + Duration::from_millis(4_100));
-                Ok(captured_png(54, b"sky-54"))
+                Ok(captured_window(54, b"sky-54"))
             }
         },
     );
     assert_eq!(
         image.expect("skylight fallback succeeds").image,
-        CapturedImage::Png(b"sky-54".to_vec())
+        test_frame(b"sky-54")
     );
     assert_eq!(wait_calls.get(), 1);
     assert_eq!(shell_calls.get(), 0);
@@ -452,19 +588,28 @@ fn sck_busy_waits_and_skips_screencapture_while_stalled_and_timeout_skip_all() {
         )
     );
 
-    // A `Stalled` or `Timeout` worker skips both `screencapture` and SkyLight.
-    for hang in [Stalled, Timeout] {
-        let (image, attempts) = HERE.run(&[(Screencapturekit, 100, hang)]);
-        assert_eq!(image, None);
-        assert_eq!(
-            attempts,
-            vec![
-                (Screencapturekit, hang),
-                (Screencapture, SkippedBudget),
-                (Skylight, SkippedBudget),
-            ]
-        );
-    }
+    // A prior `Stalled` worker skips both `screencapture` and SkyLight, whereas
+    // a live `Timeout` skips `screencapture` and hands the 1 s reserve to SkyLight.
+    let (image, attempts) = HERE.run(&[(Screencapturekit, 100, Stalled)]);
+    assert_eq!(image, None);
+    assert_eq!(
+        attempts,
+        vec![
+            (Screencapturekit, Stalled),
+            (Screencapture, SkippedBudget),
+            (Skylight, SkippedBudget),
+        ]
+    );
+    let (image, attempts) = HERE.run(&[(Screencapturekit, 9_000, Timeout), (Skylight, 100, Done)]);
+    assert_eq!(image, Some(Skylight));
+    assert_eq!(
+        attempts,
+        vec![
+            (Screencapturekit, Timeout),
+            (Screencapture, SkippedBudget),
+            (Skylight, Done),
+        ]
+    );
 }
 
 #[test]
@@ -568,7 +713,6 @@ fn window_capture_coordinator_isolates_different_keys_and_preflight_identities()
             |_| panic!("smaller max_dim must join native flight"),
         )
         .expect("smaller max_dim joins native flight");
-    assert_eq!(handle_smaller.downscale_target(), Some(1024));
     assert_eq!(coordinator.total_waiter_count(), 3);
 
     // Once all waiters expire (stalled), mismatched callers get Stalled immediately.
@@ -629,10 +773,10 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
         |backend, share_deadline| match backend {
             Screencapturekit => run_with_busy_wait(
                 share_deadline,
-                SKYLIGHT_NEEDS,
+                sck_busy_wait_reserve(share_deadline, deadline, false),
                 || clock.get(),
-                |full_deadline, _| {
-                    assert_eq!(full_deadline, deadline);
+                |exec_deadline, _| {
+                    assert_eq!(exec_deadline, expected_wait_limit);
                     let call = start_calls.get();
                     start_calls.set(call + 1);
                     if call == 0 {
@@ -642,9 +786,9 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
                     }
                 },
                 |_, until| {
-                    assert_eq!(until, deadline);
+                    assert_eq!(until, expected_wait_limit);
                     clock.set(t0 + Duration::from_millis(1_800));
-                    Some(Ok(Arc::new(captured_png(42, b"sck-retried"))))
+                    Some(Ok(Arc::new(captured_window(42, b"sck-retried"))))
                 },
                 |ticket, limit| {
                     assert_eq!(ticket, Some(7));
@@ -668,7 +812,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
     assert_eq!(attempts[0].outcome, Done);
     assert_eq!(
         image.expect("retry succeeds").image,
-        CapturedImage::Png(b"sck-retried".to_vec())
+        test_frame(b"sck-retried")
     );
     assert_eq!(start_calls.get(), 2);
     assert_eq!(wait_calls.get(), 1);
@@ -690,7 +834,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
         |backend, share_deadline| match backend {
             Screencapturekit => run_with_busy_wait(
                 share_deadline,
-                SKYLIGHT_NEEDS,
+                sck_busy_wait_reserve(share_deadline, short_deadline, false),
                 || short_clock.get(),
                 |_, _| Err::<SckWaiter, _>((Miss::new(Busy, "capture already in flight"), Some(9))),
                 |_, _| panic!("must not wait on channel"),
@@ -706,14 +850,14 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
             Skylight => {
                 sky_calls.set(sky_calls.get() + 1);
                 short_clock.set(t0 + Duration::from_millis(90));
-                Ok(captured_png(43, b"sky-short"))
+                Ok(captured_window(43, b"sky-short"))
             }
         },
     );
     assert_eq!(short_attempts[2].backend, Skylight.name());
     assert_eq!(
         short_image.expect("skylight succeeds").image,
-        CapturedImage::Png(b"sky-short".to_vec())
+        test_frame(b"sky-short")
     );
     assert_eq!(wait_calls.get(), 0);
     assert_eq!(shell_calls.get(), 0);
@@ -751,7 +895,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
                 spawns_first.fetch_add(1, Ordering::AcqRel);
                 entered_tx.send(()).unwrap();
                 let _ = release_rx.recv();
-                Ok(captured_png(77, b"cap-1024"))
+                Ok(captured_window(77, b"cap-1024"))
             },
         )
         .expect("1024 starts");
@@ -771,7 +915,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
             |backend, share_deadline| match backend {
                 Screencapturekit => run_with_busy_wait(
                     share_deadline,
-                    SKYLIGHT_NEEDS,
+                    sck_busy_wait_reserve(share_deadline, deadline, false),
                     Instant::now,
                     |full_deadline, tx| {
                         let spawns = Arc::clone(&spawns_second);
@@ -790,7 +934,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
                                 },
                                 move |_| {
                                     spawns.fetch_add(1, Ordering::AcqRel);
-                                    Ok(captured_png(77, b"cap-1366"))
+                                    Ok(captured_window(77, b"cap-1366"))
                                 },
                             )
                             .map(SckWaiter::Coalesced)
@@ -824,7 +968,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
     assert_eq!(second_attempts[0].backend, Screencapturekit.name());
     assert_eq!(
         second_image.expect("second succeeds").image,
-        CapturedImage::Png(b"cap-1366".to_vec())
+        test_frame(b"cap-1366")
     );
     assert_eq!(spawns.load(Ordering::Acquire), 2);
     wait_until_gate_open(&gate);
@@ -858,7 +1002,7 @@ fn sck_busy_wakes_immediately_when_active_flight_stalls() {
             move |_| {
                 entered_tx.send(()).unwrap();
                 let _ = release_rx.recv();
-                Ok(captured_png(88, b"late"))
+                Ok(captured_window(88, b"late"))
             },
         )
         .expect("leader starts");
@@ -877,7 +1021,7 @@ fn sck_busy_wakes_immediately_when_active_flight_stalls() {
             |backend, share_deadline| match backend {
                 Screencapturekit => run_with_busy_wait(
                     share_deadline,
-                    SKYLIGHT_NEEDS,
+                    sck_busy_wait_reserve(share_deadline, deadline, false),
                     Instant::now,
                     |full_deadline, _| {
                         coord_second
@@ -924,12 +1068,11 @@ fn sck_busy_wakes_immediately_when_active_flight_stalls() {
 }
 
 #[test]
-fn sck_superset_max_dim_coalesces_and_downscales() {
+fn sck_superset_returns_the_shared_resolution_to_core() {
     use coalesce::{
-        normalize_max_dim, run_with_busy_wait, unpack_captured_window, CapturedWindow,
-        PreflightWindowIdentity, SckWaiter, WindowCaptureCoordinator, WindowCaptureFlightKey,
+        normalize_max_dim, run_with_busy_wait, CapturedWindow, PreflightWindowIdentity, SckWaiter,
+        WindowCaptureCoordinator, WindowCaptureFlightKey,
     };
-    use cua_driver_core::image_utils::capped_dimensions;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -996,7 +1139,7 @@ fn sck_superset_max_dim_coalesces_and_downscales() {
     }
 
     // 2. Both (1366 -> 1024) and (0 -> 1024) coalesce into a single SCK
-    //    flight, downscale the follower's frame to 1024, and preserve native_size.
+    //    flight and return its actual resolution and native_size.
     for (leader_max_dim, src_w, src_h, src_native) in [
         (1366, 1366, 1024, (2048, 1536)),
         (0, 1600, 1200, (1600, 1200)),
@@ -1031,11 +1174,12 @@ fn sck_superset_max_dim_coalesces_and_downscales() {
                     entered_tx.send(()).unwrap();
                     let _ = release_rx.recv();
                     Ok(CapturedWindow {
-                        image: CapturedImage::Rgba(RgbaFrame {
+                        image: RgbaFrame {
                             width: src_w,
                             height: src_h,
-                            rgba: vec![128; (src_w as usize) * (src_h as usize) * 4],
-                        }),
+                            format: Default::default(),
+                            pixels: vec![128; (src_w as usize) * (src_h as usize) * 4],
+                        },
                         native_size: src_native,
                         verified_window: desc_leader,
                     })
@@ -1054,7 +1198,7 @@ fn sck_superset_max_dim_coalesces_and_downscales() {
             |backend, share_deadline| match backend {
                 Screencapturekit => run_with_busy_wait(
                     share_deadline,
-                    SKYLIGHT_NEEDS,
+                    sck_busy_wait_reserve(share_deadline, deadline, false),
                     Instant::now,
                     |full_deadline, tx| {
                         coord_follower
@@ -1091,19 +1235,14 @@ fn sck_superset_max_dim_coalesces_and_downscales() {
         assert_eq!(follower_attempts[0].backend, Screencapturekit.name());
         let follower_window = follower_window.expect("follower succeeds");
         assert_eq!(follower_window.native_size, src_native);
-        assert_eq!(
-            follower_window.image.dimensions().unwrap(),
-            capped_dimensions(src_w, src_h, 1024)
-        );
+        assert_eq!(follower_window.image.dimensions().unwrap(), (src_w, src_h));
 
         let leader_shared = leader_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .expect("leader succeeds");
-        let leader_downscale = leader_handle.downscale_target();
         leader_handle.complete();
-        assert_eq!(leader_downscale, None);
-        let leader_window = unpack_captured_window(leader_shared, leader_downscale).unwrap();
+        let leader_window = leader_shared;
         assert_eq!(leader_window.image.dimensions().unwrap(), (src_w, src_h));
         assert_eq!(leader_window.native_size, src_native);
         wait_until_coordinator_idle(&gate, &coordinator);
@@ -1236,7 +1375,7 @@ fn sck_retries_once_after_synthetic_cancel_abort_for_joined_waiter() {
                     },
                     move |_| {
                         assert_eq!(n, 1, "first attempt joins; second spawns fresh");
-                        Ok(captured_png(95, b"fresh-after-abort"))
+                        Ok(captured_window(95, b"fresh-after-abort"))
                     },
                 )
                 .map(SckWaiter::Coalesced)
@@ -1253,10 +1392,7 @@ fn sck_retries_once_after_synthetic_cancel_abort_for_joined_waiter() {
         |ticket, until| coordinator.wait_while_busy_until(ticket, until),
     )
     .expect("retried capture succeeds");
-    assert_eq!(
-        captured.image,
-        CapturedImage::Png(b"fresh-after-abort".to_vec())
-    );
+    assert_eq!(captured.image, test_frame(b"fresh-after-abort"));
     assert_eq!(starts.load(Ordering::Acquire), 2);
     wait_until_coordinator_idle(&gate, &coordinator);
 }
@@ -1477,7 +1613,7 @@ fn finalize_capture_preserves_attempts_when_post_failure_describe_times_out() {
 #[test]
 fn finalize_capture_handles_unplaced_shot_confirmation_and_preverified_shot() {
     let raw = || RawCapture {
-        image: CapturedImage::Png(b"png".to_vec()),
+        image: test_frame(b"png"),
         native: (800, 600),
     };
     let ok_attempts = vec![ShotAttempt {
@@ -1617,4 +1753,176 @@ fn route_records_each_attempt_incrementally_and_shared_display_timeout_is_budget
     let failed = shared_display::skip_attempt(shared_display::SkipReason::WorkerFailed, 1);
     assert_eq!(failed.outcome, Error);
     assert_eq!(failed.detail.as_deref(), Some("worker_failed"));
+}
+
+#[test]
+fn slow_sck_execution_preserves_skylight_reserve_and_succeeds_within_deadline() {
+    use coalesce::{run_with_busy_wait, SckWaiter};
+
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(5_000);
+
+    // Helper boundary checks: only subtract SKYLIGHT_NEEDS when SkyLight
+    // fallback is eligible and strictly more than 1 s remains.
+    assert_eq!(sck_execution_share(Duration::ZERO, true), Duration::ZERO);
+    assert_eq!(
+        sck_execution_share(Duration::from_millis(800), true),
+        Duration::from_millis(800)
+    );
+    assert_eq!(
+        sck_execution_share(Duration::from_millis(1_000), true),
+        Duration::from_millis(1_000)
+    );
+    assert_eq!(
+        sck_execution_share(Duration::from_millis(1_001), true),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        sck_execution_share(Duration::from_millis(5_000), true),
+        Duration::from_millis(4_000)
+    );
+    assert_eq!(
+        sck_execution_share(Duration::from_millis(5_000), false),
+        Duration::from_millis(5_000)
+    );
+    assert_eq!(
+        sck_busy_wait_reserve(t0 + Duration::from_millis(4_000), deadline, false),
+        Duration::ZERO
+    );
+    assert_eq!(
+        sck_busy_wait_reserve(
+            t0 + Duration::from_millis(800),
+            t0 + Duration::from_millis(800),
+            false
+        ),
+        SKYLIGHT_NEEDS
+    );
+    assert_eq!(
+        sck_busy_wait_reserve(deadline, deadline, true),
+        Duration::ZERO
+    );
+
+    // 1. Live SCK stalls past 4 s: cut off at 4 s, skip screencapture, and
+    //    SkyLight runs with the full 1 s reserve and succeeds within 5 s.
+    for tool_off in [false, true] {
+        let clock = Cell::new(t0);
+        let mut sky_remaining = None;
+        let mut sky_deadline = None;
+        let (image, attempts) = route(
+            false,
+            tool_off,
+            deadline,
+            || clock.get(),
+            |backend, share_deadline| match backend {
+                Screencapturekit => run_with_busy_wait(
+                    share_deadline,
+                    sck_busy_wait_reserve(share_deadline, deadline, false),
+                    || clock.get(),
+                    |exec_deadline, _| {
+                        assert_eq!(exec_deadline, deadline - SKYLIGHT_NEEDS);
+                        Ok(SckWaiter::Fake)
+                    },
+                    |_, until| {
+                        assert_eq!(until, deadline - SKYLIGHT_NEEDS);
+                        clock.set(until);
+                        None
+                    },
+                    |_, _| panic!("must not busy-wait when SCK started"),
+                ),
+                Screencapture => panic!("screencapture must not run after SCK timeout"),
+                Skylight => {
+                    sky_remaining = Some(deadline.saturating_duration_since(clock.get()));
+                    sky_deadline = Some(share_deadline);
+                    clock.set(clock.get() + Duration::from_millis(120));
+                    Ok(captured_window(71, b"sky-rescued"))
+                }
+            },
+        );
+        assert_eq!(
+            image.expect("SkyLight rescues slow SCK").image,
+            test_frame(b"sky-rescued")
+        );
+        assert_eq!(sky_remaining, Some(SKYLIGHT_NEEDS));
+        assert_eq!(sky_deadline, Some(deadline));
+        assert_eq!(clock.get(), t0 + Duration::from_millis(4_120));
+        assert_eq!(attempts[0].backend, Screencapturekit.name());
+        assert_eq!(attempts[0].outcome, Timeout);
+        assert_eq!(attempts[0].ms, 4_000);
+        assert_eq!(
+            attempts[1].outcome,
+            if tool_off { Disabled } else { SkippedBudget }
+        );
+        assert_eq!(attempts[2].backend, Skylight.name());
+        assert_eq!(attempts[2].outcome, Done);
+        assert_eq!(attempts[2].ms, 120);
+    }
+
+    // 2. Combined chain: shared_display times out at 3 s -> SCK gets 1 s and
+    //    times out at 4 s -> SkyLight gets 1 s and succeeds at 4.08 s.
+    let clock = Cell::new(t0 + Duration::from_millis(3_000));
+    let recorder = ShotRecorder::new();
+    let skip = shared_display::skip_attempt_with_timings(
+        shared_display::SkipReason::TimedOut,
+        3_000,
+        Some(&shared_display::StepTimings::default()),
+    );
+    recorder.record(skip.clone());
+    let (taken, attempts) = route_after_shared_display(
+        false,
+        true,
+        deadline,
+        || clock.get(),
+        Some(skip),
+        |backend, share_deadline| match backend {
+            Screencapturekit => {
+                assert_eq!(share_deadline, t0 + Duration::from_millis(4_000));
+                clock.set(share_deadline);
+                Err(Miss::new(
+                    Timeout,
+                    "ScreenCaptureKit timed out after 1000 ms",
+                ))
+            }
+            Screencapture => panic!("disabled screencapture must not run"),
+            Skylight => {
+                assert_eq!(share_deadline, deadline);
+                clock.set(t0 + Duration::from_millis(4_080));
+                Ok(captured_window(72, b"sky-after-shared"))
+            }
+        },
+        &recorder,
+    );
+    assert_eq!(
+        taken.expect("SkyLight succeeds within 5 s").image,
+        test_frame(b"sky-after-shared")
+    );
+    assert_eq!(attempts.len(), 4);
+    assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
+    assert_eq!(attempts[0].outcome, SkippedBudget);
+    assert_eq!(attempts[1].backend, Screencapturekit.name());
+    assert_eq!(attempts[1].outcome, Timeout);
+    assert_eq!(attempts[2].outcome, Disabled);
+    assert_eq!(attempts[3].backend, Skylight.name());
+    assert_eq!(attempts[3].outcome, Done);
+
+    // 3. Direct `run_with_busy_wait` also honors `fallback_reserve` for live
+    //    execution (not only busy-waiting), including with a real deadline.
+    let direct_clock = Cell::new(t0);
+    let err = run_with_busy_wait(
+        deadline,
+        SKYLIGHT_NEEDS,
+        || direct_clock.get(),
+        |exec_deadline, _| {
+            assert_eq!(exec_deadline, deadline - SKYLIGHT_NEEDS);
+            Ok(SckWaiter::Fake)
+        },
+        |_, until| {
+            assert_eq!(until, deadline - SKYLIGHT_NEEDS);
+            direct_clock.set(until);
+            None
+        },
+        |_, _| panic!("must not busy-wait"),
+    )
+    .expect_err("direct slow SCK times out at reserve cutoff");
+    assert_eq!(err.outcome, Timeout);
+    assert_eq!(direct_clock.get(), deadline - SKYLIGHT_NEEDS);
 }

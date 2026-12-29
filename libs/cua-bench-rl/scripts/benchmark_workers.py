@@ -217,6 +217,7 @@ def run_benchmark(
                 n_workers=num_workers,
                 allowed_ips=["127.0.0.1"],
                 startup_timeout=120.0,
+                task_roots=[actual_task_path],
             )
             worker_startup_time = time.time() - start_time
             print(f"{GREEN}Worker servers started in {worker_startup_time:.2f}s{RESET}")

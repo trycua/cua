@@ -327,3 +327,51 @@ async fn a_persistent_agent_failed_turn_is_one_stopped_notification() {
     // The pass recorded a problem (here: the mock cannot save the home).
     assert!(p.get("ada").unwrap().last_error.is_some());
 }
+
+/// A supervisor pass fits a small thread stack, unoptimized, also with a live
+/// run to serve: embedders run it on their runtime's default threads. (CI
+/// gives test threads more, so the size is set here.)
+#[test]
+fn a_supervisor_pass_fits_a_small_stack() {
+    let pass = || async {
+        let (srv, _home, spaces, space) = Box::pin(setup()).await;
+        let p = spaces.persistent();
+        p.create(AgentSpec {
+            name: "ada".into(),
+            harness: "claude-code".into(),
+            space: space.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let id = "run-0000000e";
+        let path = p.dir().join("agents.json");
+        let mut agents: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        agents[0]["run_id"] = json!(id);
+        std::fs::write(&path, agents.to_string()).unwrap();
+        run(&srv, id, json!({"status": "idle", "turn": 1}));
+        let _proc = Box::pin(alive(&spaces, &space, id)).await;
+        events(
+            &srv,
+            id,
+            &[
+                ("turn_started", 1, None),
+                ("error", 1, Some(AUTH_401)),
+                ("turn_ended", 1, Some("error")),
+            ],
+        );
+        p.tick().await;
+        assert_eq!(errors(&p).len(), 1);
+    };
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(pass())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

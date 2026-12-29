@@ -5,7 +5,7 @@
 //! a JSON value or the wording of an answer: [`crate::wire`] writes those.
 
 use super::{Pid, WindowId};
-use crate::{accessibility::Frame, image_utils::CapturedImage};
+use crate::{accessibility::Frame, image_utils::RgbaFrame};
 use cua_driver_contract::{AgentOverlayCapture, AppInfo, WindowKind};
 use std::time::Duration;
 
@@ -67,6 +67,14 @@ pub struct OsCapabilities {
 pub struct ImageLimits {
     pub window: u32,
     pub desktop: u32,
+}
+
+/// Background keyboard input to a window, without an element token, a focus
+/// click or modifiers: the candidates for leaving the shared desktop lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowInput {
+    Key { window_id: u64 },
+    Text { window_id: u64 },
 }
 
 /// What a launch goes by.
@@ -328,7 +336,7 @@ pub struct Distorted {
 
 /// The pixels of a window or a display before core resizes and encodes them.
 pub struct RawCapture {
-    pub image: CapturedImage,
+    pub image: RgbaFrame,
     /// Its size in capture pixels. The image is smaller when the OS already
     /// scaled it, and larger when it holds the output pixels of a scaled
     /// window, which core then delivers no larger than this.
@@ -337,7 +345,7 @@ pub struct RawCapture {
 
 impl RawCapture {
     /// An image whose pixels are the capture pixels.
-    pub fn whole(image: CapturedImage) -> anyhow::Result<Self> {
+    pub fn whole(image: RgbaFrame) -> anyhow::Result<Self> {
         let native = image.dimensions()?;
         Ok(Self { image, native })
     }

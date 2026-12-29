@@ -384,8 +384,10 @@ fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
 }
 
-fn upload_path(e: &E2b, tid: &str, hash: &str) -> PathBuf {
-    e.templates.uploads.join(tid).join(hash)
+/// Where the `COPY` context `hash` of a template is kept; `None` when `hash`
+/// is not one (it must not name another file of this machine).
+fn upload_path(e: &E2b, tid: &str, hash: &str) -> Option<PathBuf> {
+    valid_hash(hash).then(|| e.templates.uploads.join(tid).join(hash))
 }
 
 /// `GET /templates/{id}/files/{hash}`: where to upload a `COPY` context.
@@ -398,19 +400,19 @@ pub async fn file_upload_link(
         Ok(k) => k,
         Err(r) => return r,
     };
-    if !valid_hash(&hash) {
+    let Some(archive) = upload_path(&e, &tid, &hash) else {
         return api_error(
             StatusCode::BAD_REQUEST,
             "validation error: error in openapi3filter.RequestError: parameter \"hash\" in path has an error: string doesn't match the regular expression \"^[0-9a-f]{64}$\"",
         );
-    }
+    };
     {
         let g = e.templates.inner.lock().await;
         if !g.get(&tid).is_some_and(|t| t.key_id == key.id()) {
             return not_found(&tid);
         }
     }
-    let present = upload_path(&e, &tid, &hash).is_file();
+    let present = archive.is_file();
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
@@ -430,13 +432,12 @@ pub async fn upload_context(
     Path((tid, hash)): Path<(String, String)>,
     body: Body,
 ) -> Response<Body> {
-    if !valid_hash(&hash) || !tid.chars().all(|c| c.is_ascii_alphanumeric()) {
+    let Some(final_path) = upload_path(&e, &tid, &hash) else {
         return api_error(StatusCode::BAD_REQUEST, "invalid upload url");
-    }
+    };
     if !e.templates.inner.lock().await.contains_key(&tid) {
         return not_found(&tid);
     }
-    let final_path = upload_path(&e, &tid, &hash);
     let internal =
         |err: std::io::Error| api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
     let dir = final_path.parent().unwrap_or(&e.templates.uploads);
@@ -508,6 +509,14 @@ pub async fn start_build(
             );
         }
     };
+    if let Some(h) = req
+        .steps
+        .iter()
+        .filter_map(|s| s.files_hash.as_deref())
+        .find(|h| !h.is_empty() && !valid_hash(h))
+    {
+        return api_error(StatusCode::BAD_REQUEST, format!("invalid files hash '{h}'"));
+    }
     {
         // Checked and set under one lock: a retried request must not run the
         // build twice.
@@ -1040,7 +1049,7 @@ async fn copy_step(
     workdir: &str,
 ) -> Result<(), String> {
     let hash = s.files_hash.clone().ok_or("COPY has no files hash")?;
-    let archive = upload_path(e, tid, &hash);
+    let archive = upload_path(e, tid, &hash).ok_or("invalid files hash")?;
     if !archive.is_file() {
         return Err(format!(
             "the files for COPY {} were not uploaded",
@@ -1319,8 +1328,7 @@ pub async fn delete_template(e: &E2b, key: &KeyEntry, tid: &str) -> Option<Respo
             if let Some(cp) = b.checkpoint
                 && !e.store.is_held(&cp).await
             {
-                let _ = e.backend.delete_checkpoint(&who, &cp).await;
-                e.store.forget_snapshot(&cp).await;
+                crate::state::delete_checkpoint(&e.store, e.backend.as_ref(), &who, &cp).await;
             }
         }
         let _ = std::fs::remove_dir_all(e.templates.uploads.join(tid));

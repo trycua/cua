@@ -3,7 +3,7 @@
 //! gRPC-Web), ownership for non-root users, and a streaming
 //! `multipart/form-data` reader.
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use cua_spacesd_client::pb;
 use cua_spacesd_client::transport::Transport;
 use futures_util::{Stream, StreamExt};
@@ -570,8 +570,13 @@ where
                     if let Some(i) = Self::find(&self.buf, first) {
                         let _ = self.buf.split_to(i + first.len());
                         self.state = MpState::Headers;
-                    } else if !self.fill().await? {
-                        return Err("multipart body has no boundary".into());
+                    } else {
+                        // Only its end can be the start of the delimiter.
+                        let seen = self.buf.len().saturating_sub(first.len() - 1);
+                        self.buf.advance(seen);
+                        if !self.fill().await? {
+                            return Err("multipart body has no boundary".into());
+                        }
                     }
                 }
                 MpState::Headers => {
@@ -670,6 +675,16 @@ mod tests {
             out.push((p.filename, data));
         }
         out
+    }
+
+    #[tokio::test]
+    async fn a_body_without_a_boundary_is_not_kept() {
+        let chunk = Bytes::from(vec![b'x'; 64 << 10]);
+        let body =
+            futures_util::stream::iter((0..64).map(|_| Ok::<_, std::io::Error>(chunk.clone())));
+        let mut mp = Multipart::new(body, "XyZ".into());
+        assert!(mp.next_part().await.is_err());
+        assert!(mp.buf.len() < 16, "{} bytes kept", mp.buf.len());
     }
 
     #[tokio::test]

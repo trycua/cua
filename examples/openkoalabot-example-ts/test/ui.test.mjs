@@ -330,3 +330,17 @@ test("presence cursors follow the SDK's PresenceView: shaped, faded when idle, g
   view.apply({ kind: "heartbeat", participantIds: ["me"] }, t0 + 5_500)
   assert.equal(at(t0 + 5_600).length, 0)
 })
+
+test("a participant's color cannot add styles to the page", async () => {
+  const cw = await import("../dist/ui/coworkers.js")
+  const color = "red;position:fixed;inset:0"
+  const cursor = { x: 0.5, y: 0.5, visible: true }
+  const flat = cw.renderCursors([{ participantId: "p", displayName: "P", color, agent: true, cursor }], "me")
+  const drawn = cw.renderDrawables([{ participantId: "p", displayName: "P", color, shape: "arrow", x: 0.5, y: 0.5, alpha: 1, isMe: false }])
+  cw.setAssignedColors({ koala: color })
+  const avatar = cw.botAvatar("koala")
+  cw.setAssignedColors({})
+  for (const el of [flat, drawn, avatar]) assert.doesNotMatch(el.outerHTML, /position|inset/)
+  const kept = cw.renderCursors([{ participantId: "p", displayName: "P", color: "#A1b2C3", agent: true, cursor }], "me")
+  assert.match(kept.outerHTML, /background:\s*#A1b2C3/i)
+})

@@ -428,6 +428,25 @@ async def test_reads_removes_and_stats_run_as_root_when_refused(guest):
     assert "/secret" not in guest.nodes
 
 
+async def test_a_read_that_fails_after_staging_leaves_no_copy(guest, monkeypatch):
+    if isinstance(guest, NativeGuest):
+        pytest.skip("the native guest reads as root and stages nothing")
+    guest.add("/secret", data=b"s", owner="root")
+    guest.locked.add("/secret")
+    real = guest.open_download
+
+    async def fail_on_the_copy(path, *args):
+        if ".cua-e2b-" in path:
+            assert path in guest.nodes
+            raise ConnectionError("the agent went away")
+        return await real(path, *args)
+
+    monkeypatch.setattr(guest, "open_download", fail_on_the_copy)
+    with pytest.raises(ConnectionError):
+        await machine(guest).open_download("/secret", None)
+    assert not [p for p in guest.nodes if ".cua-e2b-" in p]
+
+
 async def test_make_dir_as_root_after_a_refusal_is_given_to_the_user(guest):
     guest.locked.add("/etc")
     guest.add("/etc", "dir", owner="root")

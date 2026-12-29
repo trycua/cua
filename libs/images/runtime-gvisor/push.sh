@@ -22,7 +22,7 @@ case "$tag" in
 "$RUNTIME_VERSION" | "$RUNTIME_VERSION"-rc[0-9]*) ;;
 *) echo "tag must be $RUNTIME_VERSION or $RUNTIME_VERSION-rcN (versions.env)" >&2; exit 2 ;;
 esac
-cfg=()
+cfg=()  # expanded with ${cfg[@]+...}: bash 3.2 (macOS) calls an empty array unbound
 [ -n "${REGISTRY_CONFIG:-}" ] && cfg=(--registry-config "$REGISTRY_CONFIG")
 
 children=()
@@ -31,7 +31,7 @@ for arch in arm64 amd64; do
     [ -f "$out/$file" ] || continue
     (cd "$out" && shasum -a 256 -c "$file.sha256" >/dev/null)
     "$root/scripts/images/check-tag-safety.sh" "$repo:$tag-$arch"
-    (cd "$out" && oras push "${cfg[@]}" "$repo:$tag-$arch" \
+    (cd "$out" && oras push ${cfg[@]+"${cfg[@]}"} "$repo:$tag-$arch" \
         --artifact-type application/vnd.trycua.runtime.v1 \
         --annotation "org.opencontainers.image.source=https://github.com/trycua/cua" \
         --annotation "org.opencontainers.image.version=$tag" \
@@ -47,6 +47,6 @@ for arch in arm64 amd64; do
 done
 [ ${#children[@]} -gt 0 ] || { echo "no disks in $out" >&2; exit 2; }
 "$root/scripts/images/check-tag-safety.sh" "$repo:$tag"
-oras manifest index create "${cfg[@]}" "$repo:$tag" "${children[@]}" \
+oras manifest index create ${cfg[@]+"${cfg[@]}"} "$repo:$tag" "${children[@]}" \
     --annotation "org.opencontainers.image.source=https://github.com/trycua/cua" >/dev/null
 echo "pushed $repo:$tag (${children[*]})"

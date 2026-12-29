@@ -83,6 +83,11 @@ def download_file(url: str, dest: Path, description: str = "", *, sha256: str) -
     return dest
 
 
+def _iso_version(version: str) -> str:
+    """The ``WINDOWS_ISOS`` name of ``version``: "2022" is "server-2022"."""
+    return f"server-{version}" if version in ("2019", "2022", "2025") else version
+
+
 def download_windows_iso(
     version: str = "11",
     dest: Optional[Path] = None,
@@ -96,8 +101,7 @@ def download_windows_iso(
             raise FileNotFoundError(f"Windows ISO not found: {iso_path}")
         return p
 
-    if version in ("2019", "2022", "2025"):
-        version = f"server-{version}"
+    version = _iso_version(version)
     if version not in WINDOWS_ISOS:
         raise ValueError(
             f"Cannot auto-download Windows {version}. "
@@ -136,6 +140,7 @@ def generate_autounattend_xml(
             Set False for Hyper-V (has enlightened drivers built-in).
         version: Windows version - "11", "10", "server-2022", "server-2025", etc.
     """
+    version = _iso_version(version)
     is_server = version.startswith("server-")
 
     # KMS Generic Volume License Keys (GVLKs) for Server editions

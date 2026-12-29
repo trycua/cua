@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -97,6 +98,22 @@ def test_runs_name_their_sandboxes_after_the_calibration(monkeypatch):
     names = {sandboxes.ephemeral_kwargs(env_spec, target)["name"] for _ in range(5)}
     assert len(names) == 5
     assert all(re.fullmatch(re.escape(MINE) + "-[0-9a-f]{8}", n) and len(n) <= 64 for n in names)
+
+
+def test_partial_credit_is_not_a_pass(monkeypatch, tmp_path, capsys):
+    scores = iter([1.0, 2 / 3, 0.0, None])
+    tasks = tmp_path / "tasks"
+    (tasks / "t").mkdir(parents=True)
+    monkeypatch.setattr(calibration, "TASKS_DIR", tasks)
+    monkeypatch.setattr(calibration, "start_run", lambda *_: "run")
+    monkeypatch.setattr(calibration, "wait_for_runs", lambda _: None)
+    monkeypatch.setattr(calibration, "extract_score", lambda *_: next(scores))
+    output = tmp_path / "results.json"
+    calibration.calibrate(SimpleNamespace(tasks="t", attempts=4, max_steps=1, output=output))
+    printed = capsys.readouterr().out
+    assert "pass rate: 25%" in printed
+    assert re.search(r"^t +25%$", printed, re.MULTILINE)
+    assert json.loads(output.read_text()) == {"t": {"claude": [1.0, 2 / 3, 0.0, 0.0]}}
 
 
 def test_cleanup_runs_when_calibration_fails(monkeypatch):

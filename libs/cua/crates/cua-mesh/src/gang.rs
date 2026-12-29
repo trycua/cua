@@ -141,16 +141,7 @@ impl PortRegistry {
     /// Holds the registry against other processes (and other registrations
     /// here) while its files are checked and changed. Released on drop.
     fn lock(&self) -> io::Result<std::fs::File> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let f = opts.open(self.dir.join(".lock"))?;
-        f.lock()?;
-        Ok(f)
+        crate::key::lock_file(&self.dir.join(".lock"))
     }
 
     /// Registers `port` for this process (`label` says what for, e.g.

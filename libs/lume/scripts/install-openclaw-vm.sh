@@ -103,8 +103,9 @@ else
         if [ "$AUTO_YES" = true ]; then
             # Create an askpass helper so all sudo calls during install work without a TTY
             ASKPASS_SCRIPT=$(mktemp)
-            printf '#!/bin/bash\necho "%s"\n' "$VM_PASSWORD" > "$ASKPASS_SCRIPT"
-            chmod +x "$ASKPASS_SCRIPT"
+            trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
+            printf '#!/bin/bash\nprintf "%%s\\n" %q\n' "$VM_PASSWORD" > "$ASKPASS_SCRIPT"
+            chmod 700 "$ASKPASS_SCRIPT"
             export SUDO_ASKPASS="$ASKPASS_SCRIPT"
             sudo -A -v
             NONINTERACTIVE=1 SUDO_ASKPASS="$ASKPASS_SCRIPT" /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"

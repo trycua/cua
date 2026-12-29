@@ -269,13 +269,12 @@ fn post_characters(
     // Prefer a focus-independent read of the *specific* element when the call
     // names one; only fall back to the (flaky, focus-dependent) system focused
     // element when typing into "whatever is focused" with no element_token. An
-    // inferred control does not have focus, and the focused element is scoped
-    // only by pid, so it may describe another window: leave that text
-    // unverified.
+    // inferred control does not have focus, so the focused element is another
+    // one: leave that text unverified.
     let read = || match element {
         Some(element) => read_element_value(element),
         None if inferred.is_some() => None,
-        None => read_focused_value(pid),
+        None => read_focused_value(pid, hwnd),
     };
     // An element with its own child HWND gets the text directly:
     // with no active window in the session the frame has no

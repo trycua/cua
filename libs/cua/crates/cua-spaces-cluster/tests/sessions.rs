@@ -406,6 +406,39 @@ async fn stop_cancels_the_driver_and_nothing_resumes() {
     lab.stop();
 }
 
+/// A session deleted and started again under its name is a new one: its own
+/// driver runs, at an epoch above every one the old session used (whatever
+/// it drove refuses those), and is not told to resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_started_again_after_a_delete_runs_its_own_driver() {
+    let lab = Lab::new(&["a"]).await;
+    lab.coord
+        .session_start("work", driver("1=exit:1;2=exit:0"), 0)
+        .await
+        .unwrap();
+    let old = lab
+        .until("work", "the first one done", T, |v| v.state == sstate::DONE)
+        .await;
+    assert_eq!(old.epoch, 2);
+    lab.coord.session_delete("work").await.unwrap();
+
+    let mut again = driver("3=hang");
+    again.label = "again".into();
+    lab.coord.session_start("work", again, 0).await.unwrap();
+    wait_for("the new driver starts", T, async || {
+        (lab.execs[0].drivers().len() == 3).then_some(())
+    })
+    .await;
+    let v = lab.coord.session_get("work").await.unwrap();
+    assert_eq!((v.state.as_str(), v.epoch), (sstate::RUNNING, 3), "{v:?}");
+    assert_eq!(v.attempts, 1);
+    assert_ne!(v.driver_job, old.driver_job);
+    let run = lab.execs[0].drivers().pop().unwrap();
+    assert_eq!(run.env["CUA_SESSION_EPOCH"], "3");
+    assert_eq!(run.env["CUA_SESSION_RESUME"], "0");
+    lab.stop();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_coordinator_restart_mid_backoff_keeps_the_attempts() {
     let mut lab = Lab::new(&["a"]).await;

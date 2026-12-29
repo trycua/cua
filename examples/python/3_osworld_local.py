@@ -96,7 +96,10 @@ class Mcp:
 
     async def tool(self, tool_name: str, **arguments) -> str:
         result = await self.call("tools/call", {"name": tool_name, "arguments": arguments})
-        return "\n".join(c.get("text", "") for c in result.get("content", []))
+        text = "\n".join(c.get("text", "") for c in result.get("content", []))
+        if result.get("isError"):  # a tool reports its failure inside a normal result
+            raise RuntimeError(f"{tool_name} failed: {text}")
+        return text
 
 
 async def main() -> None:

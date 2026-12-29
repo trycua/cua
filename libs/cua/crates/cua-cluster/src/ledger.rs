@@ -591,6 +591,24 @@ impl Writer {
     }
 }
 
+#[cfg(test)]
+impl Writer {
+    /// Puts a test between the runner and this writer: every batch waits in
+    /// the receiver until the test hands it to the returned sender (this
+    /// writer) or fails it through its `done`.
+    pub fn intercept(
+        self,
+    ) -> (
+        Self,
+        std::sync::mpsc::Receiver<Batch>,
+        std::sync::mpsc::Sender<Batch>,
+    ) {
+        let (tx, batches) = std::sync::mpsc::channel();
+        let last_error = self.last_error;
+        (Self { tx, last_error }, batches, self.tx)
+    }
+}
+
 /// Appends `buf` and syncs it; on failure cuts the file back to where it
 /// was, so no torn line stays.
 fn append(file: &mut std::fs::File, buf: &[u8]) -> std::io::Result<()> {

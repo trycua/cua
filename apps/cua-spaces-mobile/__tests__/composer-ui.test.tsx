@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { fireEvent, render, screen } from "@testing-library/react-native";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react-native";
+import { Alert } from "react-native";
 
 import { Composer } from "../src/features/thread/Composer";
 import { ThemeProvider } from "../src/theme/theme";
@@ -91,5 +92,22 @@ describe("the composer", () => {
     await setup({ readOnly: "You can watch this Space." });
     expect(screen.getByText("You can watch this Space.")).toBeTruthy();
     expect(screen.queryByTestId("composer-input")).toBeNull();
+  });
+});
+
+describe("a message that could not be posted", () => {
+  it("comes back into the box, before what was typed since, and says why", async () => {
+    const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
+    let fail!: (e: Error) => void;
+    await setup({ onSend: () => new Promise<void>((_, no) => (fail = no)) });
+    const box = () => screen.getByTestId("composer-input");
+    await fireEvent.changeText(box(), "fix the login");
+    await fireEvent.press(screen.getByLabelText("Send"));
+    expect(box().props.value).toBe("");
+    await fireEvent.changeText(box(), "and the tests");
+    fail(new Error("The computer is asleep"));
+    await waitFor(() => expect(box().props.value).toBe("fix the login\nand the tests"));
+    expect(alert).toHaveBeenCalledWith("Could not send the message", "The computer is asleep");
+    alert.mockRestore();
   });
 });

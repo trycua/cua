@@ -13,7 +13,7 @@ type FindElement = dyn Fn(ElementAddress<'_>, bool) -> Option<(u64, Point)> + Se
 /// A platform made of closures; each test replaces the ones it needs. The
 /// default one has nothing to show.
 struct Platform {
-    screenshot: Box<dyn Fn() -> Result<Vec<u8>, &'static str> + Send + Sync>,
+    screenshot: Box<dyn Fn() -> Result<RgbaFrame, &'static str> + Send + Sync>,
     walk: Box<dyn Fn(StateCaptureBudget) -> Option<Vec<u8>> + Send + Sync>,
     element: Box<FindElement>,
     pixel_point: Box<dyn Fn(f64, f64) -> Point + Send + Sync>,
@@ -35,8 +35,8 @@ impl EvidenceSource for Platform {
         &self,
         _window_id: Option<u64>,
         _pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str> {
-        (self.screenshot)().map(CapturedImage::Png)
+    ) -> Result<RgbaFrame, &'static str> {
+        (self.screenshot)()
     }
 
     fn app_state(
@@ -176,6 +176,15 @@ fn semantic_click_fixture() -> Value {
     })
 }
 
+fn solid_frame(byte: u8, width: u32, height: u32) -> RgbaFrame {
+    RgbaFrame {
+        width,
+        height,
+        format: Default::default(),
+        pixels: vec![byte; (width * height * 4) as usize],
+    }
+}
+
 fn dispatch_pending(root: &Path) -> PendingTurn {
     PendingTurn {
         source: None,
@@ -192,7 +201,8 @@ fn dispatch_pending(root: &Path) -> PendingTurn {
         state_budget: Some(StateCaptureBudget::default()),
         predicted_refusal: None,
         before: TurnCapture {
-            screenshot: Some(crate::image_utils::encode_rgba_to_png(&[0; 24], 3, 2).unwrap()),
+            screenshot: Some(solid_frame(0, 3, 2).into_png().unwrap()),
+            frame: Some(solid_frame(0, 3, 2)),
             state: StateCapture::captured(b"original state".to_vec()),
             ..TurnCapture::default()
         },
@@ -206,7 +216,7 @@ async fn dispatch_capture_is_lazy_exact_private_and_cancel_safe() {
     let root = tempfile::tempdir().unwrap();
     let pending = dispatch_pending(root.path());
     let click = pending.dispatch_click().unwrap();
-    let forbidden = || -> Option<(Vec<u8>, f64, f64)> { panic!("unexpected capture") };
+    let forbidden = || -> Option<(RgbaFrame, f64, f64)> { panic!("unexpected capture") };
     click.capture(903, 901, forbidden);
     click.capture(902, 903, forbidden);
 
@@ -251,21 +261,14 @@ async fn concurrent_dispatches_keep_their_own_images() {
         let click = pending.dispatch_click().unwrap();
         tokio::task::yield_now().await;
         click.capture(902, 901, || {
-            Some((
-                crate::image_utils::encode_rgba_to_png(&[byte; 16], 2, 2).unwrap(),
-                f64::from(byte % 2),
-                1.0,
-            ))
+            Some((solid_frame(byte, 2, 2), f64::from(byte % 2), 1.0))
         });
         tokio::task::yield_now().await;
         let retained = click.capture.lock().unwrap();
-        let DispatchClickCapture::Captured { png, x, y } = &*retained else {
+        let DispatchClickCapture::Captured { frame, x, y } = &*retained else {
             panic!("expected a captured image");
         };
-        assert_eq!(
-            *png,
-            crate::image_utils::encode_rgba_to_png(&[byte; 16], 2, 2).unwrap()
-        );
+        assert_eq!(*frame, solid_frame(byte, 2, 2));
         assert_eq!((*x, *y), (f64::from(byte % 2), 1.0));
     };
     let (first, second) = tokio::join!(
@@ -294,13 +297,10 @@ async fn stale_generation_discards_supplemental_capture() {
             RecordingCaller::default(),
         )
         .unwrap();
-    pending.dispatch_click().unwrap().capture(902, 901, || {
-        Some((
-            crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap(),
-            1.0,
-            1.0,
-        ))
-    });
+    pending
+        .dispatch_click()
+        .unwrap()
+        .capture(902, 901, || Some((solid_frame(255, 2, 2), 1.0, 1.0)));
     session.inner.lock().unwrap().generation += 1;
     session.finish_turn(pending, "discard old generation");
     assert!(!root.path().join("turn-00001/action.json").exists());
@@ -321,7 +321,7 @@ async fn supplemental_click_preserves_before_and_rejects_invalid_capture() {
         let root = tempfile::tempdir().unwrap();
         let pending = dispatch_pending(root.path());
         let original = pending.before.screenshot.clone().unwrap();
-        let source = crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
+        let source = solid_frame(255, 2, 2);
         write_phase_artifacts(root.path(), "before", &pending.before).unwrap();
         let click = pending.dispatch_click().unwrap();
         click.capture(902, 901, || point.map(|(x, y)| (source.clone(), x, y)));
@@ -348,11 +348,11 @@ async fn supplemental_click_preserves_before_and_rejects_invalid_capture() {
             assert_eq!(evidence["click_source"]["status"], "captured");
             assert_eq!(
                 std::fs::read(root.path().join("click_source.png")).unwrap(),
-                source
+                source.clone().into_png().unwrap()
             );
             assert_eq!(
                 std::fs::read(root.path().join("click.png")).unwrap(),
-                crate::image_utils::crosshair_png_bytes(&source, 1.0, 0.5).unwrap(),
+                crate::image_utils::crosshair_png(source, 1.0, 0.5).unwrap(),
             );
         } else {
             assert!(action.get("click_point").is_none());
@@ -362,7 +362,6 @@ async fn supplemental_click_preserves_before_and_rejects_invalid_capture() {
             assert!(!root.path().join("click.png").exists());
         }
     }
-    assert!(!point_in_image(b"invalid PNG", 0.0, 0.0));
 }
 
 /// Pins each dispatch-click outcome to its exact files and evidence: an
@@ -370,13 +369,24 @@ async fn supplemental_click_preserves_before_and_rejects_invalid_capture() {
 /// never falls back to them.
 #[tokio::test]
 async fn dispatch_click_outcomes_write_exact_evidence() {
-    let source = crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
-    type Outcome = Option<Option<(Vec<u8>, f64, f64)>>;
+    let source = solid_frame(255, 2, 2);
+    type Outcome = Option<Option<(RgbaFrame, f64, f64)>>;
     let cases: [(&str, Outcome); 5] = [
         ("unattempted", None),
         ("captured", Some(Some((source.clone(), 1.0, 0.5)))),
         ("missing", Some(None)),
-        ("invalid_png", Some(Some((b"not a png".to_vec(), 0.0, 0.0)))),
+        (
+            "invalid_frame",
+            Some(Some((
+                RgbaFrame {
+                    format: Default::default(),
+                    pixels: vec![0],
+                    ..source.clone()
+                },
+                0.0,
+                0.0,
+            ))),
+        ),
         ("out_of_bounds", Some(Some((source.clone(), 2.0, 0.0)))),
     ];
     for (name, outcome) in cases {
@@ -684,6 +694,7 @@ fn offscreen_semantic_points_are_absent_but_pixel_clicks_still_need_markers() {
                     predicted_refusal: None,
                     before: TurnCapture {
                         screenshot: Some(png.clone()),
+                        frame: Some(solid_frame(0, 2, 2)),
                         ..Default::default()
                     },
                     dispatch_click: None,
@@ -735,9 +746,11 @@ fn turn_capture_brackets_action_and_preserves_post_action_aliases() {
     let platform = Platform {
         // The first capture is the first turn's before image.
         screenshot: Box::new(move || {
-            Ok(frame(u8::from(
-                screenshots.fetch_add(1, Ordering::SeqCst) != 0,
-            )))
+            Ok(solid_frame(
+                u8::from(screenshots.fetch_add(1, Ordering::SeqCst) != 0),
+                100,
+                10,
+            ))
         }),
         walk: Box::new(move |_| {
             let phase = states.fetch_add(1, Ordering::SeqCst);
@@ -2000,8 +2013,8 @@ fn recorder_is_armed_from_start_until_it_is_idle_again() {
     assert!(!session.is_armed());
 }
 
-fn moved_window() -> Vec<u8> {
-    crate::image_utils::encode_rgba_to_png(&[9; 16], 2, 2).unwrap()
+fn moved_window() -> RgbaFrame {
+    solid_frame(9, 2, 2)
 }
 
 type ClickOs = crate::engine::observe::window::tests::Fake<'l'>;
@@ -2191,9 +2204,7 @@ async fn registry_hands_the_recorded_click_through_the_window_guard() {
         },
     );
     registry.recording.observe_with(Arc::new(Platform {
-        screenshot: Box::new(|| {
-            Ok(crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap())
-        }),
+        screenshot: Box::new(|| Ok(solid_frame(255, 2, 2))),
         ..Platform::default()
     }));
     let args = serde_json::json!({"pid": 901, "window_id": 902, "x": 0, "y": 0});
@@ -2224,11 +2235,11 @@ async fn registry_hands_the_recorded_click_through_the_window_guard() {
     );
     assert_eq!(
         std::fs::read(turn.join("click_source.png")).unwrap(),
-        moved_window()
+        moved_window().into_png().unwrap()
     );
     assert_eq!(
         std::fs::read(turn.join("click.png")).unwrap(),
-        crate::image_utils::crosshair_png_bytes(&moved_window(), 1.0, 1.0).unwrap()
+        crate::image_utils::crosshair_png(moved_window(), 1.0, 1.0).unwrap()
     );
     assert!(!root.path().join("turn-00002").exists());
 }

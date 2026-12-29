@@ -24,7 +24,7 @@ use crate::input::Request;
 use crate::routes::{Backend, Outcome};
 use crate::wlr_foreign_toplevel::{active_summary, LiveToplevel, SavePlan};
 use crate::x11::WindowInfo;
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::image_utils::RgbaFrame;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Proxy as _};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1;
@@ -457,17 +457,16 @@ impl WaylandCompositor for Adapter {
         .into()
     }
 
-    fn capture_window(&self, id: u64, _pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window(&self, id: u64, _pid: Option<u32>) -> Outcome<RgbaFrame> {
         crop_attested_window(id, attested_window_crop, || {
             crate::desktop::desktop()
                 .capture_display()
                 .map(|(image, _)| image)
         })
-        .map(CapturedImage::Rgba)
         .into()
     }
 
-    fn capture_display(&self) -> Outcome<CapturedImage> {
+    fn capture_display(&self) -> Outcome<RgbaFrame> {
         oriented_output(capture_output())
     }
 }
@@ -556,7 +555,7 @@ fn attested_window_crop(xid: u64) -> anyhow::Result<Rect> {
 fn crop_attested_window(
     xid: u64,
     wayland_crop: impl FnOnce(u64) -> anyhow::Result<Rect>,
-    display_capture: impl FnOnce() -> anyhow::Result<CapturedImage>,
+    display_capture: impl FnOnce() -> anyhow::Result<RgbaFrame>,
 ) -> anyhow::Result<RgbaFrame> {
     let crop = wayland_crop(xid)?;
     crop_to_rect(
@@ -621,7 +620,7 @@ mod tests {
             },
             || {
                 display_called.set(true);
-                Ok(CapturedImage::Png(vec![9, 9, 9]))
+                anyhow::bail!("unexpected display capture")
             },
         )
         .expect_err("Wayland output pixels cannot prove a window surface");
@@ -633,15 +632,12 @@ mod tests {
 
     #[test]
     fn compositor_attested_visible_wayland_surface_keeps_window_capture() {
-        let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            8,
-            6,
-            image::Rgba([20, 40, 60, 255]),
-        ));
-        let mut encoded = std::io::Cursor::new(Vec::new());
-        source
-            .write_to(&mut encoded, image::ImageFormat::Png)
-            .expect("encode fixture PNG");
+        let source = RgbaFrame {
+            width: 8,
+            height: 6,
+            format: Default::default(),
+            pixels: [20, 40, 60, 255].repeat(48),
+        };
         let cropped = crop_attested_window(
             42,
             |_| {
@@ -652,10 +648,10 @@ mod tests {
                     height: 4,
                 })
             },
-            || Ok(CapturedImage::Png(encoded.into_inner())),
+            || Ok(source),
         )
         .expect("visible compositor-attested Wayland surface should capture");
         assert_eq!((cropped.width, cropped.height), (3, 4));
-        assert_eq!(cropped.rgba, [20, 40, 60, 255].repeat(12));
+        assert_eq!(cropped.pixels, [20, 40, 60, 255].repeat(12));
     }
 }

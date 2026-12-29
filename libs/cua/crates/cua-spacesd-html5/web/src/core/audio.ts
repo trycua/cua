@@ -76,6 +76,9 @@ interface Track {
   stats: AudioTrackStats;
 }
 
+/** Most channels the playout worklet mixes. */
+const MAX_CHANNELS = 8;
+
 const WORKLET_URL = new URL("./audioWorklet.js", import.meta.url);
 
 export class AudioPlayer {
@@ -104,6 +107,8 @@ export class AudioPlayer {
   configure(config: AudioConfigMessage): void {
     if (config.direction !== "down") return;
     this.dropTrack(config.track_id);
+    // Every buffer is sized by this number, which comes from the wire.
+    if (!Number.isInteger(config.channels) || config.channels < 1 || config.channels > MAX_CHANNELS) return;
     const track: Track = {
       config,
       decoder: null,
@@ -259,7 +264,7 @@ export class AudioPlayer {
     const ok = await this.workletReady;
     if (!ok || !this.context || this.tracks.get(track.config.track_id) !== track) return;
     const node = new AudioWorkletNode(this.context, "cua-playout", {
-      outputChannelCount: [Math.max(1, track.config.channels)],
+      outputChannelCount: [track.config.channels],
     });
     node.port.onmessage = (event: MessageEvent<{ type?: string }>) => {
       if (event.data?.type === "underrun") {
@@ -282,10 +287,10 @@ export class AudioPlayer {
     } catch {
       // already closed
     }
-    try {
-      track.node?.disconnect();
-    } catch {
-      // already gone
+    if (track.node) {
+      track.node.port.onmessage = null;
+      track.node.port.postMessage({ type: "stop" });
+      track.node.disconnect();
     }
     this.tracks.delete(trackId);
   }

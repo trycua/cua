@@ -108,9 +108,8 @@ pub async fn hash_files(cache: &Path, paths: &[PathBuf]) -> Result<Vec<(String, 
     if let Some(d) = cache.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let tmp = cache.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&c)?)?;
-    std::fs::rename(&tmp, cache)?;
+    // Exports run at once: each writes its own temporary file.
+    crate::store::write_private(cache, &serde_json::to_vec(&c)?)?;
     Ok(out
         .into_iter()
         .map(|o| o.expect("every file hashed"))
@@ -120,6 +119,27 @@ pub async fn hash_files(cache: &Path, paths: &[PathBuf]) -> Result<Vec<(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exports at once share the cache file: none fails over it, and what is
+    /// left is a whole cache.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn exports_at_once_share_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache.json");
+        for round in 0..20 {
+            let mut tasks = Vec::new();
+            for i in 0..16 {
+                let p = dir.path().join(format!("f{round}-{i}"));
+                std::fs::write(&p, format!("{round} {i}")).unwrap();
+                let cache = cache.clone();
+                tasks.push(tokio::spawn(async move { hash_files(&cache, &[p]).await }));
+            }
+            for t in tasks {
+                t.await.unwrap().unwrap();
+            }
+            serde_json::from_slice::<Cache>(&std::fs::read(&cache).unwrap()).unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn hashes_are_cached_until_the_file_changes() {
@@ -150,5 +170,27 @@ mod tests {
         let h3 = hash_files(&cache, std::slice::from_ref(&a)).await.unwrap();
         assert_eq!(h3[0].0, sha256_file(&a).unwrap());
         assert_eq!(h3[0].1.size, 6);
+    }
+
+    /// Exports at once share the cache file. They used to share its
+    /// temporary file too, and one moved it away from under the other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn exports_at_once_do_not_break_each_others_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("hash-cache.json");
+        let a = dir.path().join("a");
+        std::fs::write(&a, b"hello").unwrap();
+        for _ in 0..40 {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..8 {
+                let (cache, a) = (cache.clone(), a.clone());
+                tasks.spawn(async move { hash_files(&cache, &[a]).await });
+            }
+            while let Some(r) = tasks.join_next().await {
+                r.unwrap().unwrap();
+            }
+        }
+        let c: Cache = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        assert!(c.files.contains_key(&a));
     }
 }

@@ -596,7 +596,7 @@ pub fn has_chromium_descendant(hwnd: u64) -> bool {
     scan.found
 }
 
-fn root_of(hwnd: HWND) -> HWND {
+pub(crate) fn root_of(hwnd: HWND) -> HWND {
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     if root.0.is_null() {
         hwnd

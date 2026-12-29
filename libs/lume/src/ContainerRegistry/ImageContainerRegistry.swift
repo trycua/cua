@@ -442,12 +442,15 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
     }
 
-    /// Removes copies that never finished (staging files) and layer files whose
-    /// size does not match the manifest, so only complete layers are reused.
+    /// Removes copies that never finished (staging files) and layer files that
+    /// do not have the size and digest the manifest states, so only intact
+    /// layers are reused and a damaged one is downloaded again.
     private func pruneUnusableCacheFiles(in cacheDir: URL, manifest: Manifest) {
         let fm = FileManager.default
-        let sizes = Dictionary(
-            manifest.layers.map { ($0.digest.replacingOccurrences(of: ":", with: "_"), $0.size) },
+        let layers = Dictionary(
+            (manifest.layers + [manifest.config].compactMap { $0 }).map {
+                ($0.digest.replacingOccurrences(of: ":", with: "_"), $0)
+            },
             uniquingKeysWith: { first, _ in first })
         guard let names = try? fm.contentsOfDirectory(atPath: cacheDir.path) else { return }
         for name in names {
@@ -456,14 +459,21 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                 || name == Self.assembledDiskName && !hasAssembledDisk(in: cacheDir)
             {
                 try? fm.removeItem(at: path)
-            } else if let expected = sizes[name],
-                let actual = (try? fm.attributesOfItem(atPath: path.path)[.size] as? NSNumber)?
-                    .intValue,
-                actual != expected
-            {
+            } else if let layer = layers[name], !Self.isIntact(path, layer) {
+                Logger.warning(
+                    "A cached layer is damaged; downloading it again",
+                    metadata: ["digest": layer.digest])
                 try? fm.removeItem(at: path)
             }
         }
+    }
+
+    /// Whether the cached file at `path` is still what `layer` describes. Its
+    /// digest was checked before it was cached, but a disk error or a power loss
+    /// can change a file and keep its size.
+    private static func isIntact(_ path: URL, _ layer: Layer) -> Bool {
+        fileSize(path) == UInt64(exactly: layer.size)
+            && (try? PulledImage.requireDigest(layer.digest, of: path)) != nil
     }
 
     private func loadCachedManifest(manifestId: String) -> Manifest? {
@@ -486,7 +496,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         if hasAssembledDisk(in: getImageCacheDirectory(manifestId: manifestId)) { return true }
         return manifest.layers.allSatisfy {
             $0.mediaType == "application/vnd.oci.empty.v1+json"
-                || cachedLayer($0, manifestId: manifestId) != nil
+                || Self.isIntact(getCachedLayerPath(manifestId: manifestId, digest: $0.digest), $0)
         }
     }
 

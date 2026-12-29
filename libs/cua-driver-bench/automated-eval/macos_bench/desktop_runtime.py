@@ -18,7 +18,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 Platform = Literal["macos", "linux"]
 HERE = Path(__file__).resolve().parent
@@ -286,6 +286,8 @@ def deferred_cancel():
 
 
 def stop_group(pid: int) -> None:
+    if pid <= 1 or pid == os.getpgrp():
+        return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pid, sig)
@@ -328,6 +330,18 @@ def record_or_reap(proc: subprocess.Popen, role: str) -> None:
         with contextlib.suppress(OSError):
             proc.wait()
         raise
+
+
+def stop_on_error(proc: subprocess.Popen) -> Callable[..., None]:
+    """For `contextlib.ExitStack.push`: an exception that ends the block (the runner was interrupted, or the
+    prompt could not be sent) stops and reaps the process group, so no agent keeps driving the desktop."""
+
+    def leave(kind: Any, error: Any, traceback: Any) -> None:
+        if kind is not None:
+            stop_group(proc.pid)
+            proc.wait()
+
+    return leave
 
 
 def start_app(

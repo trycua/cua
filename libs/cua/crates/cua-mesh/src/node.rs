@@ -1099,14 +1099,9 @@ impl Mesh {
         self.inner.engine.prefer()
     }
 
-    /// Stops the node.
+    /// Stops the node. Dropping its last [`Mesh`] does too.
     pub fn shutdown(&self) {
-        self.inner.shutdown.cancel();
-        self.inner.endpoint.close(0u32.into(), b"shutdown");
-        self.inner.engine.shutdown();
-        for t in self.inner.udp_services.lock().expect("udp").drain(..) {
-            t.abort();
-        }
+        self.inner.stop();
     }
 }
 
@@ -1131,7 +1126,25 @@ fn stopping(e: &Error, shut_down: bool) -> bool {
     shut_down || matches!(e, Error::Unreachable(m) if m.contains("endpoint stopping"))
 }
 
+/// The coordinator connection runs on its own and would reconnect for good:
+/// a node nobody can use any more (a start that was given up, say) would keep
+/// taking the connection from the next one with the same identity.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl Inner {
+    fn stop(&self) {
+        self.shutdown.cancel();
+        self.endpoint.close(0u32.into(), b"shutdown");
+        self.engine.shutdown();
+        for t in self.udp_services.lock().expect("udp").drain(..) {
+            t.abort();
+        }
+    }
+
     fn control_endpoints(&self) -> Vec<SocketAddr> {
         self.endpoints.lock().expect("endpoints").clone()
     }
@@ -1738,6 +1751,34 @@ async fn udp_server_forward(sock: Arc<VSocket>, target: SocketAddr, flows: UdpFl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start that fails lets go of the UDP port it had bound.
+    #[tokio::test]
+    async fn a_failed_start_releases_its_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let approved = dir.path().join("approved.json");
+        std::fs::write(&approved, b"[\"cut off").unwrap();
+        let port = {
+            let free = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let mut cfg = MeshConfig::new(
+            "http://127.0.0.1:9",
+            NodeKind::Machine,
+            None,
+            crate::static_auth(Vec::new()),
+        );
+        cfg.listen_port = port;
+        cfg.approved_path = Some(approved);
+        Mesh::start(cfg).await.unwrap_err();
+        for _ in 0..50 {
+            if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("port {port} is still bound");
+    }
 
     #[test]
     fn approvals_that_cannot_be_read_are_never_replaced() {

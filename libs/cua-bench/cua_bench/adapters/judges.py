@@ -60,6 +60,13 @@ class OpenAIChat:
         raise RuntimeError("judge: no answer")
 
 
+def _says_success(text: str) -> Optional[bool]:
+    """Whether a verdict reads SUCCESS or NOT SUCCESS; None when it says neither."""
+    if re.search(r"\bUNSUCCESS|\bNOT[\s*_\"'`]+(?:A\s+)?SUCCESS", text):
+        return False
+    return True if re.search(r"\bSUCCESS(?:FUL|FULLY)?\b", text) else None
+
+
 def _png_url(png: bytes) -> dict:
     return {"type": "image_url",
             "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}
@@ -99,9 +106,8 @@ async def webvoyager(task: str, answer: str, screenshots: Sequence[bytes], chat:
          + [_png_url(s) for s in screenshots] + [{"type": "text", "text": "Your verdict:\n"}]},
     ]
     text = await chat(messages)
-    if "NOT SUCCESS" in text:
-        return 0.0
-    return 1.0 if "SUCCESS" in text else None
+    success = _says_success(text)
+    return None if success is None else float(success)
 
 
 # ── Online-Mind2Web WebJudge ──────────────────────────────────────────────
@@ -199,8 +205,11 @@ Action History:
 
 
 async def webjudge(task: str, actions: Sequence[str], screenshots: Sequence[bytes], chat: Chat,
-                   score_threshold: int = 3) -> float:
-    """WebJudge: key points, per-snapshot relevance scores, then the final status."""
+                   score_threshold: int = 3) -> Optional[float]:
+    """WebJudge: key points, per-snapshot relevance scores, then the final status.
+
+    1.0 for ``Status: success``, 0.0 for any other status, None without one.
+    """
     kp = await chat([{"role": "system", "content": WEBJUDGE_KEYPOINTS_SYSTEM},
                      {"role": "user", "content": [{"type": "text", "text": f"Task: {task}"}]}])
     kp = kp.replace("\n\n", "\n")
@@ -233,8 +242,12 @@ async def webjudge(task: str, actions: Sequence[str], screenshots: Sequence[byte
                            thoughts="\n".join(f"{i + 1}. {t}" for i, t in enumerate(thoughts)))
     verdict = await chat([{"role": "system", "content": WEBJUDGE_SYSTEM},
                           {"role": "user", "content": [{"type": "text", "text": text}] + images}])
-    status = verdict.lower().split("status:")[-1]
-    return 1.0 if "success" in status and "failure" not in status else 0.0
+    _, *statuses = re.split(r"\bstatus[\s*_\"'`]*:", verdict.lower())
+    if not statuses:
+        return None
+    status = statuses[-1]
+    success = re.match(r"\W*success(?:ful)?\b", status) and "failure" not in status
+    return 1.0 if success else 0.0
 
 
 # ── WebGym ────────────────────────────────────────────────────────────────
@@ -325,7 +338,7 @@ Evaluation: (MUST end with line "3. Verdict: [SUCCESS or NOT SUCCESS]")"""
 
 def _verdict(text: str) -> bool:
     tail = text.split("Verdict")[-1] if "Verdict" in text else text
-    return "SUCCESS" in tail and "NOT SUCCESS" not in tail
+    return _says_success(tail) is True
 
 
 async def webgym(task: str, reference: Sequence[dict], answer: str, actions: Sequence[str],

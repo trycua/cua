@@ -187,3 +187,79 @@ async fn a_continued_blob_that_does_not_match_its_digest_is_refused_and_dropped(
     );
     server.abort();
 }
+
+/// Answers every blob request with `total` bytes, whatever it was asked.
+async fn flood(total: usize) -> (String, tokio::task::JoinHandle<()>) {
+    let (host, _seen, server) = registry(&vec![b'x'; total], usize::MAX).await;
+    (host, server)
+}
+
+#[tokio::test]
+async fn a_blob_longer_than_its_manifest_says_is_cut_off() {
+    let _g = SERIAL.lock().await;
+    let (host, server) = flood(16 << 20).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("blob");
+    let client = RegistryClient::new(vec![host.clone()]);
+    let reference = format!("{host}/team/disk:1");
+    for size in [0, 1000] {
+        let mut d = descriptor(&vec![b'x'; 16 << 20]);
+        d.size = size;
+        let mut most = 0;
+        let err = client
+            .blob_to_file_with_progress(&reference, &d, &dest, |n| most = most.max(n))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, cua_image::ImageError::Digest { .. }),
+            "{err:?}"
+        );
+        assert!(most <= size, "{most} bytes were written");
+        assert!(!dest.exists() && !dest.with_extension("partial").exists());
+    }
+    // In memory too.
+    let mut d = descriptor(&vec![b'x'; 16 << 20]);
+    d.size = 1000;
+    client.blob_bytes(&reference, &d).await.unwrap_err();
+    server.abort();
+}
+
+/// A size out of a manifest is not memory to set aside: it used to end the
+/// process.
+#[tokio::test]
+async fn a_config_of_an_absurd_size_is_refused() {
+    let _g = SERIAL.lock().await;
+    let blob = b"{}";
+    let (host, _seen, server) = registry(blob, usize::MAX).await;
+    let client = RegistryClient::new(vec![host.clone()]);
+    let reference = format!("{host}/team/disk:1");
+    for size in [u64::MAX, 1 << 50, 17 << 20] {
+        let mut d = descriptor(blob);
+        d.size = size;
+        let e = client.blob_bytes(&reference, &d).await.unwrap_err();
+        assert!(e.to_string().contains("more than"), "{e}");
+    }
+    let got = client.blob_bytes(&reference, &descriptor(blob)).await;
+    assert_eq!(got.unwrap(), blob);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_digest_that_cannot_be_checked_is_refused() {
+    let _g = SERIAL.lock().await;
+    let blob = b"content";
+    let (host, _seen, server) = registry(blob, usize::MAX).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("blob");
+    let mut d = descriptor(blob);
+    // Of other content: nothing noticed.
+    d.digest = format!("sha512:{}", "0".repeat(128));
+    // What an earlier pull left is whole, so nothing is asked for.
+    std::fs::write(dest.with_extension("partial"), blob).unwrap();
+    RegistryClient::new(vec![host.clone()])
+        .blob_to_file(&format!("{host}/team/disk:1"), &d, &dest)
+        .await
+        .unwrap_err();
+    assert!(!dest.exists());
+    server.abort();
+}

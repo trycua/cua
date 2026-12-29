@@ -204,8 +204,12 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
         const view = exportCardView(item.entry.approval?.card ?? null);
         // An answer to an agent needs Face ID or the passcode if it is not recent: a taken phone cannot allow things.
         const answer = async (a: boolean, scope?: "once" | "space") => {
-          if (!(await ensureUnlocked("Answer your agent", usePrefs.getState().requireUnlock && !backend.capabilities.sample))) return;
-          return thread.answer(item.entry.seq, a, scope);
+          try {
+            if (!(await ensureUnlocked("Answer your agent", usePrefs.getState().requireUnlock && !backend.capabilities.sample))) return;
+            await thread.answer(item.entry.seq, a, scope);
+          } catch (e) {
+            Alert.alert("Could not send your answer", e instanceof Error ? e.message : String(e));
+          }
         };
         const approvals = item.answered
           ? null
@@ -478,7 +482,11 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
           onCancelReply={() => setReplyTo(null)}
           onSend={(t, how) => send(t, how)}
           onSendWithScreen={(t) => send(t, "send", true)}
-          onStop={() => backend.stopAgent(spaceId, thread.live[0]?.agent.replace(/^@/, "") ?? thread.members.find((m) => m.status === "working")?.name ?? "")}
+          onStop={() =>
+            void backend
+              .stopAgent(spaceId, runningAgent ?? "")
+              .catch((e: unknown) => Alert.alert("Could not stop the agent", e instanceof Error ? e.message : String(e)))
+          }
         />
       </View>
       <MembersSheet open={members} onClose={() => setMembersOpen(false)} space={space} members={thread.members} />

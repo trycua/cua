@@ -8,12 +8,14 @@ The orchestrator force-deletes any leftover sandboxes after the agent finishes.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import os
 import re
 import shlex
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -215,6 +217,23 @@ def _save_transcript(session_id: str | None, logs_dir: Path, app_id: str, target
         logger.warning("Failed to generate HTML transcript: %s", e)
 
 
+def _ask_model(body: dict) -> str:
+    """The text Bedrock haiku answers ``body`` with. Blocks: the agents share
+    one event loop, so call it in a thread."""
+    import boto3
+
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    client = boto3.client("bedrock-runtime", region_name=region)
+    resp = client.invoke_model(
+        modelId="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        contentType="application/json",
+        accept="application/json",
+        body=json.dumps(body),
+    )
+    result = json.loads(resp["body"].read())
+    return result.get("content", [{}])[0].get("text", "").strip()
+
+
 async def _verify_screenshot(
     screenshot_path: Path, app_name: str, is_cli: bool = False
 ) -> tuple[bool, str]:
@@ -222,17 +241,12 @@ async def _verify_screenshot(
 
     Returns (passed, reason).
     """
-    import boto3
-
     if not screenshot_path.exists():
         return False, "Screenshot file not found"
 
     img_bytes = screenshot_path.read_bytes()
     img_b64 = base64.b64encode(img_bytes).decode("utf-8")
     media_type = "image/jpeg" if screenshot_path.suffix == ".jpg" else "image/png"
-
-    region = os.environ.get("AWS_REGION", "us-east-1")
-    client = boto3.client("bedrock-runtime", region_name=region)
 
     if is_cli:
         verification_text = (
@@ -273,14 +287,7 @@ async def _verify_screenshot(
     }
 
     try:
-        resp = client.invoke_model(
-            modelId="us.anthropic.claude-haiku-4-5-20251001-v1:0",
-            contentType="application/json",
-            accept="application/json",
-            body=json.dumps(body),
-        )
-        result = json.loads(resp["body"].read())
-        text = result.get("content", [{}])[0].get("text", "").strip()
+        text = await asyncio.to_thread(_ask_model, body)
         logger.info("Screenshot verification for %s: %s", app_name, text)
 
         if text.upper().startswith("PASS"):
@@ -297,11 +304,6 @@ async def _verify_metadata_script(script: str, app_name: str) -> tuple[bool, str
 
     Returns (passed, reason).
     """
-    import boto3
-
-    region = os.environ.get("AWS_REGION", "us-east-1")
-    client = boto3.client("bedrock-runtime", region_name=region)
-
     body = {
         "anthropic_version": "bedrock-2023-05-31",
         "max_tokens": 256,
@@ -327,14 +329,7 @@ async def _verify_metadata_script(script: str, app_name: str) -> tuple[bool, str
     }
 
     try:
-        resp = client.invoke_model(
-            modelId="us.anthropic.claude-haiku-4-5-20251001-v1:0",
-            contentType="application/json",
-            accept="application/json",
-            body=json.dumps(body),
-        )
-        result = json.loads(resp["body"].read())
-        text = result.get("content", [{}])[0].get("text", "").strip()
+        text = await asyncio.to_thread(_ask_model, body)
         logger.info("Metadata script verification for %s: %s", app_name, text)
 
         if text.upper().startswith("PASS"):
@@ -379,8 +374,13 @@ async def _read_sandbox_file(sb: Any, path: str) -> bytes:
     return data
 
 
-async def _extract_icon(sb: Any, icon_path: Any, output_dir: Path) -> Path | None:
-    """Copy one icon out of the sandbox into ``output_dir``; return the local path."""
+async def _extract_icon(
+    sb: Any, icon_path: Any, output_dir: Path, taken: Collection[Path] = ()
+) -> Path | None:
+    """Copy one icon out of the sandbox into ``output_dir``; return the local path.
+
+    ``taken`` holds the paths of the icons saved before it, which are kept.
+    """
     if not isinstance(icon_path, str) or not icon_path:
         return None
     data = await _read_sandbox_file(sb, icon_path)
@@ -390,7 +390,12 @@ async def _extract_icon(sb: Any, icon_path: Any, output_dir: Path) -> Path | Non
     ext = Path(icon_path).suffix
     if not re.fullmatch(r"\.[A-Za-z0-9]{1,8}", ext):
         ext = ".png"
-    local_path = output_dir / f"install-icon-{size}x{size}{ext}"
+    stem = f"install-icon-{size}x{size}"
+    local_path = output_dir / f"{stem}{ext}"
+    number = 1
+    while local_path in taken:
+        number += 1
+        local_path = output_dir / f"{stem}-{number}{ext}"
     local_path.write_bytes(data)
     return local_path
 
@@ -675,19 +680,19 @@ def _make_submit_tool(
         # All checks passed — extract icons from sandbox before it gets deleted
         icon_paths = metadata.get("icon_paths", []) if metadata else []
         sb = (sandbox_registry or {}).get(sandbox_name)
-        extracted_icons = []
+        extracted_icons: list[Path] = []
         if sb and isinstance(icon_paths, list) and output_dir:
             for icon_path in icon_paths[:_MAX_ICONS]:
                 try:
-                    saved = await _extract_icon(sb, icon_path, output_dir)
+                    saved = await _extract_icon(sb, icon_path, output_dir, extracted_icons)
                     if saved is not None:
-                        extracted_icons.append(str(saved))
+                        extracted_icons.append(saved)
                         logger.info("Extracted icon: %s → %s", icon_path, saved)
                 except Exception as e:
                     logger.warning("Failed to extract icon %s: %s", icon_path, e)
 
         result["verification_passed"] = True
-        result["extracted_icons"] = extracted_icons
+        result["extracted_icons"] = [str(path) for path in extracted_icons]
         result_holder.append(result)
         return {
             "content": [
@@ -817,7 +822,7 @@ async def create_app_installer(
         await destroy_sandboxes(my_sandboxes)
 
     # Copy session JSONL and convert to HTML transcript
-    _save_transcript(session_id, logs_dir, app_id, target_os)
+    await asyncio.to_thread(_save_transcript, session_id, logs_dir, app_id, target_os)
 
     # Remove per-agent file handler
     agent_logger.removeHandler(file_handler)

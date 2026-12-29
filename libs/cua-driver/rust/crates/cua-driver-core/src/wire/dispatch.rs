@@ -434,8 +434,12 @@ mod tests {
         assert!(target.addresses_window(7) && target.addresses_window(12));
         assert!(!target.addresses_window(9));
         assert_eq!(
-            lanes::Lane::for_text_input("type_text", target.pid),
-            Some(lanes::Lane::Pid(42))
+            lanes::Lane::for_text_input("type_text", target.pid, target.window_id),
+            Some(lanes::Lane::Pid(42, 7))
+        );
+        assert_eq!(
+            lanes::Lane::for_text_input("type_text", target.pid, None),
+            Some(lanes::Lane::Pid(42, 0))
         );
         assert!(!lanes::requires_desktop_coordination("drag", &target, true));
         assert!(lanes::requires_desktop_coordination("drag", &target, false));

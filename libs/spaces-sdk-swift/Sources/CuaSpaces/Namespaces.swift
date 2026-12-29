@@ -154,11 +154,14 @@ public struct SpaceFile: Sendable, Hashable, Identifiable {
         hasher.combine(space.id)
     }
 
-    /// A local URL for this file, fetching it once and caching it.
+    /// A local URL for this file, fetching it once and caching it. Writing,
+    /// uploading or deleting the file through this SDK fetches it again; a
+    /// change made inside the Space is not seen.
     public func url() async throws -> URL {
         if let cached = localURL { return cached }
+        let version = SpaceFileCache.shared.version(of: cachePath, in: space.id)
         let url = try await space.download(path)
-        SpaceFileCache.shared.store(url, for: path, in: space.id)
+        SpaceFileCache.shared.store(url, for: cachePath, in: space.id, ifStill: version)
         return url
     }
 
@@ -167,7 +170,10 @@ public struct SpaceFile: Sendable, Hashable, Identifiable {
     ///
     /// This exists for exactly one reason: `NSItemProvider` needs a file path
     /// at the instant a drag begins and cannot `await`.
-    public var localURL: URL? { SpaceFileCache.shared.url(for: path, in: space.id) }
+    public var localURL: URL? { SpaceFileCache.shared.url(for: cachePath, in: space.id) }
+
+    /// `~/notes.txt` and its full path are one file.
+    private var cachePath: String { space.guestPath(path) }
 
     /// Start the fetch without waiting, so a later drag is a cache hit.
     public func prefetch() {
@@ -188,6 +194,8 @@ final class SpaceFileCache: @unchecked Sendable {
     static let shared = SpaceFileCache()
     private let lock = NSLock()
     private var urls: [String: URL] = [:]
+    /// How often each file was changed through this SDK.
+    private var versions: [String: UInt64] = [:]
 
     private func key(_ path: String, _ space: SpaceID) -> String { "\(space.rawValue)\u{0}\(path)" }
 
@@ -198,9 +206,23 @@ final class SpaceFileCache: @unchecked Sendable {
         return url
     }
 
-    func store(_ url: URL, for path: String, in space: SpaceID) {
+    func version(of path: String, in space: SpaceID) -> UInt64 {
         lock.lock(); defer { lock.unlock() }
+        return versions[key(path, space)] ?? 0
+    }
+
+    /// Keeps a copy fetched at `version`, unless the file changed meanwhile.
+    func store(_ url: URL, for path: String, in space: SpaceID, ifStill version: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        guard versions[key(path, space)] ?? 0 == version else { return }
         urls[key(path, space)] = url
+    }
+
+    /// The file changed in the Space: the local copy is an old one.
+    func invalidate(_ path: String, in space: SpaceID) {
+        lock.lock(); defer { lock.unlock() }
+        urls[key(path, space)] = nil
+        versions[key(path, space), default: 0] += 1
     }
 }
 

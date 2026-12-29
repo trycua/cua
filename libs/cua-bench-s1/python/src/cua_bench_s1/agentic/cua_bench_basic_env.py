@@ -264,18 +264,23 @@ class CuaBenchBasicEnv:
         # caller gets our clean truncation rather than that exception.
         env.max_steps = self.max_steps + 1
 
-        screenshot, task_cfg = await env.reset(task_id=self.task_index)
-        if self.fit_layout:
-            # Only did something on cua-bench's retired `simulated` provider
-            # (clipped window iframes); a no-op on a real desktop. See
-            # `cua_bench_s1.datagen.cua_bench_basic.fit_window_layout`.
-            from ..datagen.cua_bench_basic import fit_window_layout
-
-            pid = _first_window_pid(env.session)
-            if pid is not None:
-                await fit_window_layout(env.session, pid)
-                screenshot = await env.session.screenshot()
+        # Owned from here on: a failed setup still has a sandbox to release.
         self._env = env
+        try:
+            screenshot, task_cfg = await env.reset(task_id=self.task_index)
+            if self.fit_layout:
+                # Only did something on cua-bench's retired `simulated` provider
+                # (clipped window iframes); a no-op on a real desktop. See
+                # `cua_bench_s1.datagen.cua_bench_basic.fit_window_layout`.
+                from ..datagen.cua_bench_basic import fit_window_layout
+
+                pid = _first_window_pid(env.session)
+                if pid is not None:
+                    await fit_window_layout(env.session, pid)
+                    screenshot = await env.session.screenshot()
+        except BaseException:
+            await self.close()
+            raise
         self._task = task_cfg
         self.step_count = 0
         self.done = False
@@ -430,7 +435,7 @@ async def rollout(
     """Drives one full real episode with an async `policy(observation) ->
     action` and returns the real per-episode success/failure signal.
 
-    A policy exception is caught and reported in `EpisodeResult.error` with
+    A policy or evaluator exception is caught and reported in `EpisodeResult.error` with
     `success=False`, rather than crashing a training loop mid-batch -- but it
     is never silently swallowed.
     """
@@ -443,17 +448,15 @@ async def rollout(
         max_steps=max_steps,
     )
     error: str | None = None
-    obs: StepResult | None = None
+    reward: float | None = None
     try:
         obs = await env.reset()
         while not obs.done:
             obs = await env.step(await policy(obs))
+        reward = obs.reward if obs.reward is not None else await env.evaluate()
     except Exception as e:  # noqa: BLE001 - reported, never hidden
         error = f"{type(e).__name__}: {e}"
     finally:
-        reward = obs.reward if obs is not None else None
-        if error is None and obs is not None and obs.reward is None:
-            reward = await env.evaluate()
         await env.close()
 
     return EpisodeResult(

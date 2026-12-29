@@ -5,6 +5,8 @@ python tests/compat/daytona/test_surface.py
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -181,6 +184,43 @@ class UnresolvedSurface(unittest.TestCase):
         py_unk, ts_unk = surface.covered(cov, py_version=None, ts_version="not installed")
         self.assertEqual(py_unk, {"Sandbox.start", "Sandbox.to_dict"})
         self.assertEqual(ts_unk, {"Sandbox.start", "Sandbox.nodeCount", "Sandbox.nodes"})
+
+
+class RustTests(unittest.TestCase):
+    """--check promises that a listed test exists, the gateway's Rust ones too."""
+
+    def _check(self, case: str) -> tuple[int, str]:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import surface
+
+        cov = {"sdk": "0", "rows": [{"area": "a", "status": "implemented", "cases": [case]}]}
+        out = io.StringIO()
+        with (
+            mock.patch.object(surface, "load_cov", lambda: cov),
+            mock.patch.object(surface, "py_surface", lambda _problems: {}),
+            mock.patch.object(surface, "ts_surface", lambda _problems: {}),
+            contextlib.redirect_stdout(out),
+        ):
+            return surface.check(), out.getvalue()
+
+    def test_a_missing_rust_test_is_a_problem(self) -> None:
+        for case in (
+            "rust:daytona_api::no_such_test",
+            "rust:no_such_file",
+            # Exists, but in daytona_api.rs.
+            "rust:daytona_git::lifecycle_follows_the_documented_rules",
+        ):
+            code, out = self._check(case)
+            self.assertEqual(code, 1, case)
+            self.assertIn(f"case {case} does not exist", out)
+
+    def test_an_existing_rust_test_is_accepted(self) -> None:
+        for case in (
+            "rust:daytona_api::lifecycle_follows_the_documented_rules",
+            "rust:daytona_git",
+        ):
+            self.assertEqual(self._check(case)[0], 0, case)
 
 
 if __name__ == "__main__":

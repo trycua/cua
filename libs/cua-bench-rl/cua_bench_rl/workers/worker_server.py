@@ -22,13 +22,15 @@ Environment Variables:
 import argparse
 import asyncio
 import base64
+import concurrent.futures
 import logging
 import math
 import numbers
 import os
+import secrets
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -63,6 +65,8 @@ MAX_ENVS = 2
 
 # Default timeout for inactive environments (seconds)
 DEFAULT_TIMEOUT = 300
+# A request that runs this long is considered hung, and no longer keeps its env alive
+HUNG_REQUEST_TIMEOUT = 3600
 
 
 @dataclass
@@ -76,13 +80,15 @@ class EnvState:
     timeout: int
     last_accessed: float
     instruction: str = ""
+    in_use: int = 0  # Requests running on the env: it is not idle meanwhile
 
 
 # Global state
 env_lock = threading.Lock()
-available_envs: List[int] = list(range(MAX_ENVS - 1, -1, -1))  # [1, 0] for MAX_ENVS=2
-active_envs: List[int] = []
-env_map: Dict[int, EnvState] = {}
+# Ids are random and never reused, also across restarts: a request for an env that was
+# released gets a 404, and never reaches the env of a later episode.
+active_envs: list[int] = []
+env_map: dict[int, EnvState] = {}
 
 # Event loop the envs were created on, recorded by /reset. The timeout checker thread
 # has no running loop, so it schedules env.close() here.
@@ -97,18 +103,18 @@ _reset_lock = asyncio.Lock()
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
-    """Publish the token to local clients while the server runs."""
+    """Publish the token to local clients while the server runs; close the envs after."""
     token = os.environ.get(security.TOKEN_ENV)
     port = os.environ.get(security.PORT_ENV)
-    if not token or not port:
-        yield
-        return
-    path = security.store_token(int(port), token)
-    logger.info("Worker token stored in %s", path)
+    if token and port:
+        path = security.store_token(int(port), token)
+        logger.info("Worker token stored in %s", path)
     try:
         yield
     finally:
-        security.remove_token(int(port), token)
+        if token and port:
+            security.remove_token(int(port), token)
+        await _close_all_envs()
 
 
 # FastAPI app. No CORS middleware: browsers must not be able to read any response.
@@ -210,14 +216,14 @@ class HealthResponse(BaseModel):
 
 # --- Helper Functions ---
 def _get_available_env(timeout: int) -> int:
-    """Get an available environment slot from the pool."""
+    """Take an environment slot and return the new id of its environment."""
     with env_lock:
-        if not available_envs:
+        if len(active_envs) >= MAX_ENVS:
             raise HTTPException(
                 status_code=503,
                 detail=f"No available environments. Max capacity: {MAX_ENVS}",
             )
-        env_id = available_envs.pop()
+        env_id = secrets.randbits(53)  # exact in JSON clients that use doubles
         active_envs.append(env_id)
         return env_id
 
@@ -236,19 +242,17 @@ def _release_env(env_id_or_all: int | str, expired_at: Optional[float] = None) -
                     state = env_map.pop(eid)
                     _close_env_soon(state.env)
                 active_envs.remove(eid)
-                available_envs.append(eid)
         else:
             env_id = int(env_id_or_all)
             if env_id in active_envs:
                 if expired_at is not None:
                     state = env_map.get(env_id)
-                    if state is None or expired_at - state.last_accessed <= state.timeout:
+                    if state is None or not _is_expired(state, expired_at):
                         return
                 if env_id in env_map:
                     state = env_map.pop(env_id)
                     _close_env_soon(state.env)
                 active_envs.remove(env_id)
-                available_envs.append(env_id)
 
 
 def _close_env_soon(env: Any) -> None:
@@ -273,6 +277,16 @@ def _close_env_soon(env: Any) -> None:
     future.add_done_callback(_pending_closes.discard)
 
 
+async def _close_all_envs() -> None:
+    """Close every env, and wait: a sandbox outlives a server that exits first."""
+    _release_env("all")
+    pending = [
+        asyncio.wrap_future(close) if isinstance(close, concurrent.futures.Future) else close
+        for close in list(_pending_closes)
+    ]
+    await asyncio.gather(*pending, return_exceptions=True)
+
+
 async def _close_env_async(env: Any) -> None:
     """Close an environment asynchronously."""
     try:
@@ -281,8 +295,14 @@ async def _close_env_async(env: Any) -> None:
         pass
 
 
-def _get_env(env_id: int) -> EnvState:
-    """Get an environment by ID."""
+def _is_expired(state: EnvState, now: float) -> bool:
+    limit = max(state.timeout, HUNG_REQUEST_TIMEOUT) if state.in_use else state.timeout
+    return now - state.last_accessed > limit
+
+
+@contextmanager
+def _use_env(env_id: int):
+    """Yield an environment by ID, and keep the timeout checker off it meanwhile."""
     with env_lock:
         if env_id not in env_map:
             raise HTTPException(
@@ -290,8 +310,14 @@ def _get_env(env_id: int) -> EnvState:
                 detail=f"Environment {env_id} not found",
             )
         state = env_map[env_id]
+        state.in_use += 1
         state.last_accessed = time.time()
-        return state
+    try:
+        yield state
+    finally:
+        with env_lock:
+            state.in_use -= 1
+            state.last_accessed = time.time()
 
 
 def deserialize_action(action_dict: Dict[str, Any]) -> Action:
@@ -378,8 +404,7 @@ def _timeout_checker():
             expired = [
                 env_id
                 for env_id in active_envs
-                if env_id in env_map
-                and current_time - env_map[env_id].last_accessed > env_map[env_id].timeout
+                if env_id in env_map and _is_expired(env_map[env_id], current_time)
             ]
         for env_id in expired:
             _release_env(env_id, expired_at=current_time)
@@ -477,8 +502,11 @@ async def step(request: StepRequest):
     fails, ``reward`` is None and ``grader_error`` says why: a broken grader says
     nothing about the model, so it must not look like a reward of 0.
     """
-    state = _get_env(request.env_id)
+    with _use_env(request.env_id) as state:
+        return await _step_env(request, state)
 
+
+async def _step_env(request: StepRequest, state: EnvState) -> StepResponse:
     try:
         # Deserialize action
         action = deserialize_action(request.action)
@@ -520,8 +548,11 @@ async def step(request: StepRequest):
 @app.get("/screenshot", response_model=ScreenshotResponse)
 async def get_screenshot(env_id: int):
     """Get the current screenshot from an environment."""
-    state = _get_env(env_id)
+    with _use_env(env_id) as state:
+        return await _screenshot_env(env_id, state)
 
+
+async def _screenshot_env(env_id: int, state: EnvState) -> ScreenshotResponse:
     try:
         if state.env.session is None:
             raise HTTPException(status_code=500, detail="No active session")
@@ -559,7 +590,7 @@ async def health():
     with env_lock:
         return HealthResponse(
             status="ok",
-            available_envs=len(available_envs),
+            available_envs=MAX_ENVS - len(active_envs),
             active_envs=len(active_envs),
             max_envs=MAX_ENVS,
         )

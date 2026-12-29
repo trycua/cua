@@ -297,6 +297,7 @@ fn only_live_labels_get_the_connection_suffix() {
         args["session"].clone()
     };
     assert_eq!(scoped("live-actor"), "live-actor-3f9a12bc");
-    // Browser calls act for the connection's own session.
+    assert_eq!(scoped("packed-browser"), "packed-browser-3f9a12bc");
+    // The transport ID, the unnamed session, stays unchanged.
     assert_eq!(scoped("mcp-first"), "mcp-first");
 }

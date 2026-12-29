@@ -15,9 +15,8 @@ description: >-
   failed), which left the cache empty. When sccache cannot start, cargo simply
   compiles.
 
-  The sccache summary (hit rate, hits, misses, cache size against its cap) is
-  printed at the end of every job by the "Post Run mozilla-actions/sccache-action"
-  step and appears as a "sccache stats" annotation on the run.
+  Read the sccache summary in rust-cache-save when using save-always.
+  Otherwise use the "Post Run mozilla-actions/sccache-action" step.
 
   Do not use this action in release builds that must be reproducible from
   scratch; those keep their own explicit cache settings.

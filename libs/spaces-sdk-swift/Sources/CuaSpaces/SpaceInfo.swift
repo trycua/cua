@@ -306,7 +306,8 @@ public struct StreamEndpoint: Sendable, Hashable {
     /// port now.
     public let driverPort: Int
     /// The media ticket (also in `webSocketURL`). Short-lived and single-use
-    /// per attach, so a cached endpoint is refreshed with `forceRefresh`.
+    /// per attach, so an endpoint already used is replaced with
+    /// `forceRefresh`. One past `expiresAt` is never served from the cache.
     public let token: String
     /// The media WebSocket URL, ticket included (rcdp wire v2).
     public let webSocketURL: String
@@ -318,10 +319,12 @@ public struct StreamEndpoint: Sendable, Hashable {
     public let frameSize: CGSize
     /// Attaching needs extra headers (cloud gateway, daemon passthrough).
     public let needsHeaders: Bool
+    /// When the ticket stops working, when the Space said (60 s by default).
+    public let expiresAt: Date?
 
     public init(host: String, port: Int = 3211, driverPort: Int = 3211, token: String,
                 webSocketURL: String = "", mediaSessionID: String = "", codec: String = "",
-                frameSize: CGSize = .zero, needsHeaders: Bool = false) {
+                frameSize: CGSize = .zero, needsHeaders: Bool = false, expiresAt: Date? = nil) {
         self.host = host
         self.port = port
         self.driverPort = driverPort
@@ -331,6 +334,19 @@ public struct StreamEndpoint: Sendable, Hashable {
         self.codec = codec
         self.frameSize = frameSize
         self.needsHeaders = needsHeaders
+        self.expiresAt = expiresAt
+    }
+
+    /// Whether the ticket still works long enough to dial with.
+    func isUsable(at now: Date = Date()) -> Bool {
+        expiresAt.map { $0.timeIntervalSince(now) > 5 } ?? true
+    }
+
+    static func date(rfc3339 text: String) -> Date? {
+        let parser = ISO8601DateFormatter()
+        if let date = parser.date(from: text) { return date }
+        parser.formatOptions.insert(.withFractionalSeconds)
+        return parser.date(from: text)
     }
 }
 

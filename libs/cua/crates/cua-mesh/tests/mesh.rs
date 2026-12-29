@@ -1019,3 +1019,29 @@ async fn a_changed_role_ends_the_streams_opened_with_the_old_one() {
     client.shutdown();
     machine.shutdown();
 }
+
+/// A node dropped without `shutdown` (a start its caller gave up on) leaves
+/// the coordinator: kept running, it would fight the next node for the
+/// identity they share.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_node_leaves_the_coordinator() {
+    let coordinator = FakeCoordinator::start(Mode::Account).await;
+    let mesh = Mesh::start(MeshConfig::new(
+        coordinator.url.clone(),
+        NodeKind::Client,
+        None,
+        static_auth(Vec::new()),
+    ))
+    .await
+    .unwrap();
+    mesh.wait_ready(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(coordinator.connected(), 1);
+    drop(mesh);
+    for _ in 0..100 {
+        if coordinator.connected() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the dropped node is still connected");
+}

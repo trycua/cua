@@ -12,6 +12,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import torch
+from PIL import Image
 
 # Keep ultralytics and huggingface_hub strictly offline before importing som.
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -420,3 +422,41 @@ def test_load_model_skips_reload_when_already_loaded(
     processor.load_model()
 
     mock_yolo.assert_called_once_with(str(model_file))
+
+
+def _processor_with_model(predict: object, device: str) -> DetectionProcessor:
+    processor = DetectionProcessor(force_device=device)
+    processor.model = MagicMock(name="yolo-instance")
+    processor.model.predict.side_effect = predict
+    return processor
+
+
+@pytest.mark.parametrize(("device", "scales"), [("cpu", 1), ("cuda", 3)])
+def test_detection_that_fails_at_every_scale_raises(device: str, scales: int) -> None:
+    error = RuntimeError("out of memory")
+    processor = _processor_with_model(error, device)
+
+    with pytest.raises(RuntimeError, match="failed at every scale: out of memory") as raised:
+        processor.detect_icons(Image.new("RGB", (100, 100)))
+
+    assert raised.value.__cause__ is error
+    assert processor.model.predict.call_count == scales
+
+
+def test_detection_keeps_the_results_of_the_scales_that_work() -> None:
+    result = MagicMock()
+    result.boxes.conf = torch.tensor([0.9])
+    result.boxes.xyxy = torch.tensor([[10.0, 20.0, 30.0, 40.0]])
+
+    def predict(*, imgsz: int, **_kwargs: object) -> list:
+        if imgsz == 1920:
+            raise RuntimeError("out of memory")
+        return [result]
+
+    (found,) = _processor_with_model(predict, "cuda").detect_icons(Image.new("RGB", (100, 100)))
+    assert found["bbox"] == pytest.approx([0.1, 0.2, 0.3, 0.4])
+
+
+def test_a_screen_without_icons_gives_an_empty_list() -> None:
+    processor = _processor_with_model(lambda **_kwargs: [], "cpu")
+    assert processor.detect_icons(Image.new("RGB", (100, 100))) == []

@@ -14,14 +14,14 @@
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use cua_proto::env::v1::filesystem_service_client::FilesystemServiceClient;
 use cua_proto::env::v1::write_file_request::Message;
 use cua_proto::env::v1::{WriteFileHeader, WriteFileRequest, WriteFileResponse};
 use futures_util::Stream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tonic::transport::Channel;
 use tonic::{Response, Status};
+
+use super::runas::HelperClient;
 
 enum Part {
     Message(WriteFileRequest),
@@ -72,10 +72,7 @@ fn gone() -> Status {
 
 impl RelayedWrite {
     /// Starts the call. The header's path is absolute and its `run_as` empty.
-    pub async fn start(
-        mut client: FilesystemServiceClient<Channel>,
-        header: WriteFileHeader,
-    ) -> Result<Self, Status> {
+    pub async fn start(mut client: HelperClient, header: WriteFileHeader) -> Result<Self, Status> {
         let (tx, rx) = mpsc::channel(8);
         let call = tokio::spawn(async move { client.write_file(Parts { rx, ended: false }).await });
         let mut write = Self { tx, call };

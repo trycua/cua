@@ -272,13 +272,20 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
             "curl -fsSL --retry 5 {INSTALL_SH} | CUA_INSTALL_NONINTERACTIVE=1 sh -s -- --cli-only --no-onboarding --version {}\n",
             env!("CARGO_PKG_VERSION")
         ),
+        // In a new directory only root can enter, so no other user can
+        // replace the file between its check and its use. The subshell's
+        // trap removes it on failure too.
         Source::Tarball { url, sha256 } => format!(
-            "curl -fsSL --retry 5 -o /tmp/cua-linux.tgz {}\n\
-             echo '{sha256}  /tmp/cua-linux.tgz' | sha256sum -c -\n\
-             tar -xzf /tmp/cua-linux.tgz -C /usr/local/bin cua cua-spacesd\n\
-             rm -f /tmp/cua-linux.tgz\n\
+            "(\n\
+             work=\"$(mktemp -d)\"\n\
+             trap 'rm -rf \"${{work:?}}\"' EXIT\n\
+             curl -fsSL --retry 5 -o \"$work/cua-linux.tgz\" {url}\n\
+             printf '%s  %s\\n' {sha256} \"$work/cua-linux.tgz\" | sha256sum -c -\n\
+             tar -xzf \"$work/cua-linux.tgz\" -C /usr/local/bin cua cua-spacesd\n\
+             )\n\
              export CUA_SPACESD_BIN=/usr/local/bin/cua-spacesd\n",
-            sh_quote(url)
+            url = sh_quote(url),
+            sha256 = sh_quote(sha256),
         ),
     };
     let env: String = b
@@ -786,7 +793,11 @@ impl Hosts {
         let Ok(conn) = self.connection(&r.provider) else {
             return false;
         };
-        match api.describe(&conn.at(r), r).await {
+        // Linked to another account by now: nobody here can say.
+        let Ok(there) = conn.reach(r) else {
+            return false;
+        };
+        match api.describe(&there, r).await {
             // Not listed: lost, unless it was only just created (its
             // cloud may not list it yet). A cloud that ended it says
             // "terminated" for a while, which counts at once.
@@ -934,6 +945,19 @@ impl Hosts {
             let name = if req.name.is_empty() {
                 self.next_name(&req.provider)?
             } else {
+                // One name, one host: a removal by name deletes every machine
+                // that has it.
+                if self
+                    .records()?
+                    .iter()
+                    .any(|r| r.extra.get("host") == Some(&req.name))
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "host {} already exists: pick another name, or remove it first \
+                         (`cua cloud hosts rm {}`)",
+                        req.name, req.name
+                    )));
+                }
                 req.name.clone()
             };
             match relay.mint_pairing_code(&name, CODE_TTL_SECS).await {
@@ -990,19 +1014,22 @@ impl Hosts {
             ("kvm".to_string(), t.kvm.to_string()),
             ("quota_pool".to_string(), t.quota_pool.clone()),
         ]);
-        let pending = Resource {
+        let mut pending = Resource {
             provider: req.provider.clone(),
             resource_type: "instance".into(),
             name: resource_name.clone(),
             region: region.clone(),
+            project: conn.project.clone(),
             sandbox: format!("host:{name}"),
             created,
             expires,
             tags: tags.clone(),
             state: "pending".into(),
-            extra: extra.clone(),
+            extra,
             ..Default::default()
         };
+        conn.stamp(&mut pending);
+        let extra = pending.extra.clone();
         // Recorded before the cloud call: a create that dies half way is
         // still found (`cua cloud sweep`); the name is taken from here on.
         if let Err(e) = self.store.record(pending.clone()) {
@@ -1066,6 +1093,7 @@ impl Hosts {
         let mut host = None;
         let mut records = Vec::with_capacity(made.len());
         for mut r in made {
+            conn.stamp(&mut r);
             if r.resource_type == "instance" && host.is_none() {
                 r.sandbox = pending.sandbox.clone();
                 let mut e = extra.clone();
@@ -1239,7 +1267,7 @@ impl Hosts {
         let owner = self.store.owner_id().map_err(Self::io)?;
         for r in recs {
             let api = self.api(&r.provider)?.clone();
-            let conn = self.connection(&r.provider)?.at(&r);
+            let conn = self.connection(&r.provider)?.reach(&r)?;
             // A pending record may still have a machine (its create died, or
             // could not write the id): the cloud knows it by name.
             let machine = if r.pending() {
@@ -1579,6 +1607,89 @@ mod tests {
         let mut b = boot(&Source::Release, &[]);
         b.idle_poweroff_secs = 0;
         assert!(!user_data(&b).contains("cua-idle-poweroff"));
+    }
+
+    /// Runs the tarball install of the first-boot script with stand-ins for
+    /// `curl`, `sha256sum` and `tar` that record what they were given.
+    /// Returns whether it succeeded and the directory of the records.
+    #[cfg(unix)]
+    fn run_tarball_install(source: &Source, checksum_ok: bool) -> (bool, tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let curl = "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = -o ]; then out=$2; shift; fi\n\
+               url=$1; shift\n\
+             done\n\
+             printf %s \"$out\" > out; printf %s \"$url\" > url\n\
+             ls -ld \"$(dirname \"$out\")\" | cut -c1-10 > mode\n\
+             echo archive > \"$out\"\n";
+        let sum = format!("#!/bin/sh\ncat > sum\nexit {}\n", i32::from(!checksum_ok));
+        let tar = "#!/bin/sh\ncat \"$2\" > unpacked\n";
+        for (name, body) in [("curl", curl), ("sha256sum", &sum), ("tar", tar)] {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let ud = user_data(&boot(source, &[]));
+        let (_, rest) = ud.split_once("export CUA_REQUIRE_GVISOR=1\n").unwrap();
+        let (install, _) = rest.split_once("# Your devices reach").unwrap();
+        let status = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("set -euo pipefail\n{install}"))
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .status()
+            .unwrap();
+        (status.success(), dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tarball_is_checked_and_unpacked_in_a_private_directory() {
+        let source = Source::Tarball {
+            url: "https://example.com/cua.tgz?a=1&b=2".into(),
+            sha256: "a".repeat(64),
+        };
+        let mut downloads = Vec::new();
+        for checksum_ok in [true, false] {
+            let (ok, dir) = run_tarball_install(&source, checksum_ok);
+            let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert_eq!(ok, checksum_ok);
+            assert_eq!(read("url"), "https://example.com/cua.tgz?a=1&b=2");
+            assert_eq!(
+                read("mode").trim(),
+                "drwx------",
+                "only its owner may enter"
+            );
+            let out = read("out");
+            assert_eq!(read("sum"), format!("{}  {out}\n", "a".repeat(64)));
+            // Unpacked only after the check, and removed either way.
+            assert_eq!(dir.path().join("unpacked").exists(), checksum_ok);
+            let private = std::path::Path::new(&out).parent().unwrap();
+            assert!(!private.exists(), "{} is left behind", private.display());
+            downloads.push(out);
+        }
+        assert_ne!(downloads[0], downloads[1], "a new directory every time");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tarball_source_never_runs_as_a_command() {
+        let url = "https://example.com/a'; touch owned; '";
+        let sha256 = "b'; touch owned; echo '";
+        let source = Source::Tarball {
+            url: url.into(),
+            sha256: sha256.into(),
+        };
+        let (ok, dir) = run_tarball_install(&source, true);
+        assert!(!dir.path().join("owned").exists());
+        assert!(ok);
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("url"), url);
+        assert!(read("sum").starts_with(&format!("{sha256}  /")));
     }
 
     /// A full linked region falls back to the provider's nearby ones,

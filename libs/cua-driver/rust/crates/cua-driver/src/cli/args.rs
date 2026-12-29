@@ -4,6 +4,7 @@
 //! Every command and option. The doc comments are the `--help` text and the
 //! generated reference pages (`cua-driver dump-docs`).
 
+use crate::release_channel::ReleaseChannel;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::error::{ContextKind, ContextValue};
 use clap::{value_parser, Args, Parser, Subcommand};
@@ -45,6 +46,10 @@ Examples:
   # Connect to a daemon on an explicit socket
   cua-driver mcp --socket /tmp/cua-driver.sock")]
     Mcp(McpOptions),
+
+    /// Earlier spelling of `mcp --pid`.
+    #[command(hide = true, mut_arg("pid", |pid| pid.required(true)))]
+    Live(McpOptions),
 
     /// Run Cua Driver as a long-running daemon.
     ///
@@ -211,20 +216,149 @@ Examples:
         command: TelemetryCommand,
     },
 
+    /// Check for an update and optionally apply it.
+    ///
+    /// --apply runs the canonical installer script for this platform, pinned to
+    /// the version the check found. A Driver that pacman, pip or a host app
+    /// installed reports how to update it instead.
+    #[command(after_help = "\
+Examples:
+  # Check and print the install command
+  cua-driver update
+  # Install the latest release
+  cua-driver update --apply")]
+    Update {
+        /// Download and install the latest release when one is available.
+        #[arg(long)]
+        apply: bool,
+        /// Emit the structured update-state payload.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Check whether a newer cua-driver release is available.
+    ///
+    /// Read-only. Exits non-zero only when the lookup fails and no cached
+    /// answer can stand in.
+    #[command(after_help = "\
+Examples:
+  # Check for a newer release
+  cua-driver check-update
+  # Check now, as JSON
+  cua-driver check-update --json --no-cache")]
+    CheckUpdate {
+        /// Emit a machine-readable JSON payload.
+        #[arg(long)]
+        json: bool,
+        /// Skip the 1-hour on-disk cache and look up the latest release again.
+        #[arg(long)]
+        no_cache: bool,
+    },
+
+    /// Inspect or change the stable/nightly update channel.
+    ///
+    /// Selection is persistent but never installs by itself; use cua-driver
+    /// update --apply after changing it. Without a subcommand, shows the
+    /// channels.
+    #[command(
+        after_help = "Examples:\n  # Show the selected release channel\n  cua-driver channel"
+    )]
+    Channel {
+        /// Emit machine-readable channel state.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: Option<ChannelCommand>,
+    },
+
+    /// Connect Claude Code, Codex, Cursor and Factory Droid to Cua Driver.
+    ///
+    /// Registers one server named cua-driver with each agent found (through the
+    /// agent's own CLI, or by merging into Cursor's or Droid's mcp.json without
+    /// touching other entries) and installs the skill pack. For Droid it also
+    /// rates each action tool medium in ~/.factory/settings.json, so `droid exec
+    /// --auto medium` runs them. An agent already connected, including under the
+    /// older Claude Code name cua-computer-use, is left alone, so it is safe to
+    /// run again. An agent whose cua-driver server launches a different Cua
+    /// Driver, such as the one inside Cua Spaces, is reported and left as is
+    /// unless --replace is given. One agent failing does not stop the others;
+    /// the exit code is non-zero only when an agent was found and none could be
+    /// connected.
+    #[command(after_help = "\
+Examples:
+  # Connect every agent found on this computer
+  cua-driver connect
+  # Show what would change for Claude Code
+  cua-driver connect claude --dry-run
+  # Print the result for each agent as JSON
+  cua-driver connect --json
+  # Switch agents that use another Cua Driver to this one
+  cua-driver connect --replace")]
+    Connect(ConnectArgs),
+
+    /// Print the MCP setup for one client and install its skill pack.
+    ///
+    /// Clients: claude, codex, cursor, antigravity, openclaw, opencode, hermes,
+    /// pi, prime-agent, qwen, droid, zcode and deepseek-harness. Without one,
+    /// prints a generic mcpServers entry. A named client also gets the
+    /// cua-driver skill pack (not qwen, droid or zcode, which have no skills
+    /// folder), and one line on stderr says where.
+    #[command(after_help = "\
+Examples:
+  # Print a generic mcpServers entry
+  cua-driver mcp-config
+  # Print setup for Codex and install its skill pack
+  cua-driver mcp-config codex
+  # Print setup for Codex only
+  cua-driver mcp-config --client codex --no-skills")]
+    McpConfig(McpConfigArgs),
+
+    /// Install, update, inspect, or remove the optional agent skill pack.
+    ///
+    /// Without a subcommand, reports the state of the pack and its links.
+    #[command(after_help = "Examples:\n  # Report skill-pack state\n  cua-driver skills")]
+    Skills {
+        #[command(subcommand)]
+        command: Option<SkillsCommand>,
+    },
+
     /// Check permissions, the desktop backend, the daemon and screen capture.
     ///
-    /// Exits non-zero when any check is an error.
+    /// Exits non-zero when any check is an error. On macOS it also warns about
+    /// other copies of CuaDriver.app that macOS can launch instead of the
+    /// installed one.
     #[command(after_help = "\
 Examples:
   # Run the checks
   cua-driver doctor
   # Emit the report as JSON
-  cua-driver doctor --json")]
-    Doctor {
-        /// Emit the report as JSON.
-        #[arg(long)]
-        json: bool,
-    },
+  cua-driver doctor --json
+  # Make macOS forget extra copies of the app (deletes no files)
+  cua-driver doctor --fix")]
+    Doctor(DoctorArgs),
+
+    /// Alias of `cua-driver doctor`.
+    ///
+    /// Runs the same probes with the same exit code. The installers call it as
+    /// their last step.
+    #[command(after_help = "\
+Examples:
+  # Run the checks
+  cua-driver test
+  # Emit the report as JSON
+  cua-driver test --json")]
+    Test(DoctorArgs),
+
+    /// Alias of `cua-driver doctor`.
+    ///
+    /// Prints the same report.
+    #[command(after_help = "\
+Examples:
+  # Print the report to paste into an issue
+  cua-driver diagnose
+  # Emit the report as JSON
+  cua-driver diagnose --json")]
+    Diagnose(DoctorArgs),
 
     /// Manage platform-native daemon autostart.
     ///
@@ -261,6 +395,19 @@ Examples:
     Perception {
         #[command(subcommand)]
         command: PerceptionCommand,
+    },
+
+    /// Emit a stable JSON description of the CLI surface.
+    ///
+    /// Consumers can use this instead of hardcoding launch arguments such as
+    /// the MCP invocation.
+    #[command(
+        after_help = "Examples:\n  # Print the CLI surface as JSON\n  cua-driver manifest --pretty"
+    )]
+    Manifest {
+        /// Pretty-print JSON.
+        #[arg(short, long)]
+        pretty: bool,
     },
 
     /// Output machine-readable CLI and MCP documentation JSON.
@@ -409,6 +556,9 @@ pub struct McpOptions {
         conflicts_with_all = ["socket", "text_only", "legacy_mcp", "embedded", "grants", "allow_foreground"],
     )]
     pub pid: Option<u32>,
+    /// Earlier spelling of the packed surface in a runtime this process owns.
+    #[arg(long = "live", hide = true, conflicts_with_all = ["socket", "text_only", "legacy_mcp", "embedded"])]
+    pub explicit_live: bool,
     /// Allow explicit app focus, foreground input and screen crops, in a
     /// runtime this process owns. Default delivery is background.
     #[arg(long, conflicts_with_all = ["socket", "text_only", "legacy_mcp", "embedded"])]
@@ -458,16 +608,16 @@ impl McpOptions {
                 quality: self.image_quality,
             },
         };
-        (grant != Grant::default()).then_some(grant)
+        (self.explicit_live || grant != Grant::default()).then_some(grant)
     }
 
-    /// Foreground input needs a runtime in this process.
+    /// Foreground input and `--live` need a runtime in this process.
     pub fn owns_runtime(&self) -> bool {
-        self.direct || self.foreground
+        self.direct || self.foreground || self.explicit_live
     }
 
     pub(super) fn foreground_direct_warning(&self, macos: bool) -> Option<&'static str> {
-        (macos && self.foreground && !self.direct && self.pid.is_none()).then_some(
+        (macos && self.foreground && !self.direct && !self.explicit_live && self.pid.is_none()).then_some(
             "cua-driver mcp: --foreground forces a direct runtime on macOS (TCC permissions attach \
              to this host process instead of CuaDriver.app). Use --allow-foreground instead for \
              daemon-backed prompt focus with CuaDriver.app TCC attribution, or pass --direct \
@@ -554,7 +704,7 @@ pub struct CallArgs {
     pub tool: String,
     /// JSON object for the tool input schema. If omitted, stdin is read when
     /// piped.
-    #[arg(value_name = "json-args")]
+    #[arg(id = "json-args", value_name = "json-args")]
     pub json: Option<String>,
     /// Write the first image content block from the response to this path.
     #[arg(long, value_name = "PATH")]
@@ -584,6 +734,116 @@ pub struct RevokeArgs {
     pub browser: Vec<String>,
     #[command(flatten)]
     pub daemon: DaemonArgs,
+}
+
+#[derive(Debug, Default, Subcommand)]
+pub enum ChannelCommand {
+    /// Show the selected and current release channels. The default subcommand.
+    #[default]
+    #[command(
+        visible_alias = "show",
+        after_help = "Examples:\n  # Show the channels as JSON\n  cua-driver channel status --json"
+    )]
+    Status,
+    /// Save stable or nightly as the update channel.
+    #[command(
+        after_help = "Examples:\n  # Follow nightly builds (then run update --apply)\n  cua-driver channel set nightly"
+    )]
+    Set {
+        /// Release channel.
+        #[arg(
+            value_name = "channel",
+            value_parser = PossibleValuesParser::new(["stable", "nightly"])
+                .try_map(|name| name.parse::<ReleaseChannel>()),
+        )]
+        channel: ReleaseChannel,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ConnectArgs {
+    /// Connect only these agents (claude, codex, cursor or droid). Default:
+    /// every agent found.
+    #[arg(value_name = "clients")]
+    pub clients: Vec<String>,
+    /// Same as naming the agent. Repeat for several.
+    #[arg(long = "client", value_name = "CLIENT")]
+    pub client: Vec<String>,
+    /// Show what would be connected without changing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Switch an agent that uses another Cua Driver, such as the one inside Cua
+    /// Spaces, to this one.
+    #[arg(long)]
+    pub replace: bool,
+    /// Emit machine-readable output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct McpConfigArgs {
+    /// Client to print configuration for.
+    #[arg(value_name = "client")]
+    pub name: Option<String>,
+    /// Same as naming the client.
+    #[arg(long, value_name = "CLIENT", conflicts_with = "name")]
+    pub client: Option<String>,
+    /// Do not install the cua-driver skill pack for the client.
+    #[arg(long)]
+    pub no_skills: bool,
+}
+
+/// Where the skill pack comes from and how much of it to keep.
+#[derive(Debug, Args)]
+pub struct SkillsFetchArgs {
+    /// Fetch from the main branch instead of the tagged release.
+    #[arg(long, value_name = "BRANCH", value_parser = ["main"])]
+    pub from: Option<String>,
+    /// Keep platform-specific skill files for every platform.
+    #[arg(long)]
+    pub all_platforms: bool,
+}
+
+#[derive(Debug, Default, Subcommand)]
+pub enum SkillsCommand {
+    /// Fetch the versioned skill pack and link detected agents.
+    #[command(after_help = "\
+Examples:
+  # Install the skill pack and link detected agents
+  cua-driver skills install
+  # Install the latest skill pack from main
+  cua-driver skills install --from main")]
+    Install {
+        #[command(flatten)]
+        fetch: SkillsFetchArgs,
+        /// Re-fetch the skill pack even when a local copy exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Refresh the local skill pack and links.
+    #[command(
+        after_help = "Examples:\n  # Refresh the skill pack and links\n  cua-driver skills update"
+    )]
+    Update(SkillsFetchArgs),
+    /// Remove agent skill links.
+    #[command(
+        after_help = "Examples:\n  # Remove the links and the local copy\n  cua-driver skills uninstall --all"
+    )]
+    Uninstall {
+        /// Also delete the local skill-pack copy.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Report local skill-pack and per-agent link state. The default subcommand.
+    #[default]
+    #[command(
+        after_help = "Examples:\n  # Report skill-pack and link state\n  cua-driver skills status"
+    )]
+    Status,
+    /// Print the local skill-pack path.
+    #[command(after_help = "Examples:\n  # Print the skill-pack path\n  cua-driver skills path")]
+    Path,
 }
 
 #[derive(Debug, Default, Subcommand)]
@@ -856,6 +1116,17 @@ Examples:
     Reset,
 }
 
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Emit the report as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// On macOS, make LaunchServices forget every other copy of
+    /// CuaDriver.app. No files are deleted.
+    #[arg(long)]
+    pub fix: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum TelemetryCommand {
     /// Persistently enable telemetry.
@@ -872,6 +1143,22 @@ pub enum TelemetryCommand {
     )]
     Status {
         /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a sample of an event. Sends nothing.
+    ///
+    /// The sample has the properties the event carries, with fixed example
+    /// values and no installation ID. Most of these are only ever counted in
+    /// cua_driver_daily_summary.
+    #[command(
+        after_help = "Examples:\n  # See what the daily summary contains\n  cua-driver telemetry inspect cua_driver_daily_summary"
+    )]
+    Inspect {
+        /// Event name.
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(crate::telemetry::EVENTS))]
+        event: String,
+        /// Emit JSON. The output is always JSON.
         #[arg(long)]
         json: bool,
     },

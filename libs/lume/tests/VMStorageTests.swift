@@ -276,6 +276,13 @@ struct VMStorageTests {
         #expect(try fixture.directories() == ["source"])
     }
 
+    @Test("a VM directory error says what went wrong")
+    func directoryErrorMessage() {
+        let error: Error = VMDirectoryError.diskOperationFailed("could not sync VM directory")
+        #expect(
+            error.localizedDescription == "Disk operation failed: could not sync VM directory")
+    }
+
     // MARK: - Create, delete and rename through the controller
 
     @Test("a failed create removes only its own directory")

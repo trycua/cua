@@ -878,14 +878,19 @@ public final class LiveSpacesBackend: SpacesBackend, @unchecked Sendable {
     }
 
     public func setTreeBudget(id: String, limits: [String: Any]) async throws -> [String: Any] {
+        Self.budgetJSON(try await cua.spaces().setTreeBudget(space: id, limits: Self.budgetLimits(limits)))
+    }
+
+    /// The page's limits as the SDK's. A number past what a field holds is the
+    /// most it holds; for memory, the largest whole number the page itself holds exactly.
+    static func budgetLimits(_ limits: [String: Any]) -> CuaSDK.TreeBudgetLimits {
         let n = { (k: String) -> Double? in (limits[k] as? NSNumber).map(\.doubleValue).flatMap { $0 >= 0 && $0.isFinite ? $0 : nil } }
-        let l = CuaSDK.TreeBudgetLimits(
+        return CuaSDK.TreeBudgetLimits(
             maxSpaces: n("maxSpaces").map { UInt32(min($0, Double(UInt32.max))) },
             maxVcpus: n("maxVcpus").map { UInt32(min($0, Double(UInt32.max))) },
-            maxMemoryMb: n("maxMemoryMb").map { UInt64($0) },
+            maxMemoryMb: n("maxMemoryMb").map { UInt64(min($0, 9_007_199_254_740_991)) },
             usdPerHour: n("usdPerHour"),
             usdTotal: n("usdTotal"))
-        return Self.budgetJSON(try await cua.spaces().setTreeBudget(space: id, limits: l))
     }
 
     public func services(id: String) async throws -> [[String: Any]] {

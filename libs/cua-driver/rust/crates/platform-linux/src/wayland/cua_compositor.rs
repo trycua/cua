@@ -16,7 +16,7 @@ use crate::routes::Outcome;
 use crate::x11::WindowInfo;
 use anyhow::Context as _;
 use cua_driver_core::drag_path::DragPath;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
 use std::time::Duration;
 
 // ── Nested cua-compositor injection ────────────────────────────────────────
@@ -757,9 +757,8 @@ impl WaylandCompositor for Adapter {
         })
     }
 
-    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<RgbaFrame> {
         super::cua_compositor_capture::capture(id, pid)
-            .map(CapturedImage::Rgba)
             .map_err(|error| surface_identity_unproven(id, format!("cua-compositor: {error:#}")))
             .into()
     }

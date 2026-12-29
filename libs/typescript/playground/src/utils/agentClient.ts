@@ -78,8 +78,8 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * Run one agent step.
  *
  * A step can click, type or send, so it is repeated automatically only after 429 or 503, where the
- * server declined to handle it. A lost connection, a timeout, 502, 504 or an unreadable reply can
- * all follow a step that already ran, so those are thrown for the user to decide on.
+ * server declined to handle it. A lost connection, a timeout, 408, 409, 502, 504 or an unreadable
+ * reply can all follow a step that already ran, so those are thrown for the user to decide on.
  */
 export async function createAgentResponse(
   agentUrl: string,
@@ -118,7 +118,10 @@ export async function createAgentResponse(
       await delay(RETRY_BASE_DELAY_MS * 2 ** attempt, signal);
       continue;
     }
-    if (declined || response.status < 500) {
+    // 409 is the usual answer while the same idempotency key is still being handled, and a proxy can
+    // send 408 for a step it already passed on.
+    const outcomeUnknown = response.status === 408 || response.status === 409;
+    if (declined || (response.status < 500 && !outcomeUnknown)) {
       throw new AgentRequestRejectedError(message);
     }
     throw new Error(message);

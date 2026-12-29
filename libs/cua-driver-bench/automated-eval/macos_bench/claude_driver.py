@@ -12,6 +12,7 @@ for arm A the host loop only forwards the prompt and records events. Any other h
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import claude_arms as ca
-from desktop_runtime import record_or_reap
+from desktop_runtime import record_or_reap, stop_on_error
 from desktop_runtime import stop_group as kill_group
 
 ELICIT_APP = re.compile(r'Allow Computer Use to use "(.+)"\?')
@@ -63,6 +64,7 @@ def run_claude(
         stream_path.open("w", encoding="utf-8") as stream,
         stderr_path.open("wb") as err,
         elicitation_path.open("w", encoding="utf-8") as elog,
+        contextlib.ExitStack() as cleanup,
     ):
         token_fd = ca.open_token_fd()
         if token_fd is not None:
@@ -84,6 +86,7 @@ def run_claude(
             if token_fd is not None:
                 os.close(token_fd)
         record_or_reap(proc, "claude")
+        cleanup.push(stop_on_error(proc))
         lock = threading.Lock()
 
         def send(obj: dict[str, Any]) -> None:

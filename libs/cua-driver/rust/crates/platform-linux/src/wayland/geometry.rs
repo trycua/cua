@@ -6,8 +6,8 @@
 
 use super::frame::valid_dimensions;
 use super::shm;
-use crate::capture::{pixels, rgba_frame};
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use crate::capture::rgba_frame;
+use cua_driver_core::image_utils::RgbaFrame;
 
 /// A rectangle in the compositor's global logical layout, or in the pixels
 /// of one captured output.
@@ -101,10 +101,7 @@ pub(super) fn fit_window(
         return Ok(frame);
     }
     shm::packed_len(width, height)?;
-    let pixels = pixels(CapturedImage::Rgba(frame))?;
-    Ok(rgba_frame(image::imageops::resize(
-        &pixels, width, height, filter,
-    )))
+    frame.map_to_geometry((width, height), filter)
 }
 
 /// The part of `image` that `rect` covers, `rect` given in its pixels.

@@ -17,7 +17,7 @@ ABSTAIN_ACTIONS = frozenset({"abstain", "skip"})
 def _choice(record: Mapping[str, Any]) -> tuple[str, int | str | None]:
     action = str(record.get("action", "abstain"))
     if action in ABSTAIN_ACTIONS:
-        action = "abstain"
+        return "abstain", None  # a target means nothing when nothing is done
     target = record.get("target", record.get("entity_index"))
     return action, target
 
@@ -29,6 +29,16 @@ def _acceptable(record: Mapping[str, Any]) -> set[tuple[str, int | str | None]]:
     return {_choice(option) for option in alternatives}
 
 
+def _by_id(records: Iterable[Mapping[str, Any]], kind: str) -> dict[str, Mapping[str, Any]]:
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for record in records:
+        case_id = str(record["id"])
+        if case_id in by_id:
+            raise ValueError(f"{kind} contain a duplicate id: {case_id}")
+        by_id[case_id] = record
+    return by_id
+
+
 def evaluate_predictions(
     gold: Iterable[Mapping[str, Any]],
     predictions: Iterable[Mapping[str, Any]],
@@ -37,11 +47,12 @@ def evaluate_predictions(
 
     Missing predictions count as abstentions. Multiple acceptable gold choices
     let an evaluation represent an intentionally ambiguous target without
-    arbitrarily declaring one equivalent target wrong.
+    arbitrarily declaring one equivalent target wrong. An id that occurs twice
+    is an error: which of its records counts would depend on their order.
     """
 
-    gold_by_id = {str(record["id"]): record for record in gold}
-    predictions_by_id = {str(record["id"]): record for record in predictions}
+    gold_by_id = _by_id(gold, "gold records")
+    predictions_by_id = _by_id(predictions, "predictions")
     unknown = sorted(set(predictions_by_id) - set(gold_by_id))
     if unknown:
         raise ValueError(f"predictions contain unknown ids: {unknown}")

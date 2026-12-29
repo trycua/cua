@@ -572,12 +572,13 @@ pub fn note_routes(dirs: &JobDirs, job: &JobSpec, routed: &RoutedPeers) {
     jobdir::append(&dirs.output_log(&job.job_id, job.attempt), notes.as_bytes());
 }
 
-/// The member's result file (its tail, at most `max_output_bytes`), read
-/// on the host from its work directory: a regular file in it, never what a
-/// link the member made names.
+/// The member's result file, read on the host from its work directory: a
+/// regular file in it, never what a link the member made names. Of a file
+/// over `max_output_bytes` it is the tail and one byte more, so the runner
+/// that cuts it to size sees that it was cut and says so.
 pub fn read_result(dirs: &JobDirs, job: &JobSpec) -> Result<Vec<u8>, String> {
     let work = dirs.work_dir(&job.job_id, job.attempt);
-    let keep = u64::from(job.max_output_bytes);
+    let keep = u64::from(job.max_output_bytes) + 1;
     let read = || {
         use std::io::{Read as _, Seek as _, SeekFrom};
         let mut file = beneath::open_file(&work, &job.result_path)?;
@@ -655,6 +656,33 @@ mod tests {
         assert_eq!(read_result(&dirs, &job).unwrap(), b"r");
     }
 
+    /// A result over the limit comes back as more than the limit, so the
+    /// runner's cut marks it truncated; one at the limit is whole.
+    #[test]
+    fn a_result_over_the_limit_is_known_to_be_cut() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = JobDirs::new(home.path());
+        let job = JobSpec {
+            job_id: "j".into(),
+            attempt: 1,
+            argv: vec!["true".into()],
+            result_path: "out.bin".into(),
+            max_output_bytes: 4,
+            ..Default::default()
+        };
+        dirs.prepare(&job, false).unwrap();
+        let file = dirs.work_dir("j", 1).join("out.bin");
+        for (written, kept, cut) in [("full", "full", false), ("a longer one", " one", true)] {
+            std::fs::write(&file, written).unwrap();
+            let read = read_result(&dirs, &job).unwrap();
+            assert_eq!(
+                crate::model::tail(read, 4),
+                (kept.as_bytes().to_vec(), cut),
+                "{written}"
+            );
+        }
+    }
+
     /// A result is a file of the job's own work directory, and only its tail
     /// is read.
     #[cfg(unix)]
@@ -692,7 +720,7 @@ mod tests {
         std::fs::create_dir(work.join("out")).unwrap();
         std::fs::write(work.join("out/r"), b"head-tail").unwrap();
         job.result_path = "out/r".into();
-        assert_eq!(read_result(&dirs, &job).unwrap(), b"tail");
+        assert_eq!(read_result(&dirs, &job).unwrap(), b"-tail");
     }
 
     /// The stream is cut while the command runs; by the time the member

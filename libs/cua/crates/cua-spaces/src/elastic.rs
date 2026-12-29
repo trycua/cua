@@ -1120,8 +1120,9 @@ impl Spaces {
         if let (Some(r), Some(g)) = (requests.first(), groups.first()) {
             let image = canonical_image_of(&r.image);
             let cpus = g.per.millicpus.div_ceil(1000).max(1) as u32;
+            // Unknown: the room they hold is just not offered.
             let held = crate::prewarm::held(
-                &crate::prewarm::load(self.home_dir()),
+                &crate::prewarm::load(self.home_dir()).unwrap_or_default(),
                 now(),
                 Some((&image, &r.kind, cpus, g.per.memory_mb)),
             );
@@ -2213,7 +2214,13 @@ impl Spaces {
         let t = now();
         let mut idle_since = idle_since_of(&self.elastic_ledger());
         // Machines holding a live prewarm's Spaces are in use.
-        let prewarmed = crate::prewarm::held(&crate::prewarm::load(self.home_dir()), t, None);
+        let prewarmed = match crate::prewarm::load(self.home_dir()) {
+            Ok(all) => crate::prewarm::held(&all, t, None),
+            Err(e) => {
+                tracing::warn!("no pool host is scaled in: the prewarms here are not known: {e}");
+                return Ok(vec![]);
+            }
+        };
         // Hosts a create is still reaching (a host that just joined).
         let creating = self.inner.elastic.inner.lock().unwrap().creating.clone();
         // The Spaces this home reaches through each host.

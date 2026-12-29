@@ -283,6 +283,7 @@ mod deep {
 ///
 /// `namespace` is the full extended-attribute prefix whose values are
 /// attached to each event as `FsEvent.metadata` (see [`super::xattr`]).
+/// Blocking.
 pub fn arm(
     path: &Path,
     recursive: bool,
@@ -290,6 +291,8 @@ pub fn arm(
     namespace: &str,
     sink: Arc<dyn Fn(WatchMessage) + Send + Sync>,
 ) -> notify::Result<ArmedWatch> {
+    #[cfg(test)]
+    super::offworker::testing::blocks();
     let mode = if recursive {
         RecursiveMode::Recursive
     } else {

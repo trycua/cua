@@ -49,6 +49,9 @@ pub struct Acct {
     /// Make each security group lookup slow (ms), so concurrent callers
     /// all see no group before any create lands.
     pub describe_delay_ms: u64,
+    /// Answer each filtered listing with an empty first page and a token, as
+    /// EC2 may.
+    pub paged: bool,
 }
 
 /// A route table of the fake.
@@ -195,6 +198,21 @@ async fn handle(State(s): State<S>, body: Bytes) -> axum::response::Response {
         } else {
             error(StatusCode::PRECONDITION_FAILED, "DryRunOperation")
         };
+    }
+    let by_id = p.keys().any(|k| k.contains("Id.1"));
+    if a.paged && !by_id && !p.contains_key("NextToken") {
+        let set = match action.as_str() {
+            "DescribeInstances" => "reservationSet",
+            "DescribeSecurityGroups" => "securityGroupInfo",
+            "DescribeVpcs" => "vpcSet",
+            "DescribeSubnets" => "subnetSet",
+            "DescribeRouteTables" => "routeTableSet",
+            "DescribeInternetGateways" => "internetGatewaySet",
+            _ => "",
+        };
+        if !set.is_empty() {
+            return ec2(&action, &format!("<{set}/><nextToken>page-2</nextToken>"));
+        }
     }
     match action.as_str() {
         "GetCallerIdentity" => xml("<GetCallerIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><GetCallerIdentityResult><Arn>arn:aws:sts::111122223333:assumed-role/Admin/ada</Arn><UserId>X</UserId><Account>111122223333</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></GetCallerIdentityResponse>".into()),

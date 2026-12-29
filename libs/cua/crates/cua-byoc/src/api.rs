@@ -82,8 +82,8 @@ impl std::fmt::Debug for Secret {
 /// that take a token ask it before their own local sources.
 #[async_trait]
 pub trait SecretSource: Send + Sync + 'static {
-    /// `None`: `provider`'s connection is not sealed (use the local
-    /// token). `Some(Err)`: it is, and could not be opened here (the
+    /// `None`: `provider`'s connection is not sealed (a call for one that
+    /// is, is refused). `Some(Err)`: it is, and could not be opened here (the
     /// error says why); a local token is then not used in its place.
     async fn secret(&self, provider: &str) -> Option<Result<Secret>>;
 
@@ -265,4 +265,42 @@ pub(crate) fn retry_backoff(n: u32) -> Option<std::time::Duration> {
 #[cfg_attr(not(any(feature = "gcp", feature = "azure")), allow(dead_code))]
 pub(crate) fn retryable_status(status: u16, idempotent: bool) -> bool {
     matches!(status, 429 | 503) || (idempotent && matches!(status, 500 | 502 | 504))
+}
+
+/// Why a sealed connection's call is refused when nothing here opens its
+/// token.
+#[cfg(any(feature = "hetzner", feature = "modal"))]
+pub(crate) fn cannot_unseal(cloud: &str) -> Error {
+    Error::ContribNotConfigured(format!(
+        "{cloud}: this link's token is sealed to the account's devices and cannot be opened here: \
+         connect it again with `cua cloud connect {cloud}`"
+    ))
+}
+
+/// The JSON of an answer: `Null` when it has no body (a 204). A success that
+/// was cut off or is not JSON is an error: read as `Null`, a listing would
+/// say "nothing there" of machines that still run.
+#[cfg(any(feature = "gcp", feature = "azure", feature = "hetzner"))]
+pub(crate) async fn json_body(
+    resp: reqwest::Response,
+    cloud: &str,
+    what: &str,
+) -> Result<serde_json::Value> {
+    use serde_json::Value;
+    let status = resp.status();
+    let parsed = match resp.bytes().await {
+        Ok(b) if b.iter().all(u8::is_ascii_whitespace) => Ok(Value::Null),
+        Ok(b) => serde_json::from_slice(&b).map_err(|_| "it is not JSON".to_string()),
+        Err(e) => Err(e.without_url().to_string()),
+    };
+    match parsed {
+        Ok(v) => Ok(v),
+        // The status alone says it failed.
+        Err(_) if !status.is_success() => Ok(Value::Null),
+        Err(e) => Err(cloud_err(
+            cloud,
+            what,
+            format!("the answer (HTTP {status}) could not be read: {e}"),
+        )),
+    }
 }

@@ -234,6 +234,17 @@ def covered(
     return py, ts
 
 
+def rust_test_exists(case: str) -> bool:
+    """`rust:<file>::<fn>` or `rust:<file>`: a wire test of the gateway."""
+    name, _, fn = case.removeprefix("rust:").partition("::")
+    crate = os.path.join(HERE, "..", "..", "..", "libs", "cua", "crates", "cua-compat")
+    path = os.path.join(crate, "tests", f"{name}.rs")
+    if not os.path.isfile(path):
+        return False
+    with open(path, encoding="utf-8") as f:
+        return not fn or re.search(rf"\bfn\s+{re.escape(fn)}\s*\(", f.read()) is not None
+
+
 def check() -> int:
     cov = load_cov()
     cases = {c["id"] for c in json.load(open(os.path.join(HERE, "cases.json")))}
@@ -266,7 +277,7 @@ def check() -> int:
         if row["status"] == "native-error" and not row.get("reason"):
             problems.append(f"row {row['area']}: native-error without a reason")
         for c in row.get("cases", []):
-            if c not in cases and not c.startswith("rust:"):
+            if c not in cases and not (c.startswith("rust:") and rust_test_exists(c)):
                 problems.append(f"row {row['area']}: case {c} does not exist")
     for p in problems:
         print("COVERAGE", p)

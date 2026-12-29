@@ -622,8 +622,11 @@ impl AgentKeys {
     }
 
     /// A small item kept beside the keys (what a person chose, not a secret).
-    pub(crate) fn aux_load(&self, name: &str) -> Option<Vec<u8>> {
-        self.store.as_ref()?.load_secret(name).ok().flatten()
+    pub(crate) fn aux_load(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        match &self.store {
+            Some(store) => store.load_secret(name).map_err(store_err),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn aux_save(&self, name: &str, bytes: &[u8]) -> Result<()> {
@@ -704,7 +707,7 @@ impl AgentKeys {
     /// Off unless they did: a saved Claude Code or ChatGPT sign-in then stays
     /// on This Mac, and other computers sign in themselves.
     pub fn copy_sign_in(&self) -> bool {
-        self.aux_load(COPY_SIGN_IN_ITEM).as_deref() == Some(b"on".as_slice())
+        matches!(self.aux_load(COPY_SIGN_IN_ITEM), Ok(Some(v)) if v == b"on")
     }
 
     /// Turns "Copy my sign-in to my other computers" on or off.

@@ -193,3 +193,20 @@ func mcpDocumentationListsTools() throws {
     let first = (object?["tools"] as? [[String: Any]])?.first
     #expect(first?["input_schema"] != nil)
 }
+
+// MARK: - The HTTP API reference matches the request bodies the server decodes
+
+@Test("The stop and suspend endpoints document every field their request bodies accept")
+func apiDocumentationCoversStopAndSuspendBodies() throws {
+    let bodies: [(path: String, body: Any)] = [
+        ("/lume/vms/:name/stop", StopVMRequest()),
+        ("/lume/vms/:name/suspend", SuspendVMRequest()),
+    ]
+    for (path, body) in bodies {
+        let endpoint = try #require(
+            APIDocExtractor.extractAll().endpoints.first { $0.method == "POST" && $0.path == path })
+        let documented = Swift.Set((endpoint.requestBody?.fields ?? []).map(\.name))
+        let accepted = Swift.Set(Mirror(reflecting: body).children.compactMap(\.label))
+        #expect(documented == accepted, "\(path)")
+    }
+}

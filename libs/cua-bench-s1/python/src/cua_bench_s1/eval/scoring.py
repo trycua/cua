@@ -3,12 +3,14 @@ calibration (ECE), and a composite score combining accuracy/calibration/speed.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from ..task import CuaTask
 from .adapter import option_key
 
 VALID_TOL = 1e-3
+TIE = "<tie>"  # recorded as the prediction when two or more options share the top probability
 
 
 @dataclass
@@ -42,18 +44,26 @@ def _elements_and_actions(task: CuaTask) -> dict[str, list[str]]:
 
 def validate_distribution(task: CuaTask, probs: dict[str, float]) -> tuple[bool, str | None]:
     """Fail-closed: an adapter's output must cover EXACTLY the task's option
-    set (no missing keys, no extras), all probabilities non-negative, and each
+    set (no missing keys, no extras), all probabilities finite and non-negative, and each
     element's own options must sum to ~1 (each element's action choice is a
     separate categorical decision, not one distribution over the whole page).
     Anything else is invalid; invalid counts as fully wrong in `score_task`,
     never as a runner error to skip."""
+    if not isinstance(probs, dict):
+        return False, f"not a dict of probabilities: {type(probs).__name__}"
     by_element = _elements_and_actions(task)
     expected_keys = {option_key(eid, a) for eid, actions in by_element.items() for a in actions}
     got_keys = set(probs.keys())
     if got_keys != expected_keys:
         missing = expected_keys - got_keys
         extra = got_keys - expected_keys
-        return False, f"option-key mismatch: missing={sorted(missing)[:5]} extra={sorted(extra)[:5]}"
+        return False, f"option-key mismatch: missing={sorted(missing)[:5]} extra={sorted(extra, key=str)[:5]}"
+    try:
+        finite = all(math.isfinite(v) for v in probs.values())
+    except (TypeError, ValueError, OverflowError) as exc:
+        return False, f"not a number: {exc}"
+    if not finite:
+        return False, "non-finite probability"
     if any(v < -1e-9 for v in probs.values()):
         return False, "negative probability"
     for eid, actions in by_element.items():
@@ -75,7 +85,12 @@ def score_task(task: CuaTask, probs: dict[str, float], latency_s: float | None =
     confidences = []
     for eid, actions in by_element.items():
         scored = {a: probs[option_key(eid, a)] for a in actions}
-        argmax_action = max(scored, key=scored.get)
+        confidence = max(scored.values())
+        top = [a for a, p in scored.items() if p == confidence]
+        # A tie is not an answer. Taking the first option would credit an
+        # adapter that says nothing (uniform output), because generators often
+        # list the gold action first.
+        argmax_action = top[0] if len(top) == 1 else TIE
         if eid not in task.expected:
             # `task.expected` is documented (task.py) to cover every element
             # in `task.options` -- a missing entry means the task itself is
@@ -91,7 +106,7 @@ def score_task(task: CuaTask, probs: dict[str, float], latency_s: float | None =
         per_element_correct[eid] = argmax_action == gold
         per_element_predicted[eid] = argmax_action
         per_element_gold[eid] = gold
-        confidences.append(scored[argmax_action])
+        confidences.append(confidence)
     correct = all(per_element_correct.values())
     confidence = sum(confidences) / len(confidences) if confidences else 0.0
     return TaskResult(task.id, True, correct, per_element_correct, confidence, latency_s, None,

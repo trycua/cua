@@ -110,6 +110,89 @@ struct DesktopCoverTests {
         #expect(store.entries.isEmpty)
     }
 
+    /// Answers the test gives by hand, in the order they were asked for.
+    @MainActor
+    final class Answers {
+        private(set) var waiting: [CheckedContinuation<SpaceThumbnailData?, Never>] = []
+
+        func ask() async -> SpaceThumbnailData? { await withCheckedContinuation { waiting.append($0) } }
+
+        /// Until `count` requests wait (bounded).
+        func until(_ count: Int) async {
+            for _ in 0..<1000 where waiting.count < count { await Task.yield() }
+            #expect(waiting.count == count)
+        }
+
+        func answer(_ i: Int, width: Int, at: Date) {
+            let image = DesktopCoverTests.bitmap(width, 10).tiffRepresentation!
+            waiting[i].resume(returning: SpaceThumbnailData(image: image, capturedAt: at))
+        }
+    }
+
+    /// A deleted Space's picture does not come back with an answer that was
+    /// on its way, nor show on a Space made again under the same name.
+    @Test func aRemovedSpacesLateAnswerIsDropped() async {
+        let store = SpaceThumbnails()
+        let answers = Answers()
+        store.fetch = { _, _ in await answers.ask() }
+        let now = Date()
+        let old = Task { await store.refresh("s1", maxAge: 15) }
+        await answers.until(1)
+        store.remove("s1")
+        let next = Task { await store.refresh("s1", maxAge: 15) }
+        await answers.until(2)
+        guard answers.waiting.count == 2 else {
+            answers.answer(0, width: 20, at: now)
+            return
+        }
+        answers.answer(0, width: 20, at: now)
+        _ = await old.value
+        #expect(store.entries["s1"] == nil, "the old desktop stays gone")
+        answers.answer(1, width: 30, at: now.addingTimeInterval(-5))
+        #expect(await next.value?.size.width == 30)
+    }
+
+    /// The same when the Space left the list before its first image came.
+    @Test func aSpaceGoneFromTheListDropsItsLateAnswer() async {
+        let store = SpaceThumbnails()
+        let answers = Answers()
+        store.fetch = { _, _ in await answers.ask() }
+        let asked = Task { await store.refresh("s1", maxAge: 15) }
+        await answers.until(1)
+        store.retain([])
+        answers.answer(0, width: 20, at: Date())
+        #expect(await asked.value == nil)
+        #expect(store.entries.isEmpty)
+    }
+
+    @Test func aSpaceMadeAgainIsWarmedAgain() async {
+        let store = SpaceThumbnails()
+        var asked: [String] = []
+        store.fetch = { id, _ in
+            asked.append(id)
+            return nil
+        }
+        await store.warm(["s1"])
+        store.remove("s1")
+        await store.warm(["s1"])
+        store.retain([])
+        await store.warm(["s1"])
+        #expect(asked == ["s1", "s1", "s1"])
+    }
+
+    /// A Space deleted from another computer leaves the list, and its
+    /// picture goes with it.
+    @Test func aRefreshForgetsThePicturesOfSpacesNoLongerListed() async throws {
+        let model = ViewModelTests().makeModel()
+        await model.refresh()
+        let listed = try #require(model.spaces.first?.id)
+        model.thumbnails.set(listed, DesktopCoverTests.bitmap(20, 10))
+        model.thumbnails.set("local:gone", DesktopCoverTests.bitmap(20, 10))
+        await model.refresh(fresh: true)
+        #expect(model.thumbnails.entries["local:gone"] == nil)
+        #expect(model.thumbnails.entries[listed] != nil)
+    }
+
     /// The store never holds more than its byte cap, however many Spaces
     /// or refreshes come through: the least recently used image goes first.
     @Test func theStoreStaysWithinItsByteCap() {

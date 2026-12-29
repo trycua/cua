@@ -471,8 +471,7 @@ def tag_step():
     assert preflight["outputs"]["certified"] == "${{ steps.certification.outputs.certified }}"
     step = preflight["steps"][-1]
     assert step["id"] == "certification"
-    assert step["if"] == jobs["request-staging-smoke"]["if"]
-    assert f" && {step['if']} && " in jobs["staging-gate"]["if"]
+    assert preflight["steps"][0]["env"]["CAN_PUBLISH"] == "${{ " + step["if"] + " }}"
     assert f" && {step['if']} && " in jobs["release"]["if"]
     assert "release-control/.github/scripts/cua_driver_certification.py tag" in step["run"]
     return step["run"]

@@ -707,11 +707,22 @@ impl<O: Os> Session<O> {
                 || command
                     .window_input()
                     .is_some_and(|input| self.os.independent_window_input(input));
-            if lanes.desktop.is_none() && requires_desktop_coordination(name, target, independent) {
+            let turn = window.and_then(|w| self.os.window_turn(w));
+            if lanes.desktop.is_none() {
+                let off_desktop = !requires_desktop_coordination(name, target, independent)
+                    && match turn {
+                        Some(turn) => lanes.admit_off_desktop(turn).await?,
+                        None => true,
+                    };
+                if off_desktop {
+                    return Ok(lanes);
+                }
                 lanes.admit(Lane::Desktop).await?
             }
-            if let Some(turn) = window.and_then(|w| self.os.window_turn(w)) {
-                lanes.admit(Lane::Window(turn)).await?
+            match turn {
+                Some(turn) => lanes.admit(Lane::Window(turn)).await?,
+                None if window.is_none() => lanes.admit_every_window().await?,
+                None => {}
             }
         }
         Ok(lanes)
@@ -1414,5 +1425,20 @@ resources:
             drop(lanes);
             turn.await.unwrap();
         }
+
+        let typing = decoded(
+            &session.os,
+            Operation::TypeText,
+            with(json!({"text": "hello"}), &in_window),
+        );
+        let typist = session.lanes(&typing).await.unwrap();
+        let enter = json!({"key": "return", "scope": "desktop"});
+        let enter = decoded(&session.os, Operation::PressKey, enter);
+        let mut waiting = std::pin::pin!(session.lanes(&enter));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        drop(typist);
+        let _enter = waiting.await.unwrap();
+        let mut next = std::pin::pin!(session.lanes(&typing));
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
     }
 }

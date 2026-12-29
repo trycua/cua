@@ -82,8 +82,10 @@ impl Lane {
 /// 2. [`Lane::Desktop`] next, when the action needs the shared desktop lane.
 /// 3. [`Lane::Window`] last, on an OS whose background keyboard input can
 ///    leave the desktop lane. Every physical action on a window takes it, so
-///    none interleaves with that input. A call that holds only a window never
-///    waits for the desktop.
+///    none interleaves with that input. Input that names no window can reach
+///    any, so it takes every window in use and sends new input to the desktop
+///    lane meanwhile. A call that holds only a window never waits for another
+///    lane.
 ///
 /// Browser tools take no desktop lane: they are not physical desktop actions,
 /// so [`requires_desktop_coordination`] is false for them. The browser
@@ -106,15 +108,32 @@ impl InputAdmission {
             Lane::Pid(pid, window) => self.pid = Some(PidLane::claim(pid, window)?),
             Lane::Desktop => self.desktop = Some(DesktopCall::acquire().await?),
             Lane::Window(window) => {
-                let held = window_lane(window).acquire().await?;
-                self.window = Some(WindowCall(Some(WindowLease(held))));
+                let lane = window_lanes().get(window);
+                self.window = Some(WindowCall::acquire(vec![lane], None).await?);
             }
         }
         Ok(())
     }
 
+    /// Admit input to `window` that needs no desktop lane, or say that it has
+    /// to take that lane after all.
+    pub(crate) async fn admit_off_desktop(&mut self, window: u64) -> Result<bool, ToolResult> {
+        let Some(lane) = window_lanes().get_off_desktop(window) else {
+            return Ok(false);
+        };
+        self.window = Some(WindowCall::acquire(vec![lane], None).await?);
+        Ok(true)
+    }
+
+    /// Admit input that names no window and may reach any of them.
+    pub(crate) async fn admit_every_window(&mut self) -> Result<(), ToolResult> {
+        let (closed, lanes) = window_lanes().close();
+        self.window = Some(WindowCall::acquire(lanes, Some(closed)).await?);
+        Ok(())
+    }
+
     pub(crate) fn window_lease(&self) -> Option<WindowLease> {
-        self.window.as_ref()?.0.clone()
+        Some(self.window.as_ref()?.0.clone())
     }
 }
 
@@ -182,20 +201,60 @@ fn desktop_lane() -> &'static Arc<InputLane> {
     LANE.get_or_init(|| Arc::new(InputLane::new(Lane::Desktop, STALE_LANE_WAIT)))
 }
 
-/// The lane of one window, shared for as long as a call holds or awaits it.
-fn window_lane(window: u64) -> Arc<InputLane> {
-    static LANES: OnceLock<Mutex<HashMap<u64, Weak<InputLane>>>> = OnceLock::new();
-    let mut lanes = LANES
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    lanes.retain(|_, lane| lane.strong_count() > 0);
-    if let Some(lane) = lanes.get(&window).and_then(Weak::upgrade) {
-        return lane;
+/// The lanes of the windows that calls hold or await.
+#[derive(Default)]
+struct WindowLanes(Mutex<OpenWindows>);
+
+#[derive(Default)]
+struct OpenWindows {
+    lanes: HashMap<u64, Weak<InputLane>>,
+    /// Alive while input that names no window waits or runs.
+    closed: Weak<()>,
+}
+
+fn window_lanes() -> &'static WindowLanes {
+    static LANES: OnceLock<WindowLanes> = OnceLock::new();
+    LANES.get_or_init(WindowLanes::default)
+}
+
+impl WindowLanes {
+    fn open(&self) -> std::sync::MutexGuard<'_, OpenWindows> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    let lane = Arc::new(InputLane::new(Lane::Window(window), STALE_LANE_WAIT));
-    lanes.insert(window, Arc::downgrade(&lane));
-    lane
+
+    fn get(&self, window: u64) -> Arc<InputLane> {
+        self.open().lane(window)
+    }
+
+    /// `None` while input that names no window waits or runs.
+    fn get_off_desktop(&self, window: u64) -> Option<Arc<InputLane>> {
+        let mut open = self.open();
+        (open.closed.strong_count() == 0).then(|| open.lane(window))
+    }
+
+    /// Send new input to the desktop lane until the token drops, and return
+    /// the lanes of the input already admitted.
+    fn close(&self) -> (Arc<()>, Vec<Arc<InputLane>>) {
+        let mut open = self.open();
+        let closed = open.closed.upgrade().unwrap_or_default();
+        open.closed = Arc::downgrade(&closed);
+        let lanes = open.lanes.values().filter_map(Weak::upgrade).collect();
+        (closed, lanes)
+    }
+}
+
+impl OpenWindows {
+    fn lane(&mut self, window: u64) -> Arc<InputLane> {
+        self.lanes.retain(|_, lane| lane.strong_count() > 0);
+        if let Some(lane) = self.lanes.get(&window).and_then(Weak::upgrade) {
+            return lane;
+        }
+        let lane = Arc::new(InputLane::new(Lane::Window(window), STALE_LANE_WAIT));
+        self.lanes.insert(window, Arc::downgrade(&lane));
+        lane
+    }
 }
 
 fn lock_state(state: &Mutex<LaneState>) -> std::sync::MutexGuard<'_, LaneState> {
@@ -266,7 +325,7 @@ impl InputLane {
     }
 }
 
-/// It owns its lane, so [`window_lane`] cannot replace one that is still held.
+/// It owns its lane, so [`WindowLanes`] cannot replace one that is still held.
 /// The guard unlocks the lane before the lane is let go.
 struct HeldLane {
     _guard: tokio::sync::OwnedMutexGuard<()>,
@@ -364,18 +423,37 @@ impl Drop for DesktopCall {
     }
 }
 
-/// One physical action's hold on its window. The call's
+/// One physical action's hold on its window, or on every window. The call's
 /// [`Dispatch`](crate::desktop_state::Dispatch) hands a clone to each blocking
-/// worker, so the window stays busy until the last of them stops.
+/// worker, so the windows stay busy until the last of them stops.
 #[derive(Clone)]
-pub(crate) struct WindowLease(Arc<HeldLane>);
+pub(crate) struct WindowLease {
+    held: Vec<Arc<HeldLane>>,
+    _closed: Option<Arc<()>>,
+}
 
-/// The dispatching call's own hold on its window, like [`DesktopCall`].
-struct WindowCall(Option<WindowLease>);
+/// The dispatching call's own hold on its windows, like [`DesktopCall`].
+struct WindowCall(WindowLease);
+
+impl WindowCall {
+    async fn acquire(
+        lanes: Vec<Arc<InputLane>>,
+        closed: Option<Arc<()>>,
+    ) -> Result<Self, ToolResult> {
+        let mut call = Self(WindowLease {
+            held: Vec::with_capacity(lanes.len()),
+            _closed: closed,
+        });
+        for lane in lanes {
+            call.0.held.push(lane.acquire().await?);
+        }
+        Ok(call)
+    }
+}
 
 impl Drop for WindowCall {
     fn drop(&mut self) {
-        if let Some(WindowLease(held)) = self.0.take() {
+        for held in self.0.held.drain(..) {
             held.end_call()
         }
     }
@@ -404,7 +482,7 @@ pub(crate) fn requires_desktop_coordination(
 
 #[cfg(test)]
 mod tests {
-    use super::{window_lane, InputAdmission, Lane, STALE_LANE_WAIT};
+    use super::{InputAdmission, Lane, WindowCall, WindowLanes, STALE_LANE_WAIT};
     use crate::desktop_state::{spawn_blocking, Dispatch};
     use std::time::Duration;
     use tokio::time::timeout;
@@ -456,47 +534,66 @@ mod tests {
             .expect_err("a window overlaps a whole-process claim");
     }
 
-    async fn turn(window: u64) -> InputAdmission {
-        let mut admission = InputAdmission::default();
-        admission.admit(Lane::Window(window)).await.unwrap();
-        admission
+    async fn turn(lanes: &WindowLanes, window: u64) -> WindowCall {
+        let lanes = vec![lanes.get(window)];
+        WindowCall::acquire(lanes, None).await.unwrap()
     }
 
     #[tokio::test]
     async fn actions_in_one_window_take_turns_and_other_windows_do_not_wait() {
-        let (window, other) = (8_675_421, 8_675_422);
-        let held = turn(window).await;
+        let lanes = WindowLanes::default();
+        let held = turn(&lanes, 1).await;
         let soon = Duration::from_millis(50);
-        assert!(timeout(soon, turn(window)).await.is_err());
-        assert!(timeout(soon, turn(other)).await.is_ok());
+        assert!(timeout(soon, turn(&lanes, 1)).await.is_err());
+        assert!(timeout(soon, turn(&lanes, 2)).await.is_ok());
         drop(held);
-        assert!(timeout(soon, turn(window)).await.is_ok());
+        assert!(timeout(soon, turn(&lanes, 1)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn input_that_names_no_window_waits_for_every_window_and_admits_none() {
+        let lanes = WindowLanes::default();
+        let typing = [turn(&lanes, 1).await, turn(&lanes, 2).await];
+        let (closed, open) = lanes.close();
+        let every = WindowCall::acquire(open, Some(closed));
+        tokio::pin!(every);
+        for typist in typing {
+            assert!(futures_util::poll!(every.as_mut()).is_pending());
+            assert!(lanes.get_off_desktop(3).is_none());
+            drop(typist);
+        }
+        let every = every.await.unwrap();
+        let worker = every.0.clone();
+        drop(every);
+        assert!(lanes.get_off_desktop(3).is_none(), "its worker still runs");
+        drop(worker);
+        assert!(lanes.get_off_desktop(3).is_some());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_worker_that_outlives_its_call_keeps_the_window_busy() {
+        let lanes = WindowLanes::default();
         let window = 8_675_423;
-        let call = turn(window).await;
+        let call = turn(&lanes, window).await;
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let worker = Dispatch::current()
-            .holding(call.window_lease())
+            .holding(Some(call.0.clone()))
             .run(|| spawn_blocking(move || stopped.recv()));
-        let lane = std::sync::Arc::downgrade(&window_lane(window));
+        let lane = std::sync::Arc::downgrade(&lanes.get(window));
         drop(call);
         assert!(
-            std::ptr::eq(lane.as_ptr(), &*window_lane(window)),
+            std::ptr::eq(lane.as_ptr(), &*lanes.get(window)),
             "a lane still held is never replaced"
         );
 
-        let mut next = InputAdmission::default();
         {
-            let waiting = next.admit(Lane::Window(window));
+            let waiting = WindowCall::acquire(vec![lanes.get(window)], None);
             tokio::pin!(waiting);
             assert!(futures_util::poll!(waiting.as_mut()).is_pending());
             tokio::time::advance(STALE_LANE_WAIT - Duration::from_millis(1)).await;
             assert!(futures_util::poll!(waiting.as_mut()).is_pending());
             tokio::time::advance(Duration::from_millis(1)).await;
-            let refusal = waiting.await.unwrap_err().structured_content.unwrap();
+            let refusal = waiting.await.err().unwrap().structured_content.unwrap();
             assert_eq!(refusal["refusal"]["code"], "input_busy");
             assert_eq!(
                 refusal["refusal"]["lane"],
@@ -506,8 +603,7 @@ mod tests {
 
         stop.send(()).unwrap();
         worker.await.unwrap().unwrap();
-        next.admit(Lane::Window(window)).await.unwrap();
-        drop(next);
+        drop(turn(&lanes, window).await);
         assert!(lane.upgrade().is_none(), "an idle lane is forgotten");
     }
 }

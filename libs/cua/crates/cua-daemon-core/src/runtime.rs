@@ -945,6 +945,42 @@ impl Runtime {
         Ok(run)
     }
 
+    /// Whether the Space of this computer that `key` named at `then_ms` is
+    /// gone, or another one has its name by now. Anything that cannot be told
+    /// (a store or an engine that does not answer, a Space elsewhere) is not
+    /// gone.
+    #[cfg(feature = "spaces")]
+    pub(crate) async fn space_gone_since(&self, key: &str, then_ms: u64) -> bool {
+        /// A clock set back a little between a Space and its share.
+        const SLACK: Duration = Duration::from_secs(5);
+        self.evict_if_stale(key).await;
+        if !matches!(SandboxRef::parse(key), Ok(SandboxRef::Local { .. })) {
+            return false;
+        }
+        match self.incarnation(key) {
+            Incarnation::Is(mark) => {
+                let created = mark.split('|').next().unwrap_or_default();
+                let then = SystemTime::UNIX_EPOCH + Duration::from_millis(then_ms);
+                humantime::parse_rfc3339_weak(&created.replace("+00:00", "Z"))
+                    .is_ok_and(|at| at > then + SLACK)
+            }
+            Incarnation::Other => false,
+            Incarnation::Absent => {
+                let state = self.inner.sandboxes.state();
+                let file = state.dir().join(format!("{}.json", Self::state_name(key)));
+                let no_file = matches!(file.try_exists(), Ok(false));
+                let held = self.inner.handles.lock().unwrap().contains_key(key);
+                no_file
+                    && !held
+                    && matches!(self.inner.spaces.registry().get(key), Ok(None))
+                    && matches!(
+                        self.inner.sandboxes.list().await,
+                        Ok(all) if !all.iter().any(|s| s.id == key)
+                    )
+            }
+        }
+    }
+
     /// Closes the forwards the share gateway holds into the Space `key`: they
     /// lead to a run that ended. Its shares stay and reach the next run.
     fn close_share_forwards(&self, key: &str) {

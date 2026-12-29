@@ -16,10 +16,18 @@ struct File {
     shares: Vec<Share>,
 }
 
+#[derive(Default)]
+struct Records {
+    shares: Vec<Share>,
+    /// The file still lists shares that were removed (a save failed): the
+    /// next change, or the next sweep, saves it.
+    unsaved: bool,
+}
+
 /// All shares, in memory and on disk.
 pub struct ShareStore {
     path: PathBuf,
-    shares: Mutex<Vec<Share>>,
+    records: Mutex<Records>,
     /// Told when shares are removed.
     removed: tokio::sync::watch::Sender<()>,
 }
@@ -53,7 +61,10 @@ impl ShareStore {
         }
         Ok(Self {
             path,
-            shares: Mutex::new(shares),
+            records: Mutex::new(Records {
+                shares,
+                unsaved: false,
+            }),
             removed: tokio::sync::watch::Sender::new(()),
         })
     }
@@ -73,25 +84,27 @@ impl ShareStore {
 
     /// Adds a share.
     pub fn add(&self, share: Share) -> Result<()> {
-        let mut g = self.shares.lock().expect("shares");
-        g.push(share);
-        if let Err(e) = self.save(&g) {
-            g.pop();
+        let mut g = self.records.lock().expect("shares");
+        g.shares.push(share);
+        if let Err(e) = self.save(&g.shares) {
+            g.shares.pop();
             return Err(e);
         }
+        g.unsaved = false;
         Ok(())
     }
 
     /// Every share.
     pub fn list(&self) -> Vec<Share> {
-        self.shares.lock().expect("shares").clone()
+        self.records.lock().expect("shares").shares.clone()
     }
 
     /// The private or team share whose key is `key`.
     pub fn by_key(&self, key: &str) -> Option<Share> {
-        self.shares
+        self.records
             .lock()
             .expect("shares")
+            .shares
             .iter()
             .find(|s| !s.is_public() && ct_eq(s.key.as_bytes(), key.as_bytes()))
             .cloned()
@@ -100,9 +113,9 @@ impl ShareStore {
     /// The public share whose token is `token` (every share is compared, in
     /// constant time per share, so a near miss costs the same as a miss).
     pub fn by_token(&self, token: &str) -> Option<Share> {
-        let g = self.shares.lock().expect("shares");
+        let g = self.records.lock().expect("shares");
         let mut found = None;
-        for s in g.iter().filter(|s| s.access == Access::Public) {
+        for s in g.shares.iter().filter(|s| s.access == Access::Public) {
             if ct_eq(s.key.as_bytes(), token.as_bytes()) {
                 found = Some(s.clone());
             }
@@ -112,25 +125,36 @@ impl ShareStore {
 
     /// The share with this handle.
     pub fn by_handle(&self, handle: &str) -> Option<Share> {
-        self.shares
+        self.records
             .lock()
             .expect("shares")
+            .shares
             .iter()
             .find(|s| s.handle == handle)
             .cloned()
     }
 
-    /// Removes the shares `pred` selects, returning them.
-    pub fn remove_where(&self, pred: impl Fn(&Share) -> bool) -> Result<Vec<Share>> {
-        let mut g = self.shares.lock().expect("shares");
-        let (gone, keep): (Vec<_>, Vec<_>) = g.iter().cloned().partition(|s| pred(s));
-        if gone.is_empty() {
-            return Ok(gone);
+    /// Removes the shares `pred` selects, returning them. They end at once,
+    /// whether or not the file can be written: a full disk must not keep a
+    /// stopped share open. A save that failed is tried again on the next
+    /// call, so the daemon's sweep brings the file up to date.
+    pub fn remove_where(&self, pred: impl Fn(&Share) -> bool) -> Vec<Share> {
+        let mut g = self.records.lock().expect("shares");
+        let (gone, keep): (Vec<_>, Vec<_>) = g.shares.iter().cloned().partition(|s| pred(s));
+        if !gone.is_empty() {
+            g.shares = keep;
+            g.unsaved = true;
+            self.removed.send_replace(());
         }
-        self.save(&keep)?;
-        *g = keep;
-        self.removed.send_replace(());
-        Ok(gone)
+        if g.unsaved {
+            match self.save(&g.shares) {
+                Ok(()) => g.unsaved = false,
+                Err(e) => {
+                    tracing::warn!(error = %e, "ended shares are not saved yet (tried again)")
+                }
+            }
+        }
+        gone
     }
 
     /// Resolves once the share with this handle is removed or has expired.
@@ -158,7 +182,7 @@ impl ShareStore {
     }
 
     /// Removes shares that ended at `now_ms`.
-    pub fn purge_expired(&self, now_ms: u64) -> Result<Vec<Share>> {
+    pub fn purge_expired(&self, now_ms: u64) -> Vec<Share> {
         self.remove_where(|s| s.expired(now_ms))
     }
 }
@@ -224,7 +248,7 @@ mod tests {
                 0o600
             );
         }
-        let gone = again.remove_where(|s| s.handle == "share-1").unwrap();
+        let gone = again.remove_where(|s| s.handle == "share-1");
         assert_eq!(gone.len(), 1);
         assert_eq!(ShareStore::open(&p).unwrap().list().len(), 1);
     }
@@ -237,8 +261,8 @@ mod tests {
         a.expires_ms = Some(100);
         s.add(a).unwrap();
         s.add(share("share-2", "bbbb", Access::Private)).unwrap();
-        assert!(s.purge_expired(99).unwrap().is_empty());
-        assert_eq!(s.purge_expired(100).unwrap().len(), 1);
+        assert!(s.purge_expired(99).is_empty());
+        assert_eq!(s.purge_expired(100).len(), 1);
         assert_eq!(s.list().len(), 1);
     }
 
@@ -280,5 +304,46 @@ mod tests {
         let meta = std::fs::symlink_metadata(&p).unwrap();
         assert!(meta.is_file());
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unsaved_tests {
+    use super::*;
+    use crate::model::{Owner, Target};
+
+    #[test]
+    fn a_stopped_share_ends_even_when_the_file_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("share");
+        let path = home.join("shares.json");
+        let s = ShareStore::open(&path).unwrap();
+        s.add(Share {
+            handle: "share-1".into(),
+            key: "token".into(),
+            name: None,
+            target: Target::Port { port: 3000 },
+            access: Access::Public,
+            owner: Owner::default(),
+            teams: vec![],
+            created_ms: 1,
+            expires_ms: None,
+            url: String::new(),
+            tcp: None,
+            origin: None,
+            waiting: None,
+        })
+        .unwrap();
+        // The directory is replaced by a file: nothing can be saved.
+        let away = dir.path().join("away");
+        std::fs::rename(&home, &away).unwrap();
+        std::fs::write(&home, b"").unwrap();
+        let _ = s.remove_where(|o| o.handle == "share-1");
+        assert!(s.by_token("token").is_none(), "it ended");
+        // Writable again: the next sweep saves it, though nothing expired.
+        std::fs::remove_file(&home).unwrap();
+        std::fs::rename(&away, &home).unwrap();
+        let _ = s.purge_expired(0);
+        assert!(ShareStore::open(&path).unwrap().list().is_empty());
     }
 }

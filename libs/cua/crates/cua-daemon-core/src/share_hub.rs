@@ -20,6 +20,13 @@ use cua_share::{
 /// may hold at once. The relay also caps each account and machine.
 pub const TCP_SHARES_PER_TREE: usize = 2;
 
+/// Shares the agents of one tree of Spaces may have waiting for the owner at
+/// once. Each is a card the owner has to answer and a record on disk.
+pub const WAITING_PER_TREE: usize = 8;
+
+/// Longest name of a public TCP share, in bytes.
+const MAX_NAME: usize = 200;
+
 /// How often the daemon renews its TCP shares' leases on the relay (the
 /// relay closes a port whose lease lapses: a crashed daemon or a computer
 /// cut off loses its ports within the lease).
@@ -283,36 +290,30 @@ impl ShareHub {
         }
     }
 
-    /// Ends TCP shares whose Space, or whose asking Space, is gone. (A
-    /// deleted Space ends its shares through [`ShareHub::stop_space`]; this
-    /// catches what that missed: a Space that vanished while the daemon was
-    /// down, or a tree whose root went away.)
+    /// Ends shares whose Space, or whose asking Space, is gone, and those
+    /// that wait for the owner. (A deleted Space ends its shares through
+    /// [`ShareHub::stop_space`]; this catches what that missed: a Space that
+    /// was deleted while the daemon was down or by another process, also when
+    /// a new Space has its name by now.)
     pub async fn sweep_tcp(&self, rt: &Runtime) {
         if !self.home.is_dir() {
             return;
         }
-        let shares: Vec<Share> = self
-            .store
-            .list()
-            .into_iter()
-            .filter(|s| s.tcp.is_some() || s.origin.is_some())
-            .collect();
-        for s in shares {
+        let waiting = self.pending().into_iter().map(|p| p.share);
+        for s in self.store.list().into_iter().chain(waiting) {
             let mut gone = false;
             if let Target::SpacePort { space, .. } = &s.target {
-                gone |= rt.resolve_key(space).await.is_err();
+                gone |= rt.space_gone_since(space, s.created_ms).await;
             }
             if let Some(origin) = &s.origin {
-                gone |= rt.resolve_key(origin).await.is_err();
+                gone = gone || rt.space_gone_since(origin, s.created_ms).await;
             }
             if gone {
                 if !self.home.is_dir() {
                     return;
                 }
-                let removed = self
-                    .store
-                    .remove_where(|o| o.handle == s.handle)
-                    .unwrap_or_default();
+                let _ = self.take_pending_share(&s.handle);
+                let removed = self.store.remove_where(|o| o.handle == s.handle);
                 for r in &removed {
                     self.audit_record("system", "stop", r);
                     self.release_forward(rt, r);
@@ -327,16 +328,12 @@ impl ShareHub {
         if !self.home.is_dir() {
             return;
         }
-        match self.store.purge_expired(cua_share::now_ms()) {
-            Ok(gone) => {
-                for s in &gone {
-                    self.audit_record("system", "expired", s);
-                    self.release_forward(rt, s);
-                }
-                self.spawn_release_tcp(rt, &gone);
-            }
-            Err(e) => tracing::warn!(error = %e, "share sweep failed"),
+        let gone = self.store.purge_expired(cua_share::now_ms());
+        for s in &gone {
+            self.audit_record("system", "expired", s);
+            self.release_forward(rt, s);
         }
+        self.spawn_release_tcp(rt, &gone);
     }
 
     fn audit_record(&self, principal: &str, action: &str, s: &Share) {
@@ -554,10 +551,11 @@ impl ShareHub {
     }
 
     /// Whether one more public TCP share may be made: the share settings,
-    /// which say who may connect and through where, can be read, and the
-    /// tree has at most [`TCP_SHARES_PER_TREE`].
+    /// which say who may connect and through where, and the data moved today
+    /// can be read, and the tree has at most [`TCP_SHARES_PER_TREE`].
     fn check_tree_cap(&self, rt: &Runtime, target: &Target) -> Result<()> {
         cua_share::route::ShareSettings::read(&self.home)?;
+        self.usage()?;
         let Target::SpacePort { space, .. } = target else {
             return Ok(());
         };
@@ -575,6 +573,29 @@ impl ShareHub {
         if in_tree >= TCP_SHARES_PER_TREE {
             return Err(Error::HostCapacity(format!(
                 "this tree of Spaces already has {in_tree} public TCP shares (the limit is {TCP_SHARES_PER_TREE}); stop one first"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether an agent of `target`'s tree may leave one more share waiting
+    /// for the owner in `pending` ([`WAITING_PER_TREE`]).
+    fn check_waiting_cap(&self, rt: &Runtime, pending: &[Share], target: &Target) -> Result<()> {
+        let Target::SpacePort { space, .. } = target else {
+            return Ok(());
+        };
+        let root = tree_root(rt.spaces(), space);
+        let waiting = pending
+            .iter()
+            .filter(|s| s.origin.is_some())
+            .filter(|s| match &s.target {
+                Target::SpacePort { space, .. } => tree_root(rt.spaces(), space) == root,
+                _ => false,
+            })
+            .count();
+        if waiting >= WAITING_PER_TREE {
+            return Err(Error::HostCapacity(format!(
+                "this tree of Spaces already has {waiting} shares waiting for the owner (the limit is {WAITING_PER_TREE}); withdraw one or wait for an answer"
             )));
         }
         Ok(())
@@ -685,8 +706,7 @@ impl ShareHub {
             let id = id.ok_or_else(|| Error::InvalidArgument("say which share to stop".into()))?;
             let handle = self.find(id)?.handle;
             self.store.remove_where(|s| s.handle == handle)
-        }
-        .map_err(|e| Error::Internal(e.to_string()))?;
+        };
         for s in &gone {
             self.audit_record("user", "stop", s);
             self.release_forward(rt, s);
@@ -746,10 +766,7 @@ impl ShareHub {
                 withdrawn.extend(self.take_pending_share(&p.share.handle));
             }
         }
-        let mut gone = self
-            .store
-            .remove_where(|s| handles.contains(&s.handle))
-            .map_err(|e| Error::Internal(e.to_string()))?;
+        let mut gone = self.store.remove_where(|s| handles.contains(&s.handle));
         for s in &gone {
             self.audit_record(&format!("agent in {origin}"), "stop", s);
             self.release_forward(rt, s);
@@ -771,13 +788,10 @@ impl ShareHub {
                 let _ = self.take_pending_share(&p.share.handle);
             }
         }
-        let gone = self
-            .store
-            .remove_where(|s| {
-                matches!(&s.target, Target::SpacePort { space, .. } if space == key)
-                    || s.origin.as_deref() == Some(key)
-            })
-            .unwrap_or_default();
+        let gone = self.store.remove_where(|s| {
+            matches!(&s.target, Target::SpacePort { space, .. } if space == key)
+                || s.origin.as_deref() == Some(key)
+        });
         for s in &gone {
             self.audit_record("system", "stop", s);
         }
@@ -936,6 +950,11 @@ pub fn check_tcp_request(req: &CreateShare) -> Result<()> {
             "a TCP share is public: anyone with the address can connect (add --public)".into(),
         ));
     }
+    if req.name.as_ref().is_some_and(|n| n.len() > MAX_NAME) {
+        return Err(Error::InvalidArgument(format!(
+            "the share's name is at most {MAX_NAME} bytes"
+        )));
+    }
     if let Some(s) = req.tcp.as_ref().and_then(|t| t.service.as_deref())
         && !(1..=15).contains(&s.len())
     {
@@ -945,6 +964,11 @@ pub fn check_tcp_request(req: &CreateShare) -> Result<()> {
     }
     Ok(())
 }
+
+/// Held by the tests that switch the TCP share experiment, which is one
+/// setting for the whole process.
+#[cfg(test)]
+static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tcp_tests {
@@ -1018,8 +1042,9 @@ mod tcp_tests {
         }
     }
 
-    #[test]
-    fn tcp_shares_are_an_experiment_for_space_ports_only_and_public() {
+    #[tokio::test]
+    async fn tcp_shares_are_an_experiment_for_space_ports_only_and_public() {
+        let _gate = GATE.lock().await;
         cua_vmm::experiments::set_enabled(cua_vmm::experiments::Gate::TcpShares, Some(false));
         let space = Target::SpacePort {
             space: "local:mc".into(),
@@ -1254,7 +1279,7 @@ mod forward_tests {
                     email: None,
                 },
                 teams: vec![],
-                created_ms: 1,
+                created_ms: cua_share::now_ms(),
                 expires_ms: None,
                 url: String::new(),
                 tcp: None,
@@ -1381,5 +1406,100 @@ mod forward_tests {
         std::fs::write(r.dir.path().join("share/settings.json"), "{ damaged").unwrap();
         let e = r.hub.check_tree_cap(&r.rt, &target).unwrap_err();
         assert!(e.to_string().contains("settings.json"), "{e}");
+    }
+
+    /// A new Space `box`, made by another process.
+    async fn make_elsewhere(r: &Rig) {
+        let mut o = CreateOptions::new(ProviderKind::Local, "ghcr.io/trycua/linux:24.04");
+        o.name = Some("box".into());
+        o.spacesd = Some(false);
+        o.ports = vec![PORT];
+        r.elsewhere().create(o).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_sweep_ends_shares_of_a_space_deleted_behind_the_daemon() {
+        let r = Rig::new().await;
+        r.hub.sweep_tcp(&r.rt).await;
+        assert_eq!(r.hub.list().len(), 1, "its Space is there");
+        // One an agent of the Space made.
+        let mut agents = r.hub.store.list().remove(0);
+        agents.handle = "share-2".into();
+        agents.origin = Some(KEY.into());
+        r.hub.store.add(agents).unwrap();
+        r.elsewhere().delete("box").await.unwrap();
+        r.hub.sweep_tcp(&r.rt).await;
+        assert!(r.hub.list().is_empty(), "they ended with the Space");
+    }
+
+    #[tokio::test]
+    async fn the_sweep_never_hands_a_share_to_a_new_space_of_the_same_name() {
+        let r = Rig::new().await;
+        r.elsewhere().delete("box").await.unwrap();
+        make_elsewhere(&r).await;
+        // Made a minute before the Space that has the name now.
+        let mut old = r.hub.store.list().remove(0);
+        old.handle = "share-old".into();
+        old.created_ms -= 60_000;
+        old.origin = Some(KEY.into());
+        r.hub.store.add(old).unwrap();
+        r.hub.sweep_tcp(&r.rt).await;
+        assert!(r.hub.store.by_handle("share-old").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_agent_cannot_leave_shares_waiting_without_end() {
+        let _gate = GATE.lock().await;
+        use cua_vmm::experiments::{Gate, set_enabled};
+        set_enabled(Gate::TcpShares, Some(true));
+        let r = Rig::new().await;
+        let ask = |port: u16| CreateShare {
+            target: Target::SpacePort {
+                space: KEY.into(),
+                port,
+            },
+            access: Access::Public,
+            ttl: None,
+            name: None,
+            tcp: Some(TcpRequest::default()),
+            origin: Some(KEY.into()),
+        };
+        let mut refused = 0;
+        for port in 8000..8040 {
+            refused += usize::from(r.hub.create(&r.rt, ask(port)).await.is_err());
+        }
+        // Asking again for a port that waits replaces that request.
+        let again = r.hub.create(&r.rt, ask(8000)).await;
+        set_enabled(Gate::TcpShares, None);
+        assert_eq!((r.hub.pending().len(), refused), (8, 32));
+        again.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lifetime_past_the_clock_does_not_break_the_space() {
+        let r = Rig::new().await;
+        let forever = crate::convert::from_dur(&pbjson_types::Duration {
+            seconds: i64::MAX,
+            nanos: 0,
+        });
+        let sandboxes = r.rt.sandboxes();
+        sandboxes.set_local_expiry("box", forever, None).unwrap();
+        let (at, _) = sandboxes.local_expiry("box").expect("a lifetime");
+        assert!(at > std::time::SystemTime::now());
+    }
+
+    #[tokio::test]
+    async fn a_damaged_data_count_refuses_new_shares_and_is_kept() {
+        let r = Rig::new().await;
+        let path = r.dir.path().join("share/usage.json");
+        std::fs::write(&path, "{ damaged").unwrap();
+        let target = Target::SpacePort {
+            space: KEY.into(),
+            port: PORT,
+        };
+        let e = r.hub.check_tree_cap(&r.rt, &target).unwrap_err();
+        assert!(e.to_string().contains("usage.json"), "{e}");
+        r.hub.keepalive_tcp(&r.rt).await;
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ damaged");
     }
 }

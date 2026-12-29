@@ -354,12 +354,35 @@ struct Inner {
     /// The peer flows of every [`Mesh::serve_udp`] service.
     udp_flows: Mutex<Vec<UdpFlows>>,
     endpoints: Mutex<Vec<SocketAddr>>,
-    /// Connections peers opened to us, so a peer leaving the map is cut.
-    inbound: Mutex<Vec<(PublicKey, quinn::Connection)>>,
+    /// Connections peers opened to us, oldest first, so a peer that leaves
+    /// the map or whose access changes is cut.
+    inbound: Mutex<Vec<Inbound>>,
     connect_timeout: Duration,
     /// The last failed dial per peer: when, whether the map listed the
     /// peer online then, and why.
     failed_dials: Mutex<HashMap<PublicKey, (Instant, bool, String)>>,
+}
+
+/// Connections one peer may hold open to this node. A client uses one; the
+/// rest are ones it lost and that did not time out yet. Each may buffer up to
+/// its receive window here.
+const MAX_PEER_CONNECTIONS: usize = 16;
+
+/// A connection a peer opened to this node.
+struct Inbound {
+    peer: PublicKey,
+    access: Access,
+    conn: quinn::Connection,
+}
+
+/// What a peer may do here: the user, account and role of its grant (its
+/// display name and email may change without a reconnect).
+type Access = Option<(String, String, String)>;
+
+fn access_of(info: &PeerInfo) -> Access {
+    info.grant
+        .as_ref()
+        .map(|g| (g.user.clone(), g.account.clone(), g.role.clone()))
 }
 
 /// One node on the mesh. Cheap to clone.
@@ -1217,9 +1240,28 @@ async fn accept_loop(
                     conn.close(1u32.into(), b"not a peer");
                     return;
                 };
-                let mut inbound = strong.inbound.lock().expect("inbound");
-                inbound.retain(|(_, c)| c.close_reason().is_none());
-                inbound.push((peer.key(), conn.clone()));
+                let (key, access) = {
+                    let info = peer.info.read().expect("info");
+                    (info.node_key, access_of(&info))
+                };
+                {
+                    let mut inbound = strong.inbound.lock().expect("inbound");
+                    inbound.retain(|i| i.conn.close_reason().is_none());
+                    if inbound.iter().filter(|i| i.peer == key).count() >= MAX_PEER_CONNECTIONS
+                        && let Some(oldest) = inbound.iter().position(|i| i.peer == key)
+                    {
+                        let old = inbound.remove(oldest);
+                        old.conn.close(4u32.into(), b"too many connections");
+                    }
+                    inbound.push(Inbound {
+                        peer: key,
+                        access,
+                        conn: conn.clone(),
+                    });
+                }
+                // The map may have changed just before the push, too early
+                // for `prune_loop` to see this connection.
+                cut_stale(&strong);
             }
             loop {
                 let Ok((send, mut recv)) = conn.accept_bi().await else {
@@ -1279,10 +1321,44 @@ async fn denial_loop(
         for (_, c) in inner.conns.lock().await.drain() {
             c.close(3u32.into(), b"device refused");
         }
-        for (_, c) in inner.inbound.lock().expect("inbound").drain(..) {
-            c.close(3u32.into(), b"device refused");
+        for i in inner.inbound.lock().expect("inbound").drain(..) {
+            i.conn.close(3u32.into(), b"device refused");
         }
     }
+}
+
+/// Ends the connections whose peer left the map (a share revoked, a device
+/// removed) or has other access by now (a role changed): a stream keeps the
+/// access it was opened with, so it is cut at once and the peer opens a new
+/// one with what it may do now.
+fn cut_stale(inner: &Inner) {
+    // Held first: every connection in it is older than the map read next.
+    let mut inbound = inner.inbound.lock().expect("inbound");
+    let current: HashMap<PublicKey, Access> = inner
+        .engine
+        .peers()
+        .iter()
+        .map(|p| {
+            let info = p.info.read().expect("info");
+            (info.node_key, access_of(&info))
+        })
+        .collect();
+    inbound.retain(|i| {
+        if i.conn.close_reason().is_some() {
+            return false;
+        }
+        match current.get(&i.peer) {
+            Some(access) if *access == i.access => true,
+            Some(_) => {
+                i.conn.close(5u32.into(), b"access changed");
+                false
+            }
+            None => {
+                i.conn.close(2u32.into(), b"peer removed");
+                false
+            }
+        }
+    });
 }
 
 async fn prune_loop(inner: std::sync::Weak<Inner>, mut rx: tokio::sync::watch::Receiver<u64>) {
@@ -1303,15 +1379,7 @@ async fn prune_loop(inner: std::sync::Weak<Inner>, mut rx: tokio::sync::watch::R
             .lock()
             .expect("connecting")
             .retain(|k, _| current.contains(k));
-        // Connections removed peers opened to us end too (a share revoked,
-        // a device removed: cut at once, not at the idle timeout).
-        inner.inbound.lock().expect("inbound").retain(|(k, c)| {
-            let keep = current.contains(k) && c.close_reason().is_none();
-            if !keep {
-                c.close(2u32.into(), b"peer removed");
-            }
-            keep
-        });
+        cut_stale(&inner);
     }
 }
 
@@ -1443,8 +1511,28 @@ async fn discovery_loop(inner: std::sync::Weak<Inner>) {
     }
 }
 
-/// UDP flows of a client forward: local source to its mesh socket.
-type Flows = HashMap<SocketAddr, (Arc<VSocket>, tokio::time::Instant)>;
+/// One local source of a client forward.
+struct ClientFlow {
+    sock: Arc<VSocket>,
+    /// When the source last sent.
+    last: tokio::time::Instant,
+    /// Its replies' task.
+    replies: tokio::task::AbortHandle,
+}
+
+impl Drop for ClientFlow {
+    fn drop(&mut self) {
+        self.replies.abort();
+    }
+}
+
+/// UDP flows of a client forward, by local source.
+type Flows = HashMap<SocketAddr, ClientFlow>;
+
+/// Flows one client forward holds: what the peer keeps for this node anyway
+/// ([`MAX_PEER_UDP_FLOWS`]). Each costs a mesh port, its queue and a task, and
+/// whoever reaches the forward only picks a source port.
+const MAX_FORWARD_FLOWS: usize = MAX_PEER_UDP_FLOWS;
 
 async fn udp_client_forward(mesh: Mesh, local: Arc<UdpSocket>, peer: PublicKey) {
     // One mesh socket per local source, so replies find their way back.
@@ -1471,21 +1559,26 @@ async fn udp_client_forward(mesh: Mesh, local: Arc<UdpSocket>, peer: PublicKey) 
         let dst = SocketAddrV6::new(info.addr(), mesh.inner.media_udp_port, 0, 0);
         let sock = {
             let mut f = flows.lock().expect("flows");
-            f.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(180));
+            f.retain(|_, flow| flow.last.elapsed() < Duration::from_secs(180));
             match f.get_mut(&src) {
-                Some((s, at)) => {
-                    *at = tokio::time::Instant::now();
-                    s.clone()
+                Some(flow) => {
+                    flow.last = tokio::time::Instant::now();
+                    flow.sock.clone()
                 }
                 None => {
+                    if f.len() >= MAX_FORWARD_FLOWS
+                        && let Some(idlest) =
+                            f.iter().min_by_key(|(_, flow)| flow.last).map(|(s, _)| *s)
+                    {
+                        f.remove(&idlest);
+                    }
                     let Ok(s) = mesh.inner.engine.vnet.bind(0) else {
                         continue;
                     };
-                    f.insert(src, (s.clone(), tokio::time::Instant::now()));
                     let back = local.clone();
                     let reader = s.clone();
                     let flows = flows.clone();
-                    readers.spawn(async move {
+                    let replies = readers.spawn(async move {
                         loop {
                             let r =
                                 tokio::time::timeout(Duration::from_secs(180), reader.recv_from())
@@ -1497,7 +1590,9 @@ async fn udp_client_forward(mesh: Mesh, local: Arc<UdpSocket>, peer: PublicKey) 
                                 _ => {
                                     // Only this flow, not one that replaced it.
                                     let mut f = flows.lock().expect("flows");
-                                    if f.get(&src).is_some_and(|(s, _)| Arc::ptr_eq(s, &reader)) {
+                                    if f.get(&src)
+                                        .is_some_and(|flow| Arc::ptr_eq(&flow.sock, &reader))
+                                    {
                                         f.remove(&src);
                                     }
                                     return;
@@ -1505,6 +1600,14 @@ async fn udp_client_forward(mesh: Mesh, local: Arc<UdpSocket>, peer: PublicKey) 
                             }
                         }
                     });
+                    f.insert(
+                        src,
+                        ClientFlow {
+                            sock: s.clone(),
+                            last: tokio::time::Instant::now(),
+                            replies,
+                        },
+                    );
                     s
                 }
             }
@@ -1950,5 +2053,89 @@ mod tests {
             Error::Unsupported("the relay has no mesh coordinator".into())
         );
         mesh.shutdown();
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod limit_tests {
+    use super::*;
+    use crate::testing::FakeCoordinator;
+
+    async fn node(coord: &FakeCoordinator, kind: NodeKind) -> Mesh {
+        let headers = match kind {
+            NodeKind::Machine => vec![("x-cua-machine-id".to_owned(), "machine-m".to_owned())],
+            NodeKind::Client => Vec::new(),
+        };
+        let mut cfg = MeshConfig::new(coord.url.clone(), kind, None, crate::static_auth(headers));
+        cfg.relay_only = true;
+        let m = Mesh::start(cfg).await.unwrap();
+        m.wait_ready(Duration::from_secs(10)).await.unwrap();
+        m
+    }
+
+    async fn pair() -> (FakeCoordinator, Mesh, Mesh, PeerInfo) {
+        let coord = FakeCoordinator::start(proto::Mode::Account).await;
+        let machine = node(&coord, NodeKind::Machine).await;
+        let client = node(&coord, NodeKind::Client).await;
+        let info = client
+            .wait_machine("machine-m", Duration::from_secs(10))
+            .await
+            .unwrap();
+        (coord, machine, client, info)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_cannot_hold_connections_without_end() {
+        let (_coord, machine, client, info) = pair().await;
+        let mut held = Vec::new();
+        for _ in 0..24 {
+            let c = quic::connect(&client.inner.endpoint, info.addr(), &info.quic_pin)
+                .await
+                .unwrap();
+            // Accepted once a stream on it arrives.
+            let (mut send, recv) = c.open_bi().await.unwrap();
+            let header = StreamHeader {
+                service: "echo".into(),
+                session: None,
+            };
+            quic::write_header(&mut send, &header).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), machine.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            held.push((c, send, recv));
+        }
+        let open = || held.iter().filter(|h| h.0.close_reason().is_none()).count();
+        for _ in 0..100 {
+            if open() <= 16 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(open(), 16);
+        assert!(held[23].0.close_reason().is_none(), "the newest stays");
+        client.shutdown();
+        machine.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forward_holds_a_bounded_number_of_udp_flows() {
+        let (_coord, machine, client, info) = pair().await;
+        let forward = client.forward(info.node_key, "echo", None).await.unwrap();
+        let before = client.inner.engine.vnet.bound();
+        let mut sources = Vec::new();
+        for _ in 0..150 {
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.send_to(b"hi", forward.local).await.unwrap();
+            sources.push(s);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Every datagram read, and the ended flows' ports free again.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let flows = client.inner.engine.vnet.bound() - before;
+        assert!((1..=64).contains(&flows), "{flows} flows");
+        drop(forward);
+        client.shutdown();
+        machine.shutdown();
     }
 }

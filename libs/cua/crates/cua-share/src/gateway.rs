@@ -464,7 +464,11 @@ impl Gateway {
             let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
                 hyper_util::rt::TokioIo::new(upgraded),
                 tokio_tungstenite::tungstenite::protocol::Role::Server,
-                None,
+                Some(
+                    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                        .max_message_size(Some(MAX_TCP_MESSAGE))
+                        .max_frame_size(Some(MAX_TCP_MESSAGE)),
+                ),
             )
             .await;
             splice_tcp(ws, upstream).await;
@@ -559,6 +563,11 @@ const LEFT_BEHIND: Duration = Duration::from_secs(30);
 
 /// Copies between the relay's WebSocket and the Space port until either
 /// side closes.
+/// The largest WebSocket message of a TCP share, as on the relay's side
+/// (which sends what it read from a client in chunks of 32 KiB). A message is
+/// held whole before it goes to the Space, once per open connection.
+const MAX_TCP_MESSAGE: usize = 256 * 1024;
+
 async fn splice_tcp<S>(ws: tokio_tungstenite::WebSocketStream<S>, upstream: tokio::net::TcpStream)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,

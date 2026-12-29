@@ -123,6 +123,12 @@ impl VNet {
         }))
     }
 
+    /// How many ports are bound.
+    #[cfg(test)]
+    pub(crate) fn bound(&self) -> usize {
+        self.ports.lock().expect("ports").len()
+    }
+
     fn unbind(&self, port: u16) {
         self.ports.lock().expect("ports").remove(&port);
     }

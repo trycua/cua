@@ -272,6 +272,9 @@ class BatchRunner:
         agent_started = False
         started = time.monotonic()
         job.output_dir.mkdir(parents=True, exist_ok=True)
+        # An earlier run in the same --output-dir (or the attempt being retried)
+        # left its result here. If this one is killed, that must not pass for its own.
+        (job.output_dir / "result.json").unlink(missing_ok=True)
         self._status(job, "starting")
 
         opener, attach = self._opener, self._attach

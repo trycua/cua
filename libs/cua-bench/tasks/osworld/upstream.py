@@ -37,11 +37,15 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from cua_bench.sessions.manager import exclusive_lock
+
 OSWORLD_REPO = "https://github.com/xlang-ai/OSWorld"
 OSWORLD_COMMIT = "b138d348256078fa634fc3b73567a7337c793e6b"
 TARBALL_URL = f"https://codeload.github.com/xlang-ai/OSWorld/tar.gz/{OSWORLD_COMMIT}"
 TARBALL_SHA256 = "fc430ab878d4a3c1b1ad8f614456dcb771b6e3aa508ef5f0878cee585ffb5b5b"
 ROOT_ENV = "CUA_BENCH_OSWORLD_ROOT"
+#: In a downloaded tree that is complete; holds the tarball's sha256.
+MARKER = ".cua-bench-verified"
 
 #: Always shimmed, installed or not (host safety, see the module docstring).
 ALWAYS_SHIM = frozenset({"pyautogui", "pyscreeze", "pymsgbox", "pytweening", "mouseinfo"})
@@ -71,10 +75,22 @@ def ensure_tree(root: Optional[str] = None) -> Path:
             raise FileNotFoundError(f"{path}: not an OSWorld checkout (no desktop_env/)")
         return path
     dest = cache_root() / OSWORLD_COMMIT
-    marker = dest / ".cua-bench-verified"
-    if marker.is_file() and marker.read_text().strip() == TARBALL_SHA256:
+    if _verified(dest):
         return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    # One download at a time: replacing the tree would pull it from under a
+    # run that is already using it.
+    with exclusive_lock(dest.parent / f".{OSWORLD_COMMIT}.lock"):
+        if not _verified(dest):
+            _download_tree(dest)
+    return dest
+
+
+def _verified(dest: Path) -> bool:
+    marker = dest / MARKER
+    return marker.is_file() and marker.read_text().strip() == TARBALL_SHA256
+
+
+def _download_tree(dest: Path) -> None:
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         tarball = Path(tmp) / "osworld.tar.gz"
         req = urllib.request.Request(TARBALL_URL, headers={"User-Agent": "cua-bench"})
@@ -87,11 +103,10 @@ def ensure_tree(root: Optional[str] = None) -> Path:
         with tarfile.open(tarball) as t:
             t.extractall(out, filter="data")
         (top,) = list(out.iterdir())
+        (top / MARKER).write_text(TARBALL_SHA256 + "\n")
         if dest.exists():
             shutil.rmtree(dest)
         top.rename(dest)
-    marker.write_text(TARBALL_SHA256 + "\n")
-    return dest
 
 
 # ── tasks ─────────────────────────────────────────────────────────────────

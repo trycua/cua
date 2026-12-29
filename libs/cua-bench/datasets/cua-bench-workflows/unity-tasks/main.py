@@ -1,5 +1,7 @@
 """Unity game engine workflow tasks for cua-bench."""
 
+import shlex
+
 import cua_bench as cb
 
 
@@ -81,19 +83,32 @@ async def start(task_cfg: cb.Task, session: cb.DesktopSession):
     await session.apps.unity.install(with_shortcut=True)
 
 
+async def _holds(session: cb.DesktopSession, condition: str) -> bool:
+    """Whether the shell ``condition`` holds in the (Linux) desktop."""
+    result = await session.run_command(
+        f"if {condition}; then echo YES; else echo NO; fi", check=False
+    )
+    answer = result["stdout"].strip()
+    if answer not in ("YES", "NO"):
+        raise RuntimeError(f"cannot check the project: {answer!r} {result['stderr']}")
+    return answer == "YES"
+
+
 @cb.evaluate_task(split="train")
 async def evaluate(task_cfg: cb.Task, session: cb.DesktopSession) -> list[float]:
     """Evaluate if the Unity task was completed correctly."""
     task_type = task_cfg.metadata.get("task_type", "")
-    project_name = task_cfg.metadata.get("project_name", "")
-    score = 0.0
+    project = f'"$HOME/Desktop/UnityProjects/{task_cfg.metadata["project_name"]}"'
+    assets = f"{project}/Assets"
 
-    # Check if project directory exists
-    result = await session.run_command(
-        f'if exist "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\Assets" (echo FOUND) else (echo NOT_FOUND)',
-        check=False,
-    )
-    if "FOUND" not in result["stdout"]:
+    async def in_scenes(text: str) -> bool:
+        pattern = shlex.quote(text)
+        return await _holds(session, f"grep -rqF --include='*.unity' -e {pattern} {assets}")
+
+    async def any_asset(name: str) -> bool:
+        return await _holds(session, f"find {assets} -name {shlex.quote(name)} | grep -q .")
+
+    if not await _holds(session, f"[ -d {assets} ]"):
         return [0.0]
 
     # Base score for having the project created
@@ -103,91 +118,45 @@ async def evaluate(task_cfg: cb.Task, session: cb.DesktopSession) -> list[float]
         score = 1.0
 
     elif task_type == "create_project_2d":
-        result = await session.run_command(
-            f'findstr /C:"m_ActiveInputHandler" "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\ProjectSettings\\ProjectSettings.asset" 2>nul || echo "NOT_FOUND"',
-            check=False,
-        )
-        if "NOT_FOUND" not in result["stdout"]:
+        # 0 is 3D, 1 is 2D.
+        settings = f"{project}/ProjectSettings/EditorSettings.asset"
+        if await _holds(session, f"grep -q 'm_DefaultBehaviorMode: 1' {settings}"):
             score = 1.0
 
     elif task_type == "create_cube":
-        result = await session.run_command(
-            f'dir /S /B "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\Assets\\*.unity" 2>nul || echo "NO_SCENES"',
-            check=False,
-        )
-        if "NO_SCENES" not in result["stdout"] and ".unity" in result["stdout"]:
+        if await any_asset("*.unity"):
             score = 0.75
-            object_name = task_cfg.metadata.get("object_name", "Player")
-            result = await session.run_command(
-                f'findstr /S /C:"{object_name}" "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\Assets\\*.unity" 2>nul || echo "NOT_FOUND"',
-                check=False,
-            )
-            if "NOT_FOUND" not in result["stdout"]:
+            if await in_scenes(task_cfg.metadata["object_name"]):
                 score = 1.0
 
     elif task_type == "create_script":
-        script_name = task_cfg.metadata.get("script_name", "PlayerController")
-        result = await session.run_command(
-            f'if exist "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\Assets\\{script_name}.cs" (echo FOUND) else (echo NOT_FOUND)',
-            check=False,
-        )
-        if "FOUND" in result["stdout"]:
+        if await _holds(session, f"[ -f {assets}/{task_cfg.metadata['script_name']}.cs ]"):
             score = 1.0
-        else:
-            result = await session.run_command(
-                f'dir /S /B "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\Assets\\*.cs" 2>nul || echo "NO_SCRIPTS"',
-                check=False,
-            )
-            if "NO_SCRIPTS" not in result["stdout"]:
-                score = 0.75
+        elif await any_asset("*.cs"):
+            score = 0.75
 
     elif task_type == "create_scene":
-        scene_name = task_cfg.metadata.get("scene_name", "MainMenu")
-        result = await session.run_command(
-            f'dir /S /B "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\Assets\\*{scene_name}*.unity" 2>nul || echo "NOT_FOUND"',
-            check=False,
-        )
-        if "NOT_FOUND" not in result["stdout"] and ".unity" in result["stdout"]:
+        if await any_asset(f"*{task_cfg.metadata['scene_name']}*.unity"):
             score = 1.0
 
     elif task_type == "create_ui":
-        result = await session.run_command(
-            f'findstr /S /C:"Canvas" "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\Assets\\*.unity" 2>nul || echo "NOT_FOUND"',
-            check=False,
-        )
-        if "NOT_FOUND" not in result["stdout"]:
+        if await in_scenes("Canvas"):
             score = 0.85
-            text_content = task_cfg.metadata.get("text_content", "Hello World")
-            result = await session.run_command(
-                f'findstr /S /C:"{text_content}" "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\Assets\\*.unity" 2>nul || echo "NOT_FOUND"',
-                check=False,
-            )
-            if "NOT_FOUND" not in result["stdout"]:
+            if await in_scenes(task_cfg.metadata["text_content"]):
                 score = 1.0
 
     elif task_type == "create_scene_objects":
-        objects = task_cfg.metadata.get("objects", [])
-        found_count = 0
-        for obj in objects:
-            result = await session.run_command(
-                f'findstr /S /C:"{obj}" "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\Assets\\*.unity" 2>nul || echo "NOT_FOUND"',
-                check=False,
-            )
-            if "NOT_FOUND" not in result["stdout"]:
-                found_count += 1
-        if objects:
-            score = 0.5 + (0.5 * found_count / len(objects))
+        objects = task_cfg.metadata["objects"]
+        found = [await in_scenes(name) for name in objects]
+        score = 0.5 + 0.5 * sum(found) / len(objects)
 
     elif task_type == "create_with_settings":
-        company_name = task_cfg.metadata.get("company_name", "CUA Games")
-        result = await session.run_command(
-            f'findstr /C:"{company_name}" "%USERPROFILE%\\Desktop\\UnityProjects\\{project_name}\\ProjectSettings\\ProjectSettings.asset" 2>nul || echo "NOT_FOUND"',
-            check=False,
-        )
-        if "NOT_FOUND" not in result["stdout"]:
+        company = shlex.quote(task_cfg.metadata["company_name"])
+        settings = f"{project}/ProjectSettings/ProjectSettings.asset"
+        if await _holds(session, f"grep -qF -e {company} {settings}"):
             score = 1.0
 
-    return [min(score, 1.0)]
+    return [score]
 
 
 @cb.solve_task(split="train")

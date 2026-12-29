@@ -688,6 +688,7 @@ impl SpacesdClient {
             };
             #[cfg(unix)]
             let mut to_lane = false;
+            let before = received;
             let outcome: Result<bool> = async {
                 let mut stream = tokio::time::timeout(idle, self.filesystem().read_file(req))
                     .await
@@ -781,6 +782,11 @@ impl SpacesdClient {
                 }
                 // Not (all) delivered: the network resumes from `received`.
                 continue;
+            }
+            // Attempts are for a Space that sends nothing more: a long download
+            // may be cut any number of times as long as it moves on.
+            if received > before {
+                failures = 0;
             }
             match outcome {
                 Ok(_) => break,

@@ -513,6 +513,68 @@ async fn a_download_never_continues_past_bytes_its_sink_lost() {
     assert!(sink.got.is_empty());
 }
 
+/// One byte per call, then the connection drops: every attempt moves on.
+#[tokio::test]
+async fn a_download_cut_more_often_than_its_attempts_still_completes() {
+    const FILE: &[u8] = b"0123456789abcdefghij";
+    let cut = Then::Fail(tonic::Status::unavailable("cut"));
+    let env = guest(
+        move |_, body| {
+            let r: pb::ReadFileRequest = prost::Message::decode(body).unwrap();
+            match FILE.get(r.offset as usize) {
+                Some(b) => Answer {
+                    messages: vec![chunk(r.offset, &[*b])],
+                    again: 0,
+                    then: cut.clone(),
+                },
+                None => Answer {
+                    messages: vec![read(Read::End(pb::ReadFileEnd::default()))],
+                    again: 0,
+                    then: Then::End,
+                },
+            }
+        },
+        |o| {
+            o.retry(RetryPolicy {
+                max_attempts: 3,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(1),
+            })
+        },
+    )
+    .await;
+    assert_eq!(&env.download("/x").await.unwrap()[..], FILE);
+}
+
+/// The same drop at the same byte every time does run out of attempts.
+#[tokio::test]
+async fn a_download_that_stands_still_gives_up() {
+    let env = guest(
+        |_, body| {
+            let r: pb::ReadFileRequest = prost::Message::decode(body).unwrap();
+            Answer {
+                messages: if r.offset == 0 {
+                    vec![chunk(0, b"1234")]
+                } else {
+                    vec![]
+                },
+                again: 0,
+                then: Then::Fail(tonic::Status::unavailable("cut")),
+            }
+        },
+        |o| {
+            o.retry(RetryPolicy {
+                max_attempts: 3,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(1),
+            })
+        },
+    )
+    .await;
+    let e = error(env.download("/x")).await;
+    assert!(e.is_retryable(), "{e:?}");
+}
+
 fn resumable() -> UploadOptions {
     UploadOptions {
         resumable: Some(true),

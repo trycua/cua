@@ -20,9 +20,9 @@ jobs:
 
   validate:
     needs: installer-compatibility
-    timeout-minutes: 15
     if: always() && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Require successful installer certification
         env:

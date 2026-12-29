@@ -228,3 +228,40 @@ async fn config_never_holds_keys() {
     );
     assert!(!show.to_string().contains("SECRETVALUE123"));
 }
+
+const SET_FS: [&str; 6] = ["--embedded", "drive", "config", "set", "--backend", "fs"];
+
+/// A home whose saved volume settings are `text`, and their file.
+fn home_with_config(text: &str) -> (Home, std::path::PathBuf) {
+    let h = home();
+    let file = h.cua_home().join("volume/config.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+    (h, file)
+}
+
+#[tokio::test]
+async fn config_set_leaves_a_file_it_cannot_read_alone() {
+    let broken = r#"{"backend":"s3","s3":{"bucket":"team-files",}}"#;
+    let (h, file) = home_with_config(broken);
+    let refused = h.run(&SET_FS).await;
+    assert_ne!(refused.code, 0, "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+}
+
+#[tokio::test]
+async fn config_set_keeps_the_bucket_when_leaving_the_ended_backend() {
+    let (h, file) = home_with_config(r#"{"backend":"cloud","s3":{"bucket":"team-files"}}"#);
+    h.run(&SET_FS).await.ok();
+    let saved = read_json(&file);
+    assert_eq!(saved["backend"], "fs");
+    assert_eq!(saved["s3"]["bucket"], "team-files");
+}
+
+#[tokio::test]
+async fn config_set_does_not_save_the_environments_bucket() {
+    let (mut h, file) = home_with_config(r#"{"backend":"s3","s3":{"bucket":"team-files"}}"#);
+    h.set("CUA_DRIVE_S3_BUCKET", "scratch");
+    h.run(&SET_FS).await.ok();
+    assert_eq!(read_json(&file)["s3"]["bucket"], "team-files");
+}

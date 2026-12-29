@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.62](https://github.com/trycua/cua/compare/bench-v0.4.61...bench-v0.4.62) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench:** harden Azure Batch runs, agent scrolling, sessions and WinArena grading ([#11180](https://github.com/trycua/cua/issues/11180)) ([5cb87de](https://github.com/trycua/cua/commit/5cb87de82ef20b25152174ccc7bd302603df5468))
+
 ## [0.4.61](https://github.com/trycua/cua/compare/bench-v0.4.60...bench-v0.4.61) (2026-12-29)
 
 

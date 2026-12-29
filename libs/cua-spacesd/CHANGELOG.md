@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.15](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.14...cua-spacesd-v0.27.15) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** close sharing, keychain, power-off and tunnel gaps ([#11316](https://github.com/trycua/cua/issues/11316)) ([77ed532](https://github.com/trycua/cua/commit/77ed5326589946199a04ea00a957b3a870adc35e))
+
 ## [0.27.14](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.13...cua-spacesd-v0.27.14) (2026-12-29)
 
 

@@ -446,6 +446,22 @@ pub enum TargetEnd {
     Unreachable,
 }
 
+/// What the user chose for one delivery, beyond what it carries. The default
+/// is the strict choice, and the one a request that says nothing gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeliveryOptions {
+    /// Ask the Space to close a running instance of the app before importing.
+    pub close_running_app: bool,
+    /// The user saw that this Space cannot take a sealed delivery, so the Cua
+    /// relay could read it, and accepted that for this delivery alone.
+    /// Without it an unsealed delivery over the relay is refused
+    /// ([`Backend::deliver`]). Only a first-party request without a token may
+    /// set it, and it always asks for user presence: a grant or a rule never
+    /// carries it.
+    pub relay_plaintext_ack: bool,
+}
+
 /// Capture and delivery, supplied by the daemon (and by fakes in tests).
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync {
@@ -480,7 +496,9 @@ pub trait Backend: Send + Sync {
     /// Builds one bundle from the entries a codec made of same-provider
     /// records and imports it into `target`; the receiver wipes it on its
     /// own at `expires_ms`. `scope` is `tabs` or `full`. Must refuse when
-    /// the Space it reaches is not `target.id`.
+    /// the Space it reaches is not `target.id`, and must refuse to send over
+    /// the Cua relay what it could not seal to the Space: only the backend
+    /// sees the connection, so the broker cannot check this itself.
     async fn deliver(
         &self,
         target: &Target,
@@ -522,6 +540,40 @@ pub trait Backend: Send + Sync {
         let _ = launch;
         self.deliver_with_progress(target, provider_id, scope, entries, expires_ms, stage)
             .await
+    }
+    /// The delivery the broker makes: launching the app or not, with the
+    /// user's [`DeliveryOptions`]. An unsealed delivery over the relay may go
+    /// out only with [`DeliveryOptions::relay_plaintext_ack`]. The default is
+    /// for a backend without these options: it delivers as if none were set,
+    /// so it still refuses that delivery.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_with_options(
+        &self,
+        target: &Target,
+        provider_id: &str,
+        scope: &str,
+        entries: Vec<PayloadEntry>,
+        expires_ms: u64,
+        stage: StageSink,
+        launch: bool,
+        options: DeliveryOptions,
+    ) -> Result<DeliveryOutcome> {
+        let _ = options;
+        if launch {
+            self.deliver_launching(
+                target,
+                provider_id,
+                scope,
+                entries,
+                expires_ms,
+                stage,
+                launch,
+            )
+            .await
+        } else {
+            self.deliver_with_progress(target, provider_id, scope, entries, expires_ms, stage)
+                .await
+        }
     }
     /// Wipes an earlier import from the Space whose instance id is
     /// `target_id`, whatever it is called now; `NotFound` when that Space is
@@ -1021,6 +1073,15 @@ fn describe_carried(meta: &crate::model::Meta, carried: &[String]) -> String {
         labels.push(format!("{} more", carried.len() - SHOWN));
     }
     format!(", again with what is already there: {}", labels.join(", "))
+}
+
+/// What a prompt adds when the user accepted an unsealed relay delivery.
+fn describe_relay(options: DeliveryOptions) -> &'static str {
+    if options.relay_plaintext_ack {
+        ", not sealed: the Cua relay could read it"
+    } else {
+        ""
+    }
 }
 
 /// A teleport request.
@@ -2341,6 +2402,32 @@ impl Broker {
         launch: bool,
         stage: Option<StageSink>,
     ) -> Result<TeleportOutcome> {
+        self.import_and_teleport_with_options(
+            caller,
+            spec,
+            target,
+            save,
+            launch,
+            DeliveryOptions::default(),
+            stage,
+        )
+        .await
+    }
+
+    /// [`Self::import_and_teleport_launching`] with the user's
+    /// [`DeliveryOptions`]. The one presence prompt names an accepted
+    /// unsealed relay delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn import_and_teleport_with_options(
+        &self,
+        caller: &CallerIdentity,
+        spec: ImportSpec,
+        target: String,
+        save: bool,
+        launch: bool,
+        options: DeliveryOptions,
+        stage: Option<StageSink>,
+    ) -> Result<TeleportOutcome> {
         let tell = |s: TeleportStage| {
             if let Some(f) = &stage {
                 f(s);
@@ -2368,10 +2455,11 @@ impl Broker {
             (carried, again)
         };
         let reason = format!(
-            "Teleport {} to {} [{}]{again} ({})",
+            "Teleport {} to {} [{}]{again}{} ({})",
             describe_spec(&spec),
             target,
             short_id(&bound.id),
+            describe_relay(options),
             caller.display()
         );
         self.confirm(reason).await?;
@@ -2412,6 +2500,7 @@ impl Broker {
                 },
                 stage.clone(),
                 launch,
+                options,
             )
             .await;
         crate::telemetry::teleport(&self.telemetry, caller, &app, started, &result, n);
@@ -3716,6 +3805,17 @@ impl Broker {
         caller: &CallerIdentity,
         req: TeleportRequest,
     ) -> Result<TeleportOutcome> {
+        self.teleport_with_options(caller, req, DeliveryOptions::default())
+            .await
+    }
+
+    /// [`Self::teleport`] with the user's [`DeliveryOptions`].
+    pub async fn teleport_with_options(
+        &self,
+        caller: &CallerIdentity,
+        req: TeleportRequest,
+        options: DeliveryOptions,
+    ) -> Result<TeleportOutcome> {
         let started = std::time::Instant::now();
         let items = req.items.len() as u64;
         // The provider (a public catalog id such as `chrome`) of the first
@@ -3736,7 +3836,14 @@ impl Broker {
         };
         let launch = req.launch;
         let r = self
-            .teleport_inner(caller, req, PresenceAlready::NotConfirmed, None, launch)
+            .teleport_inner(
+                caller,
+                req,
+                PresenceAlready::NotConfirmed,
+                None,
+                launch,
+                options,
+            )
             .await;
         crate::telemetry::teleport(&self.telemetry, caller, &app, started, &r, items);
         r
@@ -3749,6 +3856,7 @@ impl Broker {
         presence: PresenceAlready,
         stage: Option<StageSink>,
         launch: bool,
+        options: DeliveryOptions,
     ) -> Result<TeleportOutcome> {
         validate_target(&req.target)?;
         if req.items.is_empty() {
@@ -3783,6 +3891,15 @@ impl Broker {
                 e.detail = "kill switch".into();
                 Self::audit(&mut st, e);
                 return Err(Error::Disabled);
+            }
+            if options.relay_plaintext_ack && (!caller.first_party || req.token.is_some()) {
+                let mut e = ev("teleport.deny", caller, "deny");
+                e.target = Some(req.target.clone());
+                e.detail = "relay_plaintext_ack without the user".into();
+                Self::audit(&mut st, e);
+                return Err(Error::Forbidden(
+                    "only the user, in Cua, can accept a delivery the relay could read".into(),
+                ));
             }
             let presence_soft_locked = {
                 let s = Self::settings(&st)?;
@@ -3851,6 +3968,10 @@ impl Broker {
                     st.nonces.insert(n, now);
                 }
                 Authority::Grant(grant.expect("items is non-empty"))
+            } else if options.relay_plaintext_ack {
+                // The user's own answer (first party, checked above): a rule
+                // that also matches must not skip the prompt.
+                Authority::Interactive
             } else if let Some(rule_id) = req
                 .items
                 .iter()
@@ -4006,11 +4127,12 @@ impl Broker {
                     .map(|i| meta.items[i].label())
                     .collect();
                 format!(
-                    "Teleport {} to {} [{}]{} ({})",
+                    "Teleport {} to {} [{}]{}{} ({})",
                     labels.join(", "),
                     req.target,
                     short_id(&target.id),
                     describe_carried(&meta, &carried),
+                    describe_relay(options),
                     caller.display()
                 )
             });
@@ -4057,6 +4179,9 @@ impl Broker {
             if req.include_passwords {
                 e.detail.push_str(" INCLUDING SAVED PASSWORDS");
             }
+            if options.relay_plaintext_ack {
+                e.detail.push_str(" RELAY COULD READ IT (accepted)");
+            }
             Self::audit_required(&mut st, e)?;
         }
         // Phase 2 (unlocked): supersede, deliver.
@@ -4077,51 +4202,19 @@ impl Broker {
                     .await;
             }
             let entries = std::mem::take(&mut s.entries);
-            let res = match &stage {
-                Some(sink) if launch => {
-                    self.backend
-                        .deliver_launching(
-                            &target,
-                            &s.provider,
-                            &s.scope,
-                            entries,
-                            expires_ms,
-                            sink.clone(),
-                            true,
-                        )
-                        .await
-                }
-                Some(sink) => {
-                    self.backend
-                        .deliver_with_progress(
-                            &target,
-                            &s.provider,
-                            &s.scope,
-                            entries,
-                            expires_ms,
-                            sink.clone(),
-                        )
-                        .await
-                }
-                None if launch => {
-                    self.backend
-                        .deliver_launching(
-                            &target,
-                            &s.provider,
-                            &s.scope,
-                            entries,
-                            expires_ms,
-                            Arc::new(|_| {}),
-                            true,
-                        )
-                        .await
-                }
-                None => {
-                    self.backend
-                        .deliver(&target, &s.provider, &s.scope, entries, expires_ms)
-                        .await
-                }
-            };
+            let res = self
+                .backend
+                .deliver_with_options(
+                    &target,
+                    &s.provider,
+                    &s.scope,
+                    entries,
+                    expires_ms,
+                    stage.clone().unwrap_or_else(|| Arc::new(|_| {})),
+                    launch,
+                    options,
+                )
+                .await;
             match res {
                 Ok(o) => {
                     outcome.deliveries.push(o.clone());

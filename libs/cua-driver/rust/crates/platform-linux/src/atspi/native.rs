@@ -14,8 +14,7 @@
 //! nodes accepted by the shared [`is_indexable`] capability predicate.
 //! `perform_action` and `set_value` index into that same ordered set.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -13369,15 +13368,20 @@ fn window_shift(
 struct FirefoxExtents<'a> {
     live: std::cell::Cell<bool>,
     unanswered: std::cell::RefCell<Vec<usize>>,
-    /// Identity of the last controls that stayed unanswered after a wait.
-    probed: &'a AtomicU64,
+    /// The page being asked again, if known.
+    page: std::cell::Cell<Option<u64>>,
+    /// Recent pages that had no real box even after a wait, oldest first.
+    probed: &'a Mutex<VecDeque<u64>>,
 }
 
 impl<'a> FirefoxExtents<'a> {
-    fn new(probed: &'a AtomicU64) -> Self {
+    const MAX_PROBED: usize = 32;
+
+    fn new(probed: &'a Mutex<VecDeque<u64>>) -> Self {
         Self {
             live: Default::default(),
             unanswered: Default::default(),
+            page: Default::default(),
             probed,
         }
     }
@@ -13390,31 +13394,42 @@ impl<'a> FirefoxExtents<'a> {
         }
     }
 
-    /// The unanswered controls in tree order, as answers arrive in any order.
-    fn take_unanswered(&self) -> Vec<usize> {
-        let mut unanswered = self.unanswered.take();
-        unanswered.sort_unstable();
-        unanswered
+    fn probed(&self) -> std::sync::MutexGuard<'a, VecDeque<u64>> {
+        self.probed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The controls to ask once more, after a short wait if none had a real
-    /// box. Nothing if the last such wait did not help the same controls.
+    /// box. Nothing if such a wait did not help the same page before.
+    /// `page_of` names the page of a control, if known.
     async fn requery(
         &self,
-        identity: impl Fn(&[usize]) -> u64,
+        page_of: impl Fn(usize) -> Option<u64>,
         process: impl std::future::Future<Output = Option<String>>,
         deadline: tokio::time::Instant,
     ) -> Vec<usize> {
         const SETTLE: Duration = Duration::from_millis(5);
-        let unanswered = self.take_unanswered();
+        let unanswered = self.unanswered.take();
+        // Answers arrive in any order.
+        let Some(&first) = unanswered.iter().min() else {
+            return Vec::new();
+        };
         let live = self.live.get();
-        if unanswered.is_empty()
-            || (!live && self.probed.load(Ordering::Relaxed) == identity(&unanswered))
-            || !matches!(
-                process.await.as_deref(),
-                Some("firefox" | "firefox-bin" | "firefox-esr")
-            )
-        {
+        if !live {
+            self.page.set(page_of(first));
+            if self
+                .page
+                .get()
+                .is_some_and(|page| self.probed().contains(&page))
+            {
+                return Vec::new();
+            }
+        }
+        if !matches!(
+            process.await.as_deref(),
+            Some("firefox" | "firefox-bin" | "firefox-esr")
+        ) {
             return Vec::new();
         }
         if !live {
@@ -13426,12 +13441,22 @@ impl<'a> FirefoxExtents<'a> {
         unanswered
     }
 
-    /// After the second pass, remembers the controls it left unanswered
-    /// unless any control has had a real box.
-    fn remember_unanswered(&self, identity: impl Fn(&[usize]) -> u64) {
-        let unanswered = self.take_unanswered();
-        if !self.live.get() && !unanswered.is_empty() {
-            self.probed.store(identity(&unanswered), Ordering::Relaxed);
+    /// Remembers the page if a second pass that was not cut short left it
+    /// without a real box.
+    fn remember_page(&self, deadline: tokio::time::Instant) {
+        if self.live.get()
+            || self.unanswered.borrow().is_empty()
+            || tokio::time::Instant::now() >= deadline
+        {
+            return;
+        }
+        let Some(page) = self.page.get() else { return };
+        let mut probed = self.probed();
+        if !probed.contains(&page) {
+            if probed.len() == Self::MAX_PROBED {
+                probed.pop_front();
+            }
+            probed.push_back(page);
         }
     }
 }
@@ -13752,7 +13777,7 @@ async fn element_and_display_bounds(
         HashMap::new()
     };
     let shifts = &shifts;
-    static PROBED: AtomicU64 = AtomicU64::new(0);
+    static PROBED: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
     let firefox = &FirefoxExtents::new(&PROBED);
     let action_nodes = &action_nodes;
     let query = |idx: usize| async move {
@@ -13824,23 +13849,27 @@ async fn element_and_display_bounds(
     .map(|(idx, _)| query(idx));
     let mut collected = crate::snapshot_queries::collect_indexed(queries, deadline).await;
     let process = async { bounded_blocking(move || process_name(pid)).await.flatten() };
-    let identity = |unanswered: &[usize]| {
+    // Page content directly follows its outermost document in tree order, and
+    // iframe documents are themselves `in_web_doc`.
+    let page_of = |idx: usize| {
         use std::hash::{DefaultHasher, Hash, Hasher};
+        let position = visited.element_offset(action_nodes[idx])?;
+        let document = visited[..position]
+            .iter()
+            .rfind(|node| !node.in_web_doc)
+            .filter(|node| is_web_document_role(&node.role))?;
         let mut key = DefaultHasher::new();
         pid.hash(&mut key);
-        for &idx in unanswered {
-            let control = action_nodes[idx].acc.inner();
-            control.destination().as_str().hash(&mut key);
-            control.path().as_str().hash(&mut key);
-        }
-        key.finish()
+        document.object_ref.bus.hash(&mut key);
+        document.object_ref.path.hash(&mut key);
+        Some(key.finish())
     };
-    let unanswered = firefox.requery(identity, process, deadline).await;
+    let unanswered = firefox.requery(page_of, process, deadline).await;
     if !unanswered.is_empty() {
         let queries = unanswered.into_iter().map(query);
         collected.extend(crate::snapshot_queries::collect_indexed(queries, deadline).await);
         collected.sort_unstable_by_key(|(idx, _)| *idx);
-        firefox.remember_unanswered(identity);
+        firefox.remember_page(deadline);
     }
     let complete = tokio::time::Instant::now() < deadline;
     if !complete {
@@ -14561,87 +14590,126 @@ mod coord_tests {
         Node, ParentChain, RowNote,
     };
     use atspi::{State, StateSet};
-    use std::sync::atomic::AtomicU64;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     type Extents = (i32, i32, i32, i32);
     const UNANSWERED: Extents = (-1, -1, -1, -1);
     const REAL_BOX: Extents = (20, 30, 40, 50);
 
-    /// One read of `controls`, given as (id, first answer, second answer).
-    /// Returns the controls asked again and the time waited for them. Panics
-    /// on a process lookup if `app` is None.
+    const HIDDEN: (Extents, Extents) = (UNANSWERED, UNANSWERED);
+    const WAITED: Duration = Duration::from_millis(5);
+
+    /// One read of `controls`, given as (first answer, second answer), on
+    /// `page`. Returns the controls asked again and the time waited for them.
+    /// Panics on a process lookup if `app` is None.
     async fn firefox_read(
-        probed: &AtomicU64,
-        controls: &[(u64, Extents, Extents)],
+        probed: &Mutex<VecDeque<u64>>,
+        page: Option<u64>,
+        controls: &[(Extents, Extents)],
         app: Option<&str>,
         budget_ms: u64,
     ) -> (Vec<usize>, Duration) {
         let firefox = super::FirefoxExtents::new(probed);
-        let identity = |unanswered: &[usize]| {
-            unanswered
-                .iter()
-                .fold(0, |key, &idx| key * 100 + controls[idx].0)
-        };
         let start = tokio::time::Instant::now();
-        for (idx, (_, first, _)) in controls.iter().enumerate() {
+        for (idx, (first, _)) in controls.iter().enumerate() {
             firefox.observe(idx, *first);
         }
         let process = async { Some(app.expect("looked up the process").to_owned()) };
         let deadline = start + Duration::from_millis(budget_ms);
-        let again = firefox.requery(identity, process, deadline).await;
-        // Answers can arrive in any order.
-        for &idx in again.iter().rev() {
-            firefox.observe(idx, controls[idx].2);
+        let again = firefox.requery(|_| page, process, deadline).await;
+        for &idx in &again {
+            firefox.observe(idx, controls[idx].1);
         }
-        firefox.remember_unanswered(identity);
+        firefox.remember_page(deadline);
         (again, start.elapsed())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn firefox_hidden_page_waits_once_until_its_controls_change() {
-        let probed = AtomicU64::new(0);
-        let hidden = |id| (id, UNANSWERED, UNANSWERED);
-        let waited = Duration::from_millis(5);
+    async fn firefox_page_waits_once_while_its_hidden_controls_change() {
+        let probed = Mutex::default();
+        let one_pixel = ((20, 30, 1, 1), (20, 30, 1, 1));
         assert_eq!(
-            firefox_read(&probed, &[hidden(1), hidden(2)], Some("firefox"), 1000).await,
-            (vec![0, 1], waited)
+            firefox_read(&probed, Some(1), &[HIDDEN, HIDDEN], Some("firefox"), 1000).await,
+            (vec![0, 1], WAITED)
         );
-        for _ in 0..2 {
+        for controls in [[HIDDEN, one_pixel], [HIDDEN, HIDDEN], [one_pixel, HIDDEN]] {
             assert_eq!(
-                firefox_read(&probed, &[hidden(1), hidden(2)], None, 1000).await,
+                firefox_read(&probed, Some(1), &controls, None, 1000).await,
                 (Vec::new(), Duration::ZERO)
             );
         }
-        assert_eq!(
-            firefox_read(&probed, &[hidden(1), hidden(3)], Some("firefox"), 1000).await,
-            (vec![0, 1], waited)
-        );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn firefox_page_that_answers_after_the_wait_is_not_remembered() {
-        let probed = AtomicU64::new(0);
-        let controls = [(1, UNANSWERED, UNANSWERED), (2, UNANSWERED, REAL_BOX)];
-        for _ in 0..2 {
+    async fn firefox_alternating_pages_wait_once_each() {
+        let probed = Mutex::default();
+        for page in [1, 2] {
             assert_eq!(
-                firefox_read(&probed, &controls, Some("firefox"), 1000).await,
-                (vec![0, 1], Duration::from_millis(5))
+                firefox_read(&probed, Some(page), &[HIDDEN], Some("firefox"), 1000).await,
+                (vec![0], WAITED)
             );
         }
+        for page in [1, 2] {
+            assert_eq!(
+                firefox_read(&probed, Some(page), &[HIDDEN], None, 1000).await,
+                (Vec::new(), Duration::ZERO)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_probed_pages_are_bounded_and_drop_the_oldest() {
+        let probed = Mutex::default();
+        let max = super::FirefoxExtents::MAX_PROBED as u64;
+        for page in 0..=max {
+            firefox_read(&probed, Some(page), &[HIDDEN], Some("firefox"), 1000).await;
+        }
+        assert!(probed.lock().unwrap().iter().copied().eq(1..=max));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_page_is_named_by_its_first_unanswered_control() {
+        let probed = Mutex::default();
+        let firefox = super::FirefoxExtents::new(&probed);
+        for idx in [2, 1] {
+            firefox.observe(idx, UNANSWERED);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let process = async { Some("firefox".to_owned()) };
+        let page_of = |idx| {
+            assert_eq!(idx, 1);
+            None
+        };
+        assert_eq!(firefox.requery(page_of, process, deadline).await.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_answered_unknown_or_cut_short_page_is_not_remembered() {
+        let probed = Mutex::default();
+        let answers = [HIDDEN, (UNANSWERED, REAL_BOX)];
+        for (page, controls) in [(Some(1), &answers[..]), (None, &[HIDDEN])] {
+            for _ in 0..2 {
+                let (_, waited) =
+                    firefox_read(&probed, page, controls, Some("firefox"), 1000).await;
+                assert_eq!(waited, WAITED);
+            }
+        }
+        let firefox = super::FirefoxExtents::new(&probed);
+        firefox.page.set(Some(1));
+        firefox.observe(0, UNANSWERED);
+        firefox.remember_page(tokio::time::Instant::now());
+        assert!(probed.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
     async fn firefox_real_box_requeries_only_earlier_controls_without_a_wait() {
-        let probed = AtomicU64::new(0);
-        let controls = [
-            (1, UNANSWERED, UNANSWERED),
-            (2, REAL_BOX, REAL_BOX),
-            (3, UNANSWERED, UNANSWERED),
-        ];
+        let probed = Mutex::default();
+        let controls = [HIDDEN, (REAL_BOX, REAL_BOX), HIDDEN];
         for _ in 0..2 {
             assert_eq!(
-                firefox_read(&probed, &controls, Some("firefox"), 1000).await,
+                firefox_read(&probed, Some(1), &controls, Some("firefox"), 1000).await,
                 (vec![0], Duration::ZERO)
             );
         }
@@ -14649,23 +14717,23 @@ mod coord_tests {
 
     #[tokio::test(start_paused = true)]
     async fn firefox_warm_page_does_not_look_up_the_process() {
-        let controls = [(1, REAL_BOX, REAL_BOX), (2, UNANSWERED, UNANSWERED)];
+        let controls = [(REAL_BOX, REAL_BOX), HIDDEN];
         assert_eq!(
-            firefox_read(&AtomicU64::new(0), &controls, None, 1000).await,
+            firefox_read(&Mutex::default(), Some(1), &controls, None, 1000).await,
             (Vec::new(), Duration::ZERO)
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn firefox_requery_skips_other_apps_and_short_budgets() {
-        let probed = AtomicU64::new(0);
-        let controls = [(1, UNANSWERED, UNANSWERED)];
+        let probed = Mutex::default();
         for (app, budget_ms) in [("chromium", 1000), ("firefox", 4)] {
             assert_eq!(
-                firefox_read(&probed, &controls, Some(app), budget_ms).await,
+                firefox_read(&probed, Some(1), &[HIDDEN], Some(app), budget_ms).await,
                 (Vec::new(), Duration::ZERO)
             );
         }
+        assert!(probed.lock().unwrap().is_empty());
     }
 
     #[test]

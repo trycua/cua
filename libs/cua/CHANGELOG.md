@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.36.10](https://github.com/trycua/cua/compare/cua-sdk-v0.36.9...cua-sdk-v0.36.10) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-daemon-core,cua-teleport-bundle,cua-crash:** stop leaks, lost Spaces and dead logins ([#11091](https://github.com/trycua/cua/issues/11091)) ([d82574c](https://github.com/trycua/cua/commit/d82574c735aa1897caebc0df123170aac5b97f82))
+* **cua-spaces,cua-compat:** carry delivery choices to the Space, keep tool calls off one giant stack frame, number input once ([#11104](https://github.com/trycua/cua/issues/11104)) ([6b1e35c](https://github.com/trycua/cua/commit/6b1e35cdcf943ac671e0cec41fa0f55e0a8b4f8a))
+* **cua:** keep live VM state, tree addresses and port connections safe ([#11114](https://github.com/trycua/cua/issues/11114)) ([c5d8b57](https://github.com/trycua/cua/commit/c5d8b573b911fb21a913e3f1771218cf50df7378))
+* keep cluster hosts, volumes and local forwards safe and usable ([#11106](https://github.com/trycua/cua/issues/11106)) ([94d927a](https://github.com/trycua/cua/commit/94d927ad7daf6049abc9a35f45d9e2adf6ffc113))
+
 ## [0.36.9](https://github.com/trycua/cua/compare/cua-sdk-v0.36.8...cua-sdk-v0.36.9) (2026-12-29)
 
 

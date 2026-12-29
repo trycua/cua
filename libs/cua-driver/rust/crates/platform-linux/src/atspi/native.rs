@@ -13362,6 +13362,43 @@ fn window_shift(
     shifts.get(&web_view?).copied()
 }
 
+/// Firefox can expose a page control before its first GetExtents has
+/// populated the accessibility cache. A valid web control already proves
+/// the cache is live. Ignore later sentinels from permanently hidden nodes.
+/// Otherwise only queries already waiting for the first refresh retry.
+async fn firefox_extents_retry(
+    refresh: &tokio::sync::OnceCell<bool>,
+    raw: (i32, i32, i32, i32),
+    process: impl std::future::Future<Output = Option<String>>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    const SETTLE: Duration = Duration::from_millis(5);
+    if refresh.initialized() {
+        return false;
+    }
+    if crate::snapshot_queries::plausible_raw_extents(raw) {
+        let _ = refresh.set(false);
+        return false;
+    }
+    if raw != (-1, -1, -1, -1) || tokio::time::Instant::now() + SETTLE >= deadline {
+        return false;
+    }
+    *refresh
+        .get_or_init(|| async {
+            let name = process.await;
+            if !matches!(
+                name.as_deref(),
+                Some("firefox" | "firefox-bin" | "firefox-esr")
+            ) || tokio::time::Instant::now() + SETTLE >= deadline
+            {
+                return false;
+            }
+            tokio::time::sleep(SETTLE).await;
+            true
+        })
+        .await
+}
+
 async fn element_and_display_bounds(
     visited: &[Visited<'_>],
     pid: u32,
@@ -13678,6 +13715,7 @@ async fn element_and_display_bounds(
         HashMap::new()
     };
     let shifts = &shifts;
+    let refresh = &tokio::sync::OnceCell::new();
     let queries = scoped_component_nodes(&action_nodes, scoped_frame, |node| {
         (node.frame_ordinal, node.has_component)
     })
@@ -13696,10 +13734,27 @@ async fn element_and_display_bounds(
         let comp = interface_of::<ComponentProxy<'_>>(&node.acc).await?;
         let comp = &comp;
         let extents = |wanted| async move {
-            let Some((dx, dy)) = window_shift(&node.role, node.web_view, wanted, shifts) else {
-                return call(comp.get_extents(wanted)).await?.ok();
+            let shift = window_shift(&node.role, node.web_view, wanted, shifts);
+            let space = if shift.is_some() {
+                CoordType::Window
+            } else {
+                wanted
             };
-            let (x, y, w, h) = call(comp.get_extents(CoordType::Window)).await?.ok()?;
+            let mut raw = call(comp.get_extents(space)).await?.ok()?;
+            if idx < action_count
+                && node.in_web_doc
+                && firefox_extents_retry(
+                    refresh,
+                    raw,
+                    async { bounded_blocking(move || process_name(pid)).await.flatten() },
+                    deadline,
+                )
+                .await
+            {
+                raw = call(comp.get_extents(space)).await?.ok()?;
+            }
+            let (x, y, w, h) = raw;
+            let (dx, dy) = shift.unwrap_or_default();
             Some((x.checked_add(dx)?, y.checked_add(dy)?, w, h))
         };
         // A trustworthy Screen answer wins over the Window reconstruction
@@ -14456,6 +14511,59 @@ mod coord_tests {
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_extents_refresh_is_shared_and_only_runs_once_per_snapshot() {
+        let refresh = tokio::sync::OnceCell::new();
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(1);
+        let retry = || {
+            super::firefox_extents_retry(
+                &refresh,
+                (-1, -1, -1, -1),
+                async { Some("firefox".into()) },
+                deadline,
+            )
+        };
+        assert_eq!(tokio::join!(retry(), retry()), (true, true));
+        assert!(!retry().await);
+        assert_eq!(start.elapsed(), Duration::from_millis(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_extents_refresh_skips_other_apps_and_short_budgets() {
+        let start = tokio::time::Instant::now();
+        for (app, budget) in [("chromium", 100), ("firefox", 4)] {
+            assert!(
+                !super::firefox_extents_retry(
+                    &tokio::sync::OnceCell::new(),
+                    (-1, -1, -1, -1),
+                    async { Some(app.into()) },
+                    start + Duration::from_millis(budget),
+                )
+                .await
+            );
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_valid_web_bounds_prevent_a_warm_wait_for_hidden_nodes() {
+        let start = tokio::time::Instant::now();
+        let refresh = tokio::sync::OnceCell::new();
+        for raw in [(20, 30, 40, 50), (-1, -1, -1, -1)] {
+            assert!(
+                !super::firefox_extents_retry(
+                    &refresh,
+                    raw,
+                    async { panic!("a warm read should not query the process") },
+                    start + Duration::from_secs(1),
+                )
+                .await
+            );
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
 
     #[test]
     fn duplicate_pid_prefers_populated_application_after_empty_registration() {

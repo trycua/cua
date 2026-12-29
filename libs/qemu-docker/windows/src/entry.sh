@@ -9,6 +9,14 @@ cleanup() {
   exit 0
 }
 
+# Run a command that can take long. bash runs traps only between foreground
+# commands or during `wait`, so without this `docker stop` would kill the
+# container before cleanup could reach the VM.
+interruptible() {
+  "$@" &
+  wait $!
+}
+
 # Install trap for signals
 trap cleanup SIGTERM SIGINT SIGHUP SIGQUIT
 
@@ -55,21 +63,19 @@ while true; do
       echo "Detected VM IP: $VM_IP"
     else
       echo "Waiting for VM to start..."
-      sleep 5
+      interruptible sleep 5
       continue
     fi
   fi
 
   # Ready once cua-spacesd answers HTTP on its port (any status, e.g. 401
   # without a token, means the daemon is up).
-  response=$(curl --connect-timeout 5 --max-time 10 --write-out '%{http_code}' --silent --output /dev/null "http://$VM_IP:${CUA_ENV_PORT:-3211}/health")
-
-  if [ "${response:-000}" != "000" ]; then
+  if interruptible curl --connect-timeout 5 --max-time 10 --silent --output /dev/null "http://$VM_IP:${CUA_ENV_PORT:-3211}/health"; then
     break
   fi
 
   echo "Waiting for cua-spacesd to be ready. This might take a while..."
-  sleep 5
+  interruptible sleep 5
 done
 
 echo "VM is up and running, and cua-spacesd is ready!"
@@ -83,9 +89,7 @@ if [ -n "$CUSTOM_ISO" ]; then
   cleanup
 fi
 
-# The container lives as long as the VM. bash runs traps only between foreground
-# commands or during `wait`, so this must be `wait` for `docker stop` to reach
-# the VM before the container is killed.
+# The container lives as long as the VM.
 echo "Container running. Press Ctrl+C to stop."
 wait "$VM_PID"
 status=$?

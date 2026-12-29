@@ -75,6 +75,12 @@ class ScriptTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, self.log.read_text(errors="replace"))
             time.sleep(0.02)
 
+    def wait_for_file(self, name):
+        deadline = time.monotonic() + 8
+        while not (self.tmp / name).exists():
+            self.assertLess(time.monotonic(), deadline, self.log.read_text(errors="replace"))
+            time.sleep(0.02)
+
 
 class EntrypointTest(ScriptTest):
     READY = "Container running"
@@ -85,8 +91,13 @@ class EntrypointTest(ScriptTest):
         vm.chmod(0o755)
         self.stub("ps", "echo dnsmasq")
         self.stub("grep", 'case "$1" in -oP) echo 192.0.2.1 ;; *) cat ;; esac')
-        self.stub("curl", 'echo "$*" >>"$CURL_LOG"; printf "%s" "$HTTP_STATUS"')
-        self.stub("sleep", "exec /bin/sleep 0.05")
+        # Like curl, fails without an answer; its status is 000 then.
+        self.stub(
+            "curl",
+            'echo "$*" >>"$CURL_LOG"; [ -z "$CURL_HANGS" ] || exec /bin/sleep 8;'
+            ' printf "%s" "$HTTP_STATUS"; [ "$HTTP_STATUS" != 000 ]',
+        )
+        self.stub("sleep", f'touch "{self.tmp}/sleeping"; exec /bin/sleep "${{SLEEP:-0.05}}"')
         self.stub("tail", "exec /bin/sleep 8")
         self.stub("find", "true")
         (self.tmp / "oem").mkdir(exist_ok=True)
@@ -109,6 +120,21 @@ class EntrypointTest(ScriptTest):
                 process.send_signal(signal.SIGTERM)
                 self.assertEqual(process.wait(timeout=5), 0)
                 self.assertTrue((self.tmp / "vm.stopped").exists())
+
+    def test_docker_stop_reaches_the_vm_while_it_boots(self):
+        for flavor in ("linux", "windows"):
+            for wait, env in (
+                ("curl.log", {"CURL_HANGS": "1"}),
+                ("sleeping", {"status": "000", "SLEEP": "8"}),
+            ):
+                with self.subTest(flavor, wait=wait):
+                    for name in ("vm.stopped", "curl.log", "sleeping"):
+                        (self.tmp / name).unlink(missing_ok=True)
+                    process = self.boot(flavor, **env)
+                    self.wait_for_file(wait)
+                    process.send_signal(signal.SIGTERM)
+                    self.assertEqual(process.wait(timeout=5), 0)
+                    self.assertTrue((self.tmp / "vm.stopped").exists())
 
     def test_the_container_ends_with_the_vm(self):
         process = self.boot("linux")
@@ -152,6 +178,8 @@ class EntrypointTest(ScriptTest):
             f'case "$*" in {adb} devices) echo "emulator-5554 device" ;; *getprop*) echo 1 ;;'
             " *packages) echo com.example.cua.wallpaper ;; esac",
         )
+        # macOS has no timeout; every limit is a second here unless a test chooses another.
+        self.stub("timeout", 'shift 3; exec perl -e \'alarm shift; exec @ARGV\' "${LIMIT:-1}" "$@"')
         # The container can share the host's processes: only its own emulator is its business.
         self.stub("pkill", f'echo "$*" >>"{self.tmp}/pkill.log"')
         self.stub("sleep", "exec /bin/sleep 0.05")
@@ -190,6 +218,27 @@ class EntrypointTest(ScriptTest):
             " echo package:com.example.other || exit 1; i=$((i + 1)); done ;;"
         )
         self.assertIn("already installed", self.log.read_text(encoding="utf-8"))
+
+    def test_an_adb_call_that_hangs_while_booting_is_repeated(self):
+        for call in ("devices", "*getprop*"):
+            with self.subTest(call):
+                hung = self.tmp / "hung"
+                hung.unlink(missing_ok=True)
+                self.start_android(
+                    f'{call}) [ -e "{hung}" ] || {{ touch "{hung}"; exec /bin/sleep 30; }};'
+                    ' case "$*" in devices) echo "emulator-5554 device" ;; *) echo 1 ;; esac ;;'
+                )
+                self.wait_for_output("control it over ADB")
+
+    def test_docker_stop_during_the_wallpaper_install_reaches_the_emulator(self):
+        installing = self.tmp / "installing"
+        process = self.start_android(
+            f'*packages) ;; install*) touch "{installing}"; exec /bin/sleep 8 ;;', LIMIT="60"
+        )
+        self.wait_for_file("installing")
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertTrue((self.tmp / "vm.stopped").exists())
 
     def test_android_ends_with_the_status_of_the_emulator(self):
         process = self.android()
@@ -398,6 +447,13 @@ class WindowsSetupTest(unittest.TestCase):
             self.assertNotRegex(text, r"Invoke-Expression|DownloadString|\biex\b", path.name)
             # Its install script has no fixed version, so nothing to check it against.
             self.assertNotRegex(text, r"(?i)choco", path.name)
+
+    def test_starting_the_spacesd_task_again_adds_no_second_daemon(self):
+        setup = (WINDOWS_SETUP / "setup-spacesd.ps1").read_text(encoding="utf-8")
+        # The task runs as long as its wrapper, so the wrapper must wait for the daemon loop.
+        self.assertRegex(setup, r'(?m)^objShell\.Run ".*\$StartScript.*", 0, True$')
+        self.assertIn("-MultipleInstances IgnoreNew", setup)
+        self.assertIn("-ExecutionTimeLimit ([TimeSpan]::Zero)", setup)
 
     def test_gimp_is_looked_up_where_its_installer_puts_it(self):
         tools = json.loads((WINDOWS_SETUP / "tools_config.json").read_text(encoding="utf-8"))

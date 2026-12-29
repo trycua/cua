@@ -29,10 +29,13 @@ cleanup () {
 trap cleanup SIGTERM SIGINT SIGHUP SIGQUIT
 
 # Wait for ADB device to appear and boot to complete
+# adb can hang on a device that is still booting, so every call has a limit
 info "Waiting for emulator to be ready..."
+SECONDS=0
 counter=0
+next_report=0
 timeout=600
-while [ $counter -lt $timeout ]; do
+while [ "$counter" -lt "$timeout" ]; do
     if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
         status=0
         wait "$EMULATOR_PID" || status=$?
@@ -41,7 +44,7 @@ while [ $counter -lt $timeout ]; do
     fi
 
     # Check if emulator device is listed
-    emulator_found=$(adb devices 2>/dev/null | grep -c "emulator" 2>/dev/null || echo "0")
+    emulator_found=$(timeout -k 5 10 adb devices 2>/dev/null | grep -c "emulator" 2>/dev/null || echo "0")
     # Strip whitespace and ensure it's a valid integer
     emulator_found=$(echo "$emulator_found" | tr -d '\n\r' | tr -d ' ')
     # Default to 0 if empty or not a number
@@ -50,30 +53,32 @@ while [ $counter -lt $timeout ]; do
     fi
     if [ "$emulator_found" -gt 0 ]; then
         # Check if boot is complete
-        boot_completed=$(adb shell getprop sys.boot_completed 2>&1 | tr -d '\r\n' | grep -o "1" || echo "0")
+        boot_completed=$(timeout -k 5 10 adb shell getprop sys.boot_completed 2>&1 | tr -d '\r\n' | grep -o "1" || echo "0")
         if [ "$boot_completed" = "1" ]; then
             info "✓ Emulator \"${EMULATOR_DEVICE}\" is ready!"
             break
         else
             # Show what we're waiting for
-            if [ $((counter % 20)) -eq 0 ]; then
+            if [ "$counter" -ge "$next_report" ]; then
+                next_report=$((counter + 20))
                 info "  Emulator detected, waiting for boot to complete... ($counter/$timeout seconds)"
             fi
         fi
     else
         # Show that we're still waiting for device
-        if [ $((counter % 20)) -eq 0 ]; then
+        if [ "$counter" -ge "$next_report" ]; then
+            next_report=$((counter + 20))
             info "  Waiting for emulator device... ($counter/$timeout seconds)"
         fi
     fi
     sleep 2
-    counter=$((counter + 2))
+    counter=$SECONDS
 done
 
-if [ $counter -ge $timeout ]; then
+if [ "$counter" -ge "$timeout" ]; then
     error "✗ Emulator \"${EMULATOR_DEVICE}\" failed to start within $timeout seconds"
     info "ADB devices:"
-    adb devices
+    timeout -k 5 10 adb devices || true
     info "Emulator processes:"
     ps aux | grep qemu || echo "No qemu processes found"
     exit 1
@@ -82,12 +87,14 @@ fi
 sleep 5
 
 # Read the whole list first: grep -q would end the pipe early and fail it.
-packages=$(adb shell pm list packages) || packages=""
+packages=$(timeout -k 5 60 adb shell pm list packages) || packages=""
 if [[ "$packages" == *com.example.cua.wallpaper* ]]; then
     info "✓ Wallpaper Manager already installed"
 else
     info "Installing wallpaper-manager.apk..."
-    if adb install -r /opt/apks/wallpaper-manager.apk; then
+    # In the background, because bash runs traps during `wait` but not during a command
+    timeout -k 5 120 adb install -r /opt/apks/wallpaper-manager.apk &
+    if wait $!; then
         info "✓ Wallpaper Manager installed successfully"
     else
         warn "✗ Failed to install Wallpaper Manager APK"

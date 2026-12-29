@@ -117,15 +117,21 @@ pub(crate) fn insert_symmetric<T>(
     if inserted == events.len() {
         return Ok(());
     }
-    let mut pending = &events[chord_release_tail_start(events.len(), inserted)..];
-    if !pending.is_empty() {
-        let released = send(pending).min(pending.len());
-        pending = &pending[released..];
-        if !pending.is_empty() {
-            let _ = send(pending);
-        }
-    }
+    release_pending(
+        &events[chord_release_tail_start(events.len(), inserted)..],
+        send,
+    );
     Err(inserted)
+}
+
+/// Retry only the unaccepted suffix once. Callers supply releases only.
+pub(crate) fn release_pending<T>(pending: &[T], mut send: impl FnMut(&[T]) -> usize) -> bool {
+    if pending.is_empty() {
+        return true;
+    }
+    let released = send(pending).min(pending.len());
+    let remaining = &pending[released..];
+    remaining.is_empty() || send(remaining) == remaining.len()
 }
 
 #[cfg(test)]

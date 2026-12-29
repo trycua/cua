@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.43](https://github.com/trycua/cua/compare/cua-spaces-v0.46.42...cua-spaces-v0.46.43) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spaces:** keep late answers and the last account out of the Spaces apps ([#11303](https://github.com/trycua/cua/issues/11303)) ([44590e2](https://github.com/trycua/cua/commit/44590e29772074cb6c3d1067b1ef4a8eaebaedfa))
+
 ## [0.46.42](https://github.com/trycua/cua/compare/cua-spaces-v0.46.41...cua-spaces-v0.46.42) (2026-12-29)
 
 

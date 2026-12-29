@@ -542,7 +542,9 @@ impl Host<'_> {
             self.desktop.lists(tool),
             "Browser operation disabled by the host"
         );
-        args["session"] = json!(self.desktop.transport());
+        // The transport ID represents the unnamed session. Browser bindings need a
+        // named session, so invoke scopes this label to the connection's driver.
+        args["session"] = json!("packed-browser");
         Ok(args)
     }
 

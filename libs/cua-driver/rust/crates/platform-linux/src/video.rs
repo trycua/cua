@@ -108,7 +108,11 @@ fn draw_pointer(frame: &mut RgbaFrame, pointer: &GetCursorImageReply) {
             continue;
         }
         let [alpha, mut ink @ ..] = argb.to_be_bytes();
-        if frame.format != cua_driver_core::image_utils::PixelFormat::Rgba8 {
+        if matches!(
+            frame.format,
+            cua_driver_core::image_utils::PixelFormat::Bgra8
+                | cua_driver_core::image_utils::PixelFormat::Bgrx8
+        ) {
             ink.swap(0, 2);
         }
         let start = (y * width + x) as usize * 4;
@@ -240,7 +244,7 @@ mod portal {
                 .changed
                 .wait_while(state, |s| s.latest.is_none() && s.ended.is_none())
                 .unwrap_or_else(PoisonError::into_inner);
-            let (width, height, format, mut pixels) = match (&state.ended, &state.latest) {
+            let (width, height, format, pixels) = match (&state.ended, &state.latest) {
                 (None, Some(raw)) => (raw.width, raw.height, raw.format, raw.pixels.clone()),
                 (ended, _) => anyhow::bail!("{}", ended.as_deref().unwrap_or("no frame")),
             };
@@ -249,13 +253,7 @@ mod portal {
                 RawFormat::Bgrx => PixelFormat::Bgrx8,
                 RawFormat::Bgra => PixelFormat::Bgra8,
                 RawFormat::Rgba => PixelFormat::Rgba8,
-                RawFormat::Rgbx => {
-                    // Only RGBx lacks a native frame format. Make its padding opaque.
-                    for pixel in pixels.as_chunks_mut::<4>().0 {
-                        pixel[3] = 255;
-                    }
-                    PixelFormat::Rgba8
-                }
+                RawFormat::Rgbx => PixelFormat::Rgbx8,
             };
             Ok(RgbaFrame {
                 width,
@@ -430,7 +428,7 @@ mod tests {
         for (format, pixels, layout, expected) in [
             (VideoFormat::BGRX, bgr, PixelFormat::Bgrx8, opaque),
             (VideoFormat::BGRA, bgr, PixelFormat::Bgra8, alpha),
-            (VideoFormat::RGBX, rgb, PixelFormat::Rgba8, opaque),
+            (VideoFormat::RGBX, rgb, PixelFormat::Rgbx8, opaque),
             (VideoFormat::RGBA, rgb, PixelFormat::Rgba8, alpha),
         ] {
             sink.frame(Frame::new(2, 1, 12, format, &pixels).unwrap())
@@ -438,9 +436,7 @@ mod tests {
             let frame = shared.latest().unwrap();
             assert_eq!(frame.dimensions().unwrap(), (2, 1));
             assert_eq!(frame.format, layout, "{format:?}");
-            if layout != PixelFormat::Rgba8 {
-                assert_eq!(frame.pixels, pixels[..8], "{format:?}");
-            }
+            assert_eq!(frame.pixels, pixels[..8], "{format:?}");
             assert_eq!(frame.into_rgba_bytes(), expected, "{format:?}");
         }
         shared.end("the user stopped sharing".to_owned());

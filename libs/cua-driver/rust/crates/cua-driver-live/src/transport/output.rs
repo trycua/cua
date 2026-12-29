@@ -3,8 +3,7 @@
 
 //! Keep blocking writes off the live actor and its cancellation path.
 
-use super::media::Preview;
-use super::media::{self, Media};
+use super::media::{self, Attachments, Media, Preview, Receipt};
 use anyhow::{Context, Result};
 use cua_driver_core::ipc::lanes::{FrameWriter, Message, Sequence, TargetEpoch};
 use cua_driver_core::protocol::{Response, ResponseBody};
@@ -23,15 +22,43 @@ use tokio::sync::{mpsc, oneshot};
 // bytes, allowing one large replay to cross the high-water mark.
 const HIGH_WATER: usize = 8 * 1024 * 1024;
 
+enum Line {
+    Ready(Vec<u8>),
+    Images(Receipt),
+}
+
+impl Line {
+    fn size(&self) -> usize {
+        match self {
+            Self::Ready(bytes) => bytes.len(),
+            Self::Images(receipt) => receipt.pending_bytes(),
+        }
+    }
+
+    fn render(self) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Ready(bytes) => Ok(bytes),
+            Self::Images(receipt) => {
+                let Some(value) = receipt.inline() else {
+                    return Ok(Vec::new());
+                };
+                let mut line = serde_json::to_vec(&value)?;
+                line.push(b'\n');
+                Ok(line)
+            }
+        }
+    }
+}
+
 pub(super) struct Raw {
-    lines: mpsc::Sender<Vec<u8>>,
+    lines: mpsc::Sender<Line>,
     pending: Arc<AtomicUsize>,
     drained: oneshot::Receiver<io::Result<()>>,
 }
 
 impl Raw {
     pub(super) fn open(mut writer: impl Write + Send + 'static) -> Result<Self> {
-        let (lines, mut rx) = mpsc::channel::<Vec<u8>>(16);
+        let (lines, mut rx) = mpsc::channel::<Line>(16);
         let (done, drained) = oneshot::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let count = pending.clone();
@@ -43,9 +70,10 @@ impl Raw {
                         if done.is_closed() {
                             break;
                         }
-                        writer.write_all(&line)?;
+                        let size = line.size();
+                        writer.write_all(&line.render()?)?;
                         writer.flush()?;
-                        count.fetch_sub(line.len(), Ordering::Release);
+                        count.fetch_sub(size, Ordering::Release);
                     }
                     Ok(())
                 };
@@ -60,7 +88,7 @@ impl Raw {
     }
 
     pub(super) fn open_async(mut writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
-        let (lines, mut rx) = mpsc::channel::<Vec<u8>>(16);
+        let (lines, mut rx) = mpsc::channel::<Line>(16);
         let (done, drained) = oneshot::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let count = pending.clone();
@@ -68,9 +96,16 @@ impl Raw {
             let mut done = done;
             let run = async {
                 while let Some(line) = rx.recv().await {
-                    writer.write_all(&line).await?;
+                    let size = line.size();
+                    let bytes = match line {
+                        Line::Ready(bytes) => bytes,
+                        Line::Images(_) => {
+                            tokio::task::spawn_blocking(move || line.render()).await??
+                        }
+                    };
+                    writer.write_all(&bytes).await?;
                     writer.flush().await?;
-                    count.fetch_sub(line.len(), Ordering::Release);
+                    count.fetch_sub(size, Ordering::Release);
                 }
                 Ok(())
             };
@@ -87,19 +122,24 @@ impl Raw {
     }
 
     pub(super) fn send(&self, reply: impl serde::Serialize) -> Result<()> {
+        let mut line = serde_json::to_vec(&reply)?;
+        line.push(b'\n');
+        self.enqueue(Line::Ready(line))
+    }
+
+    fn enqueue(&self, line: Line) -> Result<()> {
         let slot = self
             .lines
             .try_reserve()
             .context("live output stalled or closed")?;
-        let mut line = serde_json::to_vec(&reply)?;
-        line.push(b'\n');
+        let size = line.size();
         // One legitimate replay may exceed the limit. Keep room for
         // notifications and Stop receipts behind it, but refuse more large replies.
         anyhow::ensure!(
-            line.len() <= 64 * 1024 || self.pending.load(Ordering::Acquire) < HIGH_WATER,
+            size <= 64 * 1024 || self.pending.load(Ordering::Acquire) < HIGH_WATER,
             "live output stalled"
         );
-        self.pending.fetch_add(line.len(), Ordering::Relaxed);
+        self.pending.fetch_add(size, Ordering::Relaxed);
         slot.send(line);
         Ok(())
     }
@@ -177,21 +217,26 @@ impl Output {
     }
 
     pub(super) fn send(&self, reply: Response) -> Result<()> {
+        self.send_with(reply, Attachments::Forwarded)
+    }
+
+    pub(super) fn send_with(&self, reply: Response, attachments: Attachments) -> Result<()> {
+        if let (Self::Raw(raw), Attachments::Forwarded) = (self, &attachments) {
+            return raw.send(reply);
+        }
+        let mut value = json!({"id":reply.id,"jsonrpc":reply.jsonrpc});
+        match reply.body {
+            ResponseBody::Result { result } => value["result"] = result,
+            ResponseBody::Error { error } => value["error"] = serde_json::to_value(error)?,
+        }
+        if matches!(attachments, Attachments::Forwarded) && !media::has_images(&mut value) {
+            return self.event(Message::Reply(value));
+        }
+        let receipt = Receipt { value, attachments };
         match self {
-            Self::Raw(raw) => raw.send(reply),
+            Self::Raw(raw) => raw.enqueue(Line::Images(receipt)),
             Self::Stream { media, epoch, .. } => {
-                // Move the result, including any SDK image strings, without
-                // copying a screenshot or inventory on the control task.
-                let mut value = json!({"id":reply.id,"jsonrpc":reply.jsonrpc});
-                match reply.body {
-                    ResponseBody::Result { result } => value["result"] = result,
-                    ResponseBody::Error { error } => value["error"] = serde_json::to_value(error)?,
-                }
-                if media::has_images(&mut value) {
-                    media.receipt(TargetEpoch(epoch.load(Ordering::Relaxed)), value)
-                } else {
-                    self.event(Message::Reply(value))
-                }
+                media.receipt(TargetEpoch(epoch.load(Ordering::Relaxed)), receipt)
             }
         }
     }
@@ -253,15 +298,16 @@ impl Output {
             ));
         };
         match self {
-            Self::Raw(raw) => raw.send(json!({"jsonrpc":"2.0","method":"notifications/cua/frame",
-                "params":{"window":frame.window,"sequence":frame.sequence,
-                "display_only":true,"image":frame.payload.as_ref()}})),
+            Self::Raw(raw) => raw.enqueue(Line::Images(Receipt {
+                value: json!({"jsonrpc":"2.0","method":"notifications/cua/frame",
+                    "params":{"window":frame.window,"sequence":frame.sequence,
+                    "display_only":true,"image":{"type":"image","mimeType":"image/png","data":null}}}),
+                attachments: Attachments::Preview(frame.payload),
+            })),
             Self::Stream { media, epoch, .. } => {
                 media.preview(Some(Preview {
                     epoch: TargetEpoch(epoch.load(Ordering::Relaxed)),
-                    window: frame.window,
-                    sample: frame.sequence,
-                    image: frame.payload.clone(),
+                    frame,
                 }));
                 Ok(())
             }

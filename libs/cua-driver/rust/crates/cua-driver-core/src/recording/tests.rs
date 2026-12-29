@@ -808,7 +808,7 @@ fn turn_capture_brackets_action_and_preserves_post_action_aliases() {
     );
     assert_eq!(
         std::fs::read(turn.join("click.png")).unwrap(),
-        crate::image_utils::crosshair_png_bytes(&frame(0), 3., 4.).unwrap()
+        crate::image_utils::crosshair_png(solid_frame(0, 100, 10), 3., 4.).unwrap()
     );
     let action: Value = serde_json::from_slice(
         &std::fs::read(turn.join("action.json")).expect("read action truth"),

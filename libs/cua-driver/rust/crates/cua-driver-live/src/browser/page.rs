@@ -5,7 +5,7 @@
 
 use super::session::{is_forbidden, receipt, Attached};
 use super::*;
-use crate::{call_browser_view, MAX_FRAME_BYTES};
+use crate::{call_browser_view, transport::Encoded};
 use anyhow::bail;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cua_driver_core::{browser::view_params, image_utils::RgbaFrame};
@@ -248,7 +248,7 @@ impl Host<'_> {
         Ok(truncate(&format!("{header}\n{body}"), OUTPUT_LIMIT))
     }
 
-    pub(super) async fn capture_image(&self, capture: Capture) -> Result<Value> {
+    pub(super) async fn capture_image(&self, capture: Capture) -> Result<Encoded> {
         let mut reply = self
             .page_call(
                 "Page.captureScreenshot",
@@ -264,12 +264,8 @@ impl Host<'_> {
             ensure!(encoded.len() <= LIMIT * 2, "Oversized tab image");
             let png = STANDARD.decode(encoded)?;
             ensure!(png.len() <= LIMIT, "Oversized tab image");
-            let (bytes, width, height) =
-                RgbaFrame::from_png(&png)?.encode(capture.max_dim, capture.encoding)?;
-            ensure!(width > 0 && height > 0, "Empty tab image");
-            let data = STANDARD.encode(bytes);
-            ensure!(data.len() <= MAX_FRAME_BYTES, "Oversized tab image");
-            Ok(json!({"type":"image","mimeType":capture.encoding.mime_type(),"data":data}))
+            let frame = RgbaFrame::from_png(&png)?.into_capped(capture.max_dim)?;
+            crate::transport::encode_image(&frame, capture.encoding)
         })
         .await?
     }

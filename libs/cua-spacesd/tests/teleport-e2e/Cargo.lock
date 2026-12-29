@@ -1306,6 +1306,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "memmap2",
+ "png",
  "regex",
  "rustix",
  "serde",

@@ -47,6 +47,7 @@ cua-driver-live/live_stream.tla	live_stream_interrupt.cfg	StructuralOnly
 cua-driver-live/live_stream.tla	live_stream_leak.cfg	NoLeak
 cua-driver-live/live_stream.tla	live_stream_miss.cfg	StructuralOnly
 cua-driver-live/live_stream.tla	live_stream_modal.cfg	NoLateInput
+cua-driver-live/live_stream.tla	live_stream_padding.cfg	ChangedOnly
 cua-driver-live/live_stream.tla	live_stream_spam.cfg	ChangedOnly
 cua-driver-live/live_stream.tla	live_stream_stale.cfg	FreshAnchor
 cua-driver-live/activation.tla	activation.cfg	pass

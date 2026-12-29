@@ -9,6 +9,7 @@ pub mod foreground;
 mod loan;
 mod machine;
 mod undo;
+use crate::image_utils::{EncodedScreenshot, RgbaFrame};
 use crate::lanes::{DesktopLease, WindowLease};
 pub(crate) use loan::acquired;
 use loan::Owner;
@@ -21,7 +22,10 @@ pub use machine::{
     Window,
 };
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    mpsc::{sync_channel, SyncSender},
+    Arc, OnceLock,
+};
 pub use undo::{UndoWatch, Undone};
 
 /// The host selects the desktop policy once for a request. A per-action
@@ -70,6 +74,14 @@ tokio::task_local! {
 /// outer request alone owns cancellation. Cloning the watch cannot extend it.
 type DisplayFrameSlot = Arc<std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>>;
 
+/// One receiver per call. A late native worker cannot reach another call's
+/// receiver, and never waits for a cancelled reader.
+#[derive(Clone)]
+pub(crate) enum FrameSink {
+    Window(SyncSender<Arc<RgbaFrame>>),
+    Binary(SyncSender<EncodedScreenshot>),
+}
+
 #[derive(Clone, Default)]
 pub struct Dispatch {
     pub(crate) mode: DesktopMode,
@@ -86,6 +98,7 @@ pub struct Dispatch {
     pub(crate) window_report: Option<Arc<crate::window_observation::WindowReport>>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
     display_frame: Option<DisplayFrameSlot>,
+    frame_sink: Option<FrameSink>,
 }
 
 impl Dispatch {
@@ -163,6 +176,36 @@ impl Dispatch {
         self.target
     }
 
+    async fn with_frame_sink<T, F: Future>(
+        sink: fn(SyncSender<T>) -> FrameSink,
+        read: F,
+    ) -> (F::Output, Option<T>) {
+        let mut context = Self::current();
+        let (tx, rx) = sync_channel(1);
+        context.frame_sink = Some(sink(tx));
+        let result = context.scope(read).await;
+        (result, rx.try_recv().ok())
+    }
+
+    /// Embedded live reads need native pixels for the actor and its film.
+    #[doc(hidden)]
+    pub async fn with_window_frame<F: Future>(read: F) -> (F::Output, Option<Arc<RgbaFrame>>) {
+        Self::with_frame_sink(FrameSink::Window, read).await
+    }
+
+    /// A local registry transport can attach the final encoded bytes to the
+    /// existing image block without relaying them through a base64 string.
+    #[doc(hidden)]
+    pub async fn with_binary_screenshot<F: Future>(
+        read: F,
+    ) -> (F::Output, Option<EncodedScreenshot>) {
+        Self::with_frame_sink(FrameSink::Binary, read).await
+    }
+
+    pub(crate) fn frame_sink() -> Option<FrameSink> {
+        CURRENT.try_with(|d| d.frame_sink.clone()).ok().flatten()
+    }
+
     /// Attach a single-use `(socket_dir, frame_path)` display-frame handoff to
     /// the current request scope so a blocking window capture worker spawned
     /// via [`spawn_blocking`] can consume it at most once.
@@ -204,9 +247,49 @@ pub fn spawn_blocking<T: Send + 'static>(
 }
 
 #[cfg(test)]
-mod display_frame_tests {
+mod frame_tests {
     use super::{spawn_blocking, Dispatch};
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn overlapping_window_reads_have_private_single_use_result_slots() {
+        use super::{Arc, FrameSink, RgbaFrame};
+        let read = |byte| {
+            Dispatch::with_window_frame(async move {
+                let Some(FrameSink::Window(slot)) =
+                    spawn_blocking(Dispatch::frame_sink).await.unwrap()
+                else {
+                    panic!("lost native frame receiver")
+                };
+                tokio::task::yield_now().await;
+                let pixels = Arc::new(RgbaFrame::from_bgra(vec![byte; 4], 1, 1).unwrap());
+                slot.try_send(pixels.clone()).unwrap();
+                assert!(slot.try_send(pixels.clone()).is_err());
+                pixels
+            })
+        };
+        let (a, b) = tokio::join!(read(1), read(2));
+        for (sent, received) in [a, b] {
+            assert!(Arc::ptr_eq(&sent, &received.unwrap()));
+        }
+        assert!(Dispatch::frame_sink().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_late_window_read_cannot_send_to_the_next_caller() {
+        use super::{Arc, FrameSink, RgbaFrame};
+        let (Some(FrameSink::Window(late)), None) =
+            Dispatch::with_window_frame(async { Dispatch::frame_sink() }).await
+        else {
+            panic!("unexpected result receiver");
+        };
+        let (_, frame) = Dispatch::with_window_frame(async {
+            let pixels = Arc::new(RgbaFrame::from_bgra(vec![1; 4], 1, 1).unwrap());
+            assert!(late.try_send(pixels).is_err());
+        })
+        .await;
+        assert!(frame.is_none());
+    }
 
     #[tokio::test]
     async fn display_frame_propagates_to_spawn_blocking_and_is_single_use() {

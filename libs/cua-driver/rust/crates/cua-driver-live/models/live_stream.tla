@@ -8,36 +8,39 @@
 \* and dispatch are atomic here, as in live_session. No timing assumptions.
 EXTENDS Naturals
 CONSTANT Mutation
-VARIABLES phase, pixels, worker, notice, sent
-vars == <<phase, pixels, worker, notice, sent>>
-Init == /\ phase = "ready" /\ pixels = 0 /\ worker = TRUE
+VARIABLES phase, pixels, padding, worker, notice, sent
+vars == <<phase, pixels, padding, worker, notice, sent>>
+Init == /\ phase = "ready" /\ pixels = 0 /\ padding = 0 /\ worker = TRUE
         /\ notice = "" /\ sent = ""
 Active == phase \in {"ready","first","second"}
 \* Film::push coalesces identical samples. Viewer::notification supplies
 \* display-only data. A preview cannot initiate or extend a plan.
-Sample(p) == /\ Active /\ pixels' = p
-             /\ notice' = IF p = pixels /\ Mutation # "spam" THEN ""
-                          ELSE IF Mutation = "interrupt" THEN "interrupt"
-                          ELSE IF p = pixels THEN "duplicate" ELSE "frame"
-             /\ sent' = IF p # pixels /\ Mutation = "authority" THEN "preview" ELSE ""
-             /\ UNCHANGED <<phase,worker>>
+\* A native X channel may vary independently of either visual revision.
+\* A key that includes this padding produces false repaint notifications.
+Key(p,x) == IF Mutation = "padding" THEN <<p,x>> ELSE <<p,0>>
+Sample(p,x) == /\ Active /\ pixels' = p /\ padding' = x
+               /\ notice' = IF Key(p,x) = Key(pixels,padding) /\ Mutation # "spam" THEN ""
+                            ELSE IF Mutation = "interrupt" THEN "interrupt"
+                            ELSE IF p = pixels THEN "duplicate" ELSE "frame"
+               /\ sent' = IF p # pixels /\ Mutation = "authority" THEN "preview" ELSE ""
+               /\ UNCHANGED <<phase,worker>>
 Begin == /\ phase = "ready" /\ phase' = "first"
-         /\ notice' = "" /\ UNCHANGED <<pixels,worker,sent>>
+         /\ notice' = "" /\ UNCHANGED <<pixels,padding,worker,sent>>
 \* Only the first mutation needs the original anchor. The second may
 \* observe the first one's effects. Both still require a safe surface.
 Dispatch == /\ phase = "second" \/ (phase = "first" /\ (pixels = 0 \/ Mutation = "stale"))
                \/ (phase \in {"modal","cancel","eof"} /\ Mutation = phase)
             /\ phase' = IF phase = "first" THEN "second" ELSE "done"
-            /\ sent' = phase /\ notice' = "" /\ UNCHANGED <<pixels,worker>>
+            /\ sent' = phase /\ notice' = "" /\ UNCHANGED <<pixels,padding,worker>>
 \* A changed window set, moved target or ended stream interrupts a ready
 \* view. A modal during execution refuses the suffix without ending the host.
 Interrupt == /\ phase = "ready" /\ phase' = "invalid"
              /\ notice' = IF Mutation = "miss" THEN "" ELSE "interrupt"
-             /\ UNCHANGED <<pixels,worker,sent>>
+             /\ UNCHANGED <<pixels,padding,worker,sent>>
 Stop(reason) == /\ Active /\ phase' = reason /\ notice' = "" /\ sent' = ""
                 /\ worker' = (reason = "modal" \/ Mutation = "leak")
-                /\ UNCHANGED pixels
-Next == (\E p \in 0..1 : Sample(p)) \/ Begin \/ Dispatch \/ Interrupt
+                /\ UNCHANGED <<pixels,padding>>
+Next == (\E p,x \in 0..1 : Sample(p,x)) \/ Begin \/ Dispatch \/ Interrupt
         \/ Stop("modal") \/ Stop("cancel") \/ Stop("eof") \/ (~Active /\ UNCHANGED vars)
 NoLateInput == sent \notin {"cancel","eof","modal"}
 FreshAnchor == sent = "first" => pixels = 0

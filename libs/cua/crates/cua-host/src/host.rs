@@ -243,13 +243,15 @@ pub struct SetupOptions {
     /// before (an earlier choice, or an earlier version's default, is never
     /// changed by setting up again).
     pub provide_spaces: Option<bool>,
-    /// Provided Spaces at once (`None`: [`crate::provided::DEFAULT_MAX_SPACES`]).
+    /// Provided Spaces at once (0: no limit). `None` for this and the limits
+    /// below: what the machine already has when it was set up before, else
+    /// [`crate::provided::DEFAULT_MAX_SPACES`] and no other limit.
     pub max_spaces: Option<u32>,
-    /// Memory the provided Spaces may use in total, in GB (`None`/0: no limit).
+    /// Memory the provided Spaces may use in total, in GB (0: no limit).
     pub max_memory_gb: Option<u32>,
-    /// Disk the provided Spaces may use in total, in GB (`None`/0: no limit).
+    /// Disk the provided Spaces may use in total, in GB (0: no limit).
     pub max_disk_gb: Option<u32>,
-    /// How long a provided Space may run, in minutes (`None`/0: no limit).
+    /// How long a provided Space may run, in minutes (0: no limit).
     pub max_run_minutes: Option<u32>,
     /// The `cua` CLI the driver starts the host's cua daemon with when it
     /// is not running (default: this executable when it is `cua`, else
@@ -483,6 +485,39 @@ pub struct HostPolicy {
     /// (CUA-2602). Written by the cua daemon; read by cua-spacesd.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<ShareEdgeJoin>,
+}
+
+impl HostPolicy {
+    /// This new policy with what setting up again does not change: the limits
+    /// of the machine's `earlier` policy, unless `opts` names others, and its
+    /// owner's share links and edges.
+    fn keeping(mut self, earlier: Option<&HostPolicy>, opts: &SetupOptions) -> Self {
+        if let Some(e) = earlier {
+            self.max_spaces = e.max_spaces;
+            self.max_macos_vms = e.max_macos_vms;
+            self.max_memory_gb = e.max_memory_gb;
+            self.max_disk_gb = e.max_disk_gb;
+            self.max_run_minutes = e.max_run_minutes;
+            if e.owner == self.owner {
+                self.edges = e.edges.clone();
+                if e.shares {
+                    self.shares = true;
+                    self.shares_gateway = self.shares_gateway.or(e.shares_gateway.clone());
+                }
+            }
+        }
+        for (limit, asked) in [
+            (&mut self.max_spaces, opts.max_spaces),
+            (&mut self.max_memory_gb, opts.max_memory_gb),
+            (&mut self.max_disk_gb, opts.max_disk_gb),
+            (&mut self.max_run_minutes, opts.max_run_minutes),
+        ] {
+            if let Some(asked) = asked {
+                *limit = asked;
+            }
+        }
+        self
+    }
 }
 
 /// One share edge to join (see [`HostPolicy::edges`]).
@@ -1831,6 +1866,9 @@ impl Host {
             install_driver(opts.driver_bin.as_deref(), &config.driver_bin).await?;
             check_libraries(&config.driver_bin)?;
         }
+        // What `cua host config` and the daemon set on this machine before (a
+        // policy that cannot be read is replaced by a new one).
+        let earlier = self.policy().ok().flatten();
         match &opts.mode {
             HostMode::Relay { url } => {
                 let relay = RelayClient::new(url)?;
@@ -1880,13 +1918,11 @@ impl Host {
                         sharing: true,
                         share_desktop: opts.share_desktop,
                         provide_spaces,
-                        max_spaces: opts
-                            .max_spaces
-                            .unwrap_or(crate::provided::DEFAULT_MAX_SPACES),
+                        max_spaces: crate::provided::DEFAULT_MAX_SPACES,
                         max_macos_vms: crate::provided::MACOS_VM_LICENSE_LIMIT,
-                        max_memory_gb: opts.max_memory_gb.unwrap_or(0),
-                        max_disk_gb: opts.max_disk_gb.unwrap_or(0),
-                        max_run_minutes: opts.max_run_minutes.unwrap_or(0),
+                        max_memory_gb: 0,
+                        max_disk_gb: 0,
+                        max_run_minutes: 0,
                         spaces_daemon: Some(self.spaces_daemon(opts.cua_bin.as_deref())),
                         direct: None,
                         tailnet_identity: false,
@@ -1894,7 +1930,8 @@ impl Host {
                         shares: true,
                         shares_gateway: Some(self.shares_gateway()),
                         edges: Vec::new(),
-                    },
+                    }
+                    .keeping(earlier.as_ref(), &opts),
                 )?;
                 // Leftovers of earlier removals the relay missed go now (this
                 // one is live and is never touched), so re-enabling cannot
@@ -1925,12 +1962,7 @@ impl Host {
                 policy.share_desktop = opts.share_desktop;
                 policy.provide_spaces = provide_spaces;
                 policy.dedicated = opts.dedicated;
-                if let Some(m) = opts.max_spaces {
-                    policy.max_spaces = m;
-                }
-                policy.max_memory_gb = opts.max_memory_gb.unwrap_or(0);
-                policy.max_disk_gb = opts.max_disk_gb.unwrap_or(0);
-                policy.max_run_minutes = opts.max_run_minutes.unwrap_or(0);
+                policy = policy.keeping(earlier.as_ref(), &opts);
                 if opts.tailnet {
                     // The tailnet's identity: this machine's tailnet user
                     // owns it, `--allow` names other tailnet users.

@@ -1901,8 +1901,7 @@ impl Broker {
         if st.vault.is_some() {
             return Err(Error::Invalid("the Keyvault already exists".into()));
         }
-        let vault =
-            Vault::create(&self.cfg.dir, &refs)?.with_anchor(generation_anchor(&self.cfg))?;
+        let vault = Vault::create_anchored(&self.cfg.dir, &refs, generation_anchor(&self.cfg))?;
         st.vault = Some(vault);
         let mut e = ev("vault.create", caller, "ok");
         e.detail = format!("protectors={}", refs.len());

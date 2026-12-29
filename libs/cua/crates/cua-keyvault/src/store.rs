@@ -302,6 +302,25 @@ impl Vault {
     /// Creates a vault with the given protectors (at least one) and returns
     /// it unlocked.
     pub fn create(dir: &Path, protectors: &[&dyn Protector]) -> Result<Vault> {
+        Self::create_inner(dir, protectors, None)
+    }
+
+    /// [`Self::create`] with `anchor` attached (see [`Self::with_anchor`]).
+    /// The anchor is recorded before the vault exists: one that cannot be
+    /// written leaves nothing, not a vault whose recovery key nobody saw.
+    pub fn create_anchored(
+        dir: &Path,
+        protectors: &[&dyn Protector],
+        anchor: Box<dyn crate::rollback::GenerationAnchor>,
+    ) -> Result<Vault> {
+        Self::create_inner(dir, protectors, Some(anchor))
+    }
+
+    fn create_inner(
+        dir: &Path,
+        protectors: &[&dyn Protector],
+        anchor: Option<Box<dyn crate::rollback::GenerationAnchor>>,
+    ) -> Result<Vault> {
         if protectors.is_empty() {
             return Err(Error::Invalid(
                 "a vault needs at least one protector".into(),
@@ -339,6 +358,9 @@ impl Vault {
             anchor: None,
         };
         v.save_meta()?;
+        if let Some(anchor) = anchor {
+            v = v.with_anchor(anchor)?;
+        }
         // `vault.json` is what makes a vault exist, so it comes last: a crash
         // before it leaves nothing, not a vault that can never be opened.
         v.commit_header(v.header.clone())?;
@@ -444,6 +466,7 @@ impl Vault {
                         self.lock();
                         return Err(error);
                     }
+                    self.shred_unindexed_records();
                     if !pending_delivery.is_empty()
                         && let Err(error) = self.resume_delivery(pending_delivery)
                     {
@@ -1080,6 +1103,36 @@ impl Vault {
         Ok(())
     }
 
+    /// Shreds every item record, and deletes every blob, the index does not
+    /// name: a delete that stopped once its index was written, or an upsert
+    /// that stopped before. Nothing else would remove them, since a second
+    /// delete no longer finds the item. Call it only once the index is
+    /// durable. What cannot be removed does not keep the vault shut; the next
+    /// call tries again.
+    fn shred_unindexed_records(&self) {
+        let sweep = || -> Result<()> {
+            let meta = self.meta()?;
+            for entry in std::fs::read_dir(self.dir.join("items"))? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let Some(id) = name.strip_suffix(".sealed") else {
+                    continue;
+                };
+                if valid_id(id)
+                    && !meta.items.contains_key(id)
+                    && let Err(e) = shred(&entry.path())
+                {
+                    tracing::warn!(error = %e, "a deleted Keyvault item's record is still there");
+                }
+            }
+            self.gc_blobs()
+        };
+        if let Err(e) = sweep() {
+            tracing::warn!(error = %e, "could not look for deleted Keyvault items' records");
+        }
+    }
+
     /// Decrypts an item's payload after checking its record against the
     /// sealed index (digest and revision).
     pub fn read_payload(&self, id: &str) -> Result<ItemPayload> {
@@ -1195,9 +1248,10 @@ impl Vault {
                 failed = Some(e);
             }
         }
-        // An interrupted upsert's staged record would outlive the delete.
+        // An interrupted upsert's staged record would outlive the delete, and
+        // so would what an earlier interrupted delete left.
         self.settle_staged_records()?;
-        self.gc_blobs()?;
+        self.shred_unindexed_records();
         if let Some(e) = failed {
             return Err(e.into());
         }
@@ -2841,6 +2895,56 @@ mod tests {
         // An unknown id deletes nothing.
         assert!(v.delete_items(&[ids[2].clone(), "nope".into()]).is_err());
         assert_eq!(v.meta().unwrap().items.len(), 1);
+    }
+
+    /// A delete whose index was written but whose sync failed (or that died
+    /// there) reports an error, and trying again says "not found". The sealed
+    /// records must still go.
+    #[test]
+    fn unlock_shreds_what_an_interrupted_delete_left() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let big = vec![7u8; crate::record::INLINE_FILE_LIMIT + 1];
+        let big = crate::record::file_record("Default/History", 0o600, &big)
+            .unwrap()
+            .into_item("chrome", "Chrome", "Default", "full");
+        let ids: Vec<String> = v
+            .upsert_items(vec![
+                (
+                    item(ItemKind::Cookie, Some("a.test"), "a"),
+                    sample_payload("a"),
+                ),
+                big,
+                (
+                    item(ItemKind::Cookie, Some("b.test"), "b"),
+                    sample_payload("b"),
+                ),
+            ])
+            .unwrap()
+            .into_iter()
+            .map(|u| u.id)
+            .collect();
+        let sealed = |id: &str| d.path().join("kv/items").join(format!("{id}.sealed"));
+        let blobs = || {
+            std::fs::read_dir(d.path().join("kv/blobs"))
+                .unwrap()
+                .count()
+        };
+        assert_eq!(blobs(), 1);
+
+        io_trace::fail_sync(true);
+        let r = v.delete_items(&ids[..2]);
+        io_trace::fail_sync(false);
+        assert!(matches!(r, Err(Error::Io(_))), "{r:?}");
+        assert!(matches!(v.delete_items(&ids[..2]), Err(Error::NotFound(_))));
+
+        v.lock();
+        v.unlock(&pp()).unwrap();
+        for id in &ids[..2] {
+            assert!(!sealed(id).exists(), "a deleted item's record outlived it");
+        }
+        assert_eq!(blobs(), 0, "a deleted file's bytes outlived it");
+        assert_eq!(v.read_payload(&ids[2]).unwrap(), sample_payload("b"));
     }
 
     #[test]

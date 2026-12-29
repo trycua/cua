@@ -32,6 +32,8 @@ export interface CachedSpaces {
 const slotOf = (spaceId: string) => `thread:${spaceId}`;
 
 export class Cache {
+  /** Threads are written one at a time: each write reads the index and puts it back with its own thread added. */
+  private writing: Promise<void> = Promise.resolve();
   private pending = new Map<string, { handle: ReturnType<typeof setTimeout>; thread: CachedThread }>();
 
   constructor(
@@ -79,7 +81,13 @@ export class Cache {
     }
   }
 
-  private async writeThread(spaceId: string, t: CachedThread): Promise<void> {
+  private writeThread(spaceId: string, t: CachedThread): Promise<void> {
+    const write = this.writing.then(() => this.writeNow(spaceId, t));
+    this.writing = write.catch(() => {});
+    return write;
+  }
+
+  private async writeNow(spaceId: string, t: CachedThread): Promise<void> {
     await this.store.set(slotOf(spaceId), JSON.stringify(t));
     // Keep the most recently saved threads; drop the oldest beyond a few dozen.
     try {

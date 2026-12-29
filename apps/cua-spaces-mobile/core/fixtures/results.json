@@ -28727,5 +28727,18 @@
         "schema": 1
       }
     }
+  },
+  {
+    "args": {
+      "end": 18,
+      "start": 18,
+      "text": "fix the login test",
+      "transcript": "and push"
+    },
+    "method": "voice.insert",
+    "result": {
+      "cursor": 27,
+      "text": "fix the login test and push"
+    }
   }
 ]

@@ -66,6 +66,12 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
   const base = useRef<DictationBox | null>(null);
   const held = useRef(false);
   const starting = useRef<Promise<void> | null>(null);
+  /** The recognizer's session: open from its start until its last words are in, which is after the release. */
+  const session = useRef<{ ended: Promise<void>; end(): void } | null>(null);
+  const endSession = () => {
+    session.current?.end();
+    session.current = null;
+  };
   const listeningNow = useRef(false);
   listeningNow.current = listening;
 
@@ -96,9 +102,13 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
       native.addListener("onEnd", () => {
         setListening(false);
         base.current = null;
+        endSession();
         void refresh();
       }),
-      native.addListener("onError", (e) => setError(e.kind)),
+      native.addListener("onError", (e) => {
+        setError(e.kind);
+        endSession();
+      }),
     ];
     return () => subs.forEach((s) => s.remove());
   }, [native, write, refresh]);
@@ -129,7 +139,13 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
       return;
     }
     if (perm.microphone !== "granted" || perm.speech !== "granted") return;
+    // Pressed again before the last words of the press before are in: the recognizer takes no second session until
+    // then, and those words belong in the box this one starts from.
+    while (session.current) await session.current.ended;
+    if (gone.current) return;
     base.current = read();
+    let end!: () => void;
+    session.current = { ended: new Promise<void>((r) => (end = r)), end };
     try {
       await native.start(null);
       // Left while it was starting: the stop above came too early to end it.
@@ -137,6 +153,7 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
       setListening(true);
     } catch {
       base.current = null;
+      endSession();
       setError("other");
       void refresh();
     }

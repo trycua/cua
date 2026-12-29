@@ -214,6 +214,7 @@ public final class SparkleUpdater: NSObject, UpdaterDriving, SPUUpdaterDelegate 
         let code = (error as NSError).code
         if code == Int(SUError.noUpdateError.rawValue) { return }
         tell("failed")
+        MainActor.assumeIsolated { driver.restartAborted() }
         // A check refused because this copy was replaced has asked already.
         guard code != Int(SUError.installationCanceledError.rawValue),
               (error as NSError).domain != Self.errorDomain else { return }

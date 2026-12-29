@@ -16046,5 +16046,14 @@
         "id": "m1"
       }
     }
+  },
+  {
+    "method": "voice.insert",
+    "args": {
+      "text": "fix the login test",
+      "start": 18,
+      "end": 18,
+      "transcript": "and push"
+    }
   }
 ]

@@ -209,6 +209,10 @@ public final class UpdateUserDriver: NSObject, SPUUserDriver {
         }
     }
 
+    /// The restart ended without one: Sparkle failed, or the person said no
+    /// to its password prompt. The app stays open.
+    public func restartAborted() { restartAttempt += 1 }
+
     public var state: UpdateState { flow.state }
 
     public init(currentVersion: String) {
@@ -321,6 +325,7 @@ public final class UpdateUserDriver: NSObject, SPUUserDriver {
     func handleError(_ message: String) {
         NSLog("Cua Spaces: the updater failed: %@", message)
         installWhenReady = false
+        restartAborted()
         changed { $0.failed(message) }
     }
 

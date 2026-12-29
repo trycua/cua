@@ -87,6 +87,7 @@ export function buildRows(opts: {
       rows.push({ type: "day", key: `d${e.seq}`, text: dayLine(e.tsMs, opts.now) });
       lastWasMessage = false;
     }
+    const sinceLast = e.tsMs - lastTs;
     lastTs = e.tsMs;
     if (it.type === "system") {
       rows.push({ type: "system", key: it.key, text: it.text });
@@ -122,7 +123,7 @@ export function buildRows(opts: {
       continue;
     }
     const mine = !!opts.me && e.author.id === opts.me;
-    const showAuthor = !mine && (!lastWasMessage || lastAuthor !== e.author.id || e.tsMs - lastTs > GROUP_MS);
+    const showAuthor = !mine && (!lastWasMessage || lastAuthor !== e.author.id || sinceLast > GROUP_MS);
     // A reply names what it answers only when that message is not right above it.
     const prevSeq = rows.length && rows[rows.length - 1]!.type === "message" ? (rows[rows.length - 1] as { entry: ThreadEntry }).entry.seq : null;
     const quote = it.type === "message" && it.quote && it.quote.seq !== prevSeq ? { author: it.quote.author.name, text: it.quote.text } : null;

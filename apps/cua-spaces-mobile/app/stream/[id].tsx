@@ -13,7 +13,17 @@ function Stream({ id }: { id: string }) {
   const { list } = useSpaceList();
   const { controlled, toggle } = useDesktopControl(id);
   const scene = list?.spaces.find((s) => s.id === id)?.scene ?? "blank";
-  return <StreamView spaceId={id} scene={scene} mode="full" controlled={controlled} onClose={() => router.back()} onToggleControl={toggle} />;
+  return (
+    <StreamView
+      spaceId={id}
+      scene={scene}
+      mode="full"
+      controlled={controlled}
+      // Opened from a link there is no screen behind this one.
+      onClose={() => (router.canGoBack() ? router.back() : router.replace("/"))}
+      onToggleControl={toggle}
+    />
+  );
 }
 
 export default function StreamRoute() {

@@ -92,4 +92,24 @@ describe("cached threads and the Spaces list survive a restart", () => {
     expect(await c.loadThread("relay:t0")).toBeNull();
     expect(await c.loadThread("relay:t42")).not.toBeNull();
   });
+
+  it("threads saved at the same moment are all known to it, so none of them stays for good", async () => {
+    jest.useFakeTimers();
+    try {
+      const kv = memoryKv();
+      let t = 0;
+      const c = new Cache(testStore(kv), () => ++t, 10);
+      for (let i = 0; i < 6; i++) c.saveThread(`relay:t${i}`, thread);
+      // All of them start in one go, before any has written.
+      jest.advanceTimersByTime(100);
+      await jest.advanceTimersByTimeAsync(0);
+      for (let i = 6; i < 46; i++) c.saveThread(`relay:t${i}`, thread);
+      jest.advanceTimersByTime(100);
+      await jest.advanceTimersByTimeAsync(0);
+      for (let i = 0; i < 6; i++) expect(await c.loadThread(`relay:t${i}`)).toBeNull();
+      for (let i = 6; i < 46; i++) expect(await c.loadThread(`relay:t${i}`)).not.toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });

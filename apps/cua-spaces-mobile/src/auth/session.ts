@@ -228,6 +228,8 @@ class SessionManager {
     }
     const next = { accessToken: r.accessToken, refreshToken: r.refreshToken ?? refreshToken, expiresAt: r.expiresIn ? now() + r.expiresIn : now() + 300 };
     await this.save(next);
+    // Signed out (or in again) while the Keychain was written: the token is the earlier account's.
+    if (turn !== this.turn) throw new SignInError("Not signed in.");
     return next;
   }
 

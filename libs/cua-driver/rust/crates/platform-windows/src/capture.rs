@@ -5,8 +5,7 @@
 //! Desktop Duplication fast path for fullscreen Direct3D windows.
 //!
 //! `PW_RENDERFULLCONTENT` (0x2) renders the window contents even if it is
-//! occluded or off-screen for GDI-backed surfaces. The result is encoded as
-//! base64 PNG in memory.
+//! occluded or off-screen for GDI-backed surfaces. The result retains native BGRA bytes.
 //!
 //! ## Fullscreen Direct3D fast path
 //!
@@ -44,8 +43,7 @@
 //! frame; screen-region captures retain their geometry and occlusion warning.
 
 use anyhow::{bail, Result};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::image_utils::RgbaFrame;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 use windows::Win32::Foundation::HWND;
@@ -469,15 +467,6 @@ unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32,
     Ok((pixels, w, h, geometry))
 }
 
-fn bgra_to_captured(bgra: Vec<u8>, width: u32, height: u32) -> Result<CapturedImage> {
-    RgbaFrame::from_bgra(bgra, width, height).map(CapturedImage::Rgba)
-}
-
-/// Capture a window by HWND, returning raw PNG bytes.
-pub fn screenshot_window_bytes(hwnd: u64) -> Result<Vec<u8>> {
-    screenshot_window_image_with_source(hwnd).and_then(|(image, ..)| image.into_png())
-}
-
 /// Capture a window by HWND. Returns `(image, occluded_flag)` — the
 /// boolean is `true` when the capture had to fall through to the
 /// screen-region BitBlt path AND another window was visibly covering the
@@ -485,18 +474,15 @@ pub fn screenshot_window_bytes(hwnd: u64) -> Result<Vec<u8>> {
 /// window's pixels, not the target's. Callers that surface the image to a
 /// user / LLM should attach an explicit warning. See `target_is_obscured`
 /// for the sampling heuristic.
-pub(crate) fn screenshot_window_image_with_occlusion(hwnd: u64) -> Result<(CapturedImage, bool)> {
+pub(crate) fn screenshot_window_image_with_occlusion(hwnd: u64) -> Result<(RgbaFrame, bool)> {
     let (image, source, _) = screenshot_window_mapped(hwnd)?;
     Ok((image, source.occluded()))
 }
 
-/// Capture a window by HWND as raw RGBA pixels so callers with a size cap
-/// (such as `get_window_state`) can downscale and encode once via
-/// [`CapturedImage::encode`]. Same backends and fallbacks as
-/// [`screenshot_window_bytes`].
+/// Capture native window pixels and their source geometry.
 pub(crate) fn screenshot_window_image_with_source(
     hwnd: u64,
-) -> Result<(CapturedImage, CaptureSource, Option<FrameGeometry>)> {
+) -> Result<(RgbaFrame, CaptureSource, Option<FrameGeometry>)> {
     let (image, source, geometry) = screenshot_window_mapped(hwnd)?;
     if source.occluded() {
         bail!(
@@ -514,18 +500,18 @@ pub(crate) fn screenshot_window_click_target(
     hwnd: u64,
     screen_x: i32,
     screen_y: i32,
-) -> Option<(Vec<u8>, f64, f64)> {
+) -> Option<(RgbaFrame, f64, f64)> {
     let (image, source, geometry) = screenshot_window_mapped(hwnd).ok()?;
     if source.occluded() {
         return None;
     }
     let (x, y) = geometry?.local_point(screen_x, screen_y)?;
-    Some((image.into_png().ok()?, x, y))
+    Some((image, x, y))
 }
 
 fn screenshot_window_mapped(
     hwnd: u64,
-) -> Result<(CapturedImage, CaptureSource, Option<FrameGeometry>)> {
+) -> Result<(RgbaFrame, CaptureSource, Option<FrameGeometry>)> {
     // Issue #5783: `WS_EX_LAYERED` windows (the Wails floating ball is one)
     // are not drawn through the ordinary GDI window surface. Calling
     // PrintWindow on them drives the compositor into a path that kills the
@@ -561,7 +547,7 @@ fn screenshot_window_mapped(
         // path for layered overlays).
         match screenshot_window_via_wgc_checked(hwnd) {
             Ok((pixels, width, height, geometry)) => Ok((
-                bgra_to_captured(pixels, width, height)?,
+                RgbaFrame::from_bgra(pixels, width, height)?,
                 CaptureSource::Window,
                 Some(geometry),
             )),
@@ -574,7 +560,7 @@ fn screenshot_window_mapped(
                 let occluded = unsafe { target_is_obscured(target) };
                 match unsafe { screenshot_via_screen_region(target) } {
                     Ok((pixels, width, height, geometry)) => Ok((
-                        bgra_to_captured(pixels, width as u32, height as u32)?,
+                        RgbaFrame::from_bgra(pixels, width as u32, height as u32)?,
                         CaptureSource::Screen { occluded },
                         Some(geometry),
                     )),
@@ -592,20 +578,6 @@ fn screenshot_window_mapped(
             }
         }
     }
-}
-
-/// Capture a window by HWND, returning (base64_png, width, height).
-pub fn screenshot_window(hwnd: u64) -> Result<(String, u32, u32)> {
-    let png_bytes = screenshot_window_bytes(hwnd)?;
-    let (w, h) = {
-        if png_bytes.len() < 24 {
-            bail!("PNG too small");
-        }
-        let w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
-        let h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
-        (w, h)
-    };
-    Ok((BASE64.encode(&png_bytes), w, h))
 }
 
 /// Capture a window that fully covers one monitor straight from the display
@@ -693,33 +665,18 @@ fn crop_bgra(
     source: FrameGeometry,
     frame: FrameGeometry,
 ) -> Option<Vec<u8>> {
-    if source.width as u32 != width
-        || source.height as u32 != height
-        || pixels.len()
-            != (width as usize)
-                .checked_mul(height as usize)?
-                .checked_mul(4)?
-    {
+    if source.width as u32 != width || source.height as u32 != height {
         return None;
     }
-    // Fullscreen duplication already owns exactly the pixels we need.
-    if frame == source {
-        return Some(pixels);
-    }
-    let x = usize::try_from(frame.left.checked_sub(source.left)?).ok()?;
-    let y = usize::try_from(frame.top.checked_sub(source.top)?).ok()?;
-    let frame_width = frame.width as usize;
-    let frame_height = frame.height as usize;
-    if x + frame_width > width as usize || y + frame_height > height as usize {
-        return None;
-    }
-    let stride = width as usize * 4;
-    let mut cropped = Vec::with_capacity(frame_width * frame_height * 4);
-    for row in y..y + frame_height {
-        let start = row * stride + x * 4;
-        cropped.extend_from_slice(&pixels[start..start + frame_width * 4]);
-    }
-    Some(cropped)
+    let x = u32::try_from(frame.left.checked_sub(source.left)?).ok()?;
+    let y = u32::try_from(frame.top.checked_sub(source.top)?).ok()?;
+    Some(
+        RgbaFrame::from_bgra(pixels, width, height)
+            .ok()?
+            .crop(x, y, frame.width as u32, frame.height as u32)
+            .ok()?
+            .pixels,
+    )
 }
 
 /// True when a display image of `frame` shows `target`: the target is an
@@ -935,43 +892,17 @@ fn rescale_and_crop_print_window_bgra(
     geometry: FrameGeometry,
     cropped: FrameGeometry,
 ) -> Result<(Vec<u8>, i32, i32)> {
-    let (pixels, w, h) = if cap_w != geometry.width || cap_h != geometry.height {
-        checked_bgra_byte_len(geometry.width, geometry.height).ok_or_else(|| {
-            anyhow::anyhow!(
-                "window dimensions {}x{} exceed BGRA buffer limit",
-                geometry.width,
-                geometry.height
-            )
-        })?;
-        // Bilinear (`Triangle`) matches DWM scaling without border ringing and
-        // interpolates all four BGRA bytes independently (even with GDI A=0).
-        let src = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
-            u32::try_from(cap_w)?,
-            u32::try_from(cap_h)?,
-            pixels,
-        )
-        .ok_or_else(|| anyhow::anyhow!("invalid BGRA buffer ({cap_w}x{cap_h})"))?;
-        let resized = image::imageops::resize(
-            &src,
-            u32::try_from(geometry.width)?,
-            u32::try_from(geometry.height)?,
+    let (w, h) = (geometry.width, geometry.height);
+    checked_bgra_byte_len(w, h)
+        .ok_or_else(|| anyhow::anyhow!("window dimensions {w}x{h} exceed BGRA buffer limit"))?;
+    // Bilinear interpolation matches DPI virtualization without ringing.
+    let frame = RgbaFrame::from_bgra(pixels, cap_w.try_into()?, cap_h.try_into()?)?
+        .map_to_geometry(
+            (w.try_into()?, h.try_into()?),
             image::imageops::FilterType::Triangle,
-        );
-        (resized.into_raw(), geometry.width, geometry.height)
-    } else {
-        (pixels, geometry.width, geometry.height)
-    };
-    if cropped == geometry {
-        return Ok((pixels, w, h));
-    }
-    let out = crop_bgra(
-        pixels,
-        u32::try_from(w)?,
-        u32::try_from(h)?,
-        geometry,
-        cropped,
-    )
-    .ok_or_else(|| anyhow::anyhow!("DWM crop outside captured window frame"))?;
+        )?;
+    let out = crop_bgra(frame.pixels, frame.width, frame.height, geometry, cropped)
+        .ok_or_else(|| anyhow::anyhow!("DWM crop outside captured window frame"))?;
     Ok((out, cropped.width, cropped.height))
 }
 
@@ -1028,9 +959,9 @@ impl CompositedFrame {
         !self.source.occluded() && !is_mostly_black_bgra(&self.bgra)
     }
 
-    fn into_captured(self) -> Result<(CapturedImage, CaptureSource, Option<FrameGeometry>)> {
+    fn into_captured(self) -> Result<(RgbaFrame, CaptureSource, Option<FrameGeometry>)> {
         Ok((
-            bgra_to_captured(self.bgra, self.width, self.height)?,
+            RgbaFrame::from_bgra(self.bgra, self.width, self.height)?,
             self.source,
             Some(self.geometry),
         ))
@@ -1078,7 +1009,7 @@ unsafe fn composited_window_frame(hwnd: HWND) -> Result<CompositedFrame> {
 
 unsafe fn screenshot_window_image_with_occlusion_unsafe(
     hwnd: u64,
-) -> Result<(CapturedImage, CaptureSource, Option<FrameGeometry>)> {
+) -> Result<(RgbaFrame, CaptureSource, Option<FrameGeometry>)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
 
@@ -1116,7 +1047,7 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
     // while the screen keeps updating. Capture the real display image first.
     if let Some((pixels, w, h, geometry)) = screenshot_via_dxgi_duplication(hwnd) {
         return Ok((
-            bgra_to_captured(pixels, w as u32, h as u32)?,
+            RgbaFrame::from_bgra(pixels, w as u32, h as u32)?,
             CaptureSource::Screen { occluded: false },
             Some(geometry),
         ));
@@ -1135,7 +1066,7 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
         match screenshot_window_via_wgc_checked(hwnd_raw) {
             Ok((pixels, w, h, geometry)) => {
                 return Ok((
-                    bgra_to_captured(pixels, w, h)?,
+                    RgbaFrame::from_bgra(pixels, w, h)?,
                     CaptureSource::Window, // WGC reads target's own pixels — never occluded by definition
                     Some(geometry),
                 ));
@@ -1152,7 +1083,7 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
         match screenshot_via_screen_region(hwnd) {
             Ok((pixels, w, h, geometry)) => {
                 return Ok((
-                    bgra_to_captured(pixels, w as u32, h as u32)?,
+                    RgbaFrame::from_bgra(pixels, w as u32, h as u32)?,
                     CaptureSource::Screen { occluded },
                     Some(geometry),
                 ));
@@ -1306,40 +1237,16 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
         return frame.into_captured();
     }
 
-    // Swap BGRA → RGBA in place and keep raw pixels so `get_window_state`
-    // downscales and encodes once; callers that need PNG bytes call
-    // `CapturedImage::into_png`. PrintWindow reads from the target's own DC,
-    // so the bitmap we return here is the target's pixels even when occluded —
-    // no occluded warning needed on this path.
+    // PrintWindow reads the target DC even when the window is occluded.
     Ok((
-        bgra_to_captured(pixels, w as u32, h as u32)?,
+        RgbaFrame::from_bgra(pixels, w as u32, h as u32)?,
         CaptureSource::Window,
         Some(cropped_geometry),
     ))
 }
 
-// NOTE: previously this module carried a hand-rolled
-// `write_uncompressed_png` + `write_png_chunk` + `zlib_store` +
-// `adler32` + `crc32_ieee` (~110 lines) plus a local
-// `encode_bgra_to_png` that used them. All of that is replaced by
-// `cua_driver_core::image_utils::encode_bgra_to_png` which goes through
-// the `image` crate's PNG encoder — already a workspace dep,
-// produces ~5x smaller files than the uncompressed-store path.
-//
-// Same extraction applies to the four pub helpers below
-// (`png_bytes_to_jpeg`, `resize_png_if_needed`, `crosshair_png_bytes`,
-// `png_dimensions_pub`). They're now thin re-exports of the shared
-// `cua_driver_core::image_utils::*` so all three platform crates call the
-// same code. See `CUA_DRIVER_RS_DEDUP_AUDIT.md` for the full audit.
-
-/// Capture the primary display (full screen), returning raw PNG bytes.
-pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
-    screenshot_display_image()?.into_png()
-}
-
-/// Capture the primary display (full screen) as raw RGBA pixels so callers
-/// with a size cap (such as `get_desktop_state`) can downscale and encode once.
-pub(crate) fn screenshot_display_image() -> Result<CapturedImage> {
+/// Native primary display pixels.
+pub fn screenshot_display_image() -> Result<RgbaFrame> {
     unsafe {
         // Under Per-Monitor V2 DPI awareness, GetSystemMetrics returns
         // PHYSICAL pixels — the same unit BitBlt captures in. Scaling by
@@ -1373,18 +1280,18 @@ pub(crate) fn screenshot_display_image() -> Result<CapturedImage> {
             .flatten()
         {
             if captured.width as i32 == w && captured.height as i32 == h {
-                return bgra_to_captured(captured.bgra, captured.width, captured.height);
+                return RgbaFrame::from_bgra(captured.bgra, captured.width, captured.height);
             }
         }
         let pixels = blit_screen((0, 0, w, h), SRCCOPY, false)?;
-        bgra_to_captured(pixels, w as u32, h as u32)
+        RgbaFrame::from_bgra(pixels, w as u32, h as u32)
     }
 }
 
 /// One frame of desktop video: every monitor, with layered windows and the
 /// real pointer. Always GDI: opening a duplication for each frame would not
 /// keep up.
-pub(crate) fn screenshot_virtual_desktop() -> Result<CapturedImage> {
+pub(crate) fn screenshot_virtual_desktop() -> Result<RgbaFrame> {
     // The recorder calls this from a thread of its own.
     crate::dpi::use_per_monitor_v2_for_current_thread().map_err(anyhow::Error::msg)?;
     unsafe {
@@ -1399,7 +1306,7 @@ pub(crate) fn screenshot_virtual_desktop() -> Result<CapturedImage> {
             bail!("Could not get virtual desktop metrics");
         }
         let pixels = blit_screen((x, y, w, h), SRCCOPY | CAPTUREBLT, true)?;
-        bgra_to_captured(pixels, w as u32, h as u32)
+        RgbaFrame::from_bgra(pixels, w as u32, h as u32)
     }
 }
 
@@ -1475,45 +1382,13 @@ unsafe fn draw_pointer(dc: HDC, x: i32, y: i32) {
 /// Capture the primary display for the agent as raw RGBA pixels, with the
 /// Driver's own cursor overlay kept out of the pixels, and report how that went.
 pub(crate) fn screenshot_display_image_excluding_overlay() -> Result<(
-    CapturedImage,
+    RgbaFrame,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
     use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
     capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
         Ok((screenshot_display_image()?, ResidualCheck::Clean))
     })
-}
-
-/// Capture primary display, returning (base64_png, width, height).
-pub fn screenshot_display() -> Result<(String, u32, u32)> {
-    let png_bytes = screenshot_display_bytes()?;
-    let (w, h) = cua_driver_core::image_utils::png_dimensions(&png_bytes)?;
-    Ok((BASE64.encode(&png_bytes), w, h))
-}
-
-// PNG/JPEG/resize/crosshair helpers — re-exports of the shared
-// `cua_driver_core::image_utils` module. The previous file-local copies were
-// near-identical to the macOS and Linux versions; the dedup-audit
-// (2026-05) moved them all to one place.
-
-/// Convert PNG bytes to JPEG at the given quality (1–95).
-pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
-    cua_driver_core::image_utils::png_bytes_to_jpeg(png_bytes, quality)
-}
-
-/// Downscale `png_bytes` so neither dimension exceeds `max_dim`.
-/// If `max_dim == 0` or the image already fits, returns a copy of the
-/// original bytes unchanged.
-pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
-    cua_driver_core::image_utils::resize_png_if_needed(png_bytes, max_dim)
-}
-
-/// Parse width and height from a PNG IHDR chunk.
-///
-/// Suffixed `_pub` because an older private `png_dimensions` predated
-/// the `_pub` export; the public alias is what callers use today.
-pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
-    cua_driver_core::image_utils::png_dimensions(data)
 }
 
 #[cfg(test)]
@@ -1526,7 +1401,7 @@ mod video_frame_tests {
     fn live_video_frame_spans_every_monitor_and_shows_the_pointer() {
         use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
-        let frame = screenshot_virtual_desktop().unwrap().into_rgba().unwrap();
+        let frame = screenshot_virtual_desktop().unwrap();
         unsafe {
             assert_eq!(
                 (frame.width as i32, frame.height as i32),

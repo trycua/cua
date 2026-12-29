@@ -11,26 +11,26 @@ use super::geometry::rotate;
 use super::shm;
 use crate::capture::{pixels, rgba_frame};
 use crate::routes::{Backend, Outcome, PREVIEW_ROUTES};
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::os::RawCapture;
 
 // ── Capture (native screencopy + grim fallback) ──────────────────────────────
 
 /// Capture the first output through wlroots. Some compositors only expose
 /// an output to grim, which already returns encoded bytes.
-pub(super) fn capture_output() -> anyhow::Result<CapturedImage> {
+pub(super) fn capture_output() -> anyhow::Result<RgbaFrame> {
     match screencopy_output(None) {
-        Ok((frame, _)) => Ok(CapturedImage::Rgba(frame)),
+        Ok((frame, _)) => Ok(frame),
         Err(e) => {
             tracing::warn!("native screencopy failed, falling back to grim: {e}");
-            capture_via_grim().map(CapturedImage::Png)
+            capture_via_grim()
         }
     }
 }
 
 /// Shell out to `grim -t png -` — the wlroots reference screenshot tool. Kept
 /// as the last-resort fallback for compositors that hide screencopy.
-fn capture_via_grim() -> anyhow::Result<Vec<u8>> {
+fn capture_via_grim() -> anyhow::Result<RgbaFrame> {
     let out = std::process::Command::new("grim")
         .args(["-t", "png", "-"])
         .output()?;
@@ -40,7 +40,7 @@ fn capture_via_grim() -> anyhow::Result<Vec<u8>> {
     if out.stdout.is_empty() {
         anyhow::bail!("grim produced no output");
     }
-    Ok(out.stdout)
+    RgbaFrame::from_png(&out.stdout)
 }
 
 /// Copy the named output, or the first one advertised by the compositor.
@@ -145,19 +145,15 @@ pub(super) fn surface_identity_unproven(
 
 /// The compositor's own copy of one listed toplevel. No crop is needed, and
 /// a refused copy must not fall back to output pixels.
-pub(super) fn exact_toplevel(
-    xid: u64,
-    capture: anyhow::Result<RgbaFrame>,
-) -> Outcome<CapturedImage> {
+pub(super) fn exact_toplevel(xid: u64, capture: anyhow::Result<RgbaFrame>) -> Outcome<RgbaFrame> {
     capture
-        .map(CapturedImage::Rgba)
         .map_err(|error| surface_identity_unproven(xid, format!("ext toplevel capture: {error:#}")))
         .into()
 }
 
 /// A generic copy of the first output as the desktop image. A failed copy
 /// leaves the next route its turn.
-pub(super) fn oriented_output(copy: anyhow::Result<CapturedImage>) -> Outcome<CapturedImage> {
+pub(super) fn oriented_output(copy: anyhow::Result<RgbaFrame>) -> Outcome<RgbaFrame> {
     let image = match copy {
         Ok(image) => image,
         Err(error) => {
@@ -172,14 +168,14 @@ pub(super) fn oriented_output(copy: anyhow::Result<CapturedImage>) -> Outcome<Ca
                 return Ok(image);
             }
             let image = rotate(pixels(image)?, transform)?;
-            Ok(CapturedImage::Rgba(rgba_frame(image)))
+            Ok(rgba_frame(image))
         })
         .into()
 }
 
 /// Window `id` scaled down by the compositor, with its logical size, `None`
 /// when no compositor here offers that.
-pub(crate) fn preview_window(id: u64, pid: u32, max_dimension: u32) -> Option<(Vec<u8>, u32, u32)> {
+pub(crate) fn preview_window(id: u64, pid: u32, max_dimension: u32) -> Option<RawCapture> {
     match ask(&PREVIEW_ROUTES, |compositor| {
         compositor.preview_window(id, pid, max_dimension)
     }) {
@@ -210,7 +206,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn compose_display(self, frame: &DesktopFrame) -> anyhow::Result<CapturedImage> {
+    pub(crate) fn compose_display(self, frame: &DesktopFrame) -> anyhow::Result<RgbaFrame> {
         let canvas = frame.compose(|output| {
             self.compositor()
                 .map_or(Outcome::NotApplicable, |compositor| {
@@ -220,12 +216,10 @@ impl Backend {
                     anyhow::anyhow!("{self:?} does not capture individual outputs")
                 })
         })?;
-        Ok(CapturedImage::Rgba(rgba_frame(canvas)))
+        Ok(rgba_frame(canvas))
     }
 
-    pub(crate) fn capture_display(
-        self,
-    ) -> Outcome<(CapturedImage, crate::capture::DisplayCoverage)> {
+    pub(crate) fn capture_display(self) -> Outcome<(RgbaFrame, crate::capture::DisplayCoverage)> {
         match self.compositor() {
             Some(compositor) => compositor
                 .capture_display()

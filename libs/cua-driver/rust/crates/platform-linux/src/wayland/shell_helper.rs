@@ -40,6 +40,8 @@ use super::kwin_keystate::LockKeys;
 use crate::foreign_toplevel_pid::sole;
 use crate::x11::WindowInfo;
 use cua_driver_core::desktop_state::foreground::operation_deadline;
+use cua_driver_core::image_utils::RgbaFrame;
+use cua_driver_core::os::RawCapture;
 
 const FOCUS_CONFIRM: Duration = Duration::from_millis(500);
 const CALL_CAP: Duration = Duration::from_millis(800);
@@ -337,7 +339,7 @@ pub enum WindowCapture {
     /// The helper can capture windows but refused this one (minimized,
     /// closed, wrong owner, locked screen).
     Unavailable,
-    Png(Vec<u8>),
+    Frame(RgbaFrame),
 }
 
 /// The verified helper owner, if that owner reports API 9 or newer.
@@ -379,7 +381,7 @@ pub fn screenshot_window(id: u64, pid: Option<u32>) -> WindowCapture {
     .and_then(|raw| decode_capture(&raw));
     png.filter(|_| frame() == Some(before))
         .and_then(|png| to_logical_frame(png, before))
-        .map_or(WindowCapture::Unavailable, WindowCapture::Png)
+        .map_or(WindowCapture::Unavailable, WindowCapture::Frame)
 }
 
 /// The logical frame size Shell reports for exactly this window.
@@ -409,31 +411,21 @@ fn uniformly_scaled(pixels: (u32, u32), frame: (u32, u32)) -> bool {
 /// output), while window coordinates are logical: a pixel read off the raw
 /// capture names another spot. `None` when the image is not the frame at one
 /// scale, which means the window changed under the capture.
-fn to_logical_frame(png: Vec<u8>, frame: (u32, u32)) -> Option<Vec<u8>> {
-    let pixels = crate::capture::png_dimensions_pub(&png).ok()?;
-    if pixels == frame {
-        return Some(png);
-    }
+fn to_logical_frame(png: Vec<u8>, frame: (u32, u32)) -> Option<RgbaFrame> {
+    let pixels = cua_driver_core::image_utils::png_dimensions(&png).ok()?;
     if !uniformly_scaled(pixels, frame) {
         return None;
     }
-    let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).ok()?;
-    let mut out = std::io::Cursor::new(Vec::new());
+    let image = RgbaFrame::from_png(&png).ok()?;
     image
-        .resize_exact(frame.0, frame.1, image::imageops::FilterType::Lanczos3)
-        .write_to(&mut out, image::ImageFormat::Png)
-        .ok()?;
-    Some(out.into_inner())
+        .map_to_geometry(frame, image::imageops::FilterType::Lanczos3)
+        .ok()
 }
 
 /// Preview-sized pixels of one window, downscaled in the compositor, plus the
 /// window's logical frame size. `None` when the helper is older than API 10
 /// or refuses; callers then take the full-size capture path.
-pub fn screenshot_window_preview(
-    id: u64,
-    pid: u32,
-    max_dimension: u32,
-) -> Option<(Vec<u8>, u32, u32)> {
+pub fn screenshot_window_preview(id: u64, pid: u32, max_dimension: u32) -> Option<RawCapture> {
     let id = u32::try_from(id).ok()?;
     let deadline = operation_deadline(CAPTURE_CAP);
     let owner = shell_owner_with_min_version(Some(WINDOW_PREVIEW_API_VERSION), deadline)?;
@@ -445,20 +437,23 @@ pub fn screenshot_window_preview(
         &[id.to_string(), pid.to_string(), max_dimension.to_string()],
         deadline,
     )?;
-    let png = strip_preview_timestamp(decode_capture(&raw)?)?;
+    let png = decode_capture(&raw)?;
     // The helper reports the frame at the actor's resource scale.
     let backing = parse_preview_dimensions(&raw)?;
     if !uniformly_scaled(backing, frame) || frame_size(&owner, id, Some(pid), deadline)? != frame {
         return None;
     }
     // A capture under the cap is not downscaled, so it is still the backing size.
-    let pixels = crate::capture::png_dimensions_pub(&png).ok()?;
-    let png = if pixels.0 > frame.0 || pixels.1 > frame.1 {
+    let pixels = cua_driver_core::image_utils::png_dimensions(&png).ok()?;
+    let image = if pixels.0 > frame.0 || pixels.1 > frame.1 {
         to_logical_frame(png, frame)?
     } else {
-        png
+        RgbaFrame::from_png(&png).ok()?
     };
-    Some((png, frame.0, frame.1))
+    Some(RawCapture {
+        image,
+        native: frame,
+    })
 }
 
 /// The `uint32 W, uint32 H` after the PNG in a `CaptureWindowPreview` reply.
@@ -473,29 +468,6 @@ fn parse_preview_dimensions(raw: &str) -> Option<(u32, u32)> {
     (values.next().is_none() && width > 0 && height > 0).then_some((width, height))
 }
 
-/// GNOME embeds a wall-clock `Creation Time` text chunk even when the pixels
-/// are identical. Remove only that chunk, so a host can drop unchanged
-/// preview frames by comparing bytes, without decoding pixels.
-fn strip_preview_timestamp(mut png: Vec<u8>) -> Option<Vec<u8>> {
-    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
-    }
-    let mut offset = 8usize;
-    loop {
-        let header = png.get(offset..offset.checked_add(8)?)?;
-        let size = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
-        let end = offset.checked_add(12)?.checked_add(size)?;
-        let chunk = png.get(offset..end)?;
-        if &chunk[4..8] == b"tEXt" && chunk[8..8 + size].starts_with(b"Creation Time\0") {
-            png.drain(offset..end);
-        } else if &chunk[4..8] == b"IEND" {
-            return (size == 0 && end == png.len()).then_some(png);
-        } else {
-            offset = end;
-        }
-    }
-}
-
 /// Capture the GNOME stage through the compositor helper.
 ///
 /// Mutter does not expose wlroots screencopy protocols, and its one-shot
@@ -503,16 +475,16 @@ fn strip_preview_timestamp(mut png: Vec<u8>) -> Option<Vec<u8>> {
 /// opt-in helper already runs inside Shell for geometry and activation, so it
 /// can use Shell's screenshot API without confusing a stable Wayland window id
 /// for an X11 drawable.
-pub fn screenshot_display() -> Option<Vec<u8>> {
+pub fn screenshot_display() -> Option<RgbaFrame> {
     let raw = gdbus_call("Capture", &[], operation_deadline(CAPTURE_CAP))?;
-    decode_capture(&raw)
+    RgbaFrame::from_png(&decode_capture(&raw)?).ok()
 }
 
 /// Capture the GNOME stage only when the helper owner and current browser API
 /// have passed the same compositor-attestation checks used for mutation.
-pub fn trusted_screenshot_display() -> Option<Vec<u8>> {
+pub fn trusted_screenshot_display() -> Option<RgbaFrame> {
     let raw = trusted_gdbus_call("Capture", &[], operation_deadline(CAPTURE_CAP))?;
-    decode_capture(&raw)
+    RgbaFrame::from_png(&decode_capture(&raw)?).ok()
 }
 
 fn decode_capture(raw: &str) -> Option<Vec<u8>> {
@@ -861,18 +833,12 @@ mod tests {
         use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
         let first = B64.decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE3RFWHRDcmVhdGlvbiBUaW1lAGZpcnN0muU4QwAAABl0RVh0U29mdHdhcmUAZ25vbWUtc2NyZWVuc2hvdO8Dvz4AAAAUSURBVHicY5SLqvjPwMDAwMQABQAczgHzr55lzgAAAABJRU5ErkJggg==").unwrap();
         let second = B64.decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFHRFWHRDcmVhdGlvbiBUaW1lAHNlY29uZKzNUcIAAAAZdEVYdFNvZnR3YXJlAGdub21lLXNjcmVlbnNob3TvA78+AAAAFElEQVR4nGOUi6r4z8DAwMDEAAUAHM4B86+eZc4AAAAASUVORK5CYII=").unwrap();
-        let stable = strip_preview_timestamp(first.clone()).unwrap();
-        assert_eq!(stable, strip_preview_timestamp(second).unwrap());
-        assert_eq!(
-            image::load_from_memory(&stable).unwrap().to_rgba8(),
-            image::load_from_memory(&first).unwrap().to_rgba8()
-        );
-        assert!(stable.windows(8).any(|bytes| bytes == b"Software"));
-        assert_eq!(Some(stable.clone()), strip_preview_timestamp(stable));
-        assert!(strip_preview_timestamp(first[..first.len() - 1].to_vec()).is_none());
+        // Creation Time metadata must not affect equality or re-encoding.
+        let frame = RgbaFrame::from_png(&first).unwrap();
+        assert_eq!(frame, RgbaFrame::from_png(&second).unwrap());
         let mut malformed = first;
         malformed[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(strip_preview_timestamp(malformed).is_none());
+        assert!(RgbaFrame::from_png(&malformed).is_err());
     }
 
     fn solid_png(width: u32, height: u32) -> Vec<u8> {
@@ -897,15 +863,12 @@ mod tests {
 
     #[test]
     fn a_scaled_window_capture_is_returned_in_its_logical_frame() {
-        let png = to_logical_frame(solid_png(800, 674), (400, 337)).unwrap();
-        assert_eq!(
-            crate::capture::png_dimensions_pub(&png).unwrap(),
-            (400, 337)
-        );
+        let frame = to_logical_frame(solid_png(800, 674), (400, 337)).unwrap();
+        assert_eq!(frame.dimensions().unwrap(), (400, 337));
         let unscaled = solid_png(400, 337);
         assert_eq!(
             to_logical_frame(unscaled.clone(), (400, 337)),
-            Some(unscaled)
+            Some(RgbaFrame::from_png(&unscaled).unwrap())
         );
         assert_eq!(to_logical_frame(solid_png(800, 674), (500, 337)), None);
     }

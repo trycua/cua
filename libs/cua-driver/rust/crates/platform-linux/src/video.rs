@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::routes::{first_route, Backend, Outcome};
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::video::ffmpeg::{record, Recorder};
 use cua_driver_core::video::{VideoBackend, VideoMetadata};
 use x11rb::connection::Connection as _;
@@ -47,8 +47,9 @@ pub(crate) fn start(output_path: &Path) -> Video {
             };
             let mut first = Some(first);
             record(output_path, GNOME_FPS, move || {
-                let png = first.take().or_else(trusted_screenshot_display);
-                png.map(CapturedImage::Png)
+                first
+                    .take()
+                    .or_else(trusted_screenshot_display)
                     .ok_or_else(|| anyhow::anyhow!("trusted GNOME compositor capture stopped"))
             })
             .into()
@@ -74,7 +75,7 @@ fn video_routes(probe: impl FnOnce() -> Option<bool>) -> impl Iterator<Item = &'
 /// The X11 root window with the pointer on it. `CUA_DRIVER_RS_DRAW_SYSTEM_CURSOR=0`
 /// leaves the pointer out: when the agent cursor is the actor, the real one is
 /// only noise.
-fn x11_desktop() -> anyhow::Result<impl FnMut() -> anyhow::Result<CapturedImage> + Send> {
+fn x11_desktop() -> anyhow::Result<impl FnMut() -> anyhow::Result<RgbaFrame> + Send> {
     let (conn, screen) = x11rb::connect(None)
         .map_err(|error| anyhow::anyhow!("{error}{}", crate::no_display_hint()))?;
     let root = conn.setup().roots[screen].root;
@@ -85,13 +86,13 @@ fn x11_desktop() -> anyhow::Result<impl FnMut() -> anyhow::Result<CapturedImage>
             .xfixes_query_version(5, 0)
             .is_ok_and(|version| version.reply().is_ok());
     Ok(move || {
-        let mut frame = crate::capture::screenshot_root(root)?.into_rgba()?;
+        let mut frame = crate::capture::screenshot_root(root)?.0;
         if draw {
             if let Ok(pointer) = conn.xfixes_get_cursor_image()?.reply() {
                 draw_pointer(&mut frame, &pointer);
             }
         }
-        Ok(CapturedImage::Rgba(frame))
+        Ok(frame)
     })
 }
 
@@ -106,9 +107,12 @@ fn draw_pointer(frame: &mut RgbaFrame, pointer: &GetCursorImageReply) {
         if !(0..width).contains(&x) || !(0..height).contains(&y) {
             continue;
         }
-        let [alpha, ink @ ..] = argb.to_be_bytes();
+        let [alpha, mut ink @ ..] = argb.to_be_bytes();
+        if frame.format != cua_driver_core::image_utils::PixelFormat::Rgba8 {
+            ink.swap(0, 2);
+        }
         let start = (y * width + x) as usize * 4;
-        for (under, ink) in frame.rgba[start..start + 3].iter_mut().zip(ink) {
+        for (under, ink) in frame.pixels[start..start + 3].iter_mut().zip(ink) {
             let through = u16::from(*under) * u16::from(255 - alpha) / 255;
             *under = ink.saturating_add(through as u8);
         }
@@ -186,10 +190,10 @@ fn record_portal(output_path: &Path) -> Video {
 /// its own pace.
 #[cfg(feature = "portal-capture")]
 mod portal {
-    use super::{CapturedImage, RgbaFrame};
     use crate::wayland::portal_screencast::{
         capture_monitor, Frame, FrameFlow, FrameSink, RawFormat, StreamOptions,
     };
+    use cua_driver_core::image_utils::{PixelFormat, RgbaFrame};
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::thread::JoinHandle;
 
@@ -230,25 +234,35 @@ mod portal {
 
         /// The newest frame, waiting for the first. A cast that is over has
         /// none: its last frame would pass for a live desktop.
-        pub(super) fn latest(&self) -> anyhow::Result<CapturedImage> {
+        pub(super) fn latest(&self) -> anyhow::Result<RgbaFrame> {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let state = self
                 .changed
                 .wait_while(state, |s| s.latest.is_none() && s.ended.is_none())
                 .unwrap_or_else(PoisonError::into_inner);
-            let (width, height, format, pixels) = match (&state.ended, &state.latest) {
+            let (width, height, format, mut pixels) = match (&state.ended, &state.latest) {
                 (None, Some(raw)) => (raw.width, raw.height, raw.format, raw.pixels.clone()),
                 (ended, _) => anyhow::bail!("{}", ended.as_deref().unwrap_or("no frame")),
             };
             drop(state);
-            Ok(CapturedImage::Rgba(match format {
-                RawFormat::Bgrx | RawFormat::Bgra => RgbaFrame::from_bgra(pixels, width, height)?,
-                RawFormat::Rgbx | RawFormat::Rgba => RgbaFrame {
-                    width,
-                    height,
-                    rgba: pixels,
-                },
-            }))
+            let format = match format {
+                RawFormat::Bgrx => PixelFormat::Bgrx8,
+                RawFormat::Bgra => PixelFormat::Bgra8,
+                RawFormat::Rgba => PixelFormat::Rgba8,
+                RawFormat::Rgbx => {
+                    // Only RGBx lacks a native frame format. Make its padding opaque.
+                    for pixel in pixels.as_chunks_mut::<4>().0 {
+                        pixel[3] = 255;
+                    }
+                    PixelFormat::Rgba8
+                }
+            };
+            Ok(RgbaFrame {
+                width,
+                height,
+                format,
+                pixels,
+            })
         }
     }
 
@@ -279,7 +293,7 @@ mod portal {
             })
         }
 
-        pub(super) fn latest(&self) -> anyhow::Result<CapturedImage> {
+        pub(super) fn latest(&self) -> anyhow::Result<RgbaFrame> {
             self.shared.latest()
         }
     }
@@ -366,7 +380,8 @@ mod tests {
         let mut frame = RgbaFrame {
             width: 2,
             height: 2,
-            rgba: vec![100; 16],
+            format: Default::default(),
+            pixels: vec![100; 16],
         };
         let pointer = GetCursorImageReply {
             // The hotspot is on the desktop's top-left pixel, so the pointer's
@@ -387,7 +402,7 @@ mod tests {
         };
         draw_pointer(&mut frame, &pointer);
         assert_eq!(
-            frame.rgba,
+            frame.pixels,
             [
                 [10, 20, 30, 100],
                 [16 + 49, 32 + 49, 48 + 49, 100],
@@ -400,24 +415,33 @@ mod tests {
 
     #[cfg(feature = "portal-capture")]
     #[test]
-    fn portal_frames_become_rgba_until_the_cast_ends() {
+    fn portal_frames_distinguish_alpha_from_padding_until_the_cast_ends() {
         use crate::wayland::portal_screencast::{Frame, FrameSink as _};
         use crate::wayland::spa_pod::VideoFormat;
+        use cua_driver_core::image_utils::PixelFormat;
 
         let shared = std::sync::Arc::new(portal::Shared::default());
         let mut sink = portal::Sink(shared.clone());
-        // One pixel and its row padding.
-        for (format, pixels) in [
-            (VideoFormat::BGRX, [3, 2, 1, 0, 9, 9, 9, 9]),
-            (VideoFormat::BGRA, [3, 2, 1, 0, 9, 9, 9, 9]),
-            (VideoFormat::RGBX, [1, 2, 3, 0, 9, 9, 9, 9]),
-            (VideoFormat::RGBA, [1, 2, 3, 0, 9, 9, 9, 9]),
+        // Two pixels with different fourth bytes, followed by row padding.
+        let bgr = [3, 2, 1, 73, 6, 5, 4, 0, 9, 9, 9, 9];
+        let rgb = [1, 2, 3, 73, 4, 5, 6, 0, 9, 9, 9, 9];
+        let opaque = [1, 2, 3, 255, 4, 5, 6, 255];
+        let alpha = [1, 2, 3, 73, 4, 5, 6, 0];
+        for (format, pixels, layout, expected) in [
+            (VideoFormat::BGRX, bgr, PixelFormat::Bgrx8, opaque),
+            (VideoFormat::BGRA, bgr, PixelFormat::Bgra8, alpha),
+            (VideoFormat::RGBX, rgb, PixelFormat::Rgba8, opaque),
+            (VideoFormat::RGBA, rgb, PixelFormat::Rgba8, alpha),
         ] {
-            sink.frame(Frame::new(1, 1, 8, format, &pixels).unwrap())
+            sink.frame(Frame::new(2, 1, 12, format, &pixels).unwrap())
                 .unwrap();
-            let frame = shared.latest().unwrap().into_rgba().unwrap();
-            assert_eq!((frame.width, frame.height), (1, 1));
-            assert_eq!(frame.rgba, [1, 2, 3, 0], "{format:?}");
+            let frame = shared.latest().unwrap();
+            assert_eq!(frame.dimensions().unwrap(), (2, 1));
+            assert_eq!(frame.format, layout, "{format:?}");
+            if layout != PixelFormat::Rgba8 {
+                assert_eq!(frame.pixels, pixels[..8], "{format:?}");
+            }
+            assert_eq!(frame.into_rgba_bytes(), expected, "{format:?}");
         }
         shared.end("the user stopped sharing".to_owned());
         let error = shared.latest().unwrap_err();
@@ -459,14 +483,14 @@ mod tests {
         // How many of the window's pixels something was drawn over.
         let covered = |frame: &RgbaFrame| {
             let stride = frame.width as usize * 4;
-            let rows = frame.rgba.chunks_exact(stride).skip(100).take(200);
+            let rows = frame.pixels.chunks_exact(stride).skip(100).take(200);
             rows.flat_map(|row| row[400..1200].chunks_exact(4))
                 .filter(|pixel| pixel[0] < 128)
                 .count()
         };
         let capture = || {
             let mut desktop = x11_desktop().unwrap();
-            desktop().unwrap().into_rgba().unwrap()
+            desktop().unwrap()
         };
         let pointer = covered(&capture());
         assert!((10..2000).contains(&pointer), "{pointer} pointer pixels");
@@ -493,7 +517,8 @@ mod tests {
         let last = RgbaFrame {
             width: width.into(),
             height: height.into(),
-            rgba: frames[frames.len() - 1].to_vec(),
+            format: Default::default(),
+            pixels: frames[frames.len() - 1].to_vec(),
         };
         let drawn = covered(&last);
         assert!((10..2000).contains(&drawn), "{drawn} pointer pixels");

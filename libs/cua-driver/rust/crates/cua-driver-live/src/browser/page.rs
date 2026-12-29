@@ -8,7 +8,7 @@ use super::*;
 use crate::{call_browser_view, MAX_FRAME_BYTES};
 use anyhow::bail;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use cua_driver_core::{browser::view_params, image_utils::CapturedImage};
+use cua_driver_core::{browser::view_params, image_utils::RgbaFrame};
 use std::collections::HashSet;
 
 const OUTPUT_LIMIT: usize = 8_000;
@@ -265,7 +265,7 @@ impl Host<'_> {
             let png = STANDARD.decode(encoded)?;
             ensure!(png.len() <= LIMIT, "Oversized tab image");
             let (bytes, width, height) =
-                CapturedImage::Png(png).encode(capture.max_dim, capture.encoding)?;
+                RgbaFrame::from_png(&png)?.encode(capture.max_dim, capture.encoding)?;
             ensure!(width > 0 && height > 0, "Empty tab image");
             let data = STANDARD.encode(bytes);
             ensure!(data.len() <= MAX_FRAME_BYTES, "Oversized tab image");

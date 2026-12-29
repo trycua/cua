@@ -54,6 +54,22 @@ def dependencies(path, manifest):
             yield alias, details.get("package", alias.split(":")[0]), directory, details.get("features", [])
 
 
+def capture_source(path):
+    return re.sub(r"//[^\n]*|/\*.*?\*/", " ", path.read_text(), flags=re.S)
+
+
+def capture_modules():
+    for platform in ("linux", "macos", "windows"):
+        src = DRIVER / f"crates/platform-{platform}/src"
+        yield src / "capture.rs"
+        yield from (src / "capture").rglob("*.rs")
+
+
+def production_source(path):
+    # Exclude only rustfmt-delimited test modules, keeping any following production code.
+    return re.sub(r"^#\[cfg\(test\)\]\s*mod \w+\s*\{.*?^\}", "", capture_source(path), flags=re.M | re.S)
+
+
 class RepositoryContracts(unittest.TestCase):
     def test_claude_imports_root_guidance(self):
         self.assertEqual((ROOT / "CLAUDE.md").read_bytes(), b"@AGENTS.md\n")
@@ -100,6 +116,123 @@ class RepositoryContracts(unittest.TestCase):
                         self.assertIn(
                             manifest["package"]["name"], {"cua-sdk", "cua-bindgen", "cua-spaces-ffi"}
                         )
+
+    def test_driver_capture_returns_raw_frames(self):
+        crates = DRIVER / "crates"
+        for crate in ("cua-driver-core", "platform-linux", "platform-macos", "platform-windows"):
+            for path in (crates / crate / "src").rglob("*.rs"):
+                self.assertIsNone(re.search(r"\bCapturedImage\b", path.read_text()), path)
+        core = crates / "cua-driver-core/src"
+        self.assertRegex(
+            (core / "os/native.rs").read_text(), r"struct RawCapture\s*\{\s*pub image:\s*RgbaFrame\b"
+        )
+        self.assertRegex(
+            (core / "recording/mod.rs").read_text(),
+            r"fn screenshot\s*\([^)]*\)\s*->\s*Result<RgbaFrame,",
+        )
+
+    def test_capture_keeps_encoding_and_transforms_out_of_platforms(self):
+        encoding = (
+            r"\b(?:PngEncoder|JpegEncoder|ImageEncoder|encode_(?:bgra|rgba)_to_png|"
+            r"into_png|encode_png|png_bytes_to_jpeg|resize_png_if_needed|base64|BASE64|"
+            r"ScreenshotEncoding|write_to)\b|\.\s*encode\s*\("
+        )
+        for path in capture_modules():
+            if path.name == "tests.rs":
+                continue
+            with self.subTest(path=path):
+                code = production_source(path)
+                self.assertNotRegex(code, encoding)
+                self.assertNotRegex(code, r"\b(?:resize|resize_exact|downscaled_to|fit)\s*\(")
+        core = DRIVER / "crates/cua-driver-core/src"
+        for path in (core / "image_utils.rs", core / "region.rs"):
+            with self.subTest(path=path):
+                code = production_source(path)
+                self.assertNotRegex(code, encoding)
+                self.assertNotRegex(code, r"\b(?:serde_json|Content|ToolResult)\b")
+
+    def test_driver_one_shot_capture_state(self):
+        # Pin names AND types per file, including function-local statics.
+        # Only live capture, screencast and duplication modules own streams.
+        allowed = {
+            "platform-linux/src/capture.rs": [
+                "XSHM: Mutex<XShmState>",
+                "SESSION: Mutex<Option<XGetImageSession>>",
+            ],
+            "platform-windows/src/capture.rs": ["BLACK_PRINT_WINDOWS: Mutex<BlackPrintWindows>"],
+            "platform-macos/src/capture.rs": [
+                "SCREENCAPTUREKIT: Gate",
+                "SKYLIGHT: Gate",
+                "WINDOW_DESCRIBE: Gate",
+                "WARMUP: CaptureWarmup",
+            ],
+            "platform-macos/src/capture/coalesce.rs": [
+                "WINDOW_NATIVE_SIZES: LazyLock<Mutex<NativeSizeCache>>",
+                "COORDINATOR: LazyLock<WindowCaptureCoordinator<CapturedWindow>>",
+            ],
+            "platform-macos/src/capture/displays.rs": [
+                "CACHE: Mutex<ActiveDisplayCache>",
+                "FLIGHTS: OnceLock<ActiveDisplayFlights>",
+            ],
+            # Framework constant declared in extern "C", not an SCStream.
+            "platform-macos/src/capture/frame_status.rs": ["SCStreamFrameInfoStatus: CFStringRef"],
+            "platform-macos/src/capture/parent.rs": [
+                "CACHE: OnceLock<Mutex<WindowParentCache>>",
+                "FLIGHTS: OnceLock<WindowParentFlights>",
+                "INSTALLED: AtomicBool",
+            ],
+            "platform-macos/src/capture/sck.rs": ["LISTED: Mutex<Option<Arc<Listed>>>"],
+            "platform-macos/src/capture/shared_display.rs": [
+                "GATE: LazyLock<Arc<SingleFlight>>",
+                "CACHE: Mutex<VisibleFrameCache>",
+                "FLIGHTS: OnceLock<VisibleFrameFlights>",
+                "REGISTER: Once",
+                "INSTALLED: AtomicBool",
+            ],
+        }
+        crates = DRIVER / "crates"
+        for path in capture_modules():
+            if path.name == "live.rs":
+                continue
+            name = path.relative_to(crates).as_posix()
+            with self.subTest(path=name):
+                code = capture_source(path)
+                self.assertIsNone(re.search(r"\bthread_local\s*!", code))
+                stream = re.search(
+                    r"\b(?:SCStream|IDXGIOutputDuplication|pw_stream\w*|PipeWireStream\w*|PwStream\w*)\b"
+                    r"|\b(?:pipewire|pw)\s*::\s*(?:stream|Stream\w*)\b",
+                    code,
+                )
+                self.assertIsNone(stream)
+                # Exclude Rust's 'static lifetime. Count duplicates so a second
+                # function cannot quietly introduce another CACHE of the same type.
+                items = re.findall(r"(?<!')\bstatic\s+([^=;]+)", code)
+                self.assertCountEqual([" ".join(item.split()) for item in items], allowed.pop(name, []))
+        self.assertFalse(allowed, "remove stale capture exemptions")
+
+    def test_driver_display_capture_prefers_native_backends(self):
+        def body(platform, function):
+            path = DRIVER / f"crates/platform-{platform}/src/capture.rs"
+            # A rustfmt-formatted top-level function ends at a column-zero brace.
+            code = capture_source(path)
+            match = re.search(rf"\bfn {function}\s*\([^{{]*\{{(.*?)^\}}", code, re.M | re.S)
+            self.assertIsNotNone(match, function)
+            return " ".join(match[1].split())
+
+        display = body("linux", "screenshot_display_x11")
+        root = body("linux", "screenshot_root")
+        cascade = body("linux", "capture_with_backends")
+        self.assertNotRegex(display + root + cascade, r"Command\s*::\s*new\s*\(")
+        self.assertRegex(display, r"^require_x11_capture_unlocked\(\)\?.*screenshot_root\(")
+        self.assertIn(
+            "capture_via_xshm, capture_via_persistent_xgetimage, capture_via_import, Some(compose_root)",
+            root,
+        )
+        self.assertRegex(cascade, r"xshm\(xid\).*xgetimage\(xid\).*is_root_unreadable\(.*imagemagick\(xid\)")
+        mac = body("macos", "screenshot_display_image")
+        self.assertNotRegex(mac, r"tool\s*::\s*capture\s*\(")
+        self.assertRegex(mac, r"match display_native\(None, 0\) \{ Err\(.*display_tool\(\)")
+        self.assertLess(mac.index("display_native("), mac.index("display_tool("))
 
     def test_guest_native_input_dependencies(self):
         # Use the native source scanner's policy, including for Cargo aliases and

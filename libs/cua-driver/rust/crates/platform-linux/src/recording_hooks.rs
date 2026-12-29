@@ -4,7 +4,7 @@
 //! What trajectory recording photographs and walks on Linux.
 
 use crate::os::Native;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::recording::{
     app_state_json, recorded_element, ElementAddress, EvidenceSource, StateCaptureBudget,
     CAPTURE_FAILED, TARGET_UNAVAILABLE,
@@ -15,7 +15,7 @@ impl EvidenceSource for Native {
         &self,
         window_id: Option<u64>,
         pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str> {
+    ) -> Result<RgbaFrame, &'static str> {
         let desktop = crate::desktop::desktop();
         let window = |xid| desktop.capture_window(xid, None).ok();
         let pid = pid.and_then(|pid| u32::try_from(pid).ok());

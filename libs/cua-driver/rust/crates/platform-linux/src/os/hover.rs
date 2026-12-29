@@ -230,8 +230,8 @@ fn observed(seen: HoverObservation, tooltips: &[String]) -> DeliveryOutcome {
         let changed = format!("{pct:.1}% of the pixels around the point changed");
         sent = sent.evidence(EvidenceKind::ScreenshotComparison, changed);
     }
-    match seen.popups.into_iter().find_map(|shown| shown.png) {
-        Some(png) => sent.image(png),
+    match seen.popups.into_iter().find_map(|shown| shown.image) {
+        Some(frame) => sent.image(frame),
         None => sent,
     }
 }
@@ -241,17 +241,22 @@ fn observed(seen: HoverObservation, tooltips: &[String]) -> DeliveryOutcome {
 fn a_hover_reports_what_it_showed_and_which_pointer_moved() {
     use crate::input::{HoverPopup, PopupWindow};
     let seen = |own: bool, popup: bool| HoverObservation {
-        popups: Vec::from_iter(popup.then(|| HoverPopup {
-            popup: PopupWindow {
-                window: 7,
-                x: 1,
-                y: 2,
-                width: 30,
-                height: 10,
-                title: String::new(),
-                pid: Some(5),
-            },
-            png: Some(vec![1, 2, 3]),
+        popups: Vec::from_iter(popup.then(|| {
+            HoverPopup {
+                popup: PopupWindow {
+                    window: 7,
+                    x: 1,
+                    y: 2,
+                    width: 30,
+                    height: 10,
+                    title: String::new(),
+                    pid: Some(5),
+                },
+                image: Some(
+                    cua_driver_core::image_utils::RgbaFrame::from_bgra(vec![1, 2, 3, 255], 1, 1)
+                        .unwrap(),
+                ),
+            }
         })),
         hover_device_id: own.then_some(14),
         ..Default::default()
@@ -259,7 +264,7 @@ fn a_hover_reports_what_it_showed_and_which_pointer_moved() {
     let shown = observed(seen(true, true), &["AB-1234".to_owned()]);
     assert_eq!(shown.record.transport, ActionTransport::LinuxX11MpxUinput);
     assert_eq!(shown.notes, ["This appeared: tooltip \"AB-1234\"."]);
-    assert_eq!(shown.image, Some(vec![1, 2, 3]));
+    assert_eq!(shown.image.unwrap().pixels, [1, 2, 3, 255]);
 
     let none = observed(seen(true, false), &[]);
     assert_eq!(none.notes, [TOOLTIP_NEEDS_DESKTOP]);

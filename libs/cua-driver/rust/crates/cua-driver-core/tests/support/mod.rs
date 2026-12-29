@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cua_driver_core::image_utils::{encode_rgba_to_png, CapturedImage};
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::recording::{EvidenceSource, RecordingSession, StateCaptureBudget};
 
 type Walk = fn(Option<u64>, Option<i64>, StateCaptureBudget) -> Option<Vec<u8>>;
@@ -22,11 +22,14 @@ impl EvidenceSource for WhiteWindow {
         &self,
         _window_id: Option<u64>,
         _pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str> {
+    ) -> Result<RgbaFrame, &'static str> {
         std::thread::sleep(self.screenshot_delay);
-        Ok(CapturedImage::Png(
-            encode_rgba_to_png(&[255; 16], 2, 2).unwrap(),
-        ))
+        Ok(RgbaFrame {
+            width: 2,
+            height: 2,
+            format: Default::default(),
+            pixels: vec![255; 16],
+        })
     }
 
     fn app_state(

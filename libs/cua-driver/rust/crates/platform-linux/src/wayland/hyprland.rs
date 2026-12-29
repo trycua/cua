@@ -8,7 +8,7 @@
 
 use crate::wayland_display::IpcCompositor::Hyprland;
 use anyhow::{bail, Context, Result};
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::os;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -676,7 +676,7 @@ fn pointer_space_from_monitors(
 /// The generic path is kept only once the layout is known to be a single
 /// output: if the monitor query fails, the capture fails too, rather than
 /// copying one output of what may be a multi-monitor desktop.
-pub(super) fn composite_desktop_capture() -> Option<Result<CapturedImage>> {
+pub(super) fn composite_desktop_capture() -> Option<Result<RgbaFrame>> {
     let monitors: Vec<DisplayMonitor> = match query("j/monitors") {
         Ok(monitors) => monitors,
         Err(error) => return Some(Err(error)),
@@ -708,7 +708,7 @@ pub(super) fn capture_output(name: &str) -> Result<image::RgbaImage> {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    crate::capture::pixels(CapturedImage::Png(out.stdout))
+    crate::capture::pixels(RgbaFrame::from_png(&out.stdout)?)
 }
 
 /// wl_output transform of the single active output. Full-display screencopy

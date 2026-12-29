@@ -9,7 +9,7 @@ use crate::{
     accessibility::{Frame, Node, TreeText},
     action_record::ActionTransport,
     capture_runtime::CaptureService,
-    image_utils::{CapturedImage, RgbaFrame},
+    image_utils::RgbaFrame,
     observations::{Observations, ReadLog},
     os::*,
     recording::{EvidenceSource, StateCaptureBudget},
@@ -93,11 +93,7 @@ impl<const OS: char> Default for Fake<OS> {
 }
 
 impl<const OS: char> EvidenceSource for Fake<OS> {
-    fn screenshot(
-        &self,
-        window: Option<u64>,
-        pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str> {
+    fn screenshot(&self, window: Option<u64>, pid: Option<i64>) -> Result<RgbaFrame, &'static str> {
         if (window, pid) != (Some(9), Some(4)) || self.snapshots().revision((4, 9)).is_none() {
             return Err(crate::recording::TARGET_UNAVAILABLE);
         }
@@ -429,11 +425,12 @@ fn source(platform: Platform) -> TreeSource {
 fn image() -> WindowShot {
     WindowShot {
         pixels: RawCapture {
-            image: CapturedImage::Rgba(RgbaFrame {
+            image: RgbaFrame {
                 width: 8,
                 height: 4,
-                rgba: vec![0x5a; 8 * 4 * 4],
-            }),
+                format: Default::default(),
+                pixels: vec![0x5a; 8 * 4 * 4],
+            },
             native: (8, 4),
         },
         extent: Extent::At(Frame::Pixels(10, 20, 8, 4)),
@@ -709,7 +706,7 @@ fn a_file_replaces_the_inline_image() {
         });
         let args = json!({"include_accessibility_tree": false, "screenshot_out_file": file});
         let response = clean.answer(args);
-        let written = CapturedImage::Png(std::fs::read(&path).unwrap());
+        let written = RgbaFrame::from_png(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(written.dimensions().unwrap(), (4, 2));
         let data = &response["structuredContent"];
         assert_eq!(data["screenshot_file_path"], file);

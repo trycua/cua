@@ -5,7 +5,7 @@
 
 use crate::os::Native;
 use crate::uia::snapshot::{SnapshotKind, UiaSnapshot};
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::recording::{
     app_state_json, recorded_element, ElementAddress, EvidenceSource, StateCaptureBudget,
     CAPTURE_FAILED, TARGET_UNAVAILABLE,
@@ -50,7 +50,7 @@ impl EvidenceSource for Native {
         &self,
         window_id: Option<u64>,
         pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str> {
+    ) -> Result<RgbaFrame, &'static str> {
         if window_id.is_none() && pid.is_none() {
             return crate::capture::screenshot_display_image().map_err(|_| CAPTURE_FAILED);
         }

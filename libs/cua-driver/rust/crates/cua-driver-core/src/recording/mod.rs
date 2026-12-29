@@ -40,7 +40,7 @@ use serde_json::Value;
 use crate::action_record::ActionExecutionRecord;
 use crate::cursor_sampler::CursorSampler;
 use crate::element_token::ResolvedElement;
-use crate::image_utils::CapturedImage;
+use crate::image_utils::RgbaFrame;
 pub use crate::observations::ElementAddress;
 use crate::observations::{Observations, SnapshotPayload};
 use state::StatePlan;
@@ -65,7 +65,7 @@ pub trait EvidenceSource: Send + Sync {
         &self,
         window_id: Option<u64>,
         pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str>;
+    ) -> Result<RgbaFrame, &'static str>;
 
     /// The application's accessibility state, as JSON. The walk must stop at
     /// `budget.timeout_ms` and should report the shared walk fields

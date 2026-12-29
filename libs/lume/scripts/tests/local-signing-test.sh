@@ -5,8 +5,10 @@
 # build-release.sh and install-local.sh --bridged-entitlement. The lume each one
 # produces must launch and keep the entitlement that lets it start VMs.
 #
-# codesign is real. swift is a stub that "builds" a copy of /usr/bin/true, and
-# HOME is a fake one, so nothing is compiled and the real home is not touched.
+# codesign is real. swift is a stub that "builds" a tiny C program, and HOME is a
+# fake one, so Lume is not compiled and the real home is not touched. The program
+# is not a copy of a system one such as /usr/bin/true: those are arm64e, which
+# macOS 15 kills at launch once Apple's signature is gone. Lume is arm64.
 #
 # Usage: libs/lume/scripts/tests/local-signing-test.sh
 
@@ -28,12 +30,14 @@ fail() {
 
 mkdir -p "$WORK/bin" "$WORK/home" "$WORK/lume"
 cp -R "$LUME_DIR/scripts" "$LUME_DIR/resources" "$WORK/lume/"
-cat > "$WORK/bin/swift" <<'STUB'
+echo 'int main(void) { return 0; }' > "$WORK/lume.c"
+clang -o "$WORK/built-lume" "$WORK/lume.c" || fail "clang could not build the stand-in for lume"
+cat > "$WORK/bin/swift" <<STUB
 #!/bin/sh
 config=debug
-case "$*" in *"-c release"*) config=release ;; esac
-mkdir -p ".build/$config"
-cp /usr/bin/true ".build/$config/lume"
+case "\$*" in *"-c release"*) config=release ;; esac
+mkdir -p ".build/\$config"
+cp "$WORK/built-lume" ".build/\$config/lume"
 STUB
 chmod +x "$WORK/bin/swift"
 

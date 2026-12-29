@@ -538,12 +538,16 @@ enum SSHInput {
     /// Hands what `fd` delivers to `onData`, then calls `onEnd` once when it ends
     /// or fails. A descriptor at its end stays readable, so the source has to stop
     /// there: it would otherwise fire without pause for the rest of the session.
+    ///
+    /// The source has its own serial queue. The global queues share a limited set
+    /// of threads, so blocked work elsewhere in the process held up input there.
     static func forward(
         _ fd: Int32,
         onData: @escaping @Sendable (Data) -> Void,
         onEnd: @escaping @Sendable () -> Void
     ) -> DispatchSourceRead {
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global())
+        let queue = DispatchQueue(label: "com.trycua.lume.ssh-input", qos: .userInitiated)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setEventHandler { [weak source] in
             var buffer = [UInt8](repeating: 0, count: 1024)
             let bytesRead = Darwin.read(fd, &buffer, buffer.count)

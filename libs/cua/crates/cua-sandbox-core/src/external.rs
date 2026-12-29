@@ -791,6 +791,29 @@ pub struct ExternalRuntime {
     call_timeout: Duration,
 }
 
+/// What of `n` a provider's runtime would not keep. It is not a host-side
+/// point cua controls, so only what asks for no rules of its own passes: the
+/// default internet, No protection, and no network (`restrict_network`, a
+/// capability).
+fn unenforced(n: &cua_vmm::network::NetworkSettings) -> Option<String> {
+    use cua_vmm::network::NetworkPreset as P;
+    let what = if n.via.is_some() {
+        "an exit for the Space's connections".into()
+    } else if !n.custom.is_empty() {
+        "network allow and deny lists".into()
+    } else {
+        match n.preset {
+            P::Internet | P::Unprotected | P::None => return None,
+            P::Localhost | P::Lan | P::LocalhostLan | P::Custom => {
+                format!("the {} network preset", n.preset)
+            }
+        }
+    };
+    Some(format!(
+        "{what} (cua enforces network settings only with its own runtimes, outside the guest)"
+    ))
+}
+
 impl ExternalRuntime {
     /// The runtime of `provider`.
     pub fn new(provider: Arc<ExternalProvider>) -> Self {
@@ -985,7 +1008,12 @@ impl ExternalRuntime {
         if !spec.mounts.is_empty() {
             return Err(self.unsupported("host directories mounted into the guest".into()));
         }
-        if spec.restrict_network && !caps.restrict_network {
+        let wants_restrict = spec.restrict_network
+            || spec
+                .network
+                .as_ref()
+                .is_some_and(|n| n.preset == cua_vmm::network::NetworkPreset::None);
+        if wants_restrict && !caps.restrict_network {
             return Err(self.unsupported("a restricted network".into()));
         }
         if !spec.egress.is_empty() {
@@ -995,6 +1023,9 @@ impl ExternalRuntime {
                  guest)"
                     .into(),
             ));
+        }
+        if let Some(what) = spec.network.as_ref().and_then(unenforced) {
+            return Err(self.unsupported(what));
         }
         if let Some(max) = caps.max_cpus
             && spec.cpus > max
@@ -1178,6 +1209,10 @@ impl LocalRuntime for ExternalRuntime {
     ) -> RuntimeResult<(LocalInstance, Option<ImageInfo>)> {
         self.check_spec(spec)?;
         let mut spec = spec.clone();
+        spec.restrict_network |= spec
+            .network
+            .as_ref()
+            .is_some_and(|n| n.preset == cua_vmm::network::NetworkPreset::None);
         spec.ports = spec.ports.iter().map(|p| self.to_guest_port(*p)).collect();
         spec.ports.sort_unstable();
         spec.ports.dedup();

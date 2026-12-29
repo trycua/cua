@@ -1737,11 +1737,14 @@ mod writable_tests {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(waiting.try_join_next().is_none(), "the socket is full");
-        // Shutting it down makes the system report it again.
+        // Shutting down its sending half makes the system report it again.
+        // Not both halves: the engine still receives on it, and on Linux a
+        // receive on one shut for reading is `WouldBlock` while tokio counts
+        // it as readable for good, so `recv_from` never yields the thread.
         let to = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let sock = socket2::SockRef::from(&*v4);
         sock.connect(&to.local_addr().unwrap().into()).unwrap();
-        sock.shutdown(std::net::Shutdown::Both).unwrap();
+        sock.shutdown(std::net::Shutdown::Write).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(woken) = waiting.join_next().await {
                 woken.unwrap();

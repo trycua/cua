@@ -46968,7 +46968,7 @@ public func FfiConverterTypeKvAppRow_lower(_ value: KvAppRow) -> RustBuffer {
 
 public struct KvApprovalRow: Equatable, Hashable {
     /**
-     * Row key: `<app>|<site>`, `<app>|files`, or `import:<n>`.
+     * Row key: `<app>|<site>`, the app's files key, or `import:<n>`.
      */
     public var key: String
     /**
@@ -47004,7 +47004,7 @@ public struct KvApprovalRow: Equatable, Hashable {
     // declare one manually.
     public init(
         /**
-         * Row key: `<app>|<site>`, `<app>|files`, or `import:<n>`.
+         * Row key: `<app>|<site>`, the app's files key, or `import:<n>`.
          */key: String,
         /**
          * The site, or the app for files and imports.

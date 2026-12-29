@@ -50379,7 +50379,7 @@ const FfiConverterTypeKvAppRow = (() => {
 
 export type KvApprovalRow = {
     /**
-     * Row key: `<app>|<site>`, `<app>|files`, or `import:<n>`.
+     * Row key: `<app>|<site>`, the app's files key, or `import:<n>`.
      */
     key: string,
     /**

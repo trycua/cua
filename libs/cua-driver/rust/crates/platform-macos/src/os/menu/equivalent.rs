@@ -23,11 +23,13 @@ use cua_driver_core::{
     os::{DeliveryOutcome, FocusClick, Refusal},
 };
 
+use core_foundation::base::CFType;
+
 use crate::apps;
 use crate::ax::bindings::{
     copy_bool_attr, copy_children, copy_element_attr, copy_number_attr_checked, copy_string_attr,
-    element_screen_center, kAXErrorAttributeUnsupported, kAXErrorNoValue, AXError, AXUIElementRef,
-    Ax,
+    element_screen_center, kAXErrorAttributeUnsupported, kAXErrorNoValue, read_optional_attr,
+    string_of, AXError, AXUIElementRef, Ax,
 };
 use crate::ax::snapshot::RetainedElement;
 use crate::input::{ax_actions, pointer_toolkit, skylight::WindowKeyScope};
@@ -129,11 +131,16 @@ pub(crate) unsafe fn copy_cmd_modifiers(item: AXUIElementRef) -> Option<i64> {
     cmd_modifiers_from_read(copy_number_attr_checked(item, "AXMenuItemCmdModifiers"))
 }
 
-/// Whether `item` has `combo` as its key equivalent; `None` when its modifiers could not be read.
+/// Interpret a read of `AXMenuItemCmdChar`: empty for an item without a shortcut, `None` when the
+/// read failed.
+fn cmd_char_from_read(read: Result<Option<CFType>, AXError>) -> Option<String> {
+    read.ok()?
+        .map_or_else(|| Some(String::new()), |value| string_of(&value))
+}
+
+/// Whether `item` has `combo` as its key equivalent; `None` when its shortcut could not be read.
 pub(crate) unsafe fn item_matches_combo(item: AXUIElementRef, combo: &Combo) -> Option<bool> {
-    let Some(cmd_char) = copy_string_attr(item, "AXMenuItemCmdChar") else {
-        return Some(false);
-    };
+    let cmd_char = cmd_char_from_read(read_optional_attr(item, "AXMenuItemCmdChar"))?;
     combo.matches_with_modifiers(&cmd_char, || copy_cmd_modifiers(item))
 }
 
@@ -398,6 +405,7 @@ async fn focus_subject(subject: &Subject<'_>) -> Result<Option<String>, Refusal>
 mod tests {
     use super::*;
     use crate::ax::bindings::{kAXErrorCannotComplete, kAXErrorInvalidUIElement};
+    use core_foundation::{base::TCFType, number::CFNumber, string::CFString};
 
     fn combo(modifiers: &[&str], key: &str) -> Option<Combo> {
         let modifiers: Vec<String> = modifiers.iter().map(|m| m.to_string()).collect();
@@ -437,6 +445,21 @@ mod tests {
         let save_as = combo(&["command", "shift"], "S").unwrap();
         assert!(save_as.matches("S", MOD_SHIFT) && !save_as.matches("S", 0));
         assert!(combo(&["cmd"], ",").is_some());
+    }
+
+    #[test]
+    fn a_missing_cmd_char_means_no_shortcut_while_errors_fail_closed() {
+        let text = |text: &str| CFString::new(text).as_CFType();
+        for (read, cmd_char) in [
+            (Ok(Some(text("Z"))), Some("Z")),
+            (Ok(None), Some("")),
+            (Ok(Some(CFNumber::from(1).as_CFType())), None),
+            (Err(kAXErrorCannotComplete), None),
+            (Err(kAXErrorInvalidUIElement), None),
+        ] {
+            let shown = format!("{read:?}");
+            assert_eq!(cmd_char_from_read(read).as_deref(), cmd_char, "{shown}");
+        }
     }
 
     #[test]

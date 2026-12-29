@@ -6,6 +6,8 @@
 # the nearest package.json with a "packageManager": "pnpm@x.y.z" field (from the
 # current directory, or from --dir/-C), then runs exactly that version through
 # corepack (`corepack pnpm@x.y.z`), the same version CI's pnpm/action-setup uses.
+# A pin's integrity hash (pnpm@x.y.z+sha512.<hex>) goes to corepack too, which
+# refuses a download that does not match it.
 # A machine pnpm of another major (pnpm 11 vs a pnpm 9 lockfile) cannot rewrite
 # the lockfile. Without a pin, or when the pinned version cannot be activated,
 # it fails with a message instead of running some other pnpm.
@@ -49,8 +51,8 @@ case "$pin" in
   pnpm@*) ;;
   *) die "$pin_file pins \"$pin\", not pnpm; this lockfile tool only runs pnpm" ;;
 esac
-ver="${pin#pnpm@}"
-ver="${ver%%+*}"
+spec="${pin#pnpm@}"
+ver="${spec%%+*}"
 case "$ver" in
   [0-9]*.[0-9]*.[0-9]*) ;;
   *) die "$pin_file pins \"$pin\": use an exact version like pnpm@9.0.4" ;;
@@ -69,11 +71,11 @@ fi
 
 # Fail fast and clearly when the pinned version cannot be activated (offline,
 # bad hash, ...). Checked once per version for this process tree.
-marker="CUA_PNPM_SHIM_OK_$(printf '%s' "$ver" | tr -c 'A-Za-z0-9' '_')"
+marker="CUA_PNPM_SHIM_OK_$(printf '%s' "$spec" | tr -c 'A-Za-z0-9' '_')"
 eval "ok=\${$marker:-}"
 if [ -z "$ok" ]; then
   err="$(mktemp "${TMPDIR:-/tmp}/pnpm-shim.XXXXXX")"
-  got="$(use_corepack "pnpm@$ver" --version 2>"$err" </dev/null)"
+  got="$(use_corepack "pnpm@$spec" --version 2>"$err" </dev/null)"
   if [ "$got" != "$ver" ]; then
     detail="$(tail -n 5 "$err")"
     rm -f "$err"
@@ -84,4 +86,4 @@ if [ -z "$ok" ]; then
 fi
 
 
-use_corepack "pnpm@$ver" "$@"
+use_corepack "pnpm@$spec" "$@"

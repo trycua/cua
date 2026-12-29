@@ -101,6 +101,29 @@ class StaleReports(Case):
         self.assertFalse((self.out / "report.json").exists())
 
 
+    def test_lume_lane_drops_the_report_of_an_earlier_run(self) -> None:
+        self.copy("image-doctor-lume.sh")
+        self.tool("lume", 'if [ "$1" = pull ]; then echo "pull failed" >&2; exit 1; fi\n')
+        (self.out / "report.json").write_text(json.dumps(PASSING))
+        (self.out / "lane.json").write_text('{"lane": "lume", "exit": 0}')
+        got = self.run_script("image-doctor-lume.sh", "--image", "registry.example.org/o/i:t", "--out", self.out)
+        self.assertNotEqual(got.returncode, 0, got.stdout)
+        self.assertEqual([p.name for p in self.out.iterdir()], [])
+
+    def test_doctor_lane_passes_only_a_known_good_status(self) -> None:
+        self.copy("image-doctor-lane.sh")
+        (self.root / "disk.img").write_text("disk")
+        for status, strict, want in (("pass", "--strict", 0), ("warn", "--no-strict", 0), ("warn", "--strict", 1),
+                                     ("fail", "--strict", 1), ("error", "--strict", 1), ("error", "--no-strict", 1)):
+            with self.subTest(status=status, strict=strict):
+                report = {**PASSING, "summary": {**PASSING["summary"], "status": status}}
+                (self.root / "report").write_text(json.dumps(report))
+                self.script(self.root / "libs/images/common/boot-qemu.sh", f'cp "{self.root}/report" "{self.out}/report.json"\n')
+                got = self.run_script("image-doctor-lane.sh", "--lane", "qemu", "--disk", self.root / "disk.img",
+                                      "--out", self.out, strict)
+                self.assertEqual(got.returncode, want, got.stdout + got.stderr)
+
+
 class RegistryLookups(Case):
     REF = "registry.example.org/linux:24.04-20260923-404abcd"
     # Failures that say nothing about whether the tag exists.
@@ -128,6 +151,33 @@ class RegistryLookups(Case):
             with self.subTest(message):
                 got = self.run_script("check-tag-safety.sh", self.REF, CRANE=self.crane(message))
                 self.assertEqual((got.returncode, "(new tag)" in got.stdout), (0, True), got.stderr)
+
+    def docker_lookup(self, output: str, *args: str) -> subprocess.CompletedProcess:
+        """check-tag-safety.sh on a machine with docker and no crane."""
+        self.copy("check-tag-safety.sh")
+        (self.root / "manifest").write_text(output)
+        self.tool("docker", f'cat "{self.root}/manifest"\n')
+        for name in ("bash", "cat", "dirname", "grep", "head", "python3", "sed"):
+            link = self.bin / name
+            if not link.exists():
+                link.symlink_to(shutil.which(name))
+        return self.run_script("check-tag-safety.sh", *args, self.REF, PATH=str(self.bin), CRANE="")
+
+    def test_tag_safety_reads_the_digest_docker_prints(self) -> None:
+        top, child = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+        index = {"schemaVersion": 2, "digest": top, "manifests": [{"digest": child}]}
+        for indent in (None, 2):
+            for text in (json.dumps(index, indent=indent), json.dumps(index, indent=indent, separators=(",", ":"))):
+                with self.subTest(text):
+                    self.assertEqual(self.docker_lookup(text).returncode, 1)  # the tag exists
+                    self.assertEqual(self.docker_lookup(text, "--digest", top).returncode, 0)
+                    self.assertEqual(self.docker_lookup(text, "--digest", child).returncode, 1)
+
+    def test_tag_safety_refuses_docker_output_without_a_digest(self) -> None:
+        for text in ("", "Name: x\n", "{}", '{"digest": "sha256:abc"}', '{"digest": null}'):
+            with self.subTest(text):
+                got = self.docker_lookup(text)
+                self.assertEqual(got.returncode, 2, got.stdout)
 
     def test_promoted_digest_reports_a_failed_lookup(self) -> None:
         self.copy("content-digest.sh")
@@ -183,6 +233,7 @@ class AttestCanonical(Case):
         self.git("remote", "add", "origin", str(self.root / "origin.git"))
         # The real script needs a registry; this one attaches nothing and records the verdict.
         self.script(self.scripts / "publish-doctor-report.sh", '''while [ $# -gt 0 ]; do case "$1" in --ledger) l="$2" ;; --report) r="$2" ;; esac; shift; done
+mkdir -p "$l"  # as doctor_ledger.py record does
 echo entry >>"$l/entries"
 echo "status=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["summary"]["status"])' "$r")"
 ''')
@@ -213,6 +264,23 @@ echo "status=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["s
 
     def test_a_failing_lane_fails(self) -> None:
         self.assertNotEqual(self.attest(status="fail").returncode, 0)
+
+    def test_a_failed_ledger_worktree_leaves_the_repository_alone(self) -> None:
+        (self.root / "work-in-progress").write_text("mine\n")
+        head, real = self.git("rev-parse", "HEAD"), shutil.which("git")
+        self.tool("git", f'case "$*" in *"worktree add"*) echo "disk full" >&2; exit 1 ;; esac\nexec "{real}" "$@"\n')
+        got = self.attest()
+        self.assertNotEqual(got.returncode, 0, got.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertIn("?? work-in-progress", self.git("status", "--porcelain"))
+        self.assertEqual(self.git("ls-remote", "origin"), "")
+
+    def test_an_unreachable_remote_does_not_start_a_new_ledger(self) -> None:
+        self.git("remote", "set-url", "origin", str(self.root / "gone.git"))
+        got = self.attest()
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn("cannot look up the image-doctor-ledger branch", got.stderr)
+        self.assertNotIn("attached", got.stdout)
 
     def test_a_child_without_a_report_fails(self) -> None:
         self.assertNotEqual(self.attest(variants=("rootfs",)).returncode, 0)
@@ -266,6 +334,17 @@ exit 1
 
 
 class Ledger(unittest.TestCase):
+    def test_an_entry_never_lands_outside_the_ledger(self) -> None:
+        digest = "sha256:" + "1" * 64
+        for repo in ("ghcr.io/trycua/linux", "localhost:5000/a/b_c-d", "registry.example.org/a1/b.c"):
+            with self.subTest(repo):
+                self.assertEqual(doctor_ledger.entry_path("/l", repo, digest), f"/l/{repo}/{'1' * 64}.json")
+        for repo in ("../../etc/x", "ghcr.io/../../x", "ghcr.io/a/..", "ghcr.io/./a", "ghcr.io//a", "ghcr.io/.git/x", "ghcr.io/a\n"):
+            with self.subTest(repo), self.assertRaises(ValueError):
+                doctor_ledger.entry_path("/l", repo, digest)
+        with self.assertRaises(ValueError):
+            doctor_ledger.entry_path("/l", "ghcr.io/a/b", digest + "\n")
+
     def test_only_known_good_statuses_pass(self) -> None:
         for statuses, want in ((["pass", "warn"], "pass"), (["pass", "error"], "fail"), (["pass", None], "fail"),
                                (["fail"], "fail"), (["fail", "regressed"], "regressed"), ([], "missing")):

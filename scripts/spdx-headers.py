@@ -110,7 +110,7 @@ def foreign_notice(head: str) -> bool:
     for line in head.splitlines()[:40]:
         if NOTICE.search(line) and COPYRIGHT_HOLDER not in line:
             return True
-        if re.search(r"licensed under", line, re.I):
+        if re.search(r"licensed under|subject to the terms of", line, re.I):
             return True
     return False
 
@@ -221,8 +221,12 @@ def main() -> int:
         found = declared_id(head)
         if found is not None:
             skipped += 1
-            if args.fsl and found != license_id:
-                wrong.append((rel, found))
+            if found != license_id:
+                # Adapted code in the MIT tree keeps its own license and notice.
+                if not args.fsl and foreign_notice(head):
+                    foreign.append(rel)
+                else:
+                    wrong.append((rel, found))
             continue
         if (
             GENERATED_ELSEWHERE.search(path.name)

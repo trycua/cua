@@ -79,16 +79,21 @@ function declaredLicense(pkg) {
 
 // Classify an SPDX expression: "ok", "review" or "fail". OR takes the best
 // branch, AND the worst. Parentheses are handled by a tiny recursive parser.
+// Text that is not one whole expression ("MIT GPL-3.0-only") fails: the part
+// the parser did not read could be the licence that matters.
 const RANK = { ok: 0, review: 1, fail: 2 };
 function classify(expr) {
   if (!expr || /^see licen[cs]e in/i.test(expr) || /^unlicensed$/i.test(expr)) return 'fail';
+  const alias = ALIASES.get(expr.trim().toLowerCase()); // some aliases have spaces
+  if (alias) return classify(alias);
   const tokens = expr.replace(/[()]/g, ' $& ').split(/\s+/).filter(Boolean);
   let i = 0;
+  let malformed = false;
   const atom = () => {
     if (tokens[i] === '(') {
       i++;
       const v = or();
-      i++; // ")"
+      if (tokens[i++] !== ')') malformed = true;
       return v;
     }
     let id = tokens[i++] ?? '';
@@ -114,7 +119,8 @@ function classify(expr) {
     }
     return v;
   };
-  return or();
+  const verdict = or();
+  return malformed || i !== tokens.length ? 'fail' : verdict;
 }
 
 // Node-style lookup: the nearest node_modules/<name> walking up from `from`.

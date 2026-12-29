@@ -34,7 +34,9 @@ if [ -n "$users" ]; then
   echo "$users" >&2
   exit 1
 fi
-if cargo tree --locked -p cua-ci -e normal --prefix none --depth 1 | grep -q "^cua-sdk v"; then
+# Captured first, like the others: a failed cargo in an `if` pipeline reads as "no match".
+ci_dependencies=$(cargo tree --locked -p cua-ci -e normal --prefix none --depth 1)
+if grep -q "^cua-sdk v" <<<"$ci_dependencies"; then
   echo "check-spaces-build-graph: cua-ci depends on cua-sdk; keep SdkSpaces in cua-cli." >&2
   exit 1
 fi

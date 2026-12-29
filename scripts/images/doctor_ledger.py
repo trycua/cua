@@ -29,7 +29,10 @@ import sys
 from typing import Any
 
 SCHEMA_VERSION = 1
-DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+# <registry>[:port]/<path>. Every component starts and ends with a letter or
+# digit, so none is "." or ".." and an entry never lands outside the ledger.
+REPO_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]+)?(?:/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)+")
 
 
 def now() -> str:
@@ -42,10 +45,10 @@ def load(path: str) -> Any:
 
 
 def entry_path(ledger: str, repo: str, digest: str) -> str:
-    if not DIGEST_RE.match(digest):
+    if not DIGEST_RE.fullmatch(digest):
         raise ValueError(f"not a sha256 digest: {digest!r}")
     repo = repo.strip("/")
-    if not re.match(r"^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+$", repo):
+    if not REPO_RE.fullmatch(repo):
         raise ValueError(f"not a repository: {repo!r}")
     return os.path.join(ledger, *repo.split("/"), digest.split(":", 1)[1] + ".json")
 

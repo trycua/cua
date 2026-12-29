@@ -29,6 +29,10 @@ child="$repo@$child_digest"
 
 mkdir -p "$EVIDENCE"
 EVIDENCE="$(cd "$EVIDENCE" && pwd)"
+tag="containerdisk-lane-$ARCH"
+# attest.sh trusts this record, so an earlier run's must never stand in for
+# this run's when a step before the lane fails.
+rm -f "$EVIDENCE/$tag.json" "$EVIDENCE/$tag-doctor.json"
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/doctor-disk.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 echo "== $child (from $index): exporting disk/disk.img"
@@ -39,7 +43,6 @@ started=$SECONDS
 rc=0
 "$REPO_ROOT/scripts/images/image-doctor-lane.sh" --lane qemu --disk "$work/disk/disk.img" --arch "$ARCH" --out "$out" || rc=$?
 
-tag="containerdisk-lane-$ARCH"
 [ -s "$out/report.json" ] && cp "$out/report.json" "$EVIDENCE/$tag-doctor.json"
 python3 - "$EVIDENCE/$tag.json" "$ID" "$ARCH" "$child" "$index" "$rc" "$((SECONDS - started))" "$out/report.json" <<'PY'
 import json, os, sys, time

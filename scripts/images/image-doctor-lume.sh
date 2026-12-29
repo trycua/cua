@@ -28,6 +28,8 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$IMAGE" ] || { echo "--image is required" >&2; exit 2; }
 mkdir -p "$OUT"
+# An earlier run's outputs in the same directory must never stand in for this run's.
+rm -f "$OUT/report.json" "$OUT/report.xml" "$OUT/report.txt" "$OUT/lane.json"
 NAME="cua-e2e-doctor-lume-$$"
 SETUP="$(mktemp -d "${TMPDIR:-/tmp}/cua-doctor-lume.XXXXXX")/setup"
 mkdir -m 700 "$SETUP"

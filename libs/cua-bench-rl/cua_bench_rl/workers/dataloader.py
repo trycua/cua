@@ -635,12 +635,15 @@ class MultiTurnDataloader:
                         "Install a compatible non-vulnerable verl release separately."
                     ) from exc
 
-                position_ids = get_rope_index(
-                    self._processor,
-                    input_ids=input_ids[0],
-                    image_grid_thw=image_grid_thw,
-                    attention_mask=attention_mask[0],
-                )  # (3, seq_len)
+                # (3, seq_len): keep all three M-RoPE axes (time, height, width).
+                position_ids = [
+                    get_rope_index(
+                        self._processor,
+                        input_ids=input_ids[0],
+                        image_grid_thw=image_grid_thw,
+                        attention_mask=attention_mask[0],
+                    )
+                ]
             else:
                 position_ids = compute_position_id_with_mask(attention_mask)
 

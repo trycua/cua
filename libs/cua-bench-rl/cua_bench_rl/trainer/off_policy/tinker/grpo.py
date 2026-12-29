@@ -98,11 +98,11 @@ def _build_datum(
     ref_logprobs: list[float],
     advantages: list[float],
 ) -> Optional["tt.Datum"]:
-    """Assemble a single Tinker Datum for one trajectory.
+    """Assemble a single Tinker Datum for one step.
 
     Unlike the single-action variant, this accepts pre-computed per-token
     arrays so that callers can mask observation tokens (advantage = 0) and
-    only train on action tokens scattered throughout the sequence.
+    only train on action tokens.
 
     All four arrays must have the same length (``model_input.length``).
     """
@@ -139,7 +139,6 @@ def build_batch(
     renderer: "renderers.Renderer",
     episodes: list["Episode"],
     sampling_client: "SamplingClient",
-    sampling_params: "tt.SamplingParams",
     tokenizer,
     gamma: float = 1.0,
     max_images: int = 3,
@@ -149,102 +148,56 @@ def build_batch(
     For each task, episodes are grouped and advantage is computed as:
         advantage = episode.terminal_reward - mean(task_rewards)
 
-    Every step's action tokens are trained on (not just the last step).
-    Observation / system-prompt tokens are masked (advantage = 0).
-    One datum is produced per trajectory.
+    One datum is produced per retained step: the prompt the model saw at that step
+    (task, earlier screenshots and actions, current screenshot) followed by the
+    step's action tokens. Prompt tokens are masked (advantage = 0).
     """
+    import tinker.types as tt
 
-    task_groups = _group_episodes_by_task(episodes)
+    # --- Phase 1: submit the reference logprob requests ---
+    # Entries are (prompt length, model input, action ids, advantage, future).
+    pending: list[tuple] = []
 
-    # --- Phase 1: compute action spans and submit ref-logprob futures ---
-    # Each entry stores everything needed to build a datum once futures resolve.
-    PendingEntry = tuple  # (ep, advantage, steps, action_spans, base_prompt, future)
-    pending: list[PendingEntry] = []
-
-    for task_desc, task_episodes in task_groups.items():
+    for task_episodes in _group_episodes_by_task(episodes).values():
         for ep in task_episodes:
             advantage = _trajectory_advantage(ep, task_episodes)
+            if advantage == 0.0:
+                continue
 
             steps = _retained_steps(ep, max_images=max_images)
-            if not steps:
-                continue
-
-            # Compute action token spans via incremental rendering.
-            # For each step k, render up to step k's observation to find
-            # where its action tokens begin in the full sequence.
-            action_spans: list[tuple[int, list[int]]] = []  # (target_start, action_ids)
             for k, step in enumerate(steps):
-                obs_msgs = _build_messages_up_to_obs(ep, steps, k)
-                obs_prompt = renderer.build_generation_prompt(obs_msgs)
-                action_ids_k = tokenizer.encode(step.action_text, add_special_tokens=False)
-                if action_ids_k:
-                    # In the target array, position i predicts token i+1.
-                    # The model at position (obs_len - 1) predicts the first
-                    # action token, so the target starts at obs_len - 1.
-                    action_spans.append((obs_prompt.length - 1, action_ids_k))
-
-            if not action_spans:
-                continue
-
-            # Build model_input: TODO: check whether we need to render everything up to the last observation
-            # (which includes all prior obs+actions), then append the last
-            # step's action tokens (minus the final one for next-token shift).
-            # base_prompt = renderer.build_generation_prompt(
-            #     _build_messages_up_to_obs(ep, steps, len(steps) - 1)
-            # )
-            # last_action_ids = action_spans[-1][1]
-            # model_input = base_prompt.append(
-            #     tt.EncodedTextChunk(tokens=last_action_ids[:-1])
-            # )
-
-            # # Submit ref-logprob request with the full trajectory prompt
-            # # (same pattern as the original single-action code).
-            # future = sampling_client.sample(
-            #     prompt=model_input,
-            #     num_samples=1,
-            #     sampling_params=sampling_params,
-            # )
-            # pending.append(
-            #     (ep, advantage, steps, action_spans, model_input, future)
-            # )
+                action_ids = list(tokenizer.encode(step.action_text, add_special_tokens=False))
+                if not action_ids:
+                    continue
+                prompt = renderer.build_generation_prompt(_build_messages_up_to_obs(ep, steps, k))
+                future = sampling_client.compute_logprobs(
+                    prompt.append(tt.EncodedTextChunk(tokens=action_ids)),
+                    prompt_logprobs_last_n=len(action_ids),
+                )
+                # Position i predicts token i+1, so the last action token is only a target.
+                model_input = prompt
+                if len(action_ids) > 1:
+                    model_input = prompt.append(tt.EncodedTextChunk(tokens=action_ids[:-1]))
+                pending.append((prompt.length, model_input, action_ids, advantage, future))
 
     # --- Phase 2: collect futures and assemble datums ---
     datums: list[tt.Datum] = []
 
-    for ep, advantage, steps, action_spans, model_input, future in pending:
-        total_len = model_input.length
+    for prompt_len, model_input, action_ids, advantage, future in pending:
+        ref_logprobs = list(future.result())[-len(action_ids) :]
+        if len(ref_logprobs) != len(action_ids) or any(lp is None for lp in ref_logprobs):
+            raise RuntimeError(
+                f"Tinker returned no reference logprob for some of {len(action_ids)} action tokens"
+            )
 
-        # Retrieve reference logprobs
-        sample_result = future.result()
-        ref_logprobs_raw: list[float] = []
-        if sample_result.sequences:
-            seq = sample_result.sequences[0]
-            if seq.logprobs is not None:
-                ref_logprobs_raw = list(seq.logprobs)
-
-        # Pad / truncate to total action token count
-        total_action_tokens = sum(len(aids) for _, aids in action_spans)
-        if len(ref_logprobs_raw) < total_action_tokens:
-            ref_logprobs_raw += [0.0] * (total_action_tokens - len(ref_logprobs_raw))
-        elif len(ref_logprobs_raw) > total_action_tokens:
-            ref_logprobs_raw = ref_logprobs_raw[:total_action_tokens]
-
-        # Build per-token arrays (observation positions stay zero = masked)
-        target_tokens = [0] * total_len
-        per_token_logprobs = [0.0] * total_len
-        per_token_advantages = [0.0] * total_len
-
-        lp_offset = 0
-        for target_start, action_ids_k in action_spans:
-            for t, aid in enumerate(action_ids_k):
-                pos = target_start + t
-                if 0 <= pos < total_len:
-                    target_tokens[pos] = aid
-                    per_token_logprobs[pos] = ref_logprobs_raw[lp_offset + t]
-                    per_token_advantages[pos] = advantage
-            lp_offset += len(action_ids_k)
-
-        datum = _build_datum(model_input, target_tokens, per_token_logprobs, per_token_advantages)
+        # Prompt positions stay zero (masked); the last one predicts the first action token.
+        masked = prompt_len - 1
+        datum = _build_datum(
+            model_input,
+            [0] * masked + action_ids,
+            [0.0] * masked + ref_logprobs,
+            [0.0] * masked + [advantage] * len(action_ids),
+        )
         if datum is not None:
             datums.append(datum)
 
@@ -289,7 +242,7 @@ def train_step(
     fwd_bwd_result = fwd_bwd_future.result()
     optim_result = optim_step_future.result()
 
-    loss = getattr(fwd_bwd_result, "loss", float("nan"))
+    loss = fwd_bwd_result.metrics.get("loss:sum", float("nan"))
 
     metrics: dict[str, float] = {"loss": loss, "n_datums": len(datums)}
     if optim_result.metrics:

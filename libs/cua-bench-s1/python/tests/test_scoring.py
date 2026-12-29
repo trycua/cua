@@ -96,3 +96,19 @@ def test_non_finite_probability_is_invalid_not_a_lucky_answer(bad):
     assert not result.correct
     assert result.reason == "non-finite probability"
     assert expected_calibration_error([result]) == 0.0
+
+
+@pytest.mark.parametrize("output", [
+    None,
+    ["click"],
+    {None: 1.0, "x": 0.0},
+    {option_key("el_0", "click"): None, option_key("el_0", "skip"): 0.0},
+    {option_key("el_0", "click"): "1.0", option_key("el_0", "skip"): 0.0},
+    {option_key("el_0", "click"): 10**400, option_key("el_0", "skip"): 0.0},
+])
+def test_malformed_adapter_output_is_a_wrong_answer_not_a_crash(output):
+    task = _make_task("t1", "click")
+    result = score_task(task, output)
+    assert not result.valid
+    assert not result.correct
+    assert result.reason

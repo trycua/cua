@@ -251,13 +251,15 @@ async def create_workers(
                 target=_forward_output, args=(worker_id, output), daemon=True
             )
             handle.output_reader.start()
-        except Exception as e:
+        except BaseException as e:
             for end in (output, worker_output):
                 if end:
                     end.close()
             # Clean up already started workers
             for handle in handles:
                 handle.stop()
+            if not isinstance(e, Exception):
+                raise
             raise RuntimeError(f"Failed to start worker {worker_id}: {e}")
 
     # Wait for all workers to become healthy
@@ -290,8 +292,8 @@ async def create_workers(
                 f"Workers failed to start: {failed_workers} on ports {failed_ports}."
             )
 
-    except Exception:
-        # Clean up all workers on any error
+    except BaseException:
+        # Clean up all workers on any error or cancellation: they are detached
         for handle in handles:
             handle.stop()
         raise

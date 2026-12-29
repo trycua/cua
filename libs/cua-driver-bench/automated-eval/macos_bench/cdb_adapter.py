@@ -48,6 +48,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import bench_v2 as v2
 import claude_arms as ca
 import desktop_runtime as desktop
 
@@ -644,39 +645,16 @@ class CdbTask:
                 "diagnostics": {"export_rc": export_rc},
             }
         result = self.artifacts / "cdb-result.json"
-        if os.environ.get("CDB_EVAL_SUDO") == "1":
-            # The pack's evaluator, oracle and hidden tests live in a home the agent's user cannot read.
-            subprocess.run(["chmod", "-R", "a+rwX", str(self.workspace)], capture_output=True)
-            done = subprocess.run(
-                [
-                    "sudo",
-                    "-n",
-                    "-u",
-                    "cdbeval",
-                    EVAL_ENTRY,
-                    self.spec["pack_task"],
-                    str(self.workspace),
-                    str(agent_exit_code),
-                    self.node["path"],
-                    self.node["sha256"],
-                    self.node["version"],
-                ],
-                capture_output=True,
-                text=True,
-                timeout=300,
+        result.unlink(missing_ok=True)
+        try:
+            done = self._run_evaluator(result, agent_exit_code)
+            (self.artifacts / "cdb-evaluator.stderr").write_text(
+                (done.stderr or "")[-4000:], "utf-8"
             )
-            if done.stdout.strip().startswith("{"):
-                result.write_text(done.stdout, "utf-8")
-        else:
-            command = self.descriptor["semantics"]["evaluate"]
-            done = self._run(
-                command,
-                timeout=300,
-                result=str(result),
-                agent_exit_code=str(agent_exit_code),
-            )
-        (self.artifacts / "cdb-evaluator.stderr").write_text((done.stderr or "")[-4000:], "utf-8")
-        if not result.is_file():
+        except subprocess.TimeoutExpired:
+            pass
+        data = v2.read_result(result)
+        if data is None:
             return {
                 "passed": False,
                 "score": None,
@@ -684,7 +662,6 @@ class CdbTask:
                 "harness_error": "evaluator_no_result",
                 "diagnostics": {"export_rc": export_rc},
             }
-        data = json.loads(result.read_text("utf-8"))
         checks_raw = (data.get("detail") or {}).get("checks") or data.get("checks") or {}
         checks = {
             name: bool(c.get("passed")) if isinstance(c, dict) else bool(c)
@@ -708,6 +685,40 @@ class CdbTask:
                 "export_rc": export_rc,
             },
         }
+
+    def _run_evaluator(
+        self, result: Path, agent_exit_code: int
+    ) -> subprocess.CompletedProcess[str]:
+        if os.environ.get("CDB_EVAL_SUDO") == "1":
+            # The pack's evaluator, oracle and hidden tests live in a home the agent's user cannot read.
+            subprocess.run(["chmod", "-R", "a+rwX", str(self.workspace)], capture_output=True)
+            done = subprocess.run(
+                [
+                    "sudo",
+                    "-n",
+                    "-u",
+                    "cdbeval",
+                    EVAL_ENTRY,
+                    self.spec["pack_task"],
+                    str(self.workspace),
+                    str(agent_exit_code),
+                    self.node["path"],
+                    self.node["sha256"],
+                    self.node["version"],
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if done.stdout.strip().startswith("{"):
+                result.write_text(done.stdout, "utf-8")
+            return done
+        return self._run(
+            self.descriptor["semantics"]["evaluate"],
+            timeout=300,
+            result=str(result),
+            agent_exit_code=str(agent_exit_code),
+        )
 
     def stop_apps(self) -> None:
         for proc in reversed(self.procs):

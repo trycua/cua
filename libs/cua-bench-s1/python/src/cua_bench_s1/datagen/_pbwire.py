@@ -25,35 +25,58 @@ WT_LEN = 2
 WT_FIXED32 = 5
 
 
-def parse_message(data: bytes) -> dict[int, list[tuple[int, object]]]:
+class Truncated(ValueError):
+    """The message ends in the middle of a field."""
+
+
+def parse_message(data: bytes, on_truncation: str = "error") -> dict[int, list[tuple[int, object]]]:
     """Returns {field_number: [(wire_type, raw_value), ...]} -- raw_value is
-    an int for varint/fixed32/fixed64, bytes for length-delimited fields."""
+    an int for varint/fixed32/fixed64, bytes for length-delimited fields.
+
+    When `data` ends inside a field, "error" raises `Truncated` and "drop"
+    returns the fields before it. "keep" also returns the bytes that are there
+    of a length-delimited field, for a container whose own children say which
+    of them are complete."""
     out: dict[int, list[tuple[int, object]]] = {}
     i, n = 0, len(data)
     while i < n:
-        tag, i = _read_varint(data, i)
-        field_no, wire_type = tag >> 3, tag & 0x7
-        if wire_type == WT_VARINT:
-            val, i = _read_varint(data, i)
-        elif wire_type == WT_LEN:
-            length, i = _read_varint(data, i)
-            val = data[i:i + length]
-            i += length
-        elif wire_type == WT_FIXED64:
-            val = int.from_bytes(data[i:i + 8], "little")
-            i += 8
-        elif wire_type == WT_FIXED32:
-            val = int.from_bytes(data[i:i + 4], "little")
-            i += 4
-        else:
-            raise ValueError(f"unsupported wire type {wire_type} at byte {i}")
+        try:
+            tag, i = _read_varint(data, i)
+            field_no, wire_type = tag >> 3, tag & 0x7
+            if wire_type == WT_VARINT:
+                val, i = _read_varint(data, i)
+            elif wire_type == WT_LEN:
+                length, i = _read_varint(data, i)
+                if on_truncation == "keep":
+                    length = min(length, n - i)
+                val, i = _read_bytes(data, i, length)
+            elif wire_type == WT_FIXED64:
+                raw, i = _read_bytes(data, i, 8)
+                val = int.from_bytes(raw, "little")
+            elif wire_type == WT_FIXED32:
+                raw, i = _read_bytes(data, i, 4)
+                val = int.from_bytes(raw, "little")
+            else:
+                raise ValueError(f"unsupported wire type {wire_type} at byte {i}")
+        except Truncated:
+            if on_truncation == "error":
+                raise
+            break
         out.setdefault(field_no, []).append((wire_type, val))
     return out
+
+
+def _read_bytes(data: bytes, i: int, length: int) -> tuple[bytes, int]:
+    if i + length > len(data):
+        raise Truncated(f"{length} bytes at byte {i} of {len(data)}")
+    return data[i:i + length], i + length
 
 
 def _read_varint(data: bytes, i: int) -> tuple[int, int]:
     result, shift = 0, 0
     while True:
+        if i >= len(data):
+            raise Truncated(f"varint at byte {i} of {len(data)}")
         b = data[i]
         i += 1
         result |= (b & 0x7F) << shift
@@ -74,6 +97,12 @@ def get_int(fields: dict, field_no: int, default: int = 0) -> int:
     if not vals:
         return default
     return vals[-1][1]
+
+
+def get_int32(fields: dict, field_no: int, default: int = 0) -> int:
+    """A signed int32: a negative one is on the wire as a 64-bit two's complement."""
+    val = get_int(fields, field_no, default) & 0xFFFFFFFF
+    return val - (1 << 32) if val >= 1 << 31 else val
 
 
 def get_bool(fields: dict, field_no: int, default: bool = False) -> bool:

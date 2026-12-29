@@ -206,7 +206,7 @@ T = {
     "hover": (
         "hover",
         "Move cursor to element center or coordinates (requires headed)",
-        [],
+        ["ref"],
         {"ref": ("", "o", REF), "xy": ("--xy", "s", S("x,y"))},
         "force",
     ),

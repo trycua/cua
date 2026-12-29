@@ -319,7 +319,8 @@ def strip_stream_file(path: Path) -> int:
         return 0
     before = path.stat().st_size
     out: list[str] = []
-    for raw in path.read_text("utf-8", "replace").splitlines():
+    # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which JSON strings may hold.
+    for raw in path.read_text("utf-8", "replace").removesuffix("\n").split("\n"):
         head, sep, body = raw.partition("\t") if not raw.startswith("{") else ("", "", raw)
         try:
             obj = json.loads(body)

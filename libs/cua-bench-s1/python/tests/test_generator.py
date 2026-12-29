@@ -61,3 +61,19 @@ def test_app_without_its_own_goal_falls_back_to_a_family_phrasing(tmp_path):
     assert goals <= phrasings
     # Sampled per task, not one fixed sentence the model could learn to strip.
     assert len(goals) > 1
+
+
+def test_rejected_duplicate_keeps_the_screenshot_of_the_accepted_task(tmp_path):
+    from cua_bench_s1.task import ContentDeduper
+
+    deduper = ContentDeduper()
+
+    def generate():
+        return generate_dataset(EXAMPLE_APPS[:1], n_per_app=2, seed=0,
+                                modality_available=("multimodal",), out_dir=tmp_path,
+                                deduper=deduper, max_attempts=1)
+
+    tasks = generate()
+    assert len(tasks) == 2
+    assert generate() == []  # the same seeds again: every task is a duplicate
+    assert all((tmp_path / task.screenshot).exists() for task in tasks)

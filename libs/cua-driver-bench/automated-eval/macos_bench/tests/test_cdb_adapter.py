@@ -133,17 +133,46 @@ class AdapterTest(unittest.TestCase):
                     if reported is not None:
                         data["seed"] = reported
                     result_file = task.artifacts / "cdb-result.json"
-                    result_file.write_text(json.dumps(data))
                     done = subprocess.CompletedProcess([], 0, json.dumps(data), "")
+
+                    def run(*_args, **_kwargs):
+                        result_file.write_text(json.dumps(data))
+                        return done
+
                     with (
                         mock.patch.dict(os.environ, {"CDB_EVAL_SUDO": sudo}),
-                        mock.patch.object(task, "_run", return_value=done),
+                        mock.patch.object(task, "_run", side_effect=run),
                         mock.patch.object(cdb_adapter.subprocess, "run", return_value=done),
                     ):
                         verdict = task.evaluate(0)
                     self.assertEqual(verdict["passed"], reported == 7)
                     self.assertEqual(verdict["checks"]["seed_identity"], reported == 7)
                     self.assertEqual(verdict.get("seed"), reported)
+
+    def test_evaluator_without_a_whole_result_is_a_harness_error(self) -> None:
+        from unittest import mock
+        import subprocess
+
+        task = cdb_adapter.CdbTask(self.spec, Path(self.tmp.name))
+        result_file = task.artifacts / "cdb-result.json"
+        passed = json.dumps({"passed": True, "score": 1})
+        done = subprocess.CompletedProcess([], 1, "", "")
+        for written in (None, passed[:9], "[]"):
+            for outcome in (done, subprocess.TimeoutExpired("evaluate", 300)):
+                with self.subTest(written=written, outcome=outcome):
+                    result_file.write_text(passed)  # left by an earlier trial
+
+                    def run(*_args, **_kwargs):
+                        if written is not None:
+                            result_file.write_text(written)
+                        if isinstance(outcome, Exception):
+                            raise outcome
+                        return outcome
+
+                    with mock.patch.object(task, "_run", side_effect=run):
+                        verdict = task.evaluate(0)
+                    self.assertFalse(verdict["passed"])
+                    self.assertEqual(verdict["harness_error"], "evaluator_no_result")
 
     def test_missing_electron_apps_follow_manifests(self) -> None:
         root = Path(self.tmp.name) / "tasks"

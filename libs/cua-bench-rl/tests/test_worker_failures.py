@@ -286,6 +286,36 @@ class TestClientRequests:
         assert action.keys == ["ctrl", "1"]
 
 
+class TestModelOutput:
+    """The action that reaches the env is the one the model wrote."""
+
+    @pytest.mark.parametrize(
+        "output,sent",
+        [
+            ("type(hello (world))", {"text": "hello (world)"}),
+            ("type(a, b)", {"text": "a, b"}),
+            ("type(123)", {"text": "123"}),
+            ("type(line 1\nline 2)", {"text": "line 1\nline 2"}),
+            ("key(1)", {"key": "1"}),
+            ("click(500,500) (the button)", {"x": 50, "y": 50}),
+            ("hotkey()", {"seconds": 1.0}),
+            ("type()", {"seconds": 1.0}),
+        ],
+    )
+    def test_action(self, worker, output, sent):
+        client = worker(reset_answer(), step_answer())
+        client.reset()
+        client.img_w = client.img_h = 100
+        client.step(f"<|action_start|>{output}<|action_end|>")
+        action = client.post.call_args.kwargs["json"]["action"]
+        assert {key: action.get(key) for key in sent} == sent
+
+    def test_multi_line_thought_is_kept(self, worker):
+        client = worker()
+        response = f"{client.think_start_token}one\ntwo{client.think_end_token}{CLICK}"
+        assert "one\ntwo" in client.parse_response(response)[0]
+
+
 class TestHistory:
     @pytest.mark.parametrize("max_hist", [1, 3])
     def test_max_hist_bounds_the_observation(self, worker, max_hist):

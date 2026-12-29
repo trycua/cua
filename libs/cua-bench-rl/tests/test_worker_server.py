@@ -9,6 +9,7 @@ This module tests:
 import asyncio
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from cua_bench.types import (
@@ -413,6 +414,32 @@ class TestTimeoutChecker:
         _, env = idle_env
         _run_one_sweep(monkeypatch, now=time.time() + 3600)
         assert env.closed.wait(timeout=2.0), "released env was never closed"
+
+    @pytest.mark.parametrize("request_kind", ["step", "screenshot"])
+    @pytest.mark.parametrize("age,released", [(1800, False), (7200, True)])
+    def test_sweep_spares_env_running_a_request(
+        self, idle_env, monkeypatch, request_kind, age, released
+    ):
+        """An env in the middle of a slow request is not idle, unless the request hangs."""
+        client, env = idle_env
+        env_id = worker_server.active_envs[0]
+        swept = []
+
+        async def slow(*args):
+            _run_one_sweep(monkeypatch, now=time.time() + age)
+            monkeypatch.setattr(worker_server, "time", time)
+            swept.append(env_id not in worker_server.env_map)
+            return b"png"
+
+        env.step = slow
+        env.session = SimpleNamespace(screenshot=slow)
+        if request_kind == "step":
+            body = {"env_id": env_id, "action": {"type": "WaitAction"}}
+            response = client.post("/step", json=body)
+        else:
+            response = client.get("/screenshot", params={"env_id": env_id})
+        assert response.status_code == 200
+        assert swept == [released]
 
 
 @pytest.mark.parametrize("token_published", [True, False])

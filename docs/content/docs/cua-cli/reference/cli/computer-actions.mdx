@@ -53,6 +53,7 @@ description: "One-shot computer actions (screenshot, click, type, windows) again
 | [`cua trajectory`](#cua-trajectory) | Recorded `cua do` trajectories. |
 | [`cua trajectory ls`](#cua-trajectory-ls) | List sessions. |
 | [`cua trajectory view`](#cua-trajectory-view) | Zip, serve on loopback and open the hosted viewer. |
+| [`cua trajectory export`](#cua-trajectory-export) | Export a session as a self-contained offline HTML report or JSON summary. |
 | [`cua trajectory stop`](#cua-trajectory-stop) | Stop the file server started by `view`. |
 | [`cua trajectory clean`](#cua-trajectory-clean) | Delete sessions. |
 
@@ -820,6 +821,31 @@ cua trajectory view [OPTIONS] [TARGET]
 # The latest session
 cua traj view
 cua traj view <session> --port 8090
+```
+
+### `cua trajectory export`
+
+Export a session as a self-contained offline HTML report or JSON summary.
+
+```text output
+cua trajectory export [OPTIONS] [TARGET]
+```
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<TARGET>` | string | optional | Session id, target name, or directory path (default: the latest session). |
+
+| Flag | Short | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| <span id="cua-trajectory-export--out"></span>`--out` | `-o` | path |  | Output file path (default: &lt;session&gt;.html or &lt;session&gt;.json). |
+| <span id="cua-trajectory-export--format"></span>`--format` | `-f` | `html` \| `json` | `html` | Output format: html (self-contained offline viewer) or json (summary). |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-trajectory-export"
+cua traj export
+cua traj export --out report.html
+cua traj export dev --format json --out trace.json
 ```
 
 ### `cua trajectory stop`

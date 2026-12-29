@@ -690,6 +690,21 @@ enum TrajCmd {
         #[arg(short, long, default_value_t = 8089)]
         port: u16,
     },
+    /// Export a session as a self-contained offline HTML report or JSON summary.
+    #[command(after_help = "Examples:
+  cua traj export
+  cua traj export --out report.html
+  cua traj export dev --format json --out trace.json")]
+    Export {
+        /// Session id, target name, or directory path (default: the latest session).
+        target: Option<String>,
+        /// Output file path (default: <session>.html or <session>.json).
+        #[arg(short, long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Output format: html (self-contained offline viewer) or json (summary).
+        #[arg(short, long, value_enum, default_value_t = trajectory::ExportFormat::Html)]
+        format: trajectory::ExportFormat,
+    },
     /// Stop the file server started by `view`.
     #[command(after_help = "Examples:
   cua traj stop")]
@@ -1673,6 +1688,11 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 TrajCmd::View { target, port } => {
                     trajectory::cmd_view(target.clone(), *port, out).await
                 }
+                TrajCmd::Export {
+                    target,
+                    out: out_path,
+                    format,
+                } => trajectory::cmd_export(target.clone(), out_path.clone(), *format, json, out),
                 TrajCmd::Stop => trajectory::cmd_stop().await,
                 TrajCmd::Clean {
                     older_than,

@@ -16,6 +16,9 @@ type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 use crate::error::{Result, VmmError};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an internal snapshot may take: QEMU answers only once all of the
+/// VM's memory is written to its disk or read back.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(600);
 /// `max-bandwidth` for migrations to a local file: 1 TiB/s, no limit.
 const UNTHROTTLED: u64 = 1 << 40;
 
@@ -92,7 +95,7 @@ impl QmpClient {
             writer: w,
             events: Vec::new(),
         };
-        let greeting = c.read_msg().await?;
+        let greeting = c.read_msg(IO_TIMEOUT).await?;
         if greeting.get("QMP").is_none() {
             return Err(VmmError::Qmp(format!("unexpected greeting: {greeting}")));
         }
@@ -113,9 +116,9 @@ impl QmpClient {
         }
     }
 
-    async fn read_msg(&mut self) -> Result<Value> {
+    async fn read_msg(&mut self, limit: Duration) -> Result<Value> {
         let mut line = String::new();
-        let n = tokio::time::timeout(IO_TIMEOUT, self.reader.read_line(&mut line))
+        let n = tokio::time::timeout(limit, self.reader.read_line(&mut line))
             .await
             .map_err(|_| VmmError::Qmp("timed out waiting for QEMU".into()))??;
         if n == 0 {
@@ -126,11 +129,21 @@ impl QmpClient {
 
     /// Execute a command and return its `return` value.
     pub async fn execute(&mut self, command: &str, arguments: Option<Value>) -> Result<Value> {
+        self.execute_within(command, arguments, IO_TIMEOUT).await
+    }
+
+    /// [`Self::execute`] for a command QEMU may need up to `limit` to answer.
+    async fn execute_within(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        limit: Duration,
+    ) -> Result<Value> {
         let msg = encode(command, arguments);
         self.writer.write_all(msg.as_bytes()).await?;
         self.writer.flush().await?;
         loop {
-            let v = self.read_msg().await?;
+            let v = self.read_msg(limit).await?;
             if v.get("event").is_some() {
                 self.events.push(v);
                 continue;
@@ -141,10 +154,15 @@ impl QmpClient {
 
     /// Run a human-monitor (HMP) command; returns its text output.
     pub async fn hmp(&mut self, command_line: &str) -> Result<String> {
+        self.hmp_within(command_line, IO_TIMEOUT).await
+    }
+
+    async fn hmp_within(&mut self, command_line: &str, limit: Duration) -> Result<String> {
         let v = self
-            .execute(
+            .execute_within(
                 "human-monitor-command",
                 Some(json!({ "command-line": command_line })),
+                limit,
             )
             .await?;
         Ok(v.as_str().unwrap_or_default().to_string())
@@ -235,13 +253,20 @@ impl QmpClient {
     /// Internal snapshot of RAM + device state + disks (`savevm`). HMP reports
     /// failures as text, so non-empty output is treated as an error.
     pub async fn savevm(&mut self, name: &str) -> Result<()> {
-        hmp_ok(self.hmp(&format!("savevm {name}")).await?)
+        self.snapshot_command("savevm", name).await
     }
     pub async fn loadvm(&mut self, name: &str) -> Result<()> {
-        hmp_ok(self.hmp(&format!("loadvm {name}")).await?)
+        self.snapshot_command("loadvm", name).await
     }
     pub async fn delvm(&mut self, name: &str) -> Result<()> {
-        hmp_ok(self.hmp(&format!("delvm {name}")).await?)
+        self.snapshot_command("delvm", name).await
+    }
+
+    async fn snapshot_command(&mut self, verb: &str, name: &str) -> Result<()> {
+        hmp_ok(
+            self.hmp_within(&format!("{verb} {name}"), SNAPSHOT_TIMEOUT)
+                .await?,
+        )
     }
 
     /// Migration capabilities this QEMU knows (`query-migrate-capabilities`).
@@ -369,6 +394,40 @@ pub fn decode_reply(v: Value) -> Result<Value> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    /// Saving a large VM's memory takes minutes; giving up on it would leave
+    /// a snapshot nothing records.
+    #[tokio::test(start_paused = true)]
+    async fn a_snapshot_may_take_minutes_and_another_command_may_not() {
+        let (host, qemu) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(qemu);
+            let mut r = BufReader::new(r);
+            w.write_all(b"{\"QMP\":{}}\n").await.unwrap();
+            let mut line = String::new();
+            while r.read_line(&mut line).await.unwrap() > 0 {
+                let reply: &[u8] = if line.contains("qmp_capabilities") {
+                    b"{\"return\":{}}\n"
+                } else {
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    b"{\"return\":\"\"}\n"
+                };
+                if w.write_all(reply).await.is_err() {
+                    return;
+                }
+                line.clear();
+            }
+        });
+        let (r, w) = tokio::io::split(host);
+        let mut q = QmpClient::negotiate(Box::new(r), Box::new(w))
+            .await
+            .unwrap();
+        q.savevm("s").await.unwrap();
+        q.loadvm("s").await.unwrap();
+        q.delvm("s").await.unwrap();
+        let e = q.stop().await.unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+    }
 
     #[test]
     fn encodes_commands_with_and_without_arguments() {

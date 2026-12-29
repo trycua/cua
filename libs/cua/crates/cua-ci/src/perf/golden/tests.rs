@@ -1,6 +1,7 @@
 use super::*;
 use crate::testing::{FakeSpaces, FakeTarballs, ManualClock};
 
+const BUILD: &str = "0a1b2c3d";
 const T0: u64 = 1_800_000_000_000;
 const H: u64 = 3_600_000;
 
@@ -24,9 +25,7 @@ fn record(spec: &GoldenSpec, built: u64) -> GoldenRecord {
     GoldenRecord {
         spec: spec.clone(),
         digest: spec.digest(),
-        checkpoints: (0..spec.variants())
-            .map(|i| spec.checkpoint_name(i))
-            .collect(),
+        checkpoints: spec.checkpoint_names("01dbu11d"),
         built_ms: built,
         verified_ms: Some(built),
         build_ms: 600_000,
@@ -56,14 +55,11 @@ fn the_digest_names_everything_in_the_image() {
     let mut d = spec();
     d.base_digest = Some("sha256:1".into());
     assert_ne!(a.digest(), d.digest());
-    // The checkpoint names carry the os, arch, digest and variant.
-    let n = a.checkpoint_name(1);
+    // The checkpoint names carry the os, arch, digest, build and variant.
+    let n = a.checkpoint_name(BUILD, 1);
     assert!(n.starts_with("cua-ci-golden-macos-arm64-"));
-    assert!(n.ends_with("-v1") && n.contains(&a.short()));
-    assert_eq!(
-        a.fork_image(0),
-        format!("checkpoint:{}", a.checkpoint_name(0))
-    );
+    assert!(n.ends_with("-0a1b2c3d-v1") && n.contains(&a.short()));
+    assert_ne!(new_build_id(), new_build_id());
     // macOS gets a checkpoint per job slot, Linux one.
     assert_eq!(a.variants(), 2);
     let mut l = spec();
@@ -259,7 +255,11 @@ fn the_state_file_round_trips_and_a_bad_one_is_empty() {
     let st = state(record(&spec(), T0));
     st.save(&p).unwrap();
     assert_eq!(GoldenState::load(&p), st);
-    assert_eq!(st.key(), Some(spec().digest()));
+    let rec = st.current.as_ref().unwrap();
+    assert_eq!(st.key().as_deref(), Some(rec.checkpoints[0].as_str()));
+    // A slot an earlier version saved carries the digest.
+    assert!(rec.is_key(&rec.checkpoints[0]) && rec.is_key(&rec.digest));
+    assert!(!rec.is_key(&spec().checkpoint_name(BUILD, 0)));
     std::fs::write(&p, "{nonsense").unwrap();
     assert_eq!(GoldenState::load(&p), GoldenState::default());
     assert_eq!(
@@ -280,6 +280,8 @@ fn harness() -> H2 {
     let spaces = Arc::new(FakeSpaces::new());
     let clock = Arc::new(ManualClock::new(T0));
     let refresh = Refresh {
+        pool: "acme".into(),
+        build: BUILD.into(),
         spaces: spaces.clone(),
         tarballs: Arc::new(FakeTarballs::new(dir.path())),
         clock: clock.clone(),
@@ -302,7 +304,7 @@ async fn a_refresh_builds_checkpoints_verifies_a_fork_and_cleans_up() {
     assert_eq!(done.record.digest, s.digest());
     assert_eq!(
         done.record.checkpoints,
-        vec![s.checkpoint_name(0), s.checkpoint_name(1)]
+        vec![s.checkpoint_name(BUILD, 0), s.checkpoint_name(BUILD, 1)]
     );
     assert!(done.record.verified_ms.is_some() && done.record.fork_ready_ms.is_some());
     assert!(done.retire.is_empty());
@@ -394,7 +396,14 @@ async fn a_fork_that_fails_verification_deletes_the_new_checkpoints() {
     // The fork of the new checkpoint cannot start: pretend the engine lost it
     // between the checkpoint and the verification fork.
     let s = spec();
-    let first = s.checkpoint_name(0);
+    let first = s.checkpoint_name(BUILD, 0);
+    // The image in use is an earlier build of the same spec.
+    let current = record(&s, T0);
+    h.spaces
+        .checkpoints
+        .lock()
+        .unwrap()
+        .extend(current.checkpoints.clone());
     struct Lossy(Arc<FakeSpaces>, String);
     #[async_trait::async_trait]
     impl Spaces for Lossy {
@@ -455,20 +464,23 @@ async fn a_fork_that_fails_verification_deletes_the_new_checkpoints() {
         }
     }
     let r = Refresh {
+        pool: "acme".into(),
+        build: BUILD.into(),
         spaces: Arc::new(Lossy(h.spaces.clone(), first)),
         tarballs: h.refresh.tarballs.clone(),
         clock: h.clock.clone(),
         on: "local".into(),
         size: (None, None),
     };
-    let e = refresh(&r, &s, None, &|_| false)
+    let e = refresh(&r, &s, Some(&current), &|_| false)
         .await
         .unwrap_err()
         .to_string();
     assert!(e.contains("forking the new golden image failed"), "{e}");
-    assert!(
-        h.spaces.checkpoints.lock().unwrap().is_empty(),
-        "no half-verified image stays"
+    assert_eq!(
+        *h.spaces.checkpoints.lock().unwrap(),
+        current.checkpoints,
+        "no half-verified image stays, and the one in use does"
     );
     assert!(h.spaces.ids().is_empty());
 }

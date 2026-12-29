@@ -3,6 +3,7 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
+use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -15,8 +16,8 @@ use base64::Engine as _;
 use cua_microvm_init::children::{Children, deadline, exit_code};
 use cua_microvm_init::{
     BootConfig, Exec, ExecFrame, Identity, MAX_AUTH, MAX_REQUEST, PORT, Reply, Request, TOKEN_FILE,
-    group_lookup, has_symlink_parent, merge_env, passwd_lookup, read_line, resolve_xattr_path,
-    split_user, table_listens,
+    group_lookup, has_symlink_parent, is_host_peer, kernel_gateway, merge_env, passwd_lookup,
+    read_line, resolve_xattr_path, split_user, table_listens,
 };
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -682,11 +683,13 @@ fn power_off(grace: Duration) -> ! {
 }
 
 /// What the kernel command line says about the host link (`cua.agent=tcp:PORT`,
-/// `cua.key=HEX`, `cua.dns=ADDR`): a VM without vsock (QEMU on Windows) reaches
-/// the init over a TCP port its user-mode network forwards to the host's
-/// loopback, and each connection starts with the key.
+/// `cua.key=HEX`, `cua.dns=ADDR`, `ip=`): a VM without vsock (QEMU on Windows)
+/// reaches the init over a TCP port its user-mode network forwards to the
+/// host's loopback, and each connection starts with the key.
 struct Link {
     tcp_port: Option<u16>,
+    /// Where the connections the host forwards come from.
+    gateway: Option<Ipv4Addr>,
     key: Option<String>,
     dns: Option<String>,
 }
@@ -702,6 +705,7 @@ fn link() -> &'static Link {
         };
         Link {
             tcp_port: get("cua.agent=tcp:").and_then(|p| p.parse().ok()),
+            gateway: kernel_gateway(&cmdline),
             key: get("cua.key="),
             dns: get("cua.dns="),
         }
@@ -862,14 +866,20 @@ fn tcp_listener(port: u16) -> std::io::Result<OwnedFd> {
             "cua.agent=tcp needs cua.key; not listening",
         ));
     }
+    if link().gateway.is_none() {
+        return Err(std::io::Error::other(
+            "cua.agent=tcp needs a gateway in ip=; not listening",
+        ));
+    }
     let l = std::net::TcpListener::bind(("0.0.0.0", port))?;
     Ok(OwnedFd::from(l))
 }
 
 /// Accepts one connection from the host. On vsock that is its peer address;
 /// a guest process (which vsock's loopback lets connect too) would otherwise
-/// have the init run anything as root. A TCP client proves itself with the
-/// key.
+/// have the init run anything as root. On TCP it is the gateway's address: the
+/// key alone does not tell the host from a guest process, because every process
+/// can read the kernel command line.
 fn accept(listener: &OwnedFd) -> std::io::Result<Option<OwnedFd>> {
     // SAFETY: `peer` is large enough for either address family, `len` says so.
     unsafe {
@@ -890,6 +900,15 @@ fn accept(listener: &OwnedFd) -> std::io::Result<Option<OwnedFd>> {
                 (*(&peer as *const libc::sockaddr_storage).cast::<libc::sockaddr_vm>()).svm_cid;
             if cid != libc::VMADDR_CID_HOST {
                 log(format!("refused a connection from vsock cid {cid}"));
+                return Ok(None);
+            }
+        } else {
+            let from = (libc::c_int::from(peer.ss_family) == libc::AF_INET).then(|| {
+                let v4 = &*(&peer as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>();
+                Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))
+            });
+            if !is_host_peer(link().gateway, from) {
+                log(format!("refused a connection from {from:?}"));
                 return Ok(None);
             }
         }

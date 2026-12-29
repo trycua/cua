@@ -54,6 +54,8 @@ cua-home.workspace = true
 cua-spaces-cluster.workspace = true
 cua-daemon.workspace = true
 cua-spaces = { path = "../cua-spaces" }
+# Reads a destination URL as the Space registry does.
+cua-spacesd-client.workspace = true
 cua-cluster.workspace = true
 cua-host.workspace = true
 humantime.workspace = true

@@ -466,7 +466,7 @@ async fn orphans_both_ways_and_a_live_runner_is_taken_back() {
         };
         h0.gh.add(r(1, "cua-acme-live0002", true));
         // A runner of the pool with no Space: removed.
-        h0.gh.add(r(2, "cua-acme-gone0004", false));
+        h0.gh.add(r(2, "cua-acme-90e00004", false));
         // Someone else's runner: untouched.
         h0.gh.add(r(3, "build-mac-1", false));
     });
@@ -497,6 +497,44 @@ async fn orphans_both_ways_and_a_live_runner_is_taken_back() {
             .ids()
             .contains(&"local:cua-acme-live0002".to_string())
     );
+}
+
+#[tokio::test]
+async fn a_pool_leaves_the_runners_of_a_pool_whose_name_starts_like_its_own() {
+    let h = H::with(config("max_runners = 1\nwarm = 0"), |h0| {
+        for (id, name) in [
+            (1, "cua-acme-mac-0a1b2c3d"),
+            (2, "cua-acme-0a1b2c3d"),
+            (3, "cua-acme-builder"),
+        ] {
+            h0.gh.add(crate::github::Runner {
+                id,
+                name: name.into(),
+                status: "online".into(),
+                busy: false,
+                labels: vec![],
+            });
+        }
+    });
+    h.pool.tick().await;
+    assert_eq!(h.gh.ids(), [1, 3], "only its own orphan goes");
+}
+
+#[tokio::test]
+async fn a_runner_whose_slot_does_not_know_its_id_yet_is_no_orphan() {
+    let h = H::new("max_runners = 1\nwarm = 1");
+    h.pool.tick_and_provision().await;
+    let runner = h.gh.ids();
+    assert_eq!(runner.len(), 1);
+    // GitHub has the runner; the slot is still delivering the job's files.
+    {
+        let mut st = h.pool.state.lock().unwrap();
+        st.slots[0].phase = Phase::Starting;
+        st.slots[0].runner_id = None;
+    }
+    h.pool.rt.lock().unwrap().last_sweep_ms = None;
+    h.pool.tick().await;
+    assert_eq!(h.gh.ids(), runner);
 }
 
 #[tokio::test]
@@ -706,7 +744,7 @@ async fn remove_all_deletes_every_space_and_runner() {
     h.gh.edit(busy, |r| r.busy = false);
     h.gh.add(crate::github::Runner {
         id: 9,
-        name: "cua-acme-stale999".into(),
+        name: "cua-acme-57a1e999".into(),
         status: "offline".into(),
         busy: false,
         labels: vec![],

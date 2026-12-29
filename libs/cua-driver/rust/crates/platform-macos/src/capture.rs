@@ -272,22 +272,36 @@ fn route_recording<T>(
     (None, attempts)
 }
 
+/// Run native capture routing after a `shared_display` skip, skipping native
+/// fallback when `shared_display` already exhausted the full capture deadline
+/// (`AttemptOutcome::SkippedBudget`).
+fn route_after_shared_display<T>(
+    off_space: bool,
+    tool_off: bool,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    shared_display_skip: Option<ShotAttempt>,
+    ask: impl FnMut(ShotBackend, Instant) -> Result<T, Miss>,
+    recorder: &ShotRecorder,
+) -> (Option<T>, Vec<ShotAttempt>) {
+    let (taken, mut attempts) = if shared_display_skip
+        .as_ref()
+        .is_some_and(|skip| skip.outcome == AttemptOutcome::SkippedBudget)
+    {
+        (None, Vec::new())
+    } else {
+        route_recording(off_space, tool_off, deadline, now, ask, recorder)
+    };
+    if let Some(skip) = shared_display_skip {
+        attempts.insert(0, skip);
+    }
+    (taken, attempts)
+}
+
 /// Why no backend had an image.
 fn failure(window: u32, off_space: bool, attempts: &[ShotAttempt], took: Duration) -> Refusal {
-    use AttemptOutcome::{Disabled, SkippedBudget, Timeout};
-    // `shared_display` runs under an opportunistic sub-deadline while at least
-    // half of the capture budget remains for native fallback, so its own
-    // `SkippedBudget` counts as `timed_out` only when no native backend ran or
-    // when a native backend itself returned `Timeout` or `SkippedBudget`.
-    let is_native = |attempt: &ShotAttempt| attempt.backend != shared_display::BACKEND_NAME;
-    let native_ran = attempts
-        .iter()
-        .any(|attempt| is_native(attempt) && attempt.outcome != Disabled);
-    let late = |attempt: &ShotAttempt| match attempt.outcome {
-        Timeout => true,
-        SkippedBudget => is_native(attempt) || !native_ran,
-        _ => false,
-    };
+    use AttemptOutcome::{SkippedBudget, Timeout};
+    let late = |attempt: &ShotAttempt| matches!(attempt.outcome, Timeout | SkippedBudget);
     if attempts.iter().any(late) {
         let detail = format!("the capture took over {} ms", took.as_millis());
         return no_image(detail).reason("timed_out");
@@ -439,17 +453,15 @@ fn capture_window(
             ))
         }
     };
-    let (taken, mut attempts) = route_recording(
+    let (taken, attempts) = route_after_shared_display(
         off_space,
         tool::disabled(),
         deadline,
         Instant::now,
+        shared_display_skip,
         ask,
         recorder,
     );
-    if let Some(skip) = shared_display_skip {
-        attempts.insert(0, skip);
-    }
     let (read, verified) = finalize_capture(
         id,
         off_space,

@@ -21,8 +21,16 @@
  * Passes run on change notifications (a guest watcher, and the local
  * `FileSystemObserver` where the browser has it) and on a timer otherwise.
  * A side that suddenly looks empty while the base is not (an unmounted
- * disk, a failed scan) never propagates deletions.
+ * disk, a failed scan) never propagates deletions: the base is dropped, so it
+ * is filled again from the other side and the old history cannot turn into
+ * deletions on a later pass either.
+ *
+ * A pass works from scans that are already old when a file's turn comes. Every
+ * step that replaces or deletes a file first checks that the file is still the
+ * one that was scanned; if it is not, the step is left to the next pass.
  */
+
+import { Code, ConnectError } from "@connectrpc/connect";
 
 import type { Api } from "./api";
 import { FileType } from "./gen/cua/env/v1/filesystem_pb";
@@ -74,13 +82,18 @@ function changed(now: FileMeta, then: FileMeta | undefined): boolean {
   return !then || now.size !== then.size || now.mtime !== then.mtime;
 }
 
+/** The base to plan with: none when a side looks wiped while there is history,
+ * because then a missing file does not mean that someone deleted it. */
+export function trustedBase(local: Snapshot, remote: Snapshot, base: Base): Base {
+  const empty = (side: Snapshot) => side.files.size === 0 && side.dirs.size === 0;
+  return base.files.size > 0 && (empty(local) || empty(remote)) ? emptyBase() : base;
+}
+
 /** Plans one pass. Pure: the tests drive it with plain maps. */
-export function plan(local: Snapshot, remote: Snapshot, base: Base): Action[] {
+export function plan(local: Snapshot, remote: Snapshot, history: Base): Action[] {
+  const base = trustedBase(local, remote, history);
   const actions: Action[] = [];
   const paths = new Set([...local.files.keys(), ...remote.files.keys(), ...base.files.keys()]);
-  // A side that looks wiped while we have history is not trusted to delete.
-  const localWiped = local.files.size === 0 && local.dirs.size === 0 && base.files.size > 0;
-  const remoteWiped = remote.files.size === 0 && remote.dirs.size === 0 && base.files.size > 0;
   for (const path of [...paths].sort()) {
     const l = local.files.get(path);
     const r = remote.files.get(path);
@@ -99,10 +112,10 @@ export function plan(local: Snapshot, remote: Snapshot, base: Base): Action[] {
       }
     } else if (l && !r) {
       if (!b || lc) actions.push({ kind: "push", path });
-      else if (!remoteWiped) actions.push({ kind: "delete-local", path });
+      else actions.push({ kind: "delete-local", path });
     } else if (!l && r) {
       if (!b || rc) actions.push({ kind: "pull", path });
-      else if (!localWiped) actions.push({ kind: "delete-remote", path });
+      else actions.push({ kind: "delete-remote", path });
     } else if (b) {
       actions.push({ kind: "forget", path });
     }
@@ -115,10 +128,10 @@ export function plan(local: Snapshot, remote: Snapshot, base: Base): Action[] {
     const inRemote = remote.dirs.has(dir);
     const known = base.dirs.has(dir);
     if (inLocal && !inRemote) {
-      if (known && !remoteWiped) actions.push({ kind: "rmdir-local", path: dir });
+      if (known) actions.push({ kind: "rmdir-local", path: dir });
       else actions.push({ kind: "mkdir-remote", path: dir });
     } else if (!inLocal && inRemote) {
-      if (known && !localWiped) actions.push({ kind: "rmdir-remote", path: dir });
+      if (known) actions.push({ kind: "rmdir-remote", path: dir });
       else actions.push({ kind: "mkdir-local", path: dir });
     }
   }
@@ -152,6 +165,17 @@ export function ignored(name: string): boolean {
 
 // ---------------------------------------------------------------- sides
 
+/** A file is no longer what the scan saw: the step must not go ahead. */
+export class ChangedSinceScan extends Error {}
+
+function sameMeta(a: FileMeta | null | undefined, b: FileMeta | null | undefined): boolean {
+  return a && b ? !changed(a, b) : !a && !b;
+}
+
+function metaOf(file: File): FileMeta {
+  return { size: file.size, mtime: Math.floor(file.lastModified) };
+}
+
 /** Most entries a share may hold (per side). */
 export const MAX_ENTRIES = 20_000;
 
@@ -173,7 +197,7 @@ export class LocalSide {
           await walk(handle as FileSystemDirectoryHandle, rel);
         } else {
           const file = await (handle as FileSystemFileHandle).getFile();
-          files.set(rel, { size: file.size, mtime: Math.floor(file.lastModified) });
+          files.set(rel, metaOf(file));
         }
       }
     };
@@ -199,22 +223,50 @@ export class LocalSide {
     return (await (await this.dir(parent, false)).getFileHandle(name)).getFile();
   }
 
-  /** Writes a file from chunks; returns its new metadata. */
-  async write(path: string, fill: (sink: (chunk: Uint8Array) => Promise<void>) => Promise<unknown>): Promise<FileMeta> {
-    const [parent, name] = this.split(path);
-    const handle = await (await this.dir(parent, true)).getFileHandle(name, { create: true });
-    const writable = await handle.createWritable();
+  /** The file's metadata now, or null when there is no such file. */
+  async stat(path: string): Promise<FileMeta | null> {
     try {
-      await fill(async (chunk) => {
-        await writable.write(chunk.slice());
-      });
-      await writable.close();
+      return metaOf(await this.file(path));
     } catch (error) {
-      await writable.abort().catch(() => {});
+      if ((error as DOMException)?.name === "NotFoundError") return null;
       throw error;
     }
-    const file = await handle.getFile();
-    return { size: file.size, mtime: Math.floor(file.lastModified) };
+  }
+
+  /**
+   * Writes a file from chunks; returns its new metadata. `expected` is what
+   * is at the path according to the scan (null: nothing). The write is given
+   * up with [`ChangedSinceScan`] when something else is there, before it
+   * starts or once the chunks are in.
+   */
+  async write(
+    path: string,
+    expected: FileMeta | null,
+    fill: (sink: (chunk: Uint8Array) => Promise<void>) => Promise<unknown>,
+  ): Promise<FileMeta> {
+    if (!sameMeta(await this.stat(path), expected)) throw new ChangedSinceScan(path);
+    const [parent, name] = this.split(path);
+    const dir = await this.dir(parent, true);
+    const handle = await dir.getFileHandle(name, { create: true });
+    // A new file exists (empty) from here on; the content lands at `close`.
+    const before = metaOf(await handle.getFile());
+    let writable: FileSystemWritableFileStream | null = null;
+    try {
+      const stream = (writable = await handle.createWritable());
+      await fill(async (chunk) => {
+        await stream.write(chunk.slice());
+      });
+      if (!sameMeta(await this.stat(path), before)) throw new ChangedSinceScan(path);
+      await stream.close();
+    } catch (error) {
+      await writable?.abort().catch(() => {});
+      // The empty file made above must not pass for the user's own.
+      if (!expected && before.size === 0 && sameMeta(await this.stat(path).catch(() => null), before)) {
+        await dir.removeEntry(name).catch(() => {});
+      }
+      throw error;
+    }
+    return metaOf(await handle.getFile());
   }
 
   async remove(path: string, directory: boolean): Promise<void> {
@@ -278,19 +330,27 @@ export class RemoteSide {
     return { files, dirs };
   }
 
-  async push(rel: string, blob: Blob): Promise<FileMeta> {
-    const entry = await uploadBlob(this.api, this.path(rel), blob);
+  /** Uploads `blob` over what the scan saw at `rel` (`expected`; null:
+   * nothing), or gives up with [`ChangedSinceScan`]. */
+  async push(rel: string, blob: Blob, expected: FileMeta | null): Promise<FileMeta> {
+    const check = async () => {
+      if (!sameMeta(await this.stat(rel), expected)) throw new ChangedSinceScan(rel);
+    };
+    await check();
+    const entry = await uploadBlob(this.api, this.path(rel), blob, undefined, undefined, check);
     if (entry) return { size: Number(entry.size), mtime: tsMillis(entry.modifiedAt) };
     const stat = await this.api.files.stat({ path: this.path(rel) });
     return { size: Number(stat.entry?.size ?? 0), mtime: tsMillis(stat.entry?.modifiedAt) };
   }
 
+  /** The file's metadata now, or null when there is no such file. */
   async stat(rel: string): Promise<FileMeta | null> {
     try {
       const stat = await this.api.files.stat({ path: this.path(rel) });
       return { size: Number(stat.entry?.size ?? 0), mtime: tsMillis(stat.entry?.modifiedAt) };
-    } catch {
-      return null;
+    } catch (error) {
+      if (error instanceof ConnectError && error.code === Code.NotFound) return null;
+      throw error;
     }
   }
 
@@ -317,8 +377,8 @@ export class RemoteSide {
 export interface ShareEvents {
   onState?: (state: ShareState) => void;
   onError?: (message: string) => void;
-  /** After every pass (the base is what to persist). */
-  onSynced?: (base: Base, applied: Action[]) => void;
+  /** After every pass, and when the base is dropped (it is what to persist). */
+  onSynced?: (base: Base, applied: Action[]) => void | Promise<void>;
 }
 
 export interface ShareState {
@@ -361,6 +421,8 @@ export class FolderShare {
   private timers: number[] = [];
   private observer: { disconnect(): void } | null = null;
   private conflicts = 0;
+  /** Paths whose step was given up, and on how many passes in a row. */
+  private readonly postponed = new Map<string, number>();
   private state: ShareState = { status: "idle", lastSync: 0, files: 0, conflicts: 0 };
 
   constructor(
@@ -377,15 +439,21 @@ export class FolderShare {
     return this.state;
   }
 
-  /** Starts watching both sides and runs the first pass. */
+  /** Starts watching both sides and runs the first pass. `stop` ends it at
+   * any point, also while it is still starting; a stopped share stays so. */
   async start(): Promise<void> {
-    this.stopped = false;
+    if (this.stopped) return;
     await this.remote.mkdir("");
+    if (this.stopped) return;
     try {
       const watcher = await this.remote.api.files.createWatcher({ path: this.remote.root, recursive: true });
       this.watcherId = watcher.watcherId;
     } catch {
       this.watcherId = null; // periodic passes still cover guest changes
+    }
+    if (this.stopped) {
+      this.removeWatcher();
+      return;
     }
     this.watchLocal();
     this.every(REMOTE_POLL_MS, () => void this.pollRemote());
@@ -398,9 +466,13 @@ export class FolderShare {
     for (const t of this.timers.splice(0)) window.clearInterval(t);
     this.observer?.disconnect();
     this.observer = null;
+    this.removeWatcher();
+    this.setState({ status: "stopped" });
+  }
+
+  private removeWatcher(): void {
     if (this.watcherId) void this.remote.api.files.removeWatcher({ watcherId: this.watcherId }).catch(() => {});
     this.watcherId = null;
-    this.setState({ status: "stopped" });
   }
 
   /** Schedules a pass (coalesced). */
@@ -423,7 +495,7 @@ export class FolderShare {
       try {
         const observer = new Observer(() => this.trigger());
         void observer.observe(this.local.root, { recursive: true }).catch(() => {
-          this.every(LOCAL_POLL_MS, () => this.trigger());
+          if (!this.stopped) this.every(LOCAL_POLL_MS, () => this.trigger());
         });
         this.observer = observer;
         return;
@@ -451,6 +523,7 @@ export class FolderShare {
 
   /** One full pass. */
   async syncOnce(): Promise<Action[]> {
+    if (this.stopped) return [];
     if (this.running) {
       this.again = true;
       return [];
@@ -462,20 +535,34 @@ export class FolderShare {
         this.again = false;
         this.setState({ status: "syncing" });
         const [local, remote] = await Promise.all([this.local.scan(), this.remote.scan()]);
+        const base = trustedBase(local, remote, this.base);
+        if (base !== this.base) {
+          // Saved first: with the old base, a refill cut short (the tab is
+          // closed) would look like deletions the next time.
+          this.base = base;
+          await this.events.onSynced?.(base, []);
+        }
         const actions = plan(local, remote, this.base);
         for (const action of actions) {
           if (this.stopped) break;
           try {
             await this.apply(action, local, remote);
             applied.push(action);
+            this.postponed.delete(action.path);
           } catch (error) {
+            if (this.stopped) break;
+            if (error instanceof ChangedSinceScan) {
+              this.postpone(action.path);
+              continue;
+            }
             this.events.onError?.(`${action.kind} ${action.path}: ${String((error as Error)?.message ?? error)}`);
           }
         }
-        this.setState({ status: "idle", lastSync: Date.now(), files: this.base.files.size });
-        this.events.onSynced?.(this.base, applied);
+        if (!this.stopped) this.setState({ status: "idle", lastSync: Date.now(), files: this.base.files.size });
+        await this.events.onSynced?.(this.base, applied);
       } while (this.again && !this.stopped);
     } catch (error) {
+      if (this.stopped) return applied;
       const message = String((error as Error)?.message ?? error);
       this.setState({ status: "error", detail: message });
       this.events.onError?.(message);
@@ -485,33 +572,55 @@ export class FolderShare {
     return applied;
   }
 
-  private async pushFile(path: string): Promise<BaseEntry> {
-    const file = await this.local.file(path);
-    const remote = await this.remote.push(path, file);
-    const again = await this.local.file(path);
-    return { local: { size: again.size, mtime: Math.floor(again.lastModified) }, remote };
+  /** A file kept changing under a step. Once is normal (the next pass takes
+   * it); twice in a row is said, once: on a disk that ignores case, two guest
+   * names can be one local file, and only one of them can be shared. */
+  private postpone(path: string): void {
+    const passes = (this.postponed.get(path) ?? 0) + 1;
+    this.postponed.set(path, passes);
+    if (passes === 2) {
+      this.events.onError?.(`${path}: not synced, because it keeps changing or another file already has this name`);
+    }
   }
 
-  private async pullFile(path: string, target = path): Promise<BaseEntry> {
-    const local = await this.local.write(target, (sink) => this.remote.read(path, sink));
-    const remote = (await this.remote.stat(path)) ?? { size: local.size, mtime: 0 };
-    return { local, remote };
+  /** `remote` is what the scan saw there. The entry records the content that
+   * was uploaded, so an edit made meanwhile is seen as one by the next pass. */
+  private async pushFile(path: string, remote: FileMeta | null): Promise<BaseEntry> {
+    if (!(await this.local.stat(path))) throw new ChangedSinceScan(path);
+    const file = await this.local.file(path);
+    return { local: metaOf(file), remote: await this.remote.push(path, file, remote) };
+  }
+
+  /** `local` is what the scan saw at `target`. The entry records the guest's
+   * file as it was before the read, for the same reason. */
+  private async pullFile(path: string, local: FileMeta | null, target = path): Promise<BaseEntry> {
+    const remote = await this.remote.stat(path);
+    if (!remote) throw new ChangedSinceScan(path);
+    const written = await this.local.write(target, local, async (sink) => {
+      await this.remote.read(path, sink);
+      if (this.stopped) throw new ChangedSinceScan(path);
+    });
+    return { local: written, remote };
   }
 
   private async apply(action: Action, local: Snapshot, remote: Snapshot): Promise<void> {
     const { path } = action;
+    const l = local.files.get(path) ?? null;
+    const r = remote.files.get(path) ?? null;
     switch (action.kind) {
       case "push":
-        this.base.files.set(path, await this.pushFile(path));
+        this.base.files.set(path, await this.pushFile(path, r));
         break;
       case "pull":
-        this.base.files.set(path, await this.pullFile(path));
+        this.base.files.set(path, await this.pullFile(path, l));
         break;
       case "delete-remote":
+        await this.unchanged(path, l, r);
         await this.remote.remove(path, false);
         this.base.files.delete(path);
         break;
       case "delete-local":
+        await this.unchanged(path, l, r);
         await this.local.remove(path, false);
         this.base.files.delete(path);
         break;
@@ -519,9 +628,7 @@ export class FolderShare {
         this.base.files.delete(path);
         break;
       case "compare": {
-        const l = local.files.get(path)!;
-        const r = remote.files.get(path)!;
-        if (l.size <= MAX_COMPARE_BYTES) {
+        if (l && r && l.size <= MAX_COMPARE_BYTES) {
           const file = await this.local.file(path);
           const localHash = await sha256([new Uint8Array(await file.arrayBuffer())]);
           const chunks: Uint8Array[] = [];
@@ -561,12 +668,19 @@ export class FolderShare {
     for (const dir of local.dirs) if (remote.dirs.has(dir)) this.base.dirs.add(dir);
   }
 
+  /** Fails unless both sides are still what the scan saw. */
+  private async unchanged(path: string, local: FileMeta | null, remote: FileMeta | null): Promise<void> {
+    const [l, r] = await Promise.all([this.local.stat(path), this.remote.stat(path)]);
+    if (!sameMeta(l, local) || !sameMeta(r, remote)) throw new ChangedSinceScan(path);
+  }
+
   /** Keeps both: the guest's version is saved as a sibling copy locally
    * (the next pass uploads it), the local version wins at the path. */
   private async conflict(path: string): Promise<void> {
     const copy = conflictName(path, this.now());
-    await this.pullFile(path, copy);
-    this.base.files.set(path, await this.pushFile(path));
+    const saved = await this.pullFile(path, null, copy);
+    // Only the version just saved may be replaced.
+    this.base.files.set(path, await this.pushFile(path, saved.remote));
     this.conflicts += 1;
   }
 }

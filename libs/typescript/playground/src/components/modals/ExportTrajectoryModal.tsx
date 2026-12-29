@@ -115,7 +115,7 @@ function ExportTrajectory({ isOpen, onClose, sessionId }: ExportTrajectoryModalP
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          runIndices: Array.from(selectedIndices).sort(),
+          runIndices: Array.from(selectedIndices).sort((a, b) => a - b),
         }),
       });
 

@@ -382,8 +382,9 @@ pub async fn run(
                     .to_string(),
                 );
             } else {
-                out.write_all(&f.content)
-                    .map_err(|e| CuaError::Internal(e.to_string()))?;
+                if let Err(e) = crate::shell::write_through(out, &f.content) {
+                    return crate::shell::output_failed(e);
+                }
             }
         }
         DriveCmd::Put {

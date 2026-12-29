@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.27.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.6...cua-spacesd-v0.27.7) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server,cua-spaces:** free ended teleport uploads at once and never hold up the Space list for team names ([#11045](https://github.com/trycua/cua/issues/11045)) ([33b721e](https://github.com/trycua/cua/commit/33b721e14291e00ce4483a14787371b797219205))
+* **cua-spacesd:** keep tunnels up when full, stop input after close, bound retries and queues ([#11047](https://github.com/trycua/cua/issues/11047)) ([de01f8b](https://github.com/trycua/cua/commit/de01f8bc25985be7a0f796931e421d4b3f0bbc42))
+
 ## [0.27.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.5...cua-spacesd-v0.27.6) (2026-12-29)
 
 

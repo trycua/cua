@@ -11,6 +11,7 @@ yaml = []
 
 [dependencies]
 cua-driver-contract = { path = "../cua-driver-contract" }
+cua-driver-os-api = { path = "../cua-driver-os-api" }
 tokio = { workspace = true }
 serde = { workspace = true }
 # `unbounded_depth` lets the CDP reader accept deep DOM replies under its own bound.
@@ -37,9 +38,6 @@ uuid = { workspace = true }
 base64 = { workspace = true }
 sha2 = "0.10"
 url = "2.5"
-# Canonical (NFD) comparison of app names (`app_names`), as macOS stores
-# file names decomposed; already in the graph through `url`'s IDNA support.
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 time = { workspace = true }
 # Validate the raw wire payload; serde permits some shapes the schema rejects.
 jsonschema = { version = "0.46", default-features = false }

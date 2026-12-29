@@ -34,9 +34,12 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(labels, ["macos-latest", "windows-latest"])
 
     def test_common_driver_crate_runs_all(self):
-        run_, labels, _ = run("spacesd", [D + "cua-driver-core/src/lib.rs"])
-        self.assertTrue(run_)
-        self.assertEqual(len(labels), 3)
+        for lane in ("spacesd", "contract-clients"):
+            for crate in ("cua-driver-core", "cua-driver-os-api"):
+                with self.subTest(lane=lane, crate=crate):
+                    run_, labels, _ = run(lane, [D + crate + "/src/lib.rs"])
+                    self.assertTrue(run_)
+                    self.assertEqual(len(labels), 3)
 
     def test_node_runtime_inputs_run_contract_clients(self):
         for path in (

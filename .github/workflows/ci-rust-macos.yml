@@ -12,6 +12,7 @@ on:
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
       - "libs/cua-driver/rust/crates/cua-driver-contract/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
+      - "libs/cua-driver/rust/crates/cua-driver-os-api/**"
       - "libs/cua-driver/rust/crates/cursor-overlay/**"
       - "libs/cua-driver/rust/crates/platform-macos/**"
       - "libs/cua-driver/rust/crates/cua-driver-testkit/**"
@@ -30,6 +31,7 @@ on:
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
       - "libs/cua-driver/rust/crates/cua-driver-contract/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
+      - "libs/cua-driver/rust/crates/cua-driver-os-api/**"
       - "libs/cua-driver/rust/crates/cursor-overlay/**"
       - "libs/cua-driver/rust/crates/platform-macos/**"
       - "libs/cua-driver/rust/crates/cua-driver-testkit/**"
@@ -99,9 +101,9 @@ jobs:
         if: always()
         with:
           suite: driver-platform-macos
-      - name: Run cua-driver-core unit tests on macOS
+      - name: Run core and OS API unit tests on macOS
         working-directory: libs/cua-driver/rust
-        run: cargo test --locked -p cua-driver-core --lib
+        run: cargo test --locked -p cua-driver-core -p cua-driver-os-api --lib
       - name: Run cua-driver-testkit unit tests on macOS
         working-directory: libs/cua-driver/rust
         run: cargo test --locked -p cua-driver-testkit --lib

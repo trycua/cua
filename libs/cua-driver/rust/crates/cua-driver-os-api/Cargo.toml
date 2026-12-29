@@ -1,0 +1,17 @@
+[package]
+name = "cua-driver-os-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# macOS stores file names decomposed. Compare app names in canonical NFD form.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+thiserror = { workspace = true }
+time = { workspace = true }
+# Only block_in_place needs a runtime. Avoid the workspace's full I/O stack.
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["sync", "time"] }

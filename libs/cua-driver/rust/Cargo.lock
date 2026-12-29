@@ -982,8 +982,8 @@ dependencies = [
  "async-trait",
  "base64",
  "cua-driver-contract",
+ "cua-driver-os-api",
  "futures-util",
- "icu_normalizer",
  "image",
  "jsonschema",
  "libc",
@@ -1061,6 +1061,16 @@ dependencies = [
  "uuid",
  "windows 0.61.3",
  "zune-jpeg",
+]
+
+[[package]]
+name = "cua-driver-os-api"
+version = "0.88.2"
+dependencies = [
+ "icu_normalizer",
+ "thiserror 1.0.69",
+ "time",
+ "tokio",
 ]
 
 [[package]]

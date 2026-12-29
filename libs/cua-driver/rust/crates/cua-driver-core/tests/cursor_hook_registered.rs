@@ -11,9 +11,8 @@
 //! tests in a binary on parallel threads; splitting these assertions into
 //! several tests would race over the one-shot registration and the shared sink.
 
-use cua_driver_core::cursor_hook::{
-    cursor_hook_enabled, push_cursor_event, set_cursor_hook_fn, CursorHookEvent,
-};
+use cua_driver_core::cursor_hook::{cursor_hook_enabled, set_cursor_hook_fn, CursorHookEvent};
+use cua_driver_os_api::cursor_hook::push_cursor_event;
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -50,6 +49,7 @@ fn the_first_registered_hook_keeps_the_stream() {
          Silently returning as though it had is how a host ends up rendering \
          no pointers with no way to discover why it owns no stream"
     );
+    // A platform adapter using the OS API must reach the hook registered through core.
     push_cursor_event(CursorHookEvent {
         cursor_id: "after-second-register".into(),
         x: 0.0,

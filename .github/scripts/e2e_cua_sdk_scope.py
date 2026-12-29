@@ -64,6 +64,7 @@ PATHS = (
         for crate in (
             "cua-driver-contract",
             "cua-driver-core",
+            "cua-driver-os-api",
             "cua-driver-sdk",
             "cursor-overlay",
             "platform-linux",

@@ -18,10 +18,9 @@ use std::sync::OnceLock;
 /// every commanded move and on press edges.
 ///
 /// Events come from every driver session, including a human-origin one (a
-/// trusted host relaying a viewer's input, see
-/// [`crate::agent_cursor::InputOrigin`]). An embedder that publishes agent
-/// cursors must skip those: check
-/// [`crate::agent_cursor::input_origin`]`(&event.cursor_id)`.
+/// trusted host relaying a viewer's input). An embedder that publishes agent
+/// cursors must skip human input. Check
+/// `cua_driver_core::agent_cursor::input_origin(&event.cursor_id)`.
 #[derive(Debug, Clone)]
 pub struct CursorHookEvent {
     pub cursor_id: String,

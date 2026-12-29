@@ -114,9 +114,7 @@ mod tests {
     use super::*;
 
     /// With no probe installed the accessor must say so rather than guess.
-    /// This runs in a fresh test process for platforms whose adapter is not
-    /// linked into this crate's tests (which is all of them: core never
-    /// depends on a platform crate).
+    /// No platform adapter is linked into this crate's tests.
     #[test]
     fn no_probe_reports_unknown() {
         assert_eq!(current_system_cursor_shape(), SystemCursorShape::Unknown);

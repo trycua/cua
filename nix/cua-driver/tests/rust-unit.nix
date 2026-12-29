@@ -29,6 +29,7 @@ let
     "cua-driver"
     "cua-driver-e2e"
     "cua-driver-core"
+    "cua-driver-os-api"
     "cua-driver-testkit"
     "platform-linux"
   ];

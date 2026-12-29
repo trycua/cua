@@ -10,6 +10,7 @@ implementations, testkit, and helper crates.
 | `cua-driver` | Main CLI/MCP daemon and hermetic integration tests |
 | `cua-driver-e2e` | Desktop E2E suites that the canonical OS runners select; never shipped |
 | `cua-driver-core` | Shared protocol, tool models, config, and CDP helpers |
+| `cua-driver-os-api` | Shared input, cursor, runtime, and blocking primitives with no internal dependencies |
 | `platform-macos` | macOS AX, capture, input, browser, and daemon support |
 | `platform-windows` | Windows UIA, capture, input, overlay, and diagnostics |
 | `platform-linux` | Linux AT-SPI, X11/Wayland, capture, and input support |
@@ -60,7 +61,7 @@ cargo fmt --all
 Default tests should be headless and safe for CI:
 
 ```bash
-cargo test -p cua-driver-core
+cargo test -p cua-driver-core -p cua-driver-os-api
 cargo test -p cua-driver --test protocol_schema_test
 ```
 

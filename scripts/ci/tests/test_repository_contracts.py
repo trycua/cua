@@ -32,7 +32,10 @@ def manifests(root):
             yield path, tomllib.loads(path.read_text())
 
 
-def dependencies(path, manifest):
+def dependencies(path, manifest, *, workspace_root=None):
+    shared = {}
+    if workspace_root:
+        shared = tomllib.loads((workspace_root / "Cargo.toml").read_text())["workspace"]["dependencies"]
     sections = [manifest, manifest.get("workspace", {}), *manifest.get("target", {}).values()]
     tables = [
         section.get(kind, {})
@@ -49,8 +52,12 @@ def dependencies(path, manifest):
     tables.append(manifest.get("replace", {}))
     for table in tables:
         for alias, value in table.items():
+            base = path.parent
+            if workspace_root and isinstance(value, dict) and value.get("workspace"):
+                base = workspace_root
+                value = shared[alias]
             details = value if isinstance(value, dict) else {}
-            directory = (path.parent / details["path"]).resolve() if "path" in details else None
+            directory = (base / details["path"]).resolve() if "path" in details else None
             yield alias, details.get("package", alias.split(":")[0]), directory, details.get("features", [])
 
 
@@ -117,9 +124,19 @@ class RepositoryContracts(unittest.TestCase):
                             manifest["package"]["name"], {"cua-sdk", "cua-bindgen", "cua-spaces-ffi"}
                         )
 
+    def test_driver_os_api_has_no_internal_dependencies(self):
+        path = DRIVER / "crates/cua-driver-os-api/Cargo.toml"
+        manifest = tomllib.loads(path.read_text())
+        # Check every target and dependency kind, including renamed and inherited crates.
+        for alias, package, directory, _ in dependencies(path, manifest, workspace_root=DRIVER):
+            with self.subTest(dependency=alias, package=package):
+                self.assertIsNone(directory, "OS primitives must not depend on local crates")
+                self.assertFalse(package.startswith(("cua-", "platform-")))
+                self.assertNotEqual(package, "cursor-overlay")
+
     def test_driver_capture_returns_raw_frames(self):
         crates = DRIVER / "crates"
-        for crate in ("cua-driver-core", "platform-linux", "platform-macos", "platform-windows"):
+        for crate in ("cua-driver-core", "cua-driver-os-api", "platform-linux", "platform-macos", "platform-windows"):
             for path in (crates / crate / "src").rglob("*.rs"):
                 self.assertIsNone(re.search(r"\bCapturedImage\b", path.read_text()), path)
         core = crates / "cua-driver-core/src"

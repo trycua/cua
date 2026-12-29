@@ -22,6 +22,7 @@ Environment Variables:
 import argparse
 import asyncio
 import base64
+import concurrent.futures
 import logging
 import math
 import numbers
@@ -97,18 +98,18 @@ _reset_lock = asyncio.Lock()
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
-    """Publish the token to local clients while the server runs."""
+    """Publish the token to local clients while the server runs; close the envs after."""
     token = os.environ.get(security.TOKEN_ENV)
     port = os.environ.get(security.PORT_ENV)
-    if not token or not port:
-        yield
-        return
-    path = security.store_token(int(port), token)
-    logger.info("Worker token stored in %s", path)
+    if token and port:
+        path = security.store_token(int(port), token)
+        logger.info("Worker token stored in %s", path)
     try:
         yield
     finally:
-        security.remove_token(int(port), token)
+        if token and port:
+            security.remove_token(int(port), token)
+        await _close_all_envs()
 
 
 # FastAPI app. No CORS middleware: browsers must not be able to read any response.
@@ -271,6 +272,16 @@ def _close_env_soon(env: Any) -> None:
         future = asyncio.create_task(_close_env_async(env))
     _pending_closes.add(future)
     future.add_done_callback(_pending_closes.discard)
+
+
+async def _close_all_envs() -> None:
+    """Close every env, and wait: a sandbox outlives a server that exits first."""
+    _release_env("all")
+    pending = [
+        asyncio.wrap_future(close) if isinstance(close, concurrent.futures.Future) else close
+        for close in list(_pending_closes)
+    ]
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _close_env_async(env: Any) -> None:

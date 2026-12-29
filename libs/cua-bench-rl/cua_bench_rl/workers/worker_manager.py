@@ -31,6 +31,9 @@ import aiohttp
 
 from . import worker_security as security
 
+# How long a worker may take to close its sandboxes before it is killed (seconds).
+STOP_TIMEOUT = 60.0
+
 
 def _find_free_ports(n: int) -> List[int]:
     """Find N free ports by binding to port 0.
@@ -115,7 +118,7 @@ class WorkerHandle:
             try:
                 self.process.terminate()
                 try:
-                    self.process.wait(timeout=5)
+                    self.process.wait(timeout=STOP_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     # Force kill if graceful shutdown fails
                     self.process.kill()
@@ -302,8 +305,7 @@ async def cleanup_workers(workers: List[WorkerHandle]) -> None:
     Args:
         workers: List of WorkerHandle objects to stop
     """
-    for handle in workers:
-        handle.stop()
+    await asyncio.gather(*(asyncio.to_thread(handle.stop) for handle in workers))
 
 
 async def wait_for_workers(

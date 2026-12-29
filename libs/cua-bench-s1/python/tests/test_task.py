@@ -2,6 +2,7 @@
 validation of malformed tasks."""
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -248,3 +249,22 @@ def test_generated_dataset_hash_reproduces_across_processes(tmp_path):
     assert seen[0]["ids"] == seen[1]["ids"] == seen[2]["ids"], "task ids are not deterministic"
     assert seen[0]["hash"] == seen[1]["hash"] == seen[2]["hash"], (
         f"dataset_hash is not reproducible across processes: {[s['hash'] for s in seen]}")
+
+
+def test_jsonl_keeps_unicode_line_separators_inside_a_record(tmp_path):
+    from cua_bench_s1.datagen.external_bench_import import load_external_bench_jsonl
+
+    text = "first\u2028second\u2029third\x85fourth"
+    task = _make_task()
+    task.ax_tree = text
+    path = tmp_path / "tasks.jsonl"
+    save_jsonl([task], path)
+    assert load_jsonl(path)[0].ax_tree == text
+
+    record = {
+        "id": "r1", "state": text, "labels": ["yes", "no"], "expected": "yes",
+        "question": {"instructions": "Pick one", "criteria": {}},
+    }
+    external = tmp_path / "external.jsonl"
+    external.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert text in load_external_bench_jsonl(external)[0].ax_tree

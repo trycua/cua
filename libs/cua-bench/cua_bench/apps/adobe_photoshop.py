@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from typing import TYPE_CHECKING, Optional
 
+from ._shell import posix_path, windows_arg
 from .registry import App, install, launch, uninstall
 
 if TYPE_CHECKING:
@@ -51,6 +53,8 @@ class AdobePhotoshop(App):
         2. Required Windows components via winetricks
         3. Photoshop CS6 Portable (user must provide installer or use portable)
         """
+        prefix = posix_path(wine_prefix)
+
         # Install WINE and winetricks
         await self.session.run_command(
             "sudo dpkg --add-architecture i386 && "
@@ -60,11 +64,11 @@ class AdobePhotoshop(App):
         )
 
         # Create dedicated WINE prefix for Photoshop
-        await self.session.run_command(f"mkdir -p {wine_prefix}", check=False)
+        await self.session.run_command(f"mkdir -p {prefix}", check=False)
 
         # Initialize 64-bit WINE prefix
         await self.session.run_command(
-            f"WINEPREFIX={wine_prefix} WINEARCH=win64 wineboot --init",
+            f"WINEPREFIX={prefix} WINEARCH=win64 wineboot --init",
             check=False,
         )
         await asyncio.sleep(5)  # Wait for wineboot to complete
@@ -85,27 +89,27 @@ class AdobePhotoshop(App):
 
         for dep in deps:
             await self.session.run_command(
-                f"WINEPREFIX={wine_prefix} winetricks -q {dep}",
+                f"WINEPREFIX={prefix} winetricks -q {dep}",
                 check=False,
             )
             await asyncio.sleep(2)
 
         # Set Windows version to Windows 10 for better compatibility
         await self.session.run_command(
-            f"WINEPREFIX={wine_prefix} winetricks -q win10",
+            f"WINEPREFIX={prefix} winetricks -q win10",
             check=False,
         )
 
         # Create Photoshop directory
-        photoshop_dir = f"{wine_prefix}/drive_c/Program Files/Adobe/Photoshop"
-        await self.session.run_command(f'mkdir -p "{photoshop_dir}"', check=False)
+        photoshop_dir = posix_path(f"{wine_prefix}/drive_c/Program Files/Adobe/Photoshop")
+        await self.session.run_command(f"mkdir -p {photoshop_dir}", check=False)
 
         # Download Photoshop CS6 Portable (using a common portable distribution)
         # Note: In production, this would point to a legitimate source
         # For now, we'll set up the structure and user can copy files manually
         await self.session.run_command(
-            f'echo "Place Photoshop.exe and required files in {photoshop_dir}" > '
-            f'"{photoshop_dir}/README.txt"',
+            "echo 'Place Photoshop.exe and required files in this folder' > "
+            f"{photoshop_dir}/README.txt",
             check=False,
         )
 
@@ -115,31 +119,31 @@ class AdobePhotoshop(App):
 
         # Create launcher script
         launcher_script = f"""#!/bin/bash
-export WINEPREFIX="{wine_prefix}"
+export WINEPREFIX={prefix}
 export WINEDEBUG=-all
-cd "{photoshop_dir}"
+cd {photoshop_dir}
 wine64 Photoshop.exe "$@"
 """
 
         await self.session.run_command(
-            f"echo '{launcher_script}' > ~/Desktop/photoshop.sh && "
+            f"printf %s {shlex.quote(launcher_script)} > ~/Desktop/photoshop.sh && "
             f"chmod +x ~/Desktop/photoshop.sh",
             check=False,
         )
 
         if with_shortcut:
             # Create .desktop file for proper desktop integration
-            desktop_entry = f"""[Desktop Entry]
+            desktop_entry = """[Desktop Entry]
 Name=Adobe Photoshop CS6
 Comment=Image Editor (WINE)
-Exec=env WINEPREFIX={wine_prefix} wine64 "{photoshop_dir}/Photoshop.exe"
+Exec=sh -c "~/Desktop/photoshop.sh"
 Type=Application
 Categories=Graphics;2DGraphics;RasterGraphics;
 Icon=photoshop
 Terminal=false
 """
             await self.session.run_command(
-                f"echo '{desktop_entry}' > ~/.local/share/applications/photoshop.desktop && "
+                f"printf %s {shlex.quote(desktop_entry)} > ~/.local/share/applications/photoshop.desktop && "
                 f"cp ~/.local/share/applications/photoshop.desktop ~/Desktop/",
                 check=False,
             )
@@ -152,13 +156,16 @@ Terminal=false
         wine_prefix: str = "~/.wine-photoshop",
     ) -> None:
         """Launch Photoshop on Linux via WINE."""
-        photoshop_dir = f"{wine_prefix}/drive_c/Program Files/Adobe/Photoshop"
+        photoshop_dir = posix_path(f"{wine_prefix}/drive_c/Program Files/Adobe/Photoshop")
 
-        cmd = f"WINEPREFIX={wine_prefix} WINEDEBUG=-all " f'wine64 "{photoshop_dir}/Photoshop.exe"'
+        cmd = (
+            f"WINEPREFIX={posix_path(wine_prefix)} WINEDEBUG=-all "
+            f"wine64 {photoshop_dir}/Photoshop.exe"
+        )
 
         if file_path:
             # Convert Linux path to Windows path for WINE
-            cmd += f' "Z:{file_path}"'
+            cmd += f" {shlex.quote(f'Z:{file_path}')}"
 
         await self.session.run_command(f"{cmd} &", check=False)
         await asyncio.sleep(8)  # Photoshop takes longer to start via WINE
@@ -171,7 +178,7 @@ Terminal=false
     ) -> None:
         """Uninstall Photoshop from Linux."""
         await self.session.run_command(
-            f"rm -rf {wine_prefix} && "
+            f"rm -rf {posix_path(wine_prefix)} && "
             f"rm -f ~/Desktop/photoshop.sh && "
             f"rm -f ~/Desktop/photoshop.desktop && "
             f"rm -f ~/.local/share/applications/photoshop.desktop",
@@ -225,7 +232,7 @@ Terminal=false
         cmd = 'start "" "%ProgramFiles%\\Adobe\\Adobe Photoshop 2024\\Photoshop.exe"'
 
         if file_path:
-            cmd += f' "{file_path}"'
+            cmd += f" {windows_arg(file_path)}"
 
         await self.session.run_command(cmd, check=False)
         await asyncio.sleep(5)

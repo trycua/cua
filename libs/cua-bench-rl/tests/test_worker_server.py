@@ -6,6 +6,7 @@ This module tests:
 - The background timeout checker that reaps inactive environments
 """
 
+import asyncio
 import threading
 import time
 
@@ -412,3 +413,27 @@ class TestTimeoutChecker:
         _, env = idle_env
         _run_one_sweep(monkeypatch, now=time.time() + 3600)
         assert env.closed.wait(timeout=2.0), "released env was never closed"
+
+
+@pytest.mark.parametrize("token_published", [True, False])
+def test_server_shutdown_closes_active_envs(monkeypatch, tmp_path, token_published):
+    """A stopped worker leaves no sandbox running."""
+
+    class SlowEnv(_FakeEnv):
+        finished = False
+
+        async def close(self):
+            await asyncio.sleep(0.2)
+            self.finished = True
+
+    env = SlowEnv()
+    monkeypatch.setattr(worker_server, "make", lambda env_path, split: env)
+    (tmp_path / "main.py").touch()
+    monkeypatch.setenv("OSGYM_TASK_ROOTS", str(tmp_path))
+    if token_published:
+        monkeypatch.setenv("OSGYM_WORKER_PORT", "8001")
+    with make_client() as client:
+        assert client.post("/reset", json={"env_path": str(tmp_path)}).status_code == 200
+        assert not env.finished
+    assert env.finished
+    assert worker_server.active_envs == []

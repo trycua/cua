@@ -241,9 +241,10 @@ class FourBModel:
     named collection of low-rank deltas keyed by base-model module path, not
     a flat state dict for a model this package defines), so this module does
     not force it into `cua_s1.checkpoint`'s shape; it loads the adapter
-    directly via `peft.PeftModel.from_pretrained`, which already validates
-    that the adapter's on-disk weights are safetensors (PEFT does not save
-    or load pickled adapter weights).
+    directly via `peft.PeftModel.from_pretrained`. PEFT would download a path
+    that does not exist from the Hugging Face Hub and would load a pickled
+    `adapter_model.bin`, so `_resolve_adapter_path` first requires a local
+    directory with safetensors weights.
     """
 
     def __init__(
@@ -344,12 +345,17 @@ class FourBModel:
         checkpoint dir used in training/eval scripts), it is used as-is, so
         this stays backward compatible with callers that already pass a
         fully-resolved single-modality adapter path.
+
+        Raises `FileNotFoundError` unless the result is a local directory with
+        both adapter files.
         """
         root = Path(self.lora_adapter_path)
         per_modality = root / self.modality
-        if per_modality.is_dir() and (per_modality / "adapter_config.json").exists():
-            return per_modality
-        return root
+        adapter = per_modality if (per_modality / "adapter_config.json").is_file() else root
+        for name in ("adapter_config.json", "adapter_model.safetensors"):
+            if not (adapter / name).is_file():
+                raise FileNotFoundError(f"no {name} in the local LoRA adapter directory {adapter}")
+        return adapter
 
     def _ensure_loaded(self) -> None:
         if self._model is None:

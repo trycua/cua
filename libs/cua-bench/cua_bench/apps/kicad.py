@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from ._shell import posix_path, windows_arg
 from .registry import App, install, launch, uninstall
 
 if TYPE_CHECKING:
@@ -336,7 +338,7 @@ class KiCad(App):
             "stdout=open('/dev/null', 'w'), "
             "stderr=open('/dev/null', 'w'))"
         )
-        await self.session.run_command(f'python3 -c "{launch_script}"', check=False)
+        await self.session.run_command(f"python3 -c {shlex.quote(launch_script)}", check=False)
         await asyncio.sleep(15)
 
     @uninstall("linux")
@@ -376,7 +378,8 @@ class KiCad(App):
         if project_path:
             # Launch KiCad with project path (opens project)
             await self.session.run_command(
-                f'start "" "C:\\Program Files\\KiCad\\8.0\\bin\\kicad.exe" "{project_path}"',
+                'start "" "C:\\Program Files\\KiCad\\8.0\\bin\\kicad.exe" '
+                f"{windows_arg(project_path)}",
                 check=False,
             )
         else:
@@ -419,7 +422,7 @@ class KiCad(App):
         """Launch KiCad on macOS."""
         cmd = 'open -a "KiCad"'
         if project_path:
-            cmd += f' --args "{project_path}"'
+            cmd += f" --args {posix_path(project_path)}"
         await self.session.run_command(cmd, check=False)
         await asyncio.sleep(3)
 
@@ -451,11 +454,11 @@ class KiCad(App):
             RuntimeError: If the output file was not created.
         """
         result = await self.session.run_command(
-            f'kicad-cli sch export spice -o "{output_path}" "{schematic_path}"',
+            f"kicad-cli sch export spice -o {posix_path(output_path)} {posix_path(schematic_path)}",
             check=False,
         )
         verify = await self.session.run_command(
-            f'test -f "{output_path}" && echo FOUND || echo NOT_FOUND',
+            f"test -f {posix_path(output_path)} && echo FOUND || echo NOT_FOUND",
             check=False,
         )
         if _stdout(verify) != "FOUND":
@@ -472,7 +475,7 @@ class KiCad(App):
             Raw text content of the netlist.
         """
         result = await self.session.run_command(
-            f'cat "{netlist_path}"',
+            f"cat {posix_path(netlist_path)}",
             check=False,
         )
         return _stdout(result)

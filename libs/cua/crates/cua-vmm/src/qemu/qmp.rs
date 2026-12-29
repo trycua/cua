@@ -324,6 +324,24 @@ impl QmpClient {
         self.wait_migration(timeout).await
     }
 
+    /// Cancels a migration that runs and waits until it is over: one that
+    /// went on would stop the VM again when it completes.
+    pub async fn abandon_migration(&mut self, timeout: Duration) -> Result<()> {
+        self.execute("migrate_cancel", None).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let v = self.execute("query-migrate", None).await?;
+            // No status: there never was one.
+            if v.get("status").is_none() || migration_outcome(&v).is_some() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(VmmError::Qmp(format!("migration did not end: {v}")));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn wait_migration(&mut self, timeout: Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {

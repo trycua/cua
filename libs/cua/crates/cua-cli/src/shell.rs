@@ -81,10 +81,15 @@ pub async fn exec_with(
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
     let o = env.run(with_opts(command_of(argv), opts)).await?;
-    let written = write_through(out, &o.stdout)
-        .and_then(|()| write_through(&mut std::io::stderr(), &o.stderr));
-    if let Err(e) = written {
-        return output_failed(e);
+    // The command is over: a reader that left early does not change its status.
+    // Both streams are written, even when the first one cannot be.
+    for written in [
+        write_through(out, &o.stdout),
+        write_through(&mut std::io::stderr(), &o.stderr),
+    ] {
+        if let Err(e) = written {
+            output_failed(e)?;
+        }
     }
     if let Some((code, why)) = failure(&o.exit) {
         eprintln!("cua: {why}");
@@ -712,6 +717,43 @@ mod tests {
         let mut full = Unwritable(std::io::ErrorKind::StorageFull);
         let ended = exec(&env, &argv(&["echo", "hi"]), &mut full).await;
         assert!(ended.is_err(), "{ended:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_that_cannot_be_written_is_not_a_success() {
+        use std::io::ErrorKind;
+        let fx = fixtures::start_env(Some("t"), None).await;
+        let env = client(&fx.url).await;
+        // Stdin that stays open, so only the lost output can end `cat`.
+        for (kind, want) in [
+            (ErrorKind::BrokenPipe, Some(141)),
+            (ErrorKind::StorageFull, None),
+        ] {
+            let (mut keep, held) = tokio::io::duplex(64);
+            tokio::io::AsyncWriteExt::write_all(&mut keep, b"data\n")
+                .await
+                .unwrap();
+            let r = tokio::time::timeout(
+                Duration::from_secs(10),
+                stream(
+                    &env,
+                    &argv(&["cat"]),
+                    StreamOpts::default(),
+                    held,
+                    no_signals(),
+                    &mut Unwritable(kind),
+                    &mut Vec::new(),
+                ),
+            )
+            .await
+            .expect("the command ends when its output cannot be written");
+            assert_eq!(r.ok(), want, "{kind:?}");
+        }
+        let echo = argv(&["echo", "hi"]);
+        let mut full = Unwritable(ErrorKind::StorageFull);
+        assert!(exec(&env, &echo, &mut full).await.is_err());
+        let mut gone = Unwritable(ErrorKind::BrokenPipe);
+        assert_eq!(exec(&env, &echo, &mut gone).await.unwrap(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

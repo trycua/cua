@@ -4,7 +4,7 @@
 //! Installing Keyvault items into a Firefox profile: cookies into
 //! `cookies.sqlite` (`moz_cookies`, schema 16), localStorage into
 //! `storage/default/<origin>/ls/data.sqlite`, saved logins into `logins.json`
-//! encrypted under the profile's own `key4.db` master key.
+//! encrypted under the profile's own `key4.db` login key.
 //!
 //! The destination Firefox is not running (the import launches it after).
 //!
@@ -26,6 +26,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use cua_teleport_bundle::cookies::CookieItem;
+use cua_teleport_bundle::firefox_nss::{self, LoginKey};
 use cua_teleport_bundle::local_storage::LocalStorageItem;
 use cua_teleport_bundle::logins::LoginItem;
 
@@ -49,6 +50,9 @@ const LOGINS: &str = "logins.json";
 /// Firefox's own copy of `logins.json`, read back when that one is missing.
 const LOGINS_BACKUP: &str = "logins-backup.json";
 const UNDO_LOG: &str = ".cua-teleport-undo.json";
+
+/// The length of the only kind of key [`firefox_nss::encrypt_sdr`] writes with.
+const TDES_KEY_LEN: usize = 24;
 
 /// Held while a profile's stores and undo log change, so an import and a
 /// wipe on different threads never interleave.
@@ -556,11 +560,11 @@ fn uuid(rng: &mut impl rand::RngCore) -> String {
 }
 
 /// Saved logins into `profile/logins.json`, encrypted under the profile's own
-/// `key4.db` master key (empty master password). A profile with no `key4.db`
-/// yet, or with a master password, gets a notice and the logins wait: nothing
-/// is guessed and nothing is written. A login the profile already has for the
-/// same site and username is updated in place; a `logins.json` that cannot be
-/// read fails the import and stays as it is.
+/// `key4.db` 3DES key (empty master password). A profile with no `key4.db`
+/// yet, or with no 3DES key in it, gets a notice and the logins wait; one with
+/// a master password fails the import. Nothing is guessed. A login the profile
+/// already has for the same site and username is updated in place; a
+/// `logins.json` that cannot be read fails the import and stays as it is.
 pub fn install_logins(
     profile: &Path,
     items: &[LoginItem],
@@ -569,7 +573,7 @@ pub fn install_logins(
     if items.is_empty() {
         return Ok(0);
     }
-    let Some(master) = master_key(profile)? else {
+    let Some(keys) = login_keys(profile)? else {
         record.notices.push(
             "Saved passwords were not sent: Firefox here has no password key yet. Open it once in \
              this Space, then send the passwords again."
@@ -577,7 +581,16 @@ pub fn install_logins(
         );
         return Ok(0);
     };
-    let key_id = key_id(profile).unwrap_or_else(|| vec![0xf8; 16]);
+    // Firefox still opens 3DES logins after it has added an AES key. Any other
+    // key cut down to 24 bytes would seal a login Firefox can never open.
+    let Some(seal) = keys.iter().find(|k| k.key.len() == TDES_KEY_LEN) else {
+        record.notices.push(
+            "Saved passwords were not sent: Firefox here only has a newer kind of password key, \
+             which cannot be written to yet."
+                .into(),
+        );
+        return Ok(0);
+    };
     let _writes = profile_writes();
     let store = Path::new(LOGINS);
     let path = profile.join(store);
@@ -604,21 +617,14 @@ pub fn install_logins(
     for l in items {
         let mut iv = [0u8; 8];
         rand::RngCore::fill_bytes(&mut rng, &mut iv);
-        let user = cua_teleport_bundle::firefox_nss::encrypt_sdr(
-            &master,
-            &key_id,
-            &iv,
-            l.username.as_bytes(),
-        )
-        .map_err(perr)?;
+        let user = firefox_nss::encrypt_sdr(&seal.key, &seal.id, &iv, l.username.as_bytes())
+            .map_err(perr)?;
         rand::RngCore::fill_bytes(&mut rng, &mut iv);
-        let pass =
-            cua_teleport_bundle::firefox_nss::encrypt_sdr(&master, &key_id, &iv, &l.password)
-                .map_err(perr)?;
+        let pass = firefox_nss::encrypt_sdr(&seal.key, &seal.id, &iv, &l.password).map_err(perr)?;
         let logins = logins_mut(&mut doc)?;
         let same = logins.iter_mut().find_map(|e| {
             let guid = e["guid"].as_str()?.to_owned();
-            is_login_for(e, l, &master).then_some((guid, e))
+            is_login_for(e, l, &keys).then_some((guid, e))
         });
         let (guid, prior) = match same {
             Some((guid, e)) => {
@@ -656,11 +662,11 @@ pub fn install_logins(
 }
 
 /// True when `entry` is the web-form login for the same site and username.
-fn is_login_for(entry: &Value, item: &LoginItem, master: &[u8]) -> bool {
+fn is_login_for(entry: &Value, item: &LoginItem, keys: &[LoginKey]) -> bool {
     entry["hostname"] == item.origin.as_str()
         && entry["httpRealm"].is_null()
         && entry["encryptedUsername"].as_str().is_some_and(|user| {
-            cua_teleport_bundle::firefox_nss::decrypt_sdr(master, user)
+            firefox_nss::decrypt_sdr_with(keys, user)
                 .is_ok_and(|user| user.as_slice() == item.username.as_bytes())
         })
 }
@@ -950,18 +956,10 @@ fn open_key4(profile: &Path) -> Option<rusqlite::Connection> {
     })?
 }
 
-fn key_id(profile: &Path) -> Option<Vec<u8>> {
-    open_key4(profile)?
-        .query_row(
-            "SELECT a102 FROM nssPrivate WHERE a102 IS NOT NULL LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .ok()
-}
-
-/// The profile's login master key, `None` when it has no `key4.db`.
-fn master_key(profile: &Path) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+/// Every key in the profile's `key4.db` (empty master password), `None` when it
+/// has no `key4.db`. Firefox adds an AES key beside the 3DES one, under the same
+/// key id, and keeps the private keys of certificates in the same table.
+fn login_keys(profile: &Path) -> Result<Option<Vec<LoginKey>>> {
     let Some(conn) = open_key4(profile) else {
         return Ok(None);
     };
@@ -972,16 +970,30 @@ fn master_key(profile: &Path) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| perr(format!("Firefox key4.db has no password entry: {e}")))?;
-    let a11: Vec<u8> = conn
-        .query_row(
-            "SELECT a11 FROM nssPrivate WHERE a11 IS NOT NULL LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| perr(format!("Firefox key4.db has no login key: {e}")))?;
-    cua_teleport_bundle::firefox_nss::master_key(&salt, &item2, &a11, b"")
-        .map(Some)
-        .map_err(|e| perr(e.to_string()))
+    let mut st = conn
+        .prepare("SELECT a102, a11 FROM nssPrivate WHERE a11 IS NOT NULL")
+        .map_err(perr)?;
+    let rows = st
+        .query_map([], |r| {
+            let id = r.get::<_, Option<Vec<u8>>>(0)?;
+            Ok((id.unwrap_or_else(|| vec![0xf8; 16]), r.get(1)?))
+        })
+        .map_err(perr)?;
+    let mut keys = Vec::new();
+    let mut failed = None;
+    for row in rows {
+        let (id, a11): (Vec<u8>, Vec<u8>) = row.map_err(perr)?;
+        match firefox_nss::master_key(&salt, &item2, &a11, b"") {
+            Ok(key) => keys.push(LoginKey { id, key }),
+            // One damaged key leaves the others usable; a master password
+            // fails for all of them.
+            Err(e) => failed = Some(e),
+        }
+    }
+    if keys.is_empty() {
+        return Err(failed.map_or_else(|| perr("Firefox key4.db has no login key"), perr));
+    }
+    Ok(Some(keys))
 }
 
 #[cfg(test)]
@@ -1029,6 +1041,20 @@ mod tests {
             rusqlite::params![a11, vec![0xf8u8; 16]],
         )
         .unwrap();
+    }
+
+    const AES: [u8; 32] = [7; 32];
+
+    /// Another key in the `key4.db` of [`key4`], whose own row is 1.
+    fn add_key(profile: &Path, row: i64, key: &[u8], id: &[u8]) {
+        let (_, _, a11) = nss::key4_blobs(key, b"", true);
+        rusqlite::Connection::open(profile.join("key4.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO nssPrivate (id, a11, a102) VALUES (?1, ?2, ?3)",
+                rusqlite::params![row, a11, id],
+            )
+            .unwrap();
     }
 
     #[test]
@@ -1321,6 +1347,84 @@ mod tests {
 
     fn row(site: &str, user: &str, password: &str) -> (String, String, String) {
         (site.into(), user.into(), password.into())
+    }
+
+    /// Delivers to a profile that holds a login under each of its two keys: both
+    /// are updated in place, a new one opens with the 3DES key, and a wipe puts
+    /// the user's own back.
+    fn deliver_to_a_profile_with_two_keys(s: &Space) {
+        s.user_saves("{old}", "https://old.example", "ada", "own-old");
+        s.user_saves("{new}", "https://new.example", "ada", "own-new");
+        let mut doc = s.doc();
+        for (field, plain) in [
+            ("encryptedUsername", "ada"),
+            ("encryptedPassword", "own-new"),
+        ] {
+            doc["logins"][1][field] =
+                nss::sealed_field_aes(&AES, &[0xf8; 16], plain.as_bytes()).into();
+        }
+        std::fs::write(s.profile().join(LOGINS), doc.to_string()).unwrap();
+        let sent = [
+            login("https://old.example", "ada", "sent-old"),
+            login("https://new.example", "ada", "sent-new"),
+            login("https://added.example", "ada", "sent-added"),
+        ];
+        s.deliver("a", &sent, &[]);
+        let guids: Vec<_> = logins_of(&s.doc())
+            .iter()
+            .map(|e| e["guid"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(guids.len(), 3, "a login was saved twice: {guids:?}");
+        assert_eq!(guids[..2], ["{old}", "{new}"]);
+        // Opened with the 3DES key alone, as Firefox opens a 3DES login.
+        assert_eq!(
+            s.logins(),
+            [
+                row("https://old.example", "ada", "sent-old"),
+                row("https://new.example", "ada", "sent-new"),
+                row("https://added.example", "ada", "sent-added"),
+            ]
+        );
+        s.wipe_completely("a");
+        assert_eq!(s.doc()["logins"], doc["logins"]);
+    }
+
+    #[test]
+    fn logins_land_in_a_profile_whose_aes_key_comes_after_the_3des_one() {
+        let s = Space::new();
+        add_key(&s.profile(), 2, &AES, &[0xf8; 16]);
+        deliver_to_a_profile_with_two_keys(&s);
+    }
+
+    #[test]
+    fn logins_land_in_a_profile_whose_aes_key_comes_before_the_3des_one() {
+        let s = Space::new();
+        add_key(&s.profile(), 0, &AES, &[0xf8; 16]);
+        deliver_to_a_profile_with_two_keys(&s);
+    }
+
+    /// The private key of a certificate the user added sits in the same table.
+    #[test]
+    fn logins_are_not_sealed_with_a_certificates_private_key() {
+        let s = Space::new();
+        add_key(&s.profile(), 0, &[3; 121], &[9; 20]);
+        s.deliver("a", &[login("https://a.example", "ada", "pw")], &[]);
+        assert_eq!(s.logins(), [row("https://a.example", "ada", "pw")]);
+    }
+
+    #[test]
+    fn a_profile_with_only_an_aes_key_gets_a_notice_and_no_unreadable_login() {
+        let s = Space::new();
+        add_key(&s.profile(), 2, &AES, &[0xf8; 16]);
+        rusqlite::Connection::open(s.profile().join("key4.db"))
+            .unwrap()
+            .execute("DELETE FROM nssPrivate WHERE id = 1", [])
+            .unwrap();
+        let mut record = ImportRecord::default();
+        let sent = [login("https://a.example", "ada", "pw")];
+        assert_eq!(install_logins(&s.profile(), &sent, &mut record).unwrap(), 0);
+        assert!(record.notices[0].contains("newer kind of password key"));
+        assert!(!s.profile().join(LOGINS).exists());
     }
 
     #[test]

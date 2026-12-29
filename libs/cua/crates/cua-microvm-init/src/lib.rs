@@ -17,6 +17,7 @@
 //! on the host.
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -425,6 +426,26 @@ pub fn table_listens(table: &str, port: u16) -> bool {
     })
 }
 
+/// The gateway of the kernel's `ip=CLIENT:SERVER:GATEWAY:NETMASK:...`
+/// parameter in `cmdline`.
+pub fn kernel_gateway(cmdline: &str) -> Option<Ipv4Addr> {
+    cmdline
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("ip="))?
+        .split(':')
+        .nth(2)?
+        .parse()
+        .ok()
+        .filter(|gateway: &Ipv4Addr| !gateway.is_unspecified())
+}
+
+/// Whether a TCP connection to the init comes from the host: the user-mode
+/// network gives the ones it forwards the gateway's address, which no process
+/// in the guest has. Nothing is the host while the gateway is not known.
+pub fn is_host_peer(gateway: Option<Ipv4Addr>, peer: Option<Ipv4Addr>) -> bool {
+    gateway.is_some() && gateway == peer
+}
+
 /// `(blocks, block size)` of the ext4 filesystem whose superblock is `sb`
 /// (the 1024 bytes at offset 1024 of the device), `None` when it is not
 /// ext2/3/4.
@@ -714,5 +735,36 @@ mod tests {
         assert!(table_listens(table, 3211));
         assert!(!table_listens(table, 8080), "established, not listening");
         assert!(!table_listens(table, 22));
+    }
+
+    #[test]
+    fn only_the_gateway_is_the_host_on_tcp() {
+        let cmdline = "console=ttyS0 ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off \
+             cua.agent=tcp:3212 cua.key=abc cua.dns=10.0.2.3";
+        let gateway = kernel_gateway(cmdline);
+        let host = Ipv4Addr::new(10, 0, 2, 2);
+        assert_eq!(gateway, Some(host));
+        assert!(is_host_peer(gateway, Some(host)));
+        // A guest process: over loopback, or to the guest's own address.
+        assert!(!is_host_peer(gateway, Some(Ipv4Addr::LOCALHOST)));
+        assert!(!is_host_peer(gateway, Some(Ipv4Addr::new(10, 0, 2, 15))));
+        assert!(!is_host_peer(gateway, None));
+    }
+
+    #[test]
+    fn no_peer_is_the_host_without_a_gateway() {
+        for cmdline in [
+            "",
+            "quiet",
+            "ip=dhcp",
+            "ip=10.0.2.15",
+            "ip=10.0.2.15:::255.255.255.0::eth0:off",
+            "ip=10.0.2.15::0.0.0.0:255.255.255.0::eth0:off",
+        ] {
+            let gateway = kernel_gateway(cmdline);
+            assert_eq!(gateway, None, "{cmdline}");
+            assert!(!is_host_peer(gateway, None));
+            assert!(!is_host_peer(gateway, Some(Ipv4Addr::LOCALHOST)));
+        }
     }
 }

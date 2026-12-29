@@ -366,10 +366,13 @@ export class PostHogTelemetryClient {
     }
   }
 
+  /** Hand the counters to PostHog, which queues them until they are sent, and start again at zero. */
   private _captureCounters(): void {
-    if (Object.keys(this.counters).length > 0) {
+    const counters = this.counters;
+    this.counters = {};
+    if (Object.keys(counters).length > 0) {
       this._captureEvent('telemetry_counters', {
-        counters: { ...this.counters },
+        counters,
         duration: Date.now() / 1000 - this.startTime,
       });
     }
@@ -386,7 +389,6 @@ export class PostHogTelemetryClient {
     try {
       this._captureCounters();
       await this.posthogClient.flush();
-      this.counters = {};
       return true;
     } catch (error) {
       this.logger.debug(`Failed to flush telemetry: ${(error as Error)?.name ?? 'Error'}`);
@@ -426,7 +428,6 @@ export class PostHogTelemetryClient {
     if (!client) return;
     if (this._isActive()) {
       this._captureCounters();
-      this.counters = {};
     }
     this.initialized = false;
     this.posthogClient = undefined;

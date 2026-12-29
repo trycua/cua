@@ -1193,6 +1193,15 @@ async fn unavailable_readback_during_watch_clears_confirmation_and_marks_unprove
             },
         ),
         (
+            "during retry confirmation with focus retained",
+            TextField {
+                reloads: vec!["C:\\old"],
+                reload_after: 0,
+                silent_after: Some(3),
+                ..TextField::default()
+            },
+        ),
+        (
             "after second reload",
             TextField {
                 reloads: vec!["C:\\old"],

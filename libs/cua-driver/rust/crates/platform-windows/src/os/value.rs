@@ -76,13 +76,11 @@ impl Native {
                         if !Self::has_focus(target) {
                             return refuse("the control lost the keyboard focus");
                         }
-                        if crate::value_focus::user_input_changed(
+                        guard_watched_write(
                             input_before,
-                            crate::focus::last_input(),
-                        ) {
-                            return refuse("user input occurred while watching the value");
-                        }
-                        Ok(Dispatch::current().admit()?)
+                            guard.hwnd,
+                            "user input occurred while watching the value",
+                        )
                     })?;
                     let mode = ActualDelivery::Foreground;
                     let out = DeliveryOutcome::sent(ActionTransport::WindowsUiaValue, mode);
@@ -223,26 +221,23 @@ impl Native {
                 front,
                 el.in_web_content || crate::input::is_chromium_target_window(target.hwnd),
                 || {
+                    let sampled = crate::focus::last_input();
                     if !crate::win32::is_explorer_window(target.hwnd) {
                         return false;
                     }
-                    pre_walk_input = Some(crate::focus::last_input());
+                    pre_walk_input = Some(sampled);
                     el.is_explorer_address_bar()
                 },
                 || el.element_has_keyboard_focus(),
             )
             .then(|| pre_walk_input.flatten());
-            let (written, at) = write(&target, &value, front, still, || {
-                let Some(before) = pre_walk_input else {
-                    return Ok(());
-                };
-                if before.is_some() && crate::focus::last_input() != before {
-                    return Err(foreground_refused(
-                        HWND(target.hwnd as *mut _),
-                        "user input occurred before writing the value",
-                    ));
-                }
-                Ok(Dispatch::current().admit()?)
+            let (written, at) = write(&target, &value, front, still, || match pre_walk_input {
+                Some(before) => guard_watched_write(
+                    before,
+                    HWND(target.hwnd as *mut _),
+                    "user input occurred before writing the value",
+                ),
+                None => Ok(()),
             })?;
             let watch = matches!(written, Written::Accepted(_))
                 .then_some(watch_input)
@@ -351,6 +346,13 @@ fn write(
         Err(ValueRefused::Failed(refusal)) => return Err(refusal),
     };
     Ok((written, None))
+}
+
+fn guard_watched_write(before: Option<u32>, hwnd: HWND, why: &'static str) -> Result<(), Refusal> {
+    if crate::value_focus::user_input_changed(before, crate::focus::last_input()) {
+        return Err(foreground_refused(hwnd, why));
+    }
+    Ok(Dispatch::current().admit()?)
 }
 
 fn target_is_foreground(hwnd: u64) -> bool {

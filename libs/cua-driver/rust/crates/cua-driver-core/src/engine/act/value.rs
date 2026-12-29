@@ -87,8 +87,12 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         *sent = self
             .settle(os, again, read, watch, exact_text)
             .note("The app replaced the value on focus, so it was written again.");
-        if sent.record.effect == ActionEffect::Confirmed {
-            self.lost(os, sent, read, watch, WRITE_SETTLE);
+        match sent.record.effect {
+            ActionEffect::Confirmed => {
+                self.lost(os, sent, read, watch, WRITE_SETTLE);
+            }
+            ActionEffect::Unverifiable => mark_unverifiable(sent),
+            _ => {}
         }
     }
 
@@ -126,15 +130,19 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
                 true
             }
             Ok(None) if last.is_none() => {
-                sent.record.evidence.clear();
-                sent.record.effect = ActionEffect::Unverifiable;
-                if sent.record.committed != Some(ActionCommit::NotCommitted) {
-                    sent.record.committed = Some(ActionCommit::Unproven);
-                }
+                mark_unverifiable(sent);
                 false
             }
             _ => false,
         }
+    }
+}
+
+fn mark_unverifiable(sent: &mut DeliveryOutcome) {
+    sent.record.evidence.clear();
+    sent.record.effect = ActionEffect::Unverifiable;
+    if sent.record.committed != Some(ActionCommit::NotCommitted) {
+        sent.record.committed = Some(ActionCommit::Unproven);
     }
 }
 

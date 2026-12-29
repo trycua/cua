@@ -641,7 +641,12 @@ impl<O: Os> Session<O> {
             )
         {
             if let Some(check) = &self.driver.services.lock_probe {
-                check(&command.target.scope).map_err(ToolResult::from)?
+                let scope = if physical {
+                    command.target.scope
+                } else {
+                    crate::screen_lock::LockScope::Capture
+                };
+                check(&scope).map_err(ToolResult::from)?
             }
         }
         if physical && self.mode != PermissionMode::Unrestricted {

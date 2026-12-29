@@ -52,6 +52,7 @@ extern "C" {
 }
 
 use crate::event_cache::EventCache;
+use cua_driver_core::screen_lock::LockState;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -195,23 +196,19 @@ fn read_unlocked() -> Option<()> {
     (!read_screen_locked_live()).then_some(())
 }
 
-fn read_screen_locked_live() -> bool {
+fn session_dict_screen_locked(dict: &core_foundation::dictionary::CFDictionary) -> bool {
     use core_foundation::base::TCFType;
     use core_foundation::boolean::CFBoolean;
-    use core_foundation::dictionary::CFDictionary;
     use core_foundation::number::CFNumber;
     use core_foundation::string::CFString;
 
-    let raw = unsafe { CGSessionCopyCurrentDictionary() };
-    if raw.is_null() {
-        return false;
-    }
-    // SAFETY: the "Copy" function returns a +1 reference we now own.
-    let dict: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(raw) };
     let key = CFString::from_static_string("CGSSessionScreenIsLocked");
     let Some(value) = dict.find(key.as_CFTypeRef() as *const _) else {
         return false;
     };
+    if (*value).is_null() {
+        return false;
+    }
     let value = unsafe { core_foundation::base::CFType::wrap_under_get_rule(*value as _) };
     if let Some(flag) = value.downcast::<CFBoolean>() {
         return flag.into();
@@ -220,6 +217,19 @@ fn read_screen_locked_live() -> bool {
         .downcast::<CFNumber>()
         .and_then(|number| number.to_i64())
         .is_some_and(|number| number != 0)
+}
+
+fn read_screen_locked_live() -> bool {
+    use core_foundation::base::TCFType;
+    use core_foundation::dictionary::CFDictionary;
+
+    let raw = unsafe { CGSessionCopyCurrentDictionary() };
+    if raw.is_null() {
+        return false;
+    }
+    // SAFETY: the "Copy" function returns a +1 reference we now own.
+    let dict: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(raw) };
+    session_dict_screen_locked(&dict)
 }
 
 /// Whether the login session currently reports its screen as locked
@@ -242,18 +252,62 @@ fn read_screen_locked_live() -> bool {
 /// is empty or the app is unresponsive, or post-wake shield polling) call
 /// [`screen_locked_fresh`] or [`screen_locked_fresh_bounded`]. Returns `false`
 /// when the session dictionary is unavailable (no window-server session) or
-/// the key is absent, and returns `true` (fail-closed) if a live probe exceeds
-/// [`SCREEN_LOCK_PREWARM_TIMEOUT`] so callers never block indefinitely.
+/// the key is absent, and returns `true` (fail-closed) if a live probe cannot
+/// complete within [`SCREEN_LOCK_PREWARM_TIMEOUT`] so callers never block
+/// indefinitely. Callers that must distinguish an indeterminate probe from a
+/// confirmed lock (such as tool-entry refusal guards) should call
+/// [`lock_state`] instead so transient probe failures map to
+/// [`LockState::Unknown`] rather than `screen_locked`.
 pub fn screen_locked() -> bool {
-    let ttl = jittered_observer_ttl(SCREEN_LOCK_CACHE_TTL);
-    if UNLOCKED.cached(ttl).is_some() {
-        return false;
+    !matches!(
+        lock_state(),
+        LockState::Unlocked | LockState::Unavailable(_)
+    )
+}
+
+fn lock_state_from_probe(result: Result<bool, ScreenLockProbeError>) -> LockState {
+    match result {
+        Ok(false) => LockState::Unlocked,
+        Ok(true) => LockState::Locked("screen locked".into()),
+        Err(err) => LockState::Unknown(err.reason().into()),
     }
-    if !has_graphic_access() {
-        return false;
+}
+
+fn lock_state_with(
+    cache: &EventCache<()>,
+    ttl: Duration,
+    now: impl FnOnce() -> Instant,
+    has_graphic: impl FnOnce() -> bool,
+    install_observer: impl FnOnce() -> bool,
+    probe_fresh: impl FnOnce(Duration) -> Result<bool, ScreenLockProbeError>,
+) -> LockState {
+    if cache.cached_with(ttl, now).is_some() {
+        return LockState::Unlocked;
     }
-    install_screen_lock_observer();
-    screen_locked_fresh_bounded(SCREEN_LOCK_PREWARM_TIMEOUT).unwrap_or(true)
+    if !has_graphic() {
+        return LockState::Unlocked;
+    }
+    let _ = install_observer();
+    lock_state_from_probe(probe_fresh(SCREEN_LOCK_PREWARM_TIMEOUT))
+}
+
+/// Probe the login session's screen-lock state for admission guards.
+///
+/// Returns [`LockState::Unlocked`] on a warm cache hit, without graphic
+/// access, or when `CGSSessionScreenIsLocked` is false or absent;
+/// [`LockState::Locked`] only when `CGSSessionScreenIsLocked` explicitly reads
+/// true; and [`LockState::Unknown`] when the bounded probe times out, hits an
+/// already-stalled earlier probe, is superseded by a session notification, or
+/// cannot run its worker thread.
+pub fn lock_state() -> LockState {
+    lock_state_with(
+        &UNLOCKED,
+        jittered_observer_ttl(SCREEN_LOCK_CACHE_TTL),
+        Instant::now,
+        has_graphic_access,
+        install_screen_lock_observer,
+        screen_locked_fresh_result,
+    )
 }
 
 pub(crate) fn screen_locked_if_cached_with(
@@ -290,6 +344,29 @@ pub fn screen_locked_fresh() -> bool {
         return false;
     }
     UNLOCKED.refresh(read_unlocked).is_none()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScreenLockProbeError {
+    ZeroTimeout,
+    Stalled,
+    Superseded,
+    TimedOut,
+    Unavailable,
+}
+
+impl ScreenLockProbeError {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::ZeroTimeout => "screen-lock probe had zero remaining budget",
+            Self::Stalled => "an earlier screen-lock probe is still stalled",
+            Self::Superseded => {
+                "an earlier screen-lock probe was superseded by a session notification"
+            }
+            Self::TimedOut => "CGSessionCopyCurrentDictionary did not complete in time",
+            Self::Unavailable => "screen-lock probe worker could not run",
+        }
+    }
 }
 
 struct ScreenLockFlightState {
@@ -334,18 +411,21 @@ impl ScreenLockGate {
         self: &Arc<Self>,
         generation: u64,
         probe: F,
-    ) -> Option<Arc<ScreenLockFlight>>
+    ) -> Result<Arc<ScreenLockFlight>, ScreenLockProbeError>
     where
         F: FnOnce(Arc<AtomicBool>) -> bool + Send + 'static,
     {
         let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(flight) = slot.as_ref() {
             let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.stalled || flight.generation != generation {
-                return None;
+            if st.stalled {
+                return Err(ScreenLockProbeError::Stalled);
+            }
+            if flight.generation != generation {
+                return Err(ScreenLockProbeError::Superseded);
             }
             st.waiters = st.waiters.saturating_add(1);
-            return Some(Arc::clone(flight));
+            return Ok(Arc::clone(flight));
         }
         let flight = Arc::new(ScreenLockFlight {
             generation,
@@ -386,9 +466,9 @@ impl ScreenLockGate {
                 st.result = Some(answer);
                 worker_flight.done.notify_all();
             })
-            .ok()?;
+            .map_err(|_| ScreenLockProbeError::Unavailable)?;
         *slot = Some(Arc::clone(&flight));
-        Some(flight)
+        Ok(flight)
     }
 
     fn is_in_flight(&self) -> bool {
@@ -402,6 +482,43 @@ impl ScreenLockGate {
 static SCREEN_LOCK_GATE: LazyLock<Arc<ScreenLockGate>> =
     LazyLock::new(|| Arc::new(ScreenLockGate::new()));
 
+fn screen_locked_fresh_result_with<F>(
+    gate: &Arc<ScreenLockGate>,
+    has_graphic: bool,
+    generation: u64,
+    timeout: Duration,
+    probe: F,
+) -> Result<bool, ScreenLockProbeError>
+where
+    F: FnOnce(Arc<AtomicBool>) -> bool + Send + 'static,
+{
+    if !has_graphic {
+        return Ok(false);
+    }
+    if timeout.is_zero() {
+        return Err(ScreenLockProbeError::ZeroTimeout);
+    }
+    let flight = gate.join_or_start(generation, probe)?;
+    let st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut st, _) = flight
+        .done
+        .wait_timeout_while(st, timeout, |s| s.result.is_none())
+        .unwrap_or_else(|e| e.into_inner());
+    st.waiters = st.waiters.saturating_sub(1);
+    match st.result {
+        Some(Some(answer)) => Ok(answer),
+        Some(None) => Err(ScreenLockProbeError::Unavailable),
+        None => {
+            if st.waiters == 0 {
+                st.stalled = true;
+                flight.expired.store(true, Ordering::Release);
+            }
+            Err(ScreenLockProbeError::TimedOut)
+        }
+    }
+}
+
+#[cfg(test)]
 fn screen_locked_fresh_bounded_with<F>(
     gate: &Arc<ScreenLockGate>,
     has_graphic: bool,
@@ -412,29 +529,18 @@ fn screen_locked_fresh_bounded_with<F>(
 where
     F: FnOnce(Arc<AtomicBool>) -> bool + Send + 'static,
 {
-    if !has_graphic {
-        return Some(false);
+    screen_locked_fresh_result_with(gate, has_graphic, generation, timeout, probe).ok()
+}
+
+fn screen_locked_fresh_result(timeout: Duration) -> Result<bool, ScreenLockProbeError> {
+    if !has_graphic_access() {
+        return Ok(false);
     }
-    if timeout.is_zero() {
-        return None;
-    }
-    let flight = gate.join_or_start(generation, probe)?;
-    let st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut st, _) = flight
-        .done
-        .wait_timeout_while(st, timeout, |s| s.result.is_none())
-        .unwrap_or_else(|e| e.into_inner());
-    st.waiters = st.waiters.saturating_sub(1);
-    match st.result {
-        Some(answer) => answer,
-        None => {
-            if st.waiters == 0 {
-                st.stalled = true;
-                flight.expired.store(true, Ordering::Release);
-            }
-            None
-        }
-    }
+    let generation = UNLOCKED.generation();
+    screen_locked_fresh_result_with(&SCREEN_LOCK_GATE, true, generation, timeout, |expired| {
+        let in_time = || !expired.load(Ordering::Acquire);
+        UNLOCKED.refresh_if(in_time, read_unlocked).is_none()
+    })
 }
 
 /// Bounded version of [`screen_locked_fresh`] backed by a single-slot,
@@ -447,14 +553,7 @@ where
 /// zero, expires, panics, an earlier probe is stalled, or a lock-state
 /// invalidation advanced the generation while an earlier probe was running.
 pub(crate) fn screen_locked_fresh_bounded(timeout: Duration) -> Option<bool> {
-    if !has_graphic_access() {
-        return Some(false);
-    }
-    let generation = UNLOCKED.generation();
-    screen_locked_fresh_bounded_with(&SCREEN_LOCK_GATE, true, generation, timeout, |expired| {
-        let in_time = || !expired.load(Ordering::Acquire);
-        UNLOCKED.refresh_if(in_time, read_unlocked).is_none()
-    })
+    screen_locked_fresh_result(timeout).ok()
 }
 
 fn prewarm_screen_lock_cache_with(
@@ -625,6 +724,7 @@ mod tests {
     /// without crashing, with or without a window-server session.
     #[test]
     fn screen_lock_probe_does_not_abort() {
+        let _ = lock_state();
         let _ = screen_locked();
         let _ = screen_locked_fresh();
         let _ = screen_locked_cached_bounded(Duration::from_millis(50));
@@ -1340,5 +1440,204 @@ mod tests {
             jittered_observer_ttl_for_pid(Duration::MAX, 42),
             Duration::MAX
         );
+    }
+
+    #[test]
+    fn session_dict_screen_locked_parses_only_true_boolean_or_nonzero_number() {
+        use core_foundation::base::{kCFAllocatorDefault, CFType, TCFType};
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::dictionary::{
+            kCFTypeDictionaryKeyCallBacks, CFDictionary, CFDictionaryCreate,
+        };
+        use core_foundation::number::CFNumber;
+        use core_foundation::string::CFString;
+        use std::ffi::c_void;
+        use std::ptr;
+
+        let empty = CFDictionary::<CFString, CFType>::from_CFType_pairs(&[]).into_untyped();
+        assert!(!session_dict_screen_locked(&empty));
+
+        let key = CFString::from_static_string("CGSSessionScreenIsLocked");
+        let with_val =
+            |val: CFType| CFDictionary::from_CFType_pairs(&[(key.clone(), val)]).into_untyped();
+        assert!(!session_dict_screen_locked(&with_val(
+            CFBoolean::false_value().as_CFType()
+        )));
+        assert!(session_dict_screen_locked(&with_val(
+            CFBoolean::true_value().as_CFType()
+        )));
+        assert!(!session_dict_screen_locked(&with_val(
+            CFNumber::from(0i64).as_CFType()
+        )));
+        assert!(session_dict_screen_locked(&with_val(
+            CFNumber::from(1i64).as_CFType()
+        )));
+        assert!(session_dict_screen_locked(&with_val(
+            CFNumber::from(-1i64).as_CFType()
+        )));
+        assert!(!session_dict_screen_locked(&with_val(
+            CFString::from_static_string("true").as_CFType()
+        )));
+        assert!(!session_dict_screen_locked(&with_val(
+            CFString::from_static_string("1").as_CFType()
+        )));
+
+        // Null value pointer stored with raw value callbacks must return false safely.
+        let mut keys = [key.as_CFTypeRef()];
+        let mut vals = [ptr::null::<c_void>()];
+        let raw = unsafe {
+            CFDictionaryCreate(
+                kCFAllocatorDefault,
+                keys.as_mut_ptr(),
+                vals.as_mut_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                ptr::null(),
+            )
+        };
+        assert!(!raw.is_null());
+        let null_dict: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(raw) };
+        assert!(!session_dict_screen_locked(&null_dict));
+    }
+
+    #[test]
+    fn lock_state_reports_unknown_instead_of_locked_when_probe_is_indeterminate() {
+        use std::sync::mpsc;
+
+        let cache = EventCache::new();
+        let t0 = Instant::now();
+        let ttl = SCREEN_LOCK_CACHE_TTL;
+
+        // Warm unlocked cache returns Unlocked without probing.
+        cache.seed_for_test(true, Some(((), t0)));
+        assert_eq!(
+            lock_state_with(
+                &cache,
+                ttl,
+                || t0 + Duration::from_secs(1),
+                || panic!("warm hit must not query graphic access"),
+                || panic!("warm hit must not install observer"),
+                |_| panic!("warm hit must not probe"),
+            ),
+            LockState::Unlocked
+        );
+
+        // Without graphic access, returns Unlocked without installing or probing.
+        cache.invalidate();
+        assert_eq!(
+            lock_state_with(
+                &cache,
+                ttl,
+                || t0,
+                || false,
+                || panic!("headless must not install observer"),
+                |_| panic!("headless must not probe"),
+            ),
+            LockState::Unlocked
+        );
+
+        // Explicit live results map cleanly to Unlocked and Locked.
+        assert_eq!(lock_state_from_probe(Ok(false)), LockState::Unlocked);
+        assert!(matches!(
+            lock_state_from_probe(Ok(true)),
+            LockState::Locked(_)
+        ));
+
+        // Indeterminate gate outcomes (timeout, stalled slot from a tight-deadline
+        // caller, generation mismatch from an in-flight notification, and worker
+        // panic) all map to LockState::Unknown rather than LockState::Locked.
+        let gate = Arc::new(ScreenLockGate::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let gate_bg = Arc::clone(&gate);
+        let tight_caller = std::thread::spawn(move || {
+            screen_locked_fresh_result_with(
+                &gate_bg,
+                true,
+                1,
+                Duration::from_millis(5),
+                move |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                    false
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let timed_out = lock_state_from_probe(tight_caller.join().unwrap());
+        assert_eq!(
+            timed_out,
+            LockState::Unknown(ScreenLockProbeError::TimedOut.reason().into())
+        );
+
+        // A follow-up entry probe with the full 5 s budget hitting the stalled slot
+        // must report Unknown (stalled), not Locked.
+        let stalled = lock_state_with(
+            &cache,
+            ttl,
+            || t0,
+            || true,
+            || true,
+            |budget| {
+                assert_eq!(budget, SCREEN_LOCK_PREWARM_TIMEOUT);
+                screen_locked_fresh_result_with(&gate, true, 1, budget, |_| {
+                    panic!("stalled gate must fail fast without spawning");
+                })
+            },
+        );
+        assert_eq!(
+            stalled,
+            LockState::Unknown(ScreenLockProbeError::Stalled.reason().into())
+        );
+        let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gate.is_in_flight() {
+            assert!(Instant::now() < deadline, "gate did not reopen");
+            std::thread::yield_now();
+        }
+
+        // A generation bump while a healthy flight is in progress yields Unknown
+        // (superseded), not Locked.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate_bg = Arc::clone(&gate);
+        let in_flight = std::thread::spawn(move || {
+            screen_locked_fresh_result_with(&gate_bg, true, 2, Duration::from_secs(2), move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                false
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let superseded = lock_state_from_probe(screen_locked_fresh_result_with(
+            &gate,
+            true,
+            3,
+            Duration::from_secs(2),
+            |_| panic!("superseded check must not spawn"),
+        ));
+        assert_eq!(
+            superseded,
+            LockState::Unknown(ScreenLockProbeError::Superseded.reason().into())
+        );
+        let _ = release_tx.send(());
+        assert_eq!(in_flight.join().unwrap(), Ok(false));
+
+        // A panicking probe worker yields Unknown (unavailable), not Locked.
+        let panicked = lock_state_from_probe(screen_locked_fresh_result_with(
+            &gate,
+            true,
+            4,
+            Duration::from_secs(2),
+            |_| panic!("simulated probe panic"),
+        ));
+        assert_eq!(
+            panicked,
+            LockState::Unknown(ScreenLockProbeError::Unavailable.reason().into())
+        );
+        assert!(cache.kept().is_none());
     }
 }

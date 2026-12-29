@@ -381,7 +381,12 @@ pub(crate) fn encode<S: crate::observations::SnapshotPayload>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{action_record::RequestedDelivery, lanes, screen_lock::LockScope, wire::Operation};
+    use crate::{
+        action_record::RequestedDelivery,
+        lanes,
+        screen_lock::{admit, LockScope, LockState},
+        wire::Operation,
+    };
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -424,6 +429,59 @@ mod tests {
         assert_eq!(
             *probes.lock().unwrap(),
             ["lock", "prompt", "lock", "prompt"]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_state_tools_probe_lock_with_capture_scope() {
+        let mut wire = Wire::new();
+        wire.mode = crate::restrictions::PermissionMode::Standard;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_probe = Arc::clone(&seen);
+        wire.lock_probe = Some(Arc::new(move |&scope| {
+            seen_probe.lock().unwrap().push(scope);
+            admit(scope, &LockState::Unknown("probe stalled".into()), None)
+                .map_err(crate::os::Refusal::from)
+        }));
+        for op in [
+            Operation::Window,
+            Operation::Desktop,
+            Operation::WindowReport,
+            Operation::Scroll,
+        ] {
+            wire.register_handler(
+                op.definition(cua_driver_contract::Platform::Macos),
+                |_| async { ToolResult::text("ok") },
+            );
+        }
+
+        for (name, args) in [
+            ("get_window_state", json!({"pid": 42, "window_id": 7})),
+            ("get_desktop_state", json!({})),
+            ("debug_window_info", json!({"pid": 42})),
+        ] {
+            let result = wire.invoke(name, args).await;
+            assert_ne!(result.is_error, Some(true), "{name}: {result:?}");
+        }
+        let scroll = wire
+            .invoke(
+                "scroll",
+                json!({"pid": 42, "window_id": 7, "direction": "down"}),
+            )
+            .await;
+        assert_eq!(scroll.is_error, Some(true));
+        let structured = scroll.structured_content.unwrap();
+        assert_eq!(structured["code"], "foreground_unavailable");
+        assert_ne!(structured["code"], "screen_locked");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                LockScope::Capture,
+                LockScope::Capture,
+                LockScope::Capture,
+                LockScope::TargetBoundInput,
+            ]
         );
     }
 

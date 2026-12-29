@@ -7,14 +7,9 @@ info () { printf "%b%s%b" "\E[1;34m❯ \E[1;36m" "${1:-}" "\E[0m\n"; }
 error () { printf "%b%s%b" "\E[1;31m❯ " "ERROR: ${1:-}" "\E[0m\n" >&2; }
 warn () { printf "%b%s%b" "\E[1;31m❯ " "Warning: ${1:-}" "\E[0m\n" >&2; }
 
-# Kill any existing ADB server and emulator processes
-info "Cleaning up any existing ADB/emulator processes..."
-adb kill-server 2>/dev/null || true
-pkill -f "qemu-system" 2>/dev/null || true
-sleep 2
-
-# Start ADB server
+# Restart the ADB server
 info "Starting ADB server..."
+adb kill-server 2>/dev/null || true
 adb start-server
 
 # Start the original docker-android entrypoint in background
@@ -36,6 +31,13 @@ info "Waiting for emulator to be ready..."
 counter=0
 timeout=600
 while [ $counter -lt $timeout ]; do
+    if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+        status=0
+        wait "$EMULATOR_PID" || status=$?
+        error "The emulator exited (status $status) before it was ready"
+        exit "$((status ? status : 1))"
+    fi
+
     # Check if emulator device is listed
     emulator_found=$(adb devices 2>/dev/null | grep -c "emulator" 2>/dev/null || echo "0")
     # Strip whitespace and ensure it's a valid integer
@@ -77,12 +79,13 @@ fi
 
 sleep 5
 
-if adb shell pm list packages | grep -q "com.example.cua.wallpaper"; then
+# Read the whole list first: grep -q would end the pipe early and fail it.
+packages=$(adb shell pm list packages) || packages=""
+if [[ "$packages" == *com.example.cua.wallpaper* ]]; then
     info "✓ Wallpaper Manager already installed"
 else
     info "Installing wallpaper-manager.apk..."
-    adb install -r /opt/apks/wallpaper-manager.apk
-    if [ $? -eq 0 ]; then
+    if adb install -r /opt/apks/wallpaper-manager.apk; then
         info "✓ Wallpaper Manager installed successfully"
     else
         warn "✗ Failed to install Wallpaper Manager APK"

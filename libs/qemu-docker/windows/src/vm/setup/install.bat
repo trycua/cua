@@ -24,8 +24,7 @@ powershell -ExecutionPolicy Bypass -File "%ScriptFolder%\setup.ps1" >> %LogFile%
 
 if %ERRORLEVEL% neq 0 (
     echo An error occurred. See %LogFile% for details.
-) else (
-    echo PowerShell script has completed successfully.
+    exit /b 1
 )
 
-echo PowerShell script has completed.
+echo PowerShell script has completed successfully.

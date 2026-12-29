@@ -1,5 +1,17 @@
 #!/usr/bin/env bash
 
+# The timeout covers a VM that has an address but does not answer yet.
+SSH_OPTIONS=(-q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
+    -o ConnectTimeout=10)
+
+# Run a command that can take long. bash runs traps only between foreground
+# commands or during `wait`, so without this `docker stop` would kill the
+# container before cleanup could stop the VM.
+interruptible() {
+    "$@" <&0 &
+    wait $!
+}
+
 # Function to wait for SSH to become available
 wait_for_ssh() {
     local host_ip=$1
@@ -17,7 +29,7 @@ wait_for_ssh() {
     while true; do
         # Try to connect via SSH
         # Add -q for completely silent operation, redirect stderr to /dev/null
-        sshpass -p "$password" ssh -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$user@$host_ip" "exit" 2>/dev/null
+        interruptible sshpass -p "$password" ssh "${SSH_OPTIONS[@]}" "$user@$host_ip" "exit" 2>/dev/null
 
         # Check the exit status of the SSH command
         if [ $? -eq 0 ]; then
@@ -38,7 +50,7 @@ wait_for_ssh() {
         if [ "${LUMIER_DEBUG:-0}" == "1" ]; then
             echo "SSH not ready. Retrying in $retry_interval seconds... (Attempt $retry_count)"
         fi
-        sleep $retry_interval
+        interruptible sleep "$retry_interval"
     done
 }
 
@@ -82,44 +94,24 @@ execute_remote_script() {
         echo "[DEBUG] Executing $script_path on $user@$host"
     fi
 
-    if ! sshpass -p "$password" ssh -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$user@$host" "bash -s" 2>"$errors" <<<"$script_content"; then
+    if ! interruptible sshpass -p "$password" ssh "${SSH_OPTIONS[@]}" "$user@$host" "bash -s" 2>"$errors" <<<"$script_content"; then
         echo "Failed to execute script on remote host $host." >&2
         return 1
     fi
 }
 
+# Print a top-level field of a JSON object: nothing if it is missing or null, or
+# if the input is not a JSON object.
 extract_json_field() {
-    local field_name=$1
-    local input=$2
-    local result=""
-    
-    # First attempt with jq if available (most reliable JSON parsing)
-    if command -v jq &> /dev/null; then
-        # Use jq for reliable JSON parsing
-        result=$(echo "$input" | jq -r ".$field_name // empty" 2>/dev/null)
-        if [[ -n "$result" ]]; then
-            echo "$result"
-            return 0
-        fi
-    fi
-    
-    # Fallback to grep-based approach with improvements
-    # First try for quoted string values
-    result=$(echo "$input" | tr -d '\n' | grep -o "\"$field_name\"\s*:\s*\"[^\"]*\"" | sed -E 's/.*":\s*"(.*)"$/\1/')
-    if [[ -n "$result" ]]; then
-        echo "$result"
-        return 0
-    fi
-    
-    # Try for non-quoted values (numbers, true, false, null)
-    result=$(echo "$input" | tr -d '\n' | grep -o "\"$field_name\"\s*:\s*[^,}]*" | sed -E 's/.*":\s*(.*)$/\1/')
-    if [[ -n "$result" ]]; then
-        echo "$result"
-        return 0
-    fi
-    
-    # Return empty string if field not found
-    echo ""
+    printf '%s' "$2" | python3 -c '
+import json, sys
+try:
+    value = json.load(sys.stdin).get(sys.argv[1])
+except (ValueError, AttributeError):
+    value = None
+if value is not None:
+    print(value if isinstance(value, str) else json.dumps(value))
+' "$1"
 }
 
 extract_json_field_from_file() {

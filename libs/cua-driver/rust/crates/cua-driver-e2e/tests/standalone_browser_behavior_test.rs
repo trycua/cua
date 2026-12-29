@@ -8,7 +8,7 @@
 //! on interactive desktops where the requested browser is installed.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -543,22 +543,73 @@ fn browser_http_json(port: u16, path: &str) -> Result<serde_json::Value, String>
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     )
     .map_err(|error| format!("request harness CDP endpoint {path}: {error}"))?;
-    let mut response = Vec::new();
-    if let Err(error) = stream.read_to_end(&mut response) {
-        if !matches!(
-            error.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ) {
-            return Err(format!("read harness CDP endpoint {path}: {error}"));
+    read_browser_http_json(stream)
+        .map_err(|error| format!("read harness CDP endpoint {path}: {error}"))
+}
+
+fn read_browser_http_json(stream: impl Read) -> io::Result<serde_json::Value> {
+    // Chromium can keep a discovery connection open despite Connection: close.
+    // Waiting for EOF then costs a full socket timeout on every /json/list poll.
+    let mut reader = BufReader::new(stream);
+    let mut length = None;
+    for line in reader.by_ref().lines() {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<u64>().map_err(io::Error::other)?);
+            }
         }
     }
-    let body_start = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| index + 4)
-        .ok_or_else(|| format!("CDP endpoint {path} returned no HTTP headers"))?;
-    serde_json::from_slice(&response[body_start..])
-        .map_err(|error| format!("parse CDP endpoint {path}: {error}"))
+    let mut body = Vec::new();
+    let mut payload = reader.take(length.unwrap_or(u64::MAX));
+    match payload.read_to_end(&mut body) {
+        Ok(_) if length.is_some() && payload.limit() != 0 => {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        // Keep the old timeout fallback only for responses without a length.
+        Err(e)
+            if length.is_none()
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    serde_json::from_slice(&body).map_err(io::Error::other)
+}
+
+#[test]
+fn browser_discovery_finishes_at_content_length_without_waiting_for_eof() {
+    struct StillOpen;
+    impl Read for StillOpen {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("read past the complete CDP response")
+        }
+    }
+
+    let headers = b"HTTP/1.1 200 OK\r\nContent-Length:2\r\n\r\n";
+    let response = headers.as_slice().chain(b"[]".as_slice()).chain(StillOpen);
+    assert_eq!(
+        read_browser_http_json(response).unwrap(),
+        serde_json::json!([])
+    );
+    let truncated = b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n[]";
+    assert_eq!(
+        read_browser_http_json(truncated.as_slice())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+
+    let closed = b"HTTP/1.0 200 OK\r\n\r\n{}";
+    assert_eq!(
+        read_browser_http_json(closed.as_slice()).unwrap(),
+        serde_json::json!({})
+    );
 }
 
 fn browser_endpoint_url(port: u16) -> String {

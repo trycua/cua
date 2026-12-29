@@ -505,6 +505,9 @@ fn host_has_copy(row: &Row, spaces: &[cua_proto::env::v1::HostSpace]) -> bool {
 /// it.
 const CHECK_EVERY: Duration = Duration::from_secs(15);
 
+/// Durable Spaces the loop works on at once.
+const STEPS_AT_ONCE: usize = 16;
+
 impl Coordinator {
     async fn durable_lock(&self, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let m = {
@@ -675,7 +678,19 @@ impl Coordinator {
                 };
                 self.audit("durable", "coordinator", &row.name, &detail)
                     .await;
-                let row = self.durable_save(row).await?;
+                let (node, copy) = (row.node.clone(), row.copy_ref());
+                let row = match self.durable_save(row).await {
+                    Ok(row) => row,
+                    Err(e) => {
+                        // Another machine coordinates now, or this one is
+                        // stopping: the record still names the copy before,
+                        // so nobody would ever delete this one.
+                        if let Some((_, link)) = self.node_way(&node) {
+                            self.delete_copy(&node, &link, &copy).await;
+                        }
+                        return Err(e);
+                    }
+                };
                 if row.generation > 1 {
                     super::telemetry::space_recreated(
                         &row.name,
@@ -945,6 +960,8 @@ impl Coordinator {
     /// leftover copies.
     pub(crate) async fn durable_loop(self: Arc<Self>) {
         let mut checked: HashMap<String, i64> = HashMap::new();
+        let busy = super::Busy::default();
+        let gate = Arc::new(tokio::sync::Semaphore::new(STEPS_AT_ONCE));
         loop {
             tokio::select! {
                 _ = self.stop.cancelled() => return,
@@ -957,69 +974,87 @@ impl Coordinator {
                     continue;
                 }
             };
+            let now = now_ms();
+            checked.retain(|name, _| rows.iter().any(|r| &r.name == name));
             for row in rows {
-                let name = row.name.clone();
-                let _g = self.durable_lock(&name).await;
-                // Fresh under the lock.
-                let Ok(Some(row)) = self.durable_load(&name).await else {
+                // One that takes minutes (a create) holds back no other.
+                let Some(busy) = busy.enter(&row.name) else {
                     continue;
                 };
-                let row = if row.stale.is_empty() {
-                    row
-                } else {
-                    let before = row.stale.len();
-                    let r = self.durable_clean(row).await;
-                    if r.stale.len() != before {
-                        match self.durable_save(r).await {
-                            Ok(r) => r,
-                            Err(_) => continue,
-                        }
-                    } else {
-                        r
+                let last = checked.entry(row.name.clone()).or_default();
+                let check = now - *last >= CHECK_EVERY.as_millis() as i64;
+                if check {
+                    *last = now;
+                }
+                let (me, gate) = (self.clone(), gate.clone());
+                tokio::spawn(async move {
+                    let _busy = busy;
+                    let _permit = gate.acquire_owned().await;
+                    if !me.stop.is_cancelled() {
+                        me.durable_step(&row.name, check).await;
                     }
-                };
-                match row.state.as_str() {
-                    state::DELETED => {
-                        if row.stale.is_empty() {
-                            let _ = self.durable_remove(&name).await;
-                        }
-                    }
-                    state::PENDING => {
-                        let elsewhere = row.generation > 0;
-                        let allow_same = !row.stale.iter().any(|(n, _)| n == &row.node);
-                        // `durable_clean` already ran above; prefer another
-                        // host first, then allow the previous host back only
-                        // once no uncleaned stale copy remains on it.
-                        let _ = self.durable_place(row, elsewhere, allow_same).await;
-                    }
-                    _ => {
-                        let way = self.node_way(&row.node);
-                        let gone = matches!(&way, None | Some((Health::Down, _)));
-                        if gone {
-                            tracing::warn!(space = %name, node = %row.node, "durable Space's host is down: creating it again elsewhere");
-                            let mut r = row;
-                            r.stale.push((r.node.clone(), r.copy_ref()));
-                            // Keep the old host excluded on this tick so a
-                            // concurrent recovery runs `durable_clean` first.
-                            let _ = self.durable_place(r, true, false).await;
-                            continue;
-                        }
-                        // A setup a restart interrupted runs again.
-                        self.durable_setup_spawn(&row);
-                        let now = now_ms();
-                        let last = checked.get(&name).copied().unwrap_or(0);
-                        if now - last < CHECK_EVERY.as_millis() as i64 {
-                            continue;
-                        }
-                        checked.insert(name.clone(), now);
-                        if let Some((Health::Up, link)) = way
-                            && let Ok(host) = link.host().await
-                            && !host_has_copy(&row, &host.spaces)
-                        {
-                            tracing::warn!(space = %name, node = %row.node, "durable Space is gone from its host: creating it again");
-                            let _ = self.durable_place(row, false, true).await;
-                        }
-                    }
+                });
+            }
+        }
+    }
+
+    /// Looks at durable Space `name` once and acts; `check`: also asks its
+    /// host whether it still has it.
+    async fn durable_step(&self, name: &str, check: bool) {
+        let _g = self.durable_lock(name).await;
+        // Fresh under the lock.
+        let Ok(Some(row)) = self.durable_load(name).await else {
+            return;
+        };
+        let row = if row.stale.is_empty() {
+            row
+        } else {
+            let before = row.stale.len();
+            let r = self.durable_clean(row).await;
+            if r.stale.len() != before {
+                match self.durable_save(r).await {
+                    Ok(r) => r,
+                    Err(_) => return,
+                }
+            } else {
+                r
+            }
+        };
+        match row.state.as_str() {
+            state::DELETED => {
+                if row.stale.is_empty() {
+                    let _ = self.durable_remove(name).await;
+                }
+            }
+            state::PENDING => {
+                let elsewhere = row.generation > 0;
+                let allow_same = !row.stale.iter().any(|(n, _)| n == &row.node);
+                // `durable_clean` already ran above; prefer another host
+                // first, then allow the previous host back only once no
+                // uncleaned stale copy remains on it.
+                let _ = self.durable_place(row, elsewhere, allow_same).await;
+            }
+            _ => {
+                let way = self.node_way(&row.node);
+                let gone = matches!(&way, None | Some((Health::Down, _)));
+                if gone {
+                    tracing::warn!(space = %name, node = %row.node, "durable Space's host is down: creating it again elsewhere");
+                    let mut r = row;
+                    r.stale.push((r.node.clone(), r.copy_ref()));
+                    // Keep the old host excluded on this tick so a
+                    // concurrent recovery runs `durable_clean` first.
+                    let _ = self.durable_place(r, true, false).await;
+                    return;
+                }
+                // A setup a restart interrupted runs again.
+                self.durable_setup_spawn(&row);
+                if check
+                    && let Some((Health::Up, link)) = way
+                    && let Ok(host) = link.host().await
+                    && !host_has_copy(&row, &host.spaces)
+                {
+                    tracing::warn!(space = %name, node = %row.node, "durable Space is gone from its host: creating it again");
+                    let _ = self.durable_place(row, false, true).await;
                 }
             }
         }

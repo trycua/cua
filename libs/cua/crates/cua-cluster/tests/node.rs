@@ -385,6 +385,86 @@ async fn a_restart_mid_job_ends_it_with_error() {
     assert_eq!(st.jobs_running, 0);
 }
 
+/// A Space that cannot be removed after a restart holds up neither the other
+/// interrupted jobs nor, after a while, the host.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_removal_after_a_restart_does_not_hold_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = String::new();
+    for (seq, id) in [(1, "stuck"), (2, "other")] {
+        let running = cua_cluster::ledger::JobRecord {
+            job_id: id.into(),
+            attempt: 1,
+            seq,
+            space: format!("{id}-1"),
+            accepted_at_ms: 1,
+            ..Default::default()
+        };
+        ledger += &serde_json::to_string(&running).unwrap();
+        ledger.push('\n');
+    }
+    std::fs::write(dir.path().join("ledger.jsonl"), ledger).unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    wait_state(&jobs, "other", "error").await;
+    assert_eq!(jobs.get("stuck").unwrap().state().as_str(), "running");
+    let early = jobs.run_batch(vec![spec("new", 1, &["echo"])], "s").await;
+    assert_eq!(early[0].outcome, "rejected");
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    wait_state(&jobs, "stuck", "error").await;
+    let late = jobs.run_batch(vec![spec("new", 1, &["echo"])], "s").await;
+    assert_eq!(late[0].outcome, "accepted", "{}", late[0].reason);
+}
+
+/// An executor that panics ends that job with `error` and gives back what
+/// the job held.
+#[tokio::test]
+async fn a_panic_in_the_executor_ends_the_job_and_frees_its_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let jobs = NodeJobs::open(config(dir.path(), 1), Arc::new(exec.clone())).unwrap();
+    jobs.run_batch(vec![spec("p", 1, &["panic"])], "s").await;
+    wait_state(&jobs, "p", "error").await;
+    assert_eq!(jobs.status().jobs_running, 0);
+    assert_eq!(exec.seen.lock().unwrap().removed.len(), 1);
+    let next = jobs.run_batch(vec![spec("n", 1, &["echo"])], "s").await;
+    assert_eq!(next[0].outcome, "accepted", "{}", next[0].reason);
+}
+
+/// The disk failed while a job ended, then works again: the host takes jobs
+/// again on its own. Nothing else writes the ledger of a host that refuses
+/// every job.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_takes_jobs_again_once_its_disk_works() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger.jsonl");
+    // A FIFO whose reader is gone: every write fails.
+    let made = std::process::Command::new("mkfifo").arg(&ledger).status();
+    assert!(made.unwrap().success());
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&ledger)
+        .unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    drop(reader);
+    jobs.cancel("gone", 1, "x").await;
+    let r = jobs.run_batch(vec![spec("a", 1, &["echo"])], "s").await;
+    assert_eq!(r[0].outcome, "rejected");
+    assert!(r[0].reason.contains("job ledger"), "{}", r[0].reason);
+    std::fs::write(dir.path().join("fixed"), b"").unwrap();
+    std::fs::rename(dir.path().join("fixed"), &ledger).unwrap();
+    for _ in 0..1000 {
+        if jobs.status().problem.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let r = jobs.run_batch(vec![spec("a", 1, &["echo"])], "s").await;
+    assert_eq!(r[0].outcome, "accepted", "{}", r[0].reason);
+}
+
 /// Job failures keep their kind: a non-zero exit is `failed`, a Space that
 /// does not start is `error`.
 #[tokio::test]

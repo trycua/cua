@@ -328,6 +328,26 @@ fn field<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
+/// Runs a container engine command for at most `limit` (`TimedOut` after
+/// that). The command is stopped when it runs over, and when the caller stops
+/// waiting: one left behind would go on changing the guest.
+async fn engine_output(
+    limit: Duration,
+    command: &mut tokio::process::Command,
+) -> std::io::Result<std::process::Output> {
+    tokio::time::timeout(limit, command.kill_on_drop(true).output())
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+fn engine_error(engine: &str, what: &str, e: std::io::Error) -> CuaError {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        CuaError::Timeout(format!("overlay {what}: {engine} exec timed out"))
+    } else {
+        CuaError::HostCapabilityMissing(format!("{engine} exec: {e}"))
+    }
+}
+
 /// How overlays reach the guest as root.
 enum Guest {
     /// `docker exec -u 0` into a local container.
@@ -348,29 +368,30 @@ impl Guest {
             .ok()
             .filter(|e| !e.is_empty())
             .unwrap_or_else(|| "docker".into());
-        let ok = tokio::process::Command::new(&engine)
-            .args(["inspect", "-f", "{{.State.Running}}", &container])
-            .output()
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true");
+        let ok = engine_output(
+            Duration::from_secs(20),
+            tokio::process::Command::new(&engine)
+                .args(["inspect", "-f", "{{.State.Running}}", &container])
+                .stdin(std::process::Stdio::null()),
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true");
         ok.then_some(Guest::Engine { engine, container })
     }
 
     async fn sh(&self, script: String, what: &str) -> Result<String> {
         let (success, stdout, stderr) = match self {
             Guest::Engine { engine, container } => {
-                let o = tokio::time::timeout(
+                let o = engine_output(
                     Duration::from_secs(300),
                     tokio::process::Command::new(engine)
                         .args(["exec", "-u", "0", container, "/bin/sh", "-c", &script])
-                        .stdin(std::process::Stdio::null())
-                        .output(),
+                        .stdin(std::process::Stdio::null()),
                 )
                 .await
-                .map_err(|_| CuaError::Timeout(format!("overlay {what}: {engine} exec timed out")))?
-                .map_err(|e| CuaError::HostCapabilityMissing(format!("{engine} exec: {e}")))?;
+                .map_err(|e| engine_error(engine, what, e))?;
                 (
                     o.status.success(),
                     String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -405,7 +426,7 @@ impl Guest {
                 // into the container's filesystem would not be seen.
                 let file = std::fs::File::open(local)
                     .map_err(|e| CuaError::NotFound(format!("overlay file {local}: {e}")))?;
-                let o = tokio::time::timeout(
+                let o = engine_output(
                     Duration::from_secs(600),
                     tokio::process::Command::new(engine)
                         .args([
@@ -418,12 +439,10 @@ impl Guest {
                             "-c",
                             &format!("umask 077; cat >{}", sq(guest)),
                         ])
-                        .stdin(std::process::Stdio::from(file))
-                        .output(),
+                        .stdin(std::process::Stdio::from(file)),
                 )
                 .await
-                .map_err(|_| CuaError::Timeout(format!("overlay upload: {engine} exec timed out")))?
-                .map_err(|e| CuaError::HostCapabilityMissing(format!("{engine} exec: {e}")))?;
+                .map_err(|e| engine_error(engine, "upload", e))?;
                 if !o.status.success() {
                     return Err(CuaError::Runtime(format!(
                         "overlay upload: {}",
@@ -689,6 +708,27 @@ impl Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine that hangs is given up on, and its command does not run on:
+    /// this one would write a file after the limit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_command_over_its_limit_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        let e = engine_output(
+            Duration::from_millis(300),
+            tokio::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 2; : >\"$0\"")
+                .arg(&late),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!late.exists(), "the command ran on");
+    }
 
     #[cfg(unix)]
     fn daemon_shell(

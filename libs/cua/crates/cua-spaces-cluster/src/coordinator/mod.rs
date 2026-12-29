@@ -642,8 +642,8 @@ pub struct Coordinator {
     setups: Mutex<std::collections::HashSet<(String, u32)>>,
     /// One lock per session name.
     session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Per session: (driver job, its output size, when it last grew).
-    session_watch: Mutex<HashMap<String, (i64, u64, i64)>>,
+    /// The stall watch, per session.
+    session_watch: Mutex<HashMap<String, sessions::Watch>>,
     stop: CancellationToken,
     me: Weak<Coordinator>,
 }
@@ -657,6 +657,8 @@ const QUEUE_LOW: usize = 10_000;
 const QUEUE_HIGH: usize = 20_000;
 /// Most jobs placed per round.
 const ROUND_MAX: usize = 4096;
+/// Cancels sent at once.
+const STOPS_AT_ONCE: usize = 32;
 /// Lookups of jobs on hosts at once.
 const RECONCILE_AT_ONCE: usize = 64;
 /// How often a host is asked again whether an attempt canceled there ended.
@@ -672,6 +674,40 @@ fn self_fence_ms(says: u32, recorded: u32) -> u32 {
     match (says, recorded) {
         (0, 0) => (SELF_FENCE_AFTER + SELF_FENCE_TICK + KILL_GRACE).as_millis() as u32,
         (0, ms) | (ms, _) => ms,
+    }
+}
+
+/// A cancel to send to a host.
+struct Stop {
+    node: String,
+    link: Arc<dyn NodeLink>,
+    id: i64,
+    attempt: u32,
+    reason: String,
+}
+
+/// Names something is being done for, so that one slow name keeps only its
+/// own next turn waiting.
+#[derive(Clone, Default)]
+struct Busy(Arc<Mutex<HashSet<String>>>);
+
+/// Held while its name is busy.
+struct BusyName(Busy, String);
+
+impl Busy {
+    /// Marks `name` busy until the answer is dropped (`None`: it is already).
+    fn enter(&self, name: &str) -> Option<BusyName> {
+        self.0
+            .lock()
+            .expect("busy names")
+            .insert(name.to_string())
+            .then(|| BusyName(self.clone(), name.to_string()))
+    }
+}
+
+impl Drop for BusyName {
+    fn drop(&mut self) {
+        self.0.0.lock().expect("busy names").remove(&self.1);
     }
 }
 
@@ -1445,8 +1481,7 @@ impl Coordinator {
     /// Tells hosts to stop jobs whose stop is recorded (job, why), a few at
     /// a time. What a host did not take is sent again with its next feed.
     async fn deliver_stops(self: Arc<Self>, stops: Vec<(i64, String)>) {
-        let gate = Arc::new(tokio::sync::Semaphore::new(32));
-        let sends: Vec<_> = {
+        let sends: Vec<Stop> = {
             let mut g = self.sched.lock().expect("sched");
             let g = &mut *g;
             stops
@@ -1455,35 +1490,98 @@ impl Coordinator {
                     let f = g.inflight.get_mut(&id)?;
                     f.stop_unheard = Some(reason.clone());
                     let link = g.nodes.get(&f.node)?.link.clone();
-                    Some((link, id, f.attempt, reason))
+                    Some(Stop {
+                        node: f.node.clone(),
+                        link,
+                        id,
+                        attempt: f.attempt,
+                        reason,
+                    })
                 })
                 .collect()
         };
+        self.send_stops(sends, |s, r| {
+            if r.is_ok()
+                && let Some(f) = self.sched.lock().expect("sched").inflight.get_mut(&s.id)
+                && f.attempt == s.attempt
+            {
+                f.stop_unheard = None;
+            }
+        })
+        .await;
+    }
+
+    /// Sends cancels, [`STOPS_AT_ONCE`] at a time, and gives `answered` what
+    /// each came to. A host that did not answer one is sent no more of them:
+    /// each would take its whole time limit.
+    async fn send_stops(
+        &self,
+        stops: Vec<Stop>,
+        mut answered: impl FnMut(&Stop, Result<pb::CancelHostJobResponse, LinkError>),
+    ) {
+        let mut silent: HashSet<String> = HashSet::new();
         let mut tasks = tokio::task::JoinSet::new();
-        for (link, id, attempt, reason) in sends {
-            let Ok(permit) = gate.clone().acquire_owned().await else {
-                break;
-            };
-            Metrics::inc(&self.metrics.fences);
-            let me = self.clone();
-            tasks.spawn(async move {
-                let r = link
-                    .cancel(pb::CancelHostJobRequest {
-                        job_id: host_job_id(&me.cluster_id, id),
-                        attempt,
-                        reason,
-                    })
-                    .await;
-                drop(permit);
-                if r.is_ok()
-                    && let Some(f) = me.sched.lock().expect("sched").inflight.get_mut(&id)
-                    && f.attempt == attempt
-                {
-                    f.stop_unheard = None;
+        let mut stops = stops.into_iter();
+        loop {
+            while tasks.len() < STOPS_AT_ONCE {
+                let Some(s) = stops.next() else { break };
+                if silent.contains(&s.node) {
+                    continue;
                 }
-            });
+                Metrics::inc(&self.metrics.fences);
+                let job_id = host_job_id(&self.cluster_id, s.id);
+                tasks.spawn(async move {
+                    let r = s
+                        .link
+                        .cancel(pb::CancelHostJobRequest {
+                            job_id,
+                            attempt: s.attempt,
+                            reason: s.reason.clone(),
+                        })
+                        .await;
+                    (s, r)
+                });
+            }
+            match tasks.join_next().await {
+                None => return,
+                Some(Err(e)) => tracing::warn!("a cancel failed: {e}"),
+                Some(Ok((s, r))) => {
+                    if matches!(r, Err(LinkError::Unreachable(_))) {
+                        silent.insert(s.node.clone());
+                    }
+                    answered(&s, r);
+                }
+            }
         }
-        while tasks.join_next().await.is_some() {}
+    }
+
+    /// Cancels attempts given up on `node` and returns the ones it says
+    /// ended: one still stopping runs.
+    async fn stop_attempts(
+        &self,
+        node: &str,
+        link: &Arc<dyn NodeLink>,
+        attempts: Vec<(i64, u32)>,
+        reason: &str,
+    ) -> Vec<(i64, u32)> {
+        let stops = attempts
+            .into_iter()
+            .map(|(id, attempt)| Stop {
+                node: node.to_string(),
+                link: link.clone(),
+                id,
+                attempt,
+                reason: reason.to_string(),
+            })
+            .collect();
+        let mut ended = Vec::new();
+        self.send_stops(stops, |s, r| {
+            if r.is_ok_and(|c| c.job.is_some_and(|j| ended_there(&j, s.attempt))) {
+                ended.push((s.id, s.attempt));
+            }
+        })
+        .await;
+        ended
     }
 
     // ---- dispatching ------------------------------------------------------
@@ -2556,43 +2654,42 @@ impl Coordinator {
         if reset {
             return;
         }
-        if !stops.is_empty() {
-            self.arc().deliver_stops(stops).await;
-        }
-        // Cancel the attempts given up while it was gone, until it says
-        // each ended: one still stopping runs.
-        for (id, attempt) in fences {
-            Metrics::inc(&self.metrics.fences);
-            let r = link
-                .cancel(pb::CancelHostJobRequest {
-                    job_id: host_job_id(&self.cluster_id, id),
-                    attempt,
-                    reason: "this attempt ran elsewhere while this host was unreachable".into(),
-                })
-                .await;
-            let ended = r.is_ok_and(|c| c.job.is_some_and(|j| ended_there(&j, attempt)));
-            if !ended {
-                continue;
-            }
-            let removed = {
-                let mut g = self.sched.lock().expect("sched");
-                g.nodes.get_mut(node).is_some_and(|n| {
-                    let same = n.fences.get(&id) == Some(&attempt);
+        // Cancel the attempts given up while it was gone, until it says each
+        // ended. The host's next feed call, which renews its lease, waits for
+        // all of this.
+        let (_, ended) = tokio::join!(
+            self.arc().deliver_stops(stops),
+            self.stop_attempts(
+                node,
+                &link,
+                fences,
+                "this attempt ran elsewhere while this host was unreachable",
+            )
+        );
+        let done: Vec<Change> = {
+            let mut g = self.sched.lock().expect("sched");
+            let Some(n) = g.nodes.get_mut(node) else {
+                return;
+            };
+            ended
+                .into_iter()
+                .filter(|(id, attempt)| {
+                    let same = n.fences.get(id) == Some(attempt);
                     if same {
-                        n.fences.remove(&id);
+                        n.fences.remove(id);
                     }
                     same
                 })
-            };
-            if removed {
-                self.persist(vec![Change::FenceDone {
+                .map(|(id, _)| Change::FenceDone {
                     node: node.to_string(),
                     id,
-                }])
-                .await;
-                // Its gang may be placed again now.
-                self.wake.notify_one();
-            }
+                })
+                .collect()
+        };
+        if !done.is_empty() {
+            self.persist(done).await;
+            // Its gang may be placed again now.
+            self.wake.notify_one();
         }
     }
 
@@ -2957,26 +3054,26 @@ impl Coordinator {
             (rt, flights)
         };
         self.finish(changes, vec![]).await;
-        for (id, attempt) in flights {
-            let r = rt
-                .link
-                .cancel(pb::CancelHostJobRequest {
-                    job_id: host_job_id(&self.cluster_id, id),
-                    attempt,
-                    reason: "this host was removed from the cluster".into(),
+        let ended = self
+            .stop_attempts(
+                name,
+                &rt.link,
+                flights,
+                "this host was removed from the cluster",
+            )
+            .await;
+        let done: Vec<Change> = {
+            let mut g = self.sched.lock().expect("sched");
+            ended
+                .into_iter()
+                .filter(|(id, _)| g.departed.remove(id).is_some())
+                .map(|(id, _)| Change::FenceDone {
+                    node: name.to_string(),
+                    id,
                 })
-                .await;
-            if r.is_ok_and(|c| c.job.is_some_and(|j| ended_there(&j, attempt))) {
-                let member = self.sched.lock().expect("sched").departed.remove(&id);
-                if member.is_some() {
-                    self.persist(vec![Change::FenceDone {
-                        node: name.to_string(),
-                        id,
-                    }])
-                    .await;
-                }
-            }
-        }
+                .collect()
+        };
+        self.persist(done).await;
         self.persist_ops(vec![Op::NodeDelete {
             name: name.to_string(),
         }])
@@ -3063,6 +3160,18 @@ impl Coordinator {
     pub fn node_busy(&self, name: &str) -> bool {
         let g = self.sched.lock().expect("sched");
         g.inflight.values().any(|f| f.node == name)
+    }
+
+    /// Whether a job that may run on any machine is queued or running, or a
+    /// gang of such jobs has not ended (`local`: the machine jobs of a run on
+    /// this computer name).
+    pub(crate) fn has_shared_work(&self, local: &str) -> bool {
+        let g = self.sched.lock().expect("sched");
+        g.queued.values().any(|q| q.spec.on != local)
+            || g.inflight.values().any(|f| f.spec.on != local)
+            || g.gangs
+                .values()
+                .any(|r| r.spec.on != local && !gang::gstate::is_terminal(&r.state))
     }
 
     /// Places `run` on `host` first when it fits (see `Sched::prefer`).
@@ -3212,7 +3321,11 @@ impl Coordinator {
                 req.cpus,
                 req.memory_mb,
             ),
-            millicpus: if req.cpus == 0 { 2000 } else { req.cpus * 1000 },
+            millicpus: if req.cpus == 0 {
+                2000
+            } else {
+                req.cpus.saturating_mul(1000)
+            },
             memory_mb: if req.memory_mb == 0 {
                 4096
             } else {
@@ -3320,10 +3433,7 @@ impl Coordinator {
                         skipped: skipped.clone(),
                     });
                 }
-                Ok(_) if via_relay => {
-                    errors.push(format!("{}: created no Space on the relay", cands[i].name))
-                }
-                Ok(space) if space.direct_port > 0 => {
+                Ok(space) if !via_relay && space.direct_port > 0 => {
                     let host = direct.rsplit_once(':').map_or(direct.as_str(), |(h, _)| h);
                     return Ok(PlacedSpace {
                         node: cands[i].name.clone(),
@@ -3334,11 +3444,34 @@ impl Coordinator {
                         skipped: skipped.clone(),
                     });
                 }
-                Ok(_) => errors.push(format!("{}: created no direct port", cands[i].name)),
+                Ok(space) => {
+                    // Nobody can reach it, and another host is tried now.
+                    self.delete_copy(&cands[i].name, link, &space.local_space)
+                        .await;
+                    errors.push(format!(
+                        "{}: created {}",
+                        cands[i].name,
+                        if via_relay {
+                            "no Space on the relay"
+                        } else {
+                            "no direct port"
+                        }
+                    ));
+                }
                 Err(e) => errors.push(format!("{}: {e}", cands[i].name)),
             }
         }
         Err(CoordError::Unavailable(errors.join("; ")))
+    }
+
+    /// Deletes a Space `node` just made that nothing here will know of.
+    async fn delete_copy(&self, node: &str, link: &Arc<dyn NodeLink>, space: &str) {
+        if space.is_empty() {
+            return;
+        }
+        if let Err(e) = link.delete_space(space).await {
+            tracing::warn!(%node, %space, "a Space nobody uses was not deleted: {e}");
+        }
     }
 }
 

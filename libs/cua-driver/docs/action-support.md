@@ -31,13 +31,19 @@ when that is the background-safe route.
 Foreground rows listed here are delivered for both AX and PX, except on KDE, where
 a right or double click addressed by AX refuses with `foreground_unavailable`.
 
+On macOS, the Tauri and WKWebView drag refusals below describe the recorded
+baseline. The [current shared harness](../rust/crates/cua-driver-e2e/tests/cross_platform_behavior_test.rs)
+expects both PX background pointer drags to change fixture state (CUA-1207).
+A native drag-and-drop session has a separate outcome documented under
+[Native macOS](#native-macos).
+
 | OS | Harness | Background delivered | Background refused |
 | --- | --- | --- | --- |
 | Windows | Electron | left click and child window AX/PX, scroll AX | right click and double click AX/PX, plus drag PX, and scroll PX while the window is covered: `target_occluded`; type text, press key, and hotkey AX/PX plus editor save AX: `background_unavailable`; `start_minimized` launch: `background_unavailable` when Windows denies the foreground lock, with no process spawned |
 | Windows | Tauri | left/right/double click AX/PX, type text AX/PX, press key AX/PX, child window AX/PX, scroll AX, editor save AX | hotkey AX/PX and scroll PX: `background_unavailable`; drag PX: `target_occluded` |
 | macOS | Electron | left/right/double click AX/PX, type text AX/PX, press key AX/PX, hotkey AX/PX, child window AX/PX, editor save AX, drag PX (sent from the app's main process; refuses with `background_unavailable` when the app's inspector is off) | scroll AX/PX: `background_unavailable` |
-| macOS | Tauri | left/right/double click AX/PX, type text AX/PX, press key AX/PX, hotkey AX/PX, scroll AX/PX, child window AX/PX, editor save AX | drag PX: `background_unavailable` |
-| macOS | WKWebView | left/right/double click AX/PX, type text AX/PX, press key AX/PX, hotkey AX/PX, scroll AX/PX, child window AX/PX, editor save AX | drag PX: `background_unavailable` |
+| macOS | Tauri | left/right/double click AX/PX, type text AX/PX, press key AX/PX, hotkey AX/PX, scroll AX/PX, child window AX/PX, editor save AX | drag PX: `background_unavailable` in the recorded baseline |
+| macOS | WKWebView | left/right/double click AX/PX, type text AX/PX, press key AX/PX, hotkey AX/PX, scroll AX/PX, child window AX/PX, editor save AX | drag PX: `background_unavailable` in the recorded baseline |
 | Linux X11 | Electron | Background AX left click and child-window actions deliver with strict focus, z-order, cursor, and input-leak oracles | Background PX left click, AX/PX right and double click, PX child window and drag, AX/PX keyboard and scroll, and AX editor save return exact `background_unavailable` |
 | Linux X11 | Tauri | Background AX/PX left click and child-window actions deliver with strict focus, z-order, cursor, and input-leak oracles | Other background pointer, keyboard, scroll, drag, and editor-save shapes return exact `background_unavailable` |
 | Linux Sway | Electron | The full 40-cell catalog has accepted fixture-owned evidence; safe semantic and compositor routes deliver | Focus-bound and raw background shapes without a target-addressed route return their declared exact refusal |
@@ -71,7 +77,7 @@ integrity-level harness can exercise it.
 | --- | --- | --- |
 | AppKit | AX tree/capture; AX background left click, set value, and type text; PX background left/right/double click and slider drag; PX foreground right/double click and slider drag; AX foreground/background scroll; desktop PX foreground left click | A background drag that starts an AppKit drag-and-drop session (table reordering) returns `background_unavailable` with `reason: drag_and_drop_session`. Native press key, hotkey, AX-addressed right/double click, and broader control combinations remain unproven. |
 | SwiftUI | AX tree/capture; AX background left click and set value; AX background menu-button press, with the menu items in the next snapshot; foreground popover-trigger activation | The fixture proves `popover_open=true`, but the transient panel remains absent from targeted AX enumeration. Other native pointer and keyboard combinations remain unproven. |
-| WKWebView | Full 40-cell shared-web catalog through the dedicated repo-local native host | PX background drag is delivered to the window without moving the pointer (CUA-1207); not yet re-run on this host. The other 39 shared cells deliver. Native host-specific controls are outside this fixture. |
+| WKWebView | Full 40-cell shared-web catalog through the dedicated repo-local native host | The current PX background pointer drag requires delivery with the cursor unchanged (CUA-1207). A repeat run on this host is pending. The other 39 shared cells deliver. Native host-specific controls are outside this fixture. |
 
 ## Native Linux
 

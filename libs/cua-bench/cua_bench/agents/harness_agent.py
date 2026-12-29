@@ -189,6 +189,8 @@ class HarnessAgent(BaseAgent):
 
         if res is None:
             return AgentResult(failure_mode=FailureMode.UNKNOWN)
+        # What answer-graded benchmarks read (web judges, infeasible tasks).
+        session.final_answer = res.text or ""
         tokens_in, tokens_out = usage_tokens(res.usage_json)
         mode = (
             FailureMode.MAX_STEPS_EXCEEDED

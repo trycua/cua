@@ -165,13 +165,27 @@ def must_keep(run_dir: Path, protected: Iterable[Path] = ()) -> bool:
     return any(p.is_relative_to(resolved) for p in protected) or process.active(run_dir)
 
 
+def _runs_by_age(runs_dir: Path) -> dict[Path, float]:
+    """Run directories, newest first, with their modification times.
+
+    Another run may be pruning too, so a directory can go at any moment.
+    """
+    ages: dict[Path, float] = {}
+    try:
+        for path in Path(runs_dir).iterdir():
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    ages[path] = path.stat().st_mtime
+            except FileNotFoundError:
+                continue
+    except OSError:
+        return {}
+    return dict(sorted(ages.items(), key=lambda item: item[1], reverse=True))
+
+
 def run_dirs(runs_dir: Path) -> list[Path]:
     """Run directories, newest first (by modification time)."""
-    try:
-        dirs = [p for p in Path(runs_dir).iterdir() if p.is_dir() and not p.is_symlink()]
-    except OSError:
-        return []
-    return sorted(dirs, key=lambda p: p.stat().st_mtime, reverse=True)
+    return list(_runs_by_age(runs_dir))
 
 
 def plan(
@@ -186,16 +200,14 @@ def plan(
         return []
     now = time.time() if now is None else now
     protected = {Path(p).resolve() for p in protect}
-    runs = run_dirs(runs_dir)
+    ages = _runs_by_age(runs_dir)
+    runs = list(ages)
     doomed: list[Path] = []
     for index, run in enumerate(runs):
         if must_keep(run, protected):
             continue
         too_many = policy.keep_runs is not None and index >= policy.keep_runs
-        too_old = (
-            policy.max_age_days is not None
-            and now - run.stat().st_mtime > policy.max_age_days * 86_400
-        )
+        too_old = policy.max_age_days is not None and now - ages[run] > policy.max_age_days * 86_400
         if too_many or too_old:
             doomed.append(run)
     if policy.max_bytes is not None:
@@ -208,7 +220,7 @@ def plan(
                 continue
             doomed.append(run)
             total -= sizes[run]
-    return sorted(doomed, key=lambda p: p.stat().st_mtime)
+    return sorted(doomed, key=ages.__getitem__)
 
 
 def apply(

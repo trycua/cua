@@ -152,7 +152,7 @@ async def _execute_native_interactive(
         target = target_from_args(args)
         env = make(str(env_path))
         tasks = env.tasks_config_fn() if env.tasks_config_fn else []
-        if task_index >= len(tasks):
+        if not 0 <= task_index < len(tasks):
             print(f"{RED}Error: variant {task_index} out of range ({len(tasks)}){RESET}")
             return 1
         task_cfg = tasks[task_index]

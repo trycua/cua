@@ -15,7 +15,7 @@ import json
 import time
 import traceback
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol
 
@@ -335,7 +335,9 @@ class BatchRunner:
                 print("\n✗ Task cancelled (sandbox released)")
                 self._finish(job, result, started)
                 raise
-            except Exception as error:  # noqa: BLE001 - one variant never stops the batch
+            # One variant never stops the batch. Task code runs in this process,
+            # so its sys.exit() arrives here too.
+            except (Exception, SystemExit) as error:  # noqa: BLE001
                 result.error = explain_error(error, spec, target)
                 result._error_obj = error  # type: ignore[attr-defined]
                 result._retryable = not (  # type: ignore[attr-defined]
@@ -350,7 +352,11 @@ class BatchRunner:
         from ..results import _now_utc, harbor_trial_fields
 
         result.duration_s = round(time.monotonic() - started, 2)
-        payload = {"schema_version": RESULT_SCHEMA_VERSION, **asdict(result)}
+        # Not asdict(): it deep-copies the evaluation, which may hold anything.
+        payload = {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            **{f.name: getattr(result, f.name) for f in fields(result)},
+        }
         # Harbor TrialResult fields, additive (harbor tooling reads them).
         payload.update(
             harbor_trial_fields(
@@ -377,5 +383,5 @@ class BatchRunner:
             (job.output_dir / "result.json").write_text(json.dumps(payload, indent=2))
         except OSError:
             pass
-        fields = {"reward": result.reward, "error": result.error}
-        self._status(job, result.status, **{k: v for k, v in fields.items() if v is not None})
+        update = {"reward": result.reward, "error": result.error}
+        self._status(job, result.status, **{k: v for k, v in update.items() if v is not None})

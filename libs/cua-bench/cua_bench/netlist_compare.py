@@ -4,14 +4,17 @@ Parse KiCad s-expression netlists and compare candidate output to a reference
 by component set (ref, value, lib/part) and net connectivity. Use from
 evaluate by passing task metadata with ``reference_netlist`` (path to the
 reference .net file, relative to the task directory).
+
+The candidate comes from the agent, so any text has to end in a score: an
+error here would drop the task from the average instead of scoring it 0.
 """
 
 from __future__ import annotations
 
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 _VALUE_RE = re.compile(
     r"""
@@ -85,41 +88,55 @@ def _tokenize_sexpr(text: str) -> list[str]:
     return tokens
 
 
-def _parse_sexpr(tokens: list[str], pos: int) -> tuple[Any, int]:
-    """Parse tokens into nested lists. Returns (tree, next_pos)."""
-    if pos >= len(tokens):
-        return [], pos
-    if tokens[pos] != "(":
-        return tokens[pos], pos + 1
-    pos += 1
-    result: list[Any] = []
-    while pos < len(tokens) and tokens[pos] != ")":
-        elem, pos = _parse_sexpr(tokens, pos)
-        result.append(elem)
-    return result, (pos + 1) if pos < len(tokens) else pos
+def _parse_sexpr(text: str) -> list[Any]:
+    """The first list in ``text`` as nested lists; [] when it does not start with one.
+
+    Without recursion, so the nesting depth of a file cannot raise RecursionError.
+    """
+    tokens = _tokenize_sexpr(text)
+    if not tokens or tokens[0] != "(":
+        return []
+    root: list[Any] = []
+    stack = [root]
+    for token in tokens[1:]:
+        if token == "(":
+            child: list[Any] = []
+            stack[-1].append(child)
+            stack.append(child)
+        elif token == ")":
+            stack.pop()
+            if not stack:
+                break
+        else:
+            stack[-1].append(token)
+    return root
 
 
-def _find_in_tree(tree: Any, name: str) -> list[Any] | None:
-    """Find (name ...) in tree. KiCad netlist has (export ... (design ...) (components ...) (nets ...))."""
-    if not isinstance(tree, list) or not tree:
+def _find_all(tree: list[Any], name: str) -> Iterator[list[Any]]:
+    """Every (name ...) in ``tree``, in file order; not those inside another one."""
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if node and node[0] == name:
+            yield node
+        else:
+            stack.extend(child for child in reversed(node) if isinstance(child, list))
+
+
+def _text(value: Any) -> str | None:
+    """A symbol or string without its quotes; None for a list."""
+    if not isinstance(value, str):
         return None
-    if tree[0] == name:
-        return tree
-    for child in tree:
-        found = _find_in_tree(child, name)
-        if found is not None:
-            return found
-    return None
+    if value.startswith('"') and value.endswith('"'):
+        return value[1:-1].replace('\\"', '"')
+    return value
 
 
 def _get_field(node: list[Any], key: str) -> str | None:
     """From (comp (ref "X") (value "Y") ...) get value for key (ref, value, etc.)."""
     for item in node[1:]:
         if isinstance(item, list) and len(item) >= 2 and item[0] == key:
-            v = item[1]
-            if isinstance(v, str) and v.startswith('"') and v.endswith('"'):
-                return v[1:-1].replace('\\"', '"')
-            return str(v) if v is not None else None
+            return _text(item[1])
     return None
 
 
@@ -133,19 +150,16 @@ def _get_libsource(node: list[Any]) -> tuple[str | None, str | None]:
     return (None, None)
 
 
-def _collect_comp_refs(node: list[Any], out: list[dict[str, Any]]) -> None:
-    """Recursively find (comp ...) and append {ref, value, lib, part} to out."""
-    if not isinstance(node, list):
-        return
-    if node and node[0] == "comp":
+def _components(section: list[Any]) -> list[dict[str, Any]]:
+    """The (comp ...) entries of ``section`` as {ref, value, lib, part}."""
+    out = []
+    for node in _find_all(section, "comp"):
         ref = _get_field(node, "ref")
         value = _get_field(node, "value")
         lib, part = _get_libsource(node)
         if ref is not None:
             out.append({"ref": ref, "value": value or "", "lib": lib or "", "part": part or ""})
-        return
-    for child in node:
-        _collect_comp_refs(child, out)
+    return out
 
 
 def parse_kicad_netlist(content: str) -> dict[str, Any]:
@@ -154,27 +168,18 @@ def parse_kicad_netlist(content: str) -> dict[str, Any]:
     Returns:
         {
             "components": [{"ref": "R1", "value": "100", "lib": "Device", "part": "R_US"}, ...],
-            "nets": [((ref, pin), (ref, pin), ...), ...]  # each net is sorted tuple of (ref, pin)
+            "nets": [((ref, pin), (ref, pin), ...), ...],  # each net is sorted tuple of (ref, pin)
+            "net_names": ["GND", ...],
+            "valid": whether this is a KiCad netlist at all (it may be an empty one)
         }
     """
-    content = content.strip()
-    if not content:
-        return {"components": [], "nets": []}
-
-    # Handle (export ...) wrapper
-    tokens = _tokenize_sexpr(content)
-    if not tokens or tokens[0] != "(":
-        return {"components": [], "nets": []}
-    tree, _ = _parse_sexpr(tokens, 0)
-
-    components: list[dict[str, Any]] = []
-    comps_section = _find_in_tree(tree, "components")
-    if comps_section is not None:
-        _collect_comp_refs(comps_section, components)
+    tree = _parse_sexpr(content)
+    comps_section = next(_find_all(tree, "components"), None)
+    nets_section = next(_find_all(tree, "nets"), None)
+    components = _components(comps_section) if comps_section is not None else []
 
     nets: list[tuple[tuple[str, str], ...]] = []
     net_names: list[str] = []
-    nets_section = _find_in_tree(tree, "nets")
     if nets_section is not None:
         for child in nets_section[1:]:
             if isinstance(child, list) and child and child[0] == "net":
@@ -191,7 +196,8 @@ def parse_kicad_netlist(content: str) -> dict[str, Any]:
                 if nodes:
                     nets.append(tuple(sorted(nodes)))
 
-    return {"components": components, "nets": nets, "net_names": net_names}
+    valid = tree[:1] == ["export"] and comps_section is not None and nets_section is not None
+    return {"components": components, "nets": nets, "net_names": net_names, "valid": valid}
 
 
 def _normalize_value(value: str) -> str:
@@ -203,14 +209,12 @@ def _normalize_value(value: str) -> str:
     if not match:
         return v
 
-    try:
-        number = Decimal(match.group("number"))
-    except InvalidOperation:
-        return v
-
     prefix = match.group("prefix") or ""
     multiplier = Decimal("1e6") if prefix.lower() == "meg" else _SI_MULTIPLIERS[prefix]
-    normalized = (number * multiplier).normalize()
+    try:
+        normalized = (Decimal(match.group("number")) * multiplier).normalize()
+    except DecimalException:  # such as an exponent no component has
+        return v
     result = format(normalized, "f")
     if "." in result:
         result = result.rstrip("0").rstrip(".")
@@ -245,7 +249,10 @@ def compare_kicad_netlists(
 ) -> float:
     """Compare candidate KiCad netlist to reference. Returns score in [0.0, 1.0].
 
-    - If both empty or invalid, returns 0.0.
+    - A reference that is not a netlist matches nothing: 0.0.
+    - A reference without components and nets (a task that asks for an empty
+      netlist) is matched only by another empty netlist, not by a missing or
+      unreadable file.
     - Components are compared by set of (ref_prefix, normalized value, part).
       Order and ref numbers (R1 vs R2) can differ; count and types must match.
     - Nets are compared by set of connections: each net is a set of (ref, pin).
@@ -270,8 +277,9 @@ def compare_kicad_netlists(
     )
 
     if not ref["components"] and not ref["nets"]:
-        # Reference is empty/invalid: nothing can match it
-        return 0.0
+        # The checks below would pass for any file without components.
+        empty = not cand["components"] and not cand["nets"]
+        return 1.0 if ref["valid"] and cand["valid"] and empty else 0.0
 
     scores: list[float] = []
     checks: dict[str, bool] = {}
@@ -317,14 +325,7 @@ def parse_kicad_schematic(content: str) -> dict[str, Any]:
     Components are extracted from top-level ``(symbol (lib_id "Lib:Part") ...)``
     nodes (placed instances), not from ``lib_symbols`` definitions.
     """
-    content = content.strip()
-    if not content:
-        return {"components": [], "nets": []}
-
-    tokens = _tokenize_sexpr(content)
-    if not tokens or tokens[0] != "(":
-        return {"components": [], "nets": []}
-    tree, _ = _parse_sexpr(tokens, 0)
+    tree = _parse_sexpr(content)
 
     # tree is ["kicad_sch", ...]
     components: list[dict[str, Any]] = []
@@ -343,10 +344,8 @@ def parse_kicad_schematic(content: str) -> dict[str, Any]:
             continue
 
         # Extract lib_id value e.g. "Device:R"
-        lib_id_raw = child[1][1] if len(child[1]) > 1 else ""
-        if isinstance(lib_id_raw, str) and lib_id_raw.startswith('"'):
-            lib_id_raw = lib_id_raw[1:-1]
-        lib, _, part = lib_id_raw.partition(":")
+        lib_id = _text(child[1][1]) if len(child[1]) > 1 else None
+        lib, _, part = (lib_id or "").partition(":")
 
         # Extract Reference and Value from properties
         ref = None
@@ -356,12 +355,7 @@ def parse_kicad_schematic(content: str) -> dict[str, Any]:
                 continue
             if item[0] != "property":
                 continue
-            prop_name = item[1]
-            if isinstance(prop_name, str) and prop_name.startswith('"'):
-                prop_name = prop_name[1:-1]
-            prop_val = item[2]
-            if isinstance(prop_val, str) and prop_val.startswith('"'):
-                prop_val = prop_val[1:-1]
+            prop_name, prop_val = _text(item[1]), _text(item[2])
             if prop_name == "Reference":
                 ref = prop_val
             elif prop_name == "Value":
@@ -380,7 +374,8 @@ def parse_kicad_schematic(content: str) -> dict[str, Any]:
         if lib == "power" and value and not value.startswith("PWR_FLAG"):
             net_names.append(value)
 
-    return {"components": components, "nets": [], "net_names": net_names}
+    valid = tree[:1] == ["kicad_sch"]
+    return {"components": components, "nets": [], "net_names": net_names, "valid": valid}
 
 
 def compare_schematic_to_netlist(
@@ -400,6 +395,7 @@ def compare_schematic_to_netlist(
         reference_content,
         require_same_components=True,
         require_same_nets=False,
+        require_same_net_names=False,
         _override_candidate=cand,
     )
 

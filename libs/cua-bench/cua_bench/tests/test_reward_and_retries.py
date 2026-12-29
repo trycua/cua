@@ -7,7 +7,6 @@ import textwrap
 
 import pytest
 from cua_bench import sandboxes
-from cua_bench.apps.kicad import _compare_kicad_netlists
 from cua_bench.netlist_compare import (
     compare_kicad_netlists,
     compare_schematic_to_netlist,
@@ -157,4 +156,3 @@ def test_nothing_matches_an_unreadable_kicad_reference():
     assert compare_kicad_netlists("", "") == 0.0
     assert compare_kicad_netlists("(export)", "not a netlist") == 0.0
     assert compare_schematic_to_netlist("", "") == 0.0
-    assert _compare_kicad_netlists("", "") == 0.0

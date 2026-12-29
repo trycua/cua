@@ -225,66 +225,90 @@ fn a_skipped_shared_display_attempt_is_reported_without_marking_timeout() {
 }
 
 #[test]
-fn shared_display_timeout_hands_off_while_budget_remains_and_skips_when_exhausted() {
-    // Sub-budget timeout at 3 s of a 5 s deadline hands off cleanly to native
-    // fallback, capping SCK to 1 s so SkyLight keeps its 1 s reserve.
+fn shared_display_timeout_never_starts_native_capture() {
+    // `shared_display` runs against the whole deadline, so a budget skip means
+    // WindowServer did not answer its metadata lookups in time. Starting cold
+    // ScreenCaptureKit and SkyLight captures against it then only adds load
+    // and fails too, so the capture ends and reports `timed_out`, even when
+    // the clock says budget remains.
     let start = Instant::now();
     let deadline = start + Duration::from_secs(5);
-    let after_shared = start + Duration::from_millis(3_000);
-    let recorder = ShotRecorder::new();
-    let skip = shared_display::skip_attempt(shared_display::SkipReason::TimedOut, 3_000);
-    recorder.record(skip.clone());
-    let mut observed_sck_deadline = None;
+    for (reason, outcome, at) in [
+        (
+            shared_display::SkipReason::TimedOut,
+            SkippedBudget,
+            start + Duration::from_millis(3_000),
+        ),
+        (
+            shared_display::SkipReason::TimedOut,
+            SkippedBudget,
+            deadline,
+        ),
+    ] {
+        let recorder = ShotRecorder::new();
+        let stage = recorder.begin(shared_display::BACKEND_NAME);
+        assert_eq!(
+            recorder.active_backend(),
+            Some(shared_display::BACKEND_NAME)
+        );
+        let skip = shared_display::skip_attempt(reason, 5_000);
+        recorder.record(skip.clone());
+        drop(stage);
+        assert_eq!(recorder.active_backend(), None);
+        let (taken, attempts) = route_after_shared_display::<&str>(
+            false,
+            false,
+            deadline,
+            || at,
+            Some(skip),
+            |backend, _| panic!("native backend {backend:?} must not run after {reason:?}"),
+            &recorder,
+        );
+        assert!(taken.is_none());
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
+        assert_eq!(attempts[0].outcome, outcome);
+        assert_eq!(recorder.attempts().len(), 1);
+        let refused = failure(7, false, &attempts, Duration::from_millis(5_000));
+        assert_eq!(
+            refused.fault().unwrap().reason,
+            Some("timed_out"),
+            "{reason:?}"
+        );
+    }
+}
+
+#[test]
+fn no_staged_frame_routes_native_capture_with_the_full_skylight_reserve() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    let mut asked = Vec::new();
     let (taken, attempts) = route_after_shared_display(
         false,
         true,
         deadline,
-        || after_shared,
-        Some(skip),
+        || start,
+        None,
         |backend, given_deadline| {
-            assert_eq!(backend, Screencapturekit);
-            observed_sck_deadline = Some(given_deadline);
-            Ok("sck")
+            asked.push((backend, given_deadline));
+            match backend {
+                Screencapturekit => Err(Miss::new(Timeout, "slow")),
+                _ => Ok("sky"),
+            }
         },
-        &recorder,
+        &ShotRecorder::new(),
     );
-    assert_eq!(taken, Some("sck"));
-    assert_eq!(observed_sck_deadline, Some(deadline - SKYLIGHT_NEEDS));
-    assert_eq!(attempts.len(), 2);
-    assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
-    assert_eq!(attempts[0].outcome, SkippedBudget);
-    assert_eq!(attempts[1].backend, Screencapturekit.name());
-    assert_eq!(attempts[1].outcome, Done);
-
-    // When the outer deadline itself is already exhausted, native routing is
-    // skipped and `failure` classifies the capture as `timed_out`.
-    let recorder = ShotRecorder::new();
-    let stage = recorder.begin(shared_display::BACKEND_NAME);
+    assert_eq!(taken, Some("sky"));
     assert_eq!(
-        recorder.active_backend(),
-        Some(shared_display::BACKEND_NAME)
+        asked,
+        vec![
+            (Screencapturekit, deadline - SKYLIGHT_NEEDS),
+            (Skylight, deadline),
+        ]
     );
-    let skip = shared_display::skip_attempt(shared_display::SkipReason::TimedOut, 5_000);
-    recorder.record(skip.clone());
-    drop(stage);
-    assert_eq!(recorder.active_backend(), None);
-
-    let (taken, attempts) = route_after_shared_display::<&str>(
-        false,
-        true,
-        deadline,
-        || deadline,
-        Some(skip),
-        |backend, _| panic!("native backend {backend:?} must not run after deadline expired"),
-        &recorder,
-    );
-    assert!(taken.is_none());
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
-    assert_eq!(attempts[0].outcome, SkippedBudget);
-    assert_eq!(recorder.attempts().len(), 1);
-    let refused = failure(7, false, &attempts, Duration::from_millis(5_000));
-    assert_eq!(refused.fault().unwrap().reason, Some("timed_out"));
+    assert!(attempts
+        .iter()
+        .all(|attempt| attempt.backend != shared_display::BACKEND_NAME));
 }
 
 #[test]
@@ -356,7 +380,7 @@ fn shared_display_budget_skip_does_not_mask_native_backend_errors() {
 }
 
 #[test]
-fn shared_display_non_timeout_skip_falls_back_to_screencapturekit_with_remaining_deadline() {
+fn shared_display_clean_refusal_falls_back_to_screencapturekit_with_remaining_deadline() {
     use shared_display::{OcclusionReason, SkipReason};
 
     let cases = [
@@ -364,7 +388,15 @@ fn shared_display_non_timeout_skip_falls_back_to_screencapturekit_with_remaining
             SkipReason::Occluded(OcclusionReason::Window { layer: 0 }),
             AttemptOutcome::Skipped,
         ),
+        (
+            SkipReason::Occluded(OcclusionReason::DockStrip),
+            AttemptOutcome::Skipped,
+        ),
         (SkipReason::Stale, AttemptOutcome::Skipped),
+        (SkipReason::OffScreen, AttemptOutcome::Skipped),
+        (SkipReason::OpenSavePanel, AttemptOutcome::Skipped),
+        (SkipReason::HasParent, AttemptOutcome::Skipped),
+        (SkipReason::InvalidFrame, AttemptOutcome::Skipped),
         (SkipReason::WorkerStalled, Stalled),
         (SkipReason::WorkerFailed, Error),
     ];
@@ -1857,12 +1889,13 @@ fn slow_sck_execution_preserves_skylight_reserve_and_succeeds_within_deadline() 
         assert_eq!(attempts[2].ms, 120);
     }
 
-    // 2. Combined chain: shared_display times out at 3 s -> SCK gets 1 s and
-    //    times out at 4 s -> SkyLight gets 1 s and succeeds at 4.08 s.
+    // 2. Combined chain: shared_display cleanly refuses at 3 s (the window
+    //    moved) -> SCK gets 1 s and times out at 4 s -> SkyLight keeps its
+    //    1 s reserve and succeeds at 4.08 s.
     let clock = Cell::new(t0 + Duration::from_millis(3_000));
     let recorder = ShotRecorder::new();
     let skip = shared_display::skip_attempt_with_timings(
-        shared_display::SkipReason::TimedOut,
+        shared_display::SkipReason::Stale,
         3_000,
         Some(&shared_display::StepTimings::default()),
     );
@@ -1897,7 +1930,7 @@ fn slow_sck_execution_preserves_skylight_reserve_and_succeeds_within_deadline() 
     );
     assert_eq!(attempts.len(), 4);
     assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
-    assert_eq!(attempts[0].outcome, SkippedBudget);
+    assert_eq!(attempts[0].outcome, AttemptOutcome::Skipped);
     assert_eq!(attempts[1].backend, Screencapturekit.name());
     assert_eq!(attempts[1].outcome, Timeout);
     assert_eq!(attempts[2].outcome, Disabled);

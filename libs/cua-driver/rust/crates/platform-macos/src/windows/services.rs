@@ -305,11 +305,27 @@ pub(crate) fn is_open_save_panel(window: &WindowDescription) -> bool {
     )
 }
 
-fn is_open_save_panel_with(
+/// [`is_open_save_panel`] with the full window list supplied by the caller,
+/// so a caller that may need that list for other checks reads it once.
+/// `all_windows` is called only when the cheap process checks cannot rule a
+/// panel out.
+pub(crate) fn is_open_save_panel_among<'a>(
+    window: &WindowDescription,
+    all_windows: impl FnOnce() -> &'a [WindowDescription],
+) -> bool {
+    is_open_save_panel_with(
+        window,
+        is_open_save_panel_service,
+        any_open_save_panel_service_for_current_user,
+        all_windows,
+    )
+}
+
+fn is_open_save_panel_with<L: AsRef<[WindowDescription]>>(
     window: &WindowDescription,
     is_panel_service: impl Fn(i32) -> bool,
     any_panel_service: impl FnOnce() -> bool,
-    fetch_windows: impl FnOnce() -> Vec<WindowDescription>,
+    fetch_windows: impl FnOnce() -> L,
 ) -> bool {
     if is_panel_service(window.pid) {
         return true;
@@ -317,7 +333,7 @@ fn is_open_save_panel_with(
     if !any_panel_service() {
         return false;
     }
-    is_open_save_panel_in(&fetch_windows(), window, is_panel_service)
+    is_open_save_panel_in(fetch_windows().as_ref(), window, is_panel_service)
 }
 
 fn is_open_save_panel_in(
@@ -708,7 +724,7 @@ mod tests {
             &owned,
             |pid| pid == SERVICE,
             || panic!("must not scan user pids for service-owned window"),
-            || panic!("must not call all_descriptions"),
+            || -> Vec<WindowDescription> { panic!("must not call all_descriptions") },
         ));
 
         // No panel service running for the current user skips `all_descriptions` completely.
@@ -716,7 +732,9 @@ mod tests {
             &target,
             |pid| pid == SERVICE,
             || false,
-            || panic!("must not call all_descriptions when no panel service runs"),
+            || -> Vec<WindowDescription> {
+                panic!("must not call all_descriptions when no panel service runs")
+            },
         ));
         assert_eq!(
             panel_key_recipient_with(

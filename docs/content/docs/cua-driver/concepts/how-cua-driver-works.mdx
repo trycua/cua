@@ -181,8 +181,9 @@ Driver opens no network port.
 ## Permissions sit below every transport
 
 CLI, MCP, SDK, and daemon calls all pass the same authorization check inside
-the runtime. The launcher fixes the mode, manifest, and grants at startup; an
-agent cannot widen them. See [Set permissions](/cua-driver/guides/permissions).
+the runtime. The launcher fixes the mode and manifest at startup. Browser grants
+come from the launcher or from a local operator at a terminal; an agent cannot
+widen any of them. See [Set permissions](/cua-driver/guides/permissions).
 
 ## The optional perception extension
 

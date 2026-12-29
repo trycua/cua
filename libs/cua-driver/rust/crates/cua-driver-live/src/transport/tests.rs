@@ -3,10 +3,11 @@
 
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use cua_driver_core::image_utils::{PixelFormat, RgbaFrame, ScreenshotEncoding};
 use cua_driver_core::ipc::lanes::{Receiver, SLOTS};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use std::time::Duration;
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 fn png() -> String {
     let mut bytes = Vec::new();
@@ -14,6 +15,25 @@ fn png() -> String {
         .write_image(&[127; 16 * 16 * 3], 16, 16, ExtendedColorType::Rgb8)
         .unwrap();
     STANDARD.encode(bytes)
+}
+
+fn native(width: u32, height: u32) -> Arc<RgbaFrame> {
+    Arc::new(RgbaFrame {
+        width,
+        height,
+        format: PixelFormat::Bgrx8,
+        pixels: [3, 2, 1, 27].repeat((width * height) as usize),
+    })
+}
+
+fn preview_frame(payload: Arc<RgbaFrame>) -> preview::Frame {
+    preview::Frame {
+        window: 7,
+        sequence: 8,
+        at: tokio::time::Instant::now().into_std(),
+        repaints: 2,
+        payload,
+    }
 }
 
 #[tokio::test]
@@ -34,24 +54,23 @@ async fn encoded_frames_keep_their_dimensions_and_exact_bytes_across_sizes() {
                 ExtendedColorType::Rgb8,
             )
             .unwrap();
-        out.update(preview::Update::Preview(Some(preview::Frame {
-            window: 9,
-            sequence: width.into(),
-            at: tokio::time::Instant::now().into_std(),
-            repaints: 0,
-            payload: Arc::new(
-                json!({"type":"image","mimeType":"image/jpeg","data":STANDARD.encode(&jpeg)}),
-            ),
-        })))
+        out.send(Response::ok(
+            json!(width),
+            json!({"content":[{
+                "type":"image","mimeType":"image/jpeg","data":STANDARD.encode(&jpeg)
+            }]}),
+        ))
         .unwrap();
         let record = tokio::time::timeout(Duration::from_secs(2), input.receive())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        let Event::Frame { frame, .. } = record.message else {
+        let Event::Reply(reply) = record.message else {
             panic!("expected JPEG")
         };
+        let frame: cua_driver_core::ipc::lanes::Frame =
+            serde_json::from_value(reply["result"]["content"][0]["data"].clone()).unwrap();
         assert_eq!((frame.width, frame.height), (width, height));
         assert!(frames.copy_into(frame, &mut copy).unwrap());
         assert_eq!(copy, jpeg);
@@ -84,14 +103,11 @@ async fn only_descriptors_cross_the_socket_and_mcp_round_trips_exactly() {
         assert!(wire.contains("\"e\":72"));
         assert_eq!(to_stdio(record.message, Some(&frames), &mut bytes).unwrap(), Some(expected));
     }
-    out.update(preview::Update::Preview(Some(preview::Frame {
-        window: 7,
-        sequence: 8,
-        at: tokio::time::Instant::now().into_std(),
-        repaints: 2,
-        payload: Arc::new(image.clone()),
-    })))
-    .unwrap();
+    let pixels = native(16, 16);
+    let image = json!({"type":"image","mimeType":"image/png",
+        "data":STANDARD.encode(pixels.encode_pixels(ScreenshotEncoding::Png).unwrap().bytes)});
+    out.update(preview::Update::Preview(Some(preview_frame(pixels))))
+        .unwrap();
     let record = input.receive().await.unwrap().unwrap();
     assert_eq!(record.seq, 3);
     assert!(serde_json::to_vec(&record).unwrap().len() < 150);
@@ -103,6 +119,165 @@ async fn only_descriptors_cross_the_socket_and_mcp_round_trips_exactly() {
             "params":{"window":7,"sequence":8,"display_only":true,"image":image}})
     );
     out.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_attachments_use_native_dimensions_and_inline_only_at_stdio() {
+    let ring = FrameWriter::new().unwrap();
+    let frames = ring.reader().unwrap();
+    let (reader, writer) = tokio::io::duplex(4096);
+    let out = Output::open_async(writer, Some(ring));
+    let mut input = Receiver::new(BufReader::new(reader));
+    let mut log = Journal::new(0);
+    let mut expected = Vec::new();
+    for (width, height, encoding) in [
+        (101, 33, ScreenshotEncoding::Jpeg { quality: 85 }),
+        (11, 9, ScreenshotEncoding::Png),
+    ] {
+        log.push("view");
+        let frame = native(width, height);
+        let encoded = crate::camera::Capture {
+            max_dim: width,
+            encoding,
+        }
+        .encode(frame)
+        .await
+        .unwrap();
+        expected.push((width, height, encoding, encoded.bytes.clone()));
+        log.image(encoded);
+    }
+    let attachments = media::Attachments::Images(std::mem::take(&mut log.images));
+    let result = log.finish(None);
+    assert!(result["content"][1].get("data").is_none());
+    out.send_with(Response::ok(json!(9), result), attachments)
+        .unwrap();
+    let record = input.receive().await.unwrap().unwrap();
+    let Event::Reply(reply) = &record.message else {
+        panic!("missing receipt")
+    };
+    for (n, (w, h, encoding, bytes)) in expected.iter().enumerate() {
+        let item = &reply["result"]["content"][n * 2 + 1];
+        assert_eq!(item["mimeType"], encoding.mime_type());
+        let frame: cua_driver_core::ipc::lanes::Frame =
+            serde_json::from_value(item["data"].clone()).unwrap();
+        assert_eq!((frame.width, frame.height), (*w, *h));
+        let mut copy = Vec::new();
+        assert!(frames.copy_into(frame, &mut copy).unwrap());
+        assert_eq!(&copy, bytes);
+    }
+    let inline = to_stdio(record.message, Some(&frames), &mut Vec::new())
+        .unwrap()
+        .unwrap();
+    for (n, (_, _, _, bytes)) in expected.iter().enumerate() {
+        assert_eq!(
+            inline["result"]["content"][n * 2 + 1]["data"],
+            STANDARD.encode(bytes)
+        );
+    }
+    out.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn resource_reads_use_the_same_lossless_pixels_on_stdio_and_the_ring() {
+    let (publisher, mut viewer) = preview::channel();
+    let pixels = native(7, 6);
+    publisher
+        .latest
+        .send_replace(Some(preview_frame(pixels.clone())));
+    let req: Request = serde_json::from_value(json!({
+        "jsonrpc":"2.0","method":"resources/read","id":1,"params":{"uri":preview::URI}
+    }))
+    .unwrap();
+    for lanes in [true, false] {
+        let ring = lanes.then(|| FrameWriter::new().unwrap());
+        let frames = ring.as_ref().map(|ring| ring.reader().unwrap());
+        let (reader, writer) = tokio::io::duplex(4096);
+        let out = Output::open_async(writer, ring);
+        send_metadata(
+            &out,
+            &req,
+            json!(1),
+            &mut viewer,
+            &Value::Null,
+            None,
+            true,
+            mcp_wire::ProtocolEra::Modern,
+        )
+        .await
+        .unwrap();
+        let mut reader = BufReader::new(reader);
+        let value = if let Some(frames) = frames {
+            let record = Receiver::new(reader).receive().await.unwrap().unwrap();
+            to_stdio(record.message, Some(&frames), &mut Vec::new())
+                .unwrap()
+                .unwrap()
+        } else {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        assert_eq!(value["result"]["resultType"], "complete");
+        let image = &value["result"]["contents"][0];
+        assert_eq!(image["mimeType"], "image/png");
+        assert_eq!(image["_meta"]["display_only"], true);
+        assert_eq!(image["_meta"]["sequence"], 8);
+        let png = STANDARD.decode(image["blob"].as_str().unwrap()).unwrap();
+        let decoded = RgbaFrame::from_png(&png).unwrap();
+        assert_eq!(decoded.dimensions().unwrap(), (7, 6));
+        assert_eq!(decoded.rgba_at(0, 0), [1, 2, 3, 255]);
+        out.finish().await.unwrap();
+    }
+    assert_eq!(publisher.demand.borrow().polls, 2);
+}
+
+#[tokio::test]
+async fn stdio_push_and_tool_images_stay_in_order_without_sharing_a_frame_id() {
+    let (reader, writer) = tokio::io::duplex(4096);
+    let out = Output::open_async(writer, None);
+    let pixels = native(15, 7);
+    let png = pixels.encode_pixels(ScreenshotEncoding::Png).unwrap();
+    let jpeg = pixels
+        .encode_pixels(ScreenshotEncoding::Jpeg { quality: 85 })
+        .unwrap();
+    let expected = STANDARD.encode(&jpeg.bytes);
+    out.update(preview::Update::Preview(Some(preview_frame(pixels))))
+        .unwrap();
+    let reply = Response::ok(
+        json!(1),
+        json!({"content":[{"type":"image","mimeType":"image/jpeg"}]}),
+    );
+    out.send_with(reply, media::Attachments::Images(vec![jpeg]))
+        .unwrap();
+    let mut lines = BufReader::new(reader).lines();
+    let notice: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(notice["method"], "notifications/cua/frame");
+    assert_eq!(
+        notice["params"]["image"]["data"],
+        STANDARD.encode(png.bytes)
+    );
+    assert_eq!(notice["params"]["display_only"], true);
+    let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(reply["result"]["content"][0]["data"], expected);
+    out.finish().await.unwrap();
+}
+
+#[test]
+fn mismatched_attachments_never_replace_another_image_or_tool_data() {
+    for content in [
+        json!([]),
+        json!([{"type":"image","mimeType":"image/jpeg"}]),
+        json!([{"type":"image","mimeType":"image/png","data":"external"}]),
+        json!([{"type":"image","mimeType":"image/png"},{"type":"image","mimeType":"image/png"}]),
+    ] {
+        let image = native(4, 3).encode_pixels(ScreenshotEncoding::Png).unwrap();
+        let receipt = media::Receipt {
+            value: json!({"id":1, "result":{"content":content, "structuredContent":{"type":"image","mimeType":"image/png"}}}),
+            attachments: media::Attachments::Images(vec![image]),
+        };
+        let reply = receipt.inline().unwrap();
+        assert_eq!(reply["error"]["code"], -32603);
+        assert!(reply.get("result").is_none());
+    }
 }
 
 #[tokio::test]

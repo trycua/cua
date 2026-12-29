@@ -660,6 +660,136 @@ fn the_tree_and_the_pixels_are_read_at_the_same_time() {
     assert_eq!(data["screenshot_width"], 4);
 }
 
+#[tokio::test]
+async fn embedded_window_reads_keep_the_native_buffer_and_the_action_coordinate_space() {
+    use crate::{desktop_state::Dispatch, image_utils::PixelFormat};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let address = Arc::new(AtomicUsize::new(0));
+    let captured = address.clone();
+    let os = Fake::<LINUX>::on(Desktop {
+        capture_recording: Some(Arc::new(move |_| {
+            let mut shot = image();
+            shot.pixels.image.format = PixelFormat::Bgrx8;
+            captured.store(
+                shot.pixels.image.pixels.as_ptr() as usize,
+                Ordering::Relaxed,
+            );
+            Ok(shot).into()
+        })),
+        ..Desktop::default()
+    });
+    let tool = crate::wire::TestOperation::new(os.clone(), Operation::Window);
+    let args = json!({"session": SESSION, "pid": 4, "window_id": 9, "max_image_dimension": 8});
+    let (result, frame) = Dispatch::with_window_frame(tool.invoke(args.clone())).await;
+    let frame = frame.unwrap();
+    assert_eq!(
+        frame.pixels.as_ptr() as usize,
+        address.load(Ordering::Relaxed)
+    );
+    assert_eq!(frame.format, PixelFormat::Bgrx8);
+    assert_eq!(frame.dimensions().unwrap(), (8, 4));
+    assert_eq!(os.frame(), Ok(1.0));
+    let reply = serde_json::to_value(result).unwrap();
+    assert!(!parts(&reply).iter().any(|part| part.starts_with("<image/")));
+    let data = &reply["structuredContent"];
+    assert_eq!(data["screenshot_frame_valid"], true);
+    assert_eq!(data["screenshot_width"], 8);
+    assert!(data.get("capture_id").is_none());
+
+    let mut preview = args.clone();
+    preview["display_only"] = json!(true);
+    preview["include_accessibility_tree"] = json!(false);
+    preview["max_image_dimension"] = json!(4);
+    let (result, frame) = Dispatch::with_window_frame(tool.invoke(preview)).await;
+    assert_eq!(frame.unwrap().dimensions().unwrap(), (4, 2));
+    assert_eq!(result.structured_content.unwrap()["display_only"], true);
+    assert_eq!(os.frame(), Ok(1.0));
+
+    // A later ordinary call on this same task still gets an actionable PNG.
+    let wire = serde_json::to_value(tool.invoke(args).await).unwrap();
+    assert!(parts(&wire).iter().any(|part| part == "<image/png>"));
+    assert!(wire["structuredContent"]["capture_id"].is_string());
+}
+
+#[tokio::test]
+async fn embedded_window_reads_respect_capture_admission_and_explicit_file_output() {
+    use crate::desktop_state::Dispatch;
+    let args =
+        json!({"session": SESSION, "pid": 4, "window_id": 9, "include_accessibility_tree":false});
+    let locked = Fake::<MACOS>::on(Desktop {
+        locked: true,
+        ..Desktop::default()
+    });
+    let tool = crate::wire::TestOperation::new(locked, Operation::Window);
+    let (refused, frame) = Dispatch::with_window_frame(tool.invoke(args.clone())).await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(frame.is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("window.png");
+    let mut file = args;
+    file["screenshot_out_file"] = json!(path);
+    let tool = crate::wire::TestOperation::new(Fake::<WINDOWS>::default(), Operation::Window);
+    let (reply, frame) = Dispatch::with_window_frame(tool.invoke(file)).await;
+    assert!(frame.is_none());
+    assert!(reply.structured_content.unwrap()["capture_id"].is_string());
+    assert_eq!(
+        RgbaFrame::from_png(&std::fs::read(path).unwrap())
+            .unwrap()
+            .dimensions()
+            .unwrap(),
+        (4, 2)
+    );
+}
+
+#[tokio::test]
+async fn binary_transport_keeps_registry_bytes_and_does_not_publish_refused_frames() {
+    use crate::desktop_state::Dispatch;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let args =
+        json!({"session":SESSION, "pid":4, "window_id":9, "include_accessibility_tree":false});
+    let tool = crate::wire::TestOperation::new(Fake::<MACOS>::default(), Operation::Window);
+    for format in ["png", "jpeg"] {
+        let mut request = args.clone();
+        request["screenshot_format"] = json!(format);
+        let (result, attachment) =
+            Dispatch::with_binary_screenshot(tool.invoke(request.clone())).await;
+        let attachment = attachment.unwrap();
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["capture_id"].is_string(), format == "png");
+        assert_eq!(
+            data["screenshot_mime_type"],
+            attachment.encoding.mime_type()
+        );
+        assert_eq!((attachment.width, attachment.height), (4, 2));
+        let image = |result: Vec<crate::protocol::Content>| {
+            result
+                .into_iter()
+                .find_map(|part| match part {
+                    crate::protocol::Content::Image { data, .. } => Some(data),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(image(result.content).is_empty());
+        assert_eq!(
+            image(tool.invoke(request).await.content),
+            STANDARD.encode(attachment.bytes)
+        );
+    }
+    let tool = crate::wire::TestOperation::new(
+        Fake::<LINUX>::on(Desktop {
+            locked: true,
+            ..Desktop::default()
+        }),
+        Operation::Window,
+    );
+    let (refused, attachment) = Dispatch::with_binary_screenshot(tool.invoke(args)).await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(attachment.is_none());
+}
+
 /// Only a PNG an action may name is registered.
 #[test]
 fn an_image_is_registered_only_when_actions_may_name_it() {

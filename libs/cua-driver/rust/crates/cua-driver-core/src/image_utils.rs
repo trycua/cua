@@ -17,6 +17,7 @@ pub use export::*;
 pub enum PixelFormat {
     #[default]
     Rgba8,
+    Rgbx8,
     Bgra8,
     Bgrx8,
 }
@@ -26,6 +27,7 @@ impl PixelFormat {
     pub fn rgba(self, [a, g, b, last]: [u8; 4]) -> [u8; 4] {
         match self {
             Self::Rgba8 => [a, g, b, last],
+            Self::Rgbx8 => [a, g, b, 255],
             Self::Bgra8 => [b, g, a, last],
             Self::Bgrx8 => [b, g, a, 255],
         }
@@ -90,6 +92,44 @@ impl RgbaFrame {
             bail!("RgbaFrame: invalid dimensions w={w} h={h}");
         }
         Ok((w, h))
+    }
+
+    /// Read a pixel of a validated frame in visual channel order.
+    #[inline]
+    pub fn rgba_at(&self, x: u32, y: u32) -> [u8; 4] {
+        let index = y as usize * self.width as usize + x as usize;
+        self.format.rgba(self.pixels.as_chunks::<4>().0[index])
+    }
+
+    /// Stream canonical colors to a digest or a lossless encoder without
+    /// allocating or changing a whole frame. X padding is always opaque.
+    pub fn write_rgba(&self, mut out: impl std::io::Write) -> Result<()> {
+        self.dimensions()?;
+        if self.format == PixelFormat::Rgba8 {
+            out.write_all(&self.pixels)?;
+            return Ok(());
+        }
+        let mut scratch = [0; 4096];
+        for chunk in self.pixels.chunks(scratch.len()) {
+            let bytes = &mut scratch[..chunk.len()];
+            for (dst, &src) in bytes
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(chunk.as_chunks::<4>().0)
+            {
+                *dst = self.format.rgba(src);
+            }
+            out.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Apply the caller's cap once, reusing the native allocation when it fits.
+    pub fn into_capped(self, max_dim: u32) -> Result<Self> {
+        Ok(self
+            .downscaled_to(max_dim)?
+            .map_or(self, |(frame, _)| frame))
     }
 
     /// Crop native bytes without interpreting padding or changing channel order.
@@ -468,6 +508,17 @@ mod tests {
         }
     }
 
+    // Independent reference for parity with the old PNG-first path.
+    // Use the expected geometry, without running the new cap logic.
+    fn png_reference(png: &[u8], width: u32, height: u32) -> Vec<u8> {
+        let frame = RgbaFrame::from_png(png).unwrap();
+        if (width, height) == (frame.width, frame.height) {
+            return png.to_vec();
+        }
+        let pixels = resize_rgba8(&frame.pixels, frame.width, frame.height, width, height);
+        encode_rgba_to_png(&pixels, width, height).unwrap()
+    }
+
     #[test]
     fn png_from_raw_pixels_is_byte_identical_to_the_png_round_trip() {
         let frame = gradient_frame(300, 200);
@@ -477,7 +528,8 @@ mod tests {
                 .clone()
                 .encode(max_dim, ScreenshotEncoding::Png)
                 .unwrap();
-            let expected = resize_png_if_needed(&png, max_dim).unwrap();
+            let (ew, eh) = capped_dimensions(frame.width, frame.height, max_dim);
+            let expected = png_reference(&png, ew, eh);
             assert_eq!(bytes, expected, "max_dim {max_dim}");
             assert_eq!((w, h), png_dimensions(&expected).unwrap());
         }
@@ -594,31 +646,24 @@ mod tests {
     }
 
     #[test]
-    fn resize_no_op_when_within_bound() {
-        let rgba = vec![0u8; 10 * 10 * 4];
-        let png = encode_rgba_to_png(&rgba, 10, 10).unwrap();
-        let resized = resize_png_if_needed(&png, 100).unwrap();
-        // Returned bytes should match the input exactly (no re-encode).
-        assert_eq!(resized, png);
-    }
-
-    #[test]
-    fn resize_no_op_when_max_dim_zero() {
-        let rgba = vec![0u8; 100 * 100 * 4];
-        let png = encode_rgba_to_png(&rgba, 100, 100).unwrap();
-        let resized = resize_png_if_needed(&png, 0).unwrap();
-        assert_eq!(resized, png);
+    fn no_resize_keeps_the_original_native_allocation() {
+        for cap in [0, 100, 200] {
+            let mut frame = gradient_frame(100, 60);
+            frame.format = PixelFormat::Rgbx8;
+            let original = frame.pixels.as_ptr();
+            let capped = frame.into_capped(cap).unwrap();
+            assert_eq!(capped.pixels.as_ptr(), original);
+            assert_eq!(capped.format, PixelFormat::Rgbx8);
+        }
     }
 
     #[test]
     fn resize_downscales_to_long_edge() {
-        // 200x100 → max_dim=50 → 50x25 (long edge dictates).
-        let rgba = vec![0u8; 200 * 100 * 4];
-        let png = encode_rgba_to_png(&rgba, 200, 100).unwrap();
-        let resized = resize_png_if_needed(&png, 50).unwrap();
-        let (w, h) = png_dimensions(&resized).unwrap();
-        assert_eq!(w, 50);
-        assert_eq!(h, 25);
+        let mut frame = gradient_frame(200, 100);
+        frame.format = PixelFormat::Bgrx8;
+        let resized = frame.into_capped(50).unwrap();
+        assert_eq!(resized.dimensions().unwrap(), (50, 25));
+        assert_eq!(resized.format, PixelFormat::Bgrx8);
     }
 
     #[test]
@@ -627,7 +672,8 @@ mod tests {
         let png = encode_rgba_to_png(&frame.pixels, frame.width, frame.height).unwrap();
         for (x, y) in [(0.0, 0.0), (60.4, 45.6), (119.0, 89.0)] {
             let marked = crosshair_png(frame.clone(), x, y).unwrap();
-            assert_eq!(marked, crosshair_png_bytes(&png, x, y).unwrap());
+            let decoded = RgbaFrame::from_png(&png).unwrap();
+            assert_eq!(marked, crosshair_png(decoded, x, y).unwrap());
             assert_ne!(marked, png);
         }
         assert!(crosshair_png(frame, 120.0, 0.0).is_err());
@@ -635,7 +681,7 @@ mod tests {
 
     #[test]
     fn crosshair_rejects_invalid_centers_instead_of_clamping_to_an_edge() {
-        let png = encode_rgba_to_png(&vec![0u8; 40 * 40 * 4], 40, 40).unwrap();
+        let frame = gradient_frame(40, 40);
         for point in [
             (-1.0, 20.0),
             (20.0, -1.0),
@@ -644,10 +690,10 @@ mod tests {
             (f64::NAN, 20.0),
             (20.0, f64::INFINITY),
         ] {
-            assert!(crosshair_png_bytes(&png, point.0, point.1).is_err());
+            assert!(crosshair_png(frame.clone(), point.0, point.1).is_err());
         }
-        assert!(crosshair_png_bytes(&png, 0.0, 0.0).is_ok());
-        assert!(crosshair_png_bytes(&png, 39.0, 39.0).is_ok());
+        assert!(crosshair_png(frame.clone(), 0.0, 0.0).is_ok());
+        assert!(crosshair_png(frame, 39.0, 39.0).is_ok());
     }
 
     #[test]
@@ -684,7 +730,7 @@ mod tests {
 
     #[test]
     fn native_formats_match_rgba_at_encoding_boundaries() {
-        for format in [PixelFormat::Bgra8, PixelFormat::Bgrx8] {
+        for format in [PixelFormat::Bgra8, PixelFormat::Bgrx8, PixelFormat::Rgbx8] {
             let mut native = gradient_frame(57, 39);
             native.format = format;
             let mut reference = native.clone();
@@ -696,21 +742,34 @@ mod tests {
                 .enumerate()
             {
                 src[3] = index as u8;
-                dst.copy_from_slice(&[
-                    src[2],
-                    src[1],
-                    src[0],
-                    if format == PixelFormat::Bgrx8 {
+                if format == PixelFormat::Rgbx8 {
+                    dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
+                } else {
+                    let alpha = if format == PixelFormat::Bgrx8 {
                         255
                     } else {
                         src[3]
-                    },
-                ]);
+                    };
+                    dst.copy_from_slice(&[src[2], src[1], src[0], alpha]);
+                }
             }
+            let mut canonical = Vec::new();
+            native.write_rgba(&mut canonical).unwrap();
+            assert_eq!(canonical, reference.pixels);
             assert_eq!(
                 native.clone().into_png().unwrap(),
                 reference.clone().into_png().unwrap()
             );
+            // A 57-pixel row straddles the streaming encoder's scratch chunks.
+            let jpeg = ScreenshotEncoding::Jpeg { quality: 85 };
+            let original = native.clone();
+            let png = native.encode_pixels(ScreenshotEncoding::Png).unwrap();
+            assert_eq!(RgbaFrame::from_png(&png.bytes).unwrap(), reference);
+            assert_eq!(
+                native.encode_pixels(jpeg).unwrap(),
+                reference.encode_pixels(jpeg).unwrap()
+            );
+            assert_eq!(native, original);
             for cap in [0, 29] {
                 for encoding in [
                     ScreenshotEncoding::Png,
@@ -789,7 +848,7 @@ mod tests {
             let (raw_png, out_w, out_h) = frame
                 .encode(max_dim, ScreenshotEncoding::Png)
                 .expect("raw encode");
-            let round_trip = resize_png_if_needed(&full_png, max_dim).expect("png resize");
+            let round_trip = png_reference(&full_png, exp_w, exp_h);
             assert_eq!((out_w, out_h), (exp_w, exp_h), "{w}x{h} max_dim={max_dim}");
             assert_eq!(
                 png_dimensions(&raw_png).unwrap(),

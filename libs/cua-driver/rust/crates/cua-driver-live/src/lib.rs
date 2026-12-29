@@ -19,6 +19,7 @@ mod camera;
 mod context;
 mod direct;
 mod dispatch;
+mod frame;
 mod journal;
 mod lookup;
 mod os;
@@ -37,11 +38,12 @@ pub use sdk_adapter::SdkAdapter;
 
 use cua_driver_core::ipc::lanes::{self, Surface};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use camera::{Camera, FrameCheck};
 use cua_driver_contract::ActionEffect;
-use cua_driver_core::desktop_state::FocusCleanupError;
-use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
+use cua_driver_core::desktop_state::{DesktopMode, FocusCleanupError};
+use cua_driver_sdk::{CuaDriver, ToolResult};
+use frame::LiveFrame;
 use journal::Journal;
 use program::{Turn, View};
 use serde_json::{json, Value};
@@ -72,6 +74,14 @@ fn new_scope() -> Arc<str> {
 }
 
 impl Driver {
+    fn mode(&self) -> DesktopMode {
+        if self.foreground {
+            DesktopMode::Foreground
+        } else {
+            DesktopMode::Background
+        }
+    }
+
     fn new(sdk: Arc<CuaDriver>, target: target::Target, grant: Grant) -> Self {
         Self {
             sdk,
@@ -103,28 +113,24 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
     // SDK futures contain the platform dispatch tree. Keep it out of the
     // enclosing turn, watch and select futures on the daemon worker stack.
     // The actor still owns the call and drops it synchronously on Stop.
-    use cua_driver_core::desktop_state::DesktopMode;
-    let mode = if driver.foreground {
-        DesktopMode::Foreground
-    } else {
-        DesktopMode::Background
-    };
-    mode.scope(async {
-        Ok(match &driver.transport {
-            Some(transport) => {
-                scope_label(&mut args, &driver.scope, transport);
+    driver
+        .mode()
+        .scope(async {
+            Ok(match &driver.transport {
+                Some(transport) => {
+                    scope_label(&mut args, &driver.scope, transport);
 
-                Box::pin(
-                    driver
-                        .sdk
-                        .call_tool_on_transport(name, args, Some(transport)),
-                )
-                .await?
-            }
-            None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
+                    Box::pin(
+                        driver
+                            .sdk
+                            .call_tool_on_transport(name, args, Some(transport)),
+                    )
+                    .await?
+                }
+                None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
+            })
         })
-    })
-    .await
+        .await
 }
 
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
@@ -140,13 +146,8 @@ async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
 /// `view.js` snapshot. All caller-supplied steps must use [`call`].
 async fn call_browser_view(driver: &Driver, mut args: Value) -> Result<ToolResult> {
     driver.target.verify()?;
-    use cua_driver_core::desktop_state::DesktopMode;
-    let mode = if driver.foreground {
-        DesktopMode::Foreground
-    } else {
-        DesktopMode::Background
-    };
-    let result = mode
+    let result = driver
+        .mode()
         .scope(async {
             let transport = driver
                 .transport
@@ -223,11 +224,10 @@ fn retry_walk_timeout(data: &Value, saved: Option<usize>, cold: Option<u64>) -> 
 // A cold provider can time out before returning even its first control.
 // Spend the existing reconciliation attempt on that gap or a failed frame,
 // never on a partial list, a valid empty tree or an ambiguous image.
-fn transient_gap(images: &[ImageContent], data: &Value) -> bool {
-    match images {
-        [] => data["screenshot_error"].is_string(),
-        [image] if image.data_base64.len() <= MAX_FRAME_BYTES => empty_tree_timeout(data),
-        _ => false,
+fn transient_gap(frame: Option<&LiveFrame>, data: &Value) -> bool {
+    match frame {
+        None => data["screenshot_error"].is_string(),
+        Some(_) => empty_tree_timeout(data),
     }
 }
 
@@ -235,19 +235,12 @@ const MAX_FRAME_BYTES: usize = 3 * 1024 * 1024;
 
 fn window_image(
     window: u64,
-    images: &[ImageContent],
+    frame: Option<&LiveFrame>,
     data: &Value,
     foreground: bool,
-) -> Result<Value> {
+) -> Result<LiveFrame> {
     check_surface(window, data, foreground)?;
-    let [frame] = images else {
-        bail!("no unique frame")
-    };
-    ensure!(
-        frame.data_base64.len() <= MAX_FRAME_BYTES,
-        "oversized frame"
-    );
-    Ok(json!({"type":"image","mimeType":frame.mime_type,"data":frame.data_base64}))
+    frame.cloned().context("no unique frame")
 }
 
 fn text(s: impl AsRef<str>) -> Value {
@@ -578,7 +571,7 @@ impl Live {
         parent: u64,
         popup: u64,
         now: &Windows,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<LiveFrame>> {
         if self.windows.contains_key(&popup)
             || now.len() != self.windows.len() + 1
             || !self.windows.keys().all(|id| now.contains_key(id))
@@ -608,13 +601,13 @@ impl Live {
         window: u64,
         bounds: &Value,
         foreground: bool,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<LiveFrame>> {
         let pid = self.driver.target.pid;
-        let image = call(&self.driver, "get_window_state", json!({
+        let image = frame::read(&self.driver, json!({
             "pid":pid, "window_id":window, "session":"live-preview", "display_only":true,
             "include_accessibility_tree":false, "include_screenshot":true,"max_image_dimension":1024
         })).await?;
-        let data = structured(&image)?;
+        let data = image.data;
         if image.is_error
             || data["display_only"] != true
             || data["pid"] != pid
@@ -625,7 +618,7 @@ impl Live {
         {
             return Ok(None);
         }
-        window_image(window, &image.images, &data, foreground).map(Some)
+        window_image(window, image.frame.as_ref(), &data, foreground).map(Some)
     }
 
     async fn dispatch(&self, window: u64, session: &str, step: Value) -> Result<ToolResult> {
@@ -821,7 +814,7 @@ impl Live {
         if let (Some(role), Some(parent), Some(popup)) = (tooltip_role, current, next) {
             if let Some(image) = self.hover_preview(role, parent, popup, &now).await? {
                 log.push("Native tooltip (read only). Use the following window view for input.");
-                log.content.push(capture.encode(image).await?);
+                log.image(capture.encode(image.pixels).await?);
                 next = current;
             }
         }
@@ -844,7 +837,7 @@ impl Live {
                 log.push(format!(
                     "Window {id} (read only). Use {{}} if further input is needed."
                 ));
-                log.content.push(capture.encode(image).await?);
+                log.image(capture.encode(image.pixels).await?);
             } else {
                 log.push("Choose a listed window with {\"window\":ID} before acting.");
             }
@@ -900,7 +893,7 @@ impl Live {
             if let Some(ms) = walk_timeout {
                 args["timeout_ms"] = json!(ms);
             }
-            let result = call(&self.driver, "get_window_state", args).await?;
+            let result = frame::read(&self.driver, args).await?;
             let after = if started {
                 self.startup_windows(log).await?
             } else {
@@ -913,24 +906,24 @@ impl Live {
                     !camera.as_ref().is_some_and(Camera::ended),
                     "window stream ended during capture"
                 );
-                let data = structured(&result)?;
-                if attempt == 0 && transient_gap(&result.images, &data) {
+                if attempt == 0 && transient_gap(result.frame.as_ref(), &result.data) {
+                    let data = &result.data;
                     // Only repeat the read. The next attempt still verifies the
                     // process, window set, target bounds and stream lifetime.
-                    check_surface(id, &data, self.driver.foreground)?;
-                    if result.images.is_empty() {
+                    check_surface(id, data, self.driver.foreground)?;
+                    if result.frame.is_none() {
                         if let Some(camera) = camera.as_mut() {
                             camera.first_frame().await;
                         }
                     }
                     walk_timeout = retry_walk_timeout(
-                        &data,
+                        data,
                         cua_driver_core::walk_defaults::active().timeout_ms,
                         os::COLD_TREE_RETRY_MS,
                     );
                     continue;
                 }
-                observation = Some((id, result, data));
+                observation = Some((id, result));
                 break;
             }
             next = select(&self.windows, &after, Some(id));
@@ -945,7 +938,7 @@ impl Live {
             observation.is_none() || current.is_none(),
             log,
         );
-        let Some((id, result, data)) = observation else {
+        let Some((id, result)) = observation else {
             if next.is_some() {
                 log.fail("Windows are still changing. Observe again before continuing.");
             } else {
@@ -955,7 +948,7 @@ impl Live {
         };
         let mut camera = camera.take().context("window watch closed")?;
         match self
-            .observe(id, result, data, &mut camera, turn.image_only, log)
+            .observe(id, result, &mut camera, turn.image_only, log)
             .await
         {
             Ok(view) => Ok(Some((view, camera))),
@@ -1225,13 +1218,13 @@ impl Live {
     async fn observe(
         &mut self,
         id: u64,
-        r: ToolResult,
-        data: Value,
+        r: frame::WindowRead,
         camera: &mut Camera,
         image_only: bool,
         log: &mut Journal,
     ) -> Result<View> {
-        let frame = window_image(id, &r.images, &data, self.driver.foreground)?;
+        let data = r.data;
+        let frame = window_image(id, r.frame.as_ref(), &data, self.driver.foreground)?;
         self.views += 1;
         let pixels = if data["screenshot_frame_valid"] == true {
             data["screenshot_width"]
@@ -1272,7 +1265,7 @@ impl Live {
             bounds: serde_json::from_value(data["window_bounds"].clone()).ok(),
         };
         log.push(format!("Current view {} · window {id}\n{tree}", view.id));
-        if partial && transient_gap(&r.images, &data) {
+        if partial && transient_gap(r.frame.as_ref(), &data) {
             log.push("Accessibility timed out before returning controls. Observe again with {} to refresh them.");
         } else if partial {
             log.push("Partial accessibility context. Use query to find omitted controls by text.");
@@ -1281,7 +1274,7 @@ impl Live {
             log.push("Image for observation only. Coordinate input unavailable.");
         }
         camera.renew(&frame);
-        log.content.push(camera.settings.encode(frame).await?);
+        log.image(camera.settings.encode(frame.pixels).await?);
         Ok(view)
     }
 }
@@ -1676,13 +1669,20 @@ mod tests {
         );
     }
 
+    fn shared_frame() -> LiveFrame {
+        LiveFrame::new(Arc::new(cua_driver_core::image_utils::RgbaFrame {
+            width: 1,
+            height: 1,
+            format: Default::default(),
+            pixels: vec![1, 2, 3, 255],
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn only_a_missing_frame_or_empty_timed_out_tree_gets_a_second_read() {
-        let image = ImageContent {
-            mime_type: "image/png".into(),
-            data_base64: "eA==".into(),
-        };
-        let one = std::slice::from_ref(&image);
+        let image = shared_frame();
+        let one = Some(&image);
         let cold = Some(5_000);
         let mut data = json!({"truncated":true,"truncation_reason":"timeout","element_count":0});
         assert!(transient_gap(one, &data));
@@ -1694,8 +1694,7 @@ mod tests {
         data["timeout_ms"] = json!(500);
         assert_eq!(retry_walk_timeout(&data, None, cold), None);
         data["timeout_ms"] = json!(1000);
-        assert!(!transient_gap(&[], &data));
-        assert!(!transient_gap(&[image.clone(), image.clone()], &data));
+        assert!(!transient_gap(None, &data));
         data["element_count"] = json!(1);
         assert!(!transient_gap(one, &data));
         assert_eq!(retry_walk_timeout(&data, None, cold), None);
@@ -1705,47 +1704,46 @@ mod tests {
         assert_eq!(retry_walk_timeout(&data, None, cold), None);
         assert!(!transient_gap(one, &json!({"element_count":0})));
         assert!(transient_gap(
-            &[],
+            None,
             &json!({"screenshot_error":"capture timed out"})
         ));
     }
 
     #[test]
     fn screen_crops_need_foreground_and_never_bypass_a_modal() {
-        let shot = [ImageContent {
-            mime_type: "image/png".into(),
-            data_base64: "eA==".into(),
-        }];
+        let image = shared_frame();
+        let shot = Some(&image);
         let data = json!({"screenshot_composited":true});
         assert_eq!(
-            window_image(1, &shot, &data, false)
-                .unwrap_err()
-                .to_string(),
+            window_image(1, shot, &data, false).unwrap_err().to_string(),
             "a window-only capture is unavailable"
         );
-        assert_eq!(window_image(1, &shot, &data, true).unwrap()["data"], "eA==");
+        assert!(Arc::ptr_eq(
+            &window_image(1, shot, &data, true).unwrap().pixels,
+            &image.pixels
+        ));
         for foreground in [true, false] {
             let mut owner = json!({"window_enabled":false, "owned_windows":[{"window_id":2}]});
             assert_eq!(
-                window_image(1, &shot, &owner, foreground)
+                window_image(1, shot, &owner, foreground)
                     .unwrap_err()
                     .to_string(),
                 "a modal dialog blocks this window"
             );
             owner["window_enabled"] = json!(true);
-            assert!(window_image(1, &shot, &owner, foreground).is_ok());
+            assert!(window_image(1, shot, &owner, foreground).is_ok());
             let data = json!({"dialogs":[{"modal":true, "transient_for":1}],
                 "screenshot_composited":foreground});
             assert_eq!(
-                window_image(1, &shot, &data, foreground)
+                window_image(1, shot, &data, foreground)
                     .unwrap_err()
                     .to_string(),
                 "a modal dialog blocks this window"
             );
-            assert_eq!(
-                window_image(2, &shot, &data, foreground).unwrap()["data"],
-                "eA=="
-            );
+            assert!(Arc::ptr_eq(
+                &window_image(2, shot, &data, foreground).unwrap().pixels,
+                &image.pixels
+            ));
         }
     }
 

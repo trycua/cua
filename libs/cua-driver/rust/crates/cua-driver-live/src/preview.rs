@@ -6,7 +6,10 @@
 //! a lease, mint a view, or choose a target. Only SDK display-only images
 //! can be published here.
 
-use cua_driver_core::protocol::{Request, Response};
+use cua_driver_core::{
+    image_utils::RgbaFrame,
+    protocol::{Request, Response},
+};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::{sync::watch, time::Instant};
@@ -21,7 +24,7 @@ pub struct Frame {
     pub sequence: u64,
     pub repaints: u64,
     pub at: std::time::Instant,
-    pub payload: Arc<Value>,
+    pub payload: Arc<RgbaFrame>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -201,32 +204,36 @@ impl Viewer {
         if req.params.as_ref().and_then(|p| p["uri"].as_str()) != Some(URI) {
             return Response::error(id, -32002, "Unknown live resource");
         }
-        if method != "resources/read" {
-            let wants_push = req
-                .params
-                .as_ref()
-                .is_some_and(|p| p["_meta"]["ai.cua/push"] == true);
-            #[cfg(not(feature = "experimental-realtime"))]
-            if wants_push {
-                return Response::error(
-                    id,
-                    -32602,
-                    "ai.cua/push requires the experimental-realtime feature",
-                );
-            }
-            #[cfg(feature = "experimental-realtime")]
-            {
-                self.push = method == "resources/subscribe" && wants_push;
-            }
-            self.demand.send_if_modified(|d| {
-                let before = (d.subscribed, d.desktop);
-                d.subscribed = method == "resources/subscribe";
-                d.desktop = false;
-                (d.subscribed, d.desktop) != before
-            });
-            self.latest.borrow_and_update();
-            return Response::ok(id, json!({}));
+        if method == "resources/read" {
+            return Response::error(id, -32002, "No active preview");
         }
+        let wants_push = req
+            .params
+            .as_ref()
+            .is_some_and(|p| p["_meta"]["ai.cua/push"] == true);
+        #[cfg(not(feature = "experimental-realtime"))]
+        if wants_push {
+            return Response::error(
+                id,
+                -32602,
+                "ai.cua/push requires the experimental-realtime feature",
+            );
+        }
+        #[cfg(feature = "experimental-realtime")]
+        {
+            self.push = method == "resources/subscribe" && wants_push;
+        }
+        self.demand.send_if_modified(|d| {
+            let before = (d.subscribed, d.desktop);
+            d.subscribed = method == "resources/subscribe";
+            d.desktop = false;
+            (d.subscribed, d.desktop) != before
+        });
+        self.latest.borrow_and_update();
+        Response::ok(id, json!({}))
+    }
+
+    pub fn read(&mut self) -> Option<Frame> {
         // A polling client gets the last frame immediately and requests
         // one refresh on an existing stream. Never extend the actor lease.
         self.demand.send_if_modified(|d| {
@@ -236,16 +243,18 @@ impl Viewer {
             d.polls = d.polls.wrapping_add(1);
             true
         });
-        let latest = self.latest.borrow_and_update();
-        let Some(frame) = latest.as_ref() else {
-            return Response::error(id, -32002, "No active preview");
-        };
+        self.latest.borrow_and_update().clone()
+    }
+}
+
+impl Frame {
+    pub fn resource(&self, id: Value) -> Response {
         Response::ok(
             id,
             json!({"contents":[{
-                "uri":URI, "mimeType":frame.payload["mimeType"], "blob":frame.payload["data"],
-                "_meta":{"window":frame.window,"sequence":frame.sequence,"repaints":frame.repaints,
-                    "age_ms":frame.at.elapsed().as_millis(),"display_only":true}
+                "uri":URI, "mimeType":"image/png", "blob":null,
+                "_meta":{"window":self.window,"sequence":self.sequence,"repaints":self.repaints,
+                    "age_ms":self.at.elapsed().as_millis(),"display_only":true}
             }]}),
         )
     }
@@ -254,6 +263,15 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pixel(value: u8) -> Arc<RgbaFrame> {
+        Arc::new(RgbaFrame {
+            width: 1,
+            height: 1,
+            format: Default::default(),
+            pixels: vec![value, 0, 0, 255],
+        })
+    }
 
     #[test]
     fn foreign_modals_interrupt_without_exposing_foreign_ids() {
@@ -329,13 +347,13 @@ mod tests {
             sequence: 4,
             repaints: 6,
             at: Instant::now().into_std(),
-            payload: Arc::new(json!({"data":"abc"})),
+            payload: pixel(7),
         }));
         let Update::Preview(Some(frame)) = viewer.notification().await else {
             panic!("missing pushed frame")
         };
         assert_eq!((frame.window, frame.sequence), (7, 4));
-        assert_eq!(*frame.payload, json!({"data":"abc"}));
+        assert_eq!(frame.payload.pixels[0], 7);
         let mut unsubscribe = req;
         unsubscribe.method = "resources/unsubscribe".into();
         viewer.request(&unsubscribe, json!(2));
@@ -371,13 +389,14 @@ mod tests {
                 sequence: n,
                 repaints: n * 2,
                 at: Instant::now().into_std(),
-                payload: Arc::new(json!({"mimeType":"image/png","data":n.to_string()})),
+                payload: pixel(n as u8),
             }));
         }
         assert!(matches!(viewer.notification().await, Update::Preview(None)));
-        let reply = rpc(&mut viewer, "resources/read", URI);
+        let latest = viewer.read().unwrap();
+        assert_eq!(latest.payload.pixels[0], 100);
+        let reply = json!(latest.resource(json!(1)));
         let image = &reply["result"]["contents"][0];
-        assert_eq!(image["blob"], "100");
         assert_eq!(image["_meta"]["display_only"], true);
         assert_eq!(image["_meta"]["sequence"], 100);
         assert_eq!(image["_meta"]["repaints"], 200);
@@ -387,10 +406,7 @@ mod tests {
         rpc(&mut viewer, "resources/unsubscribe", URI);
         assert!(!publisher.demand.borrow().subscribed);
         publisher.latest.send_replace(None);
-        assert_eq!(
-            rpc(&mut viewer, "resources/read", URI)["error"]["code"],
-            -32002
-        );
+        assert!(viewer.read().is_none());
         assert_eq!(publisher.demand.borrow().polls, 1);
     }
 }

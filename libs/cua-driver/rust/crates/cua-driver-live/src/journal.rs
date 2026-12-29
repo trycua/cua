@@ -5,7 +5,7 @@
 //! arguments, app text or pixels into the timeline. A successful receipt
 //! means the SDK returned OK, not that the app achieved the intended effect.
 
-use super::{program::Action, text, Camera, View};
+use super::{program::Action, text, transport::Encoded, Camera, View};
 use cua_driver_contract::{ActionCommit, ActionEffect, ActionEvidenceKind, ActionResult};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -21,6 +21,7 @@ struct Step {
 
 pub(super) struct Journal {
     pub content: Vec<Value>,
+    pub images: Vec<Encoded>,
     pub progress: Option<mpsc::Sender<(usize, bool)>>,
     pub failed: bool,
     requested: usize,
@@ -38,6 +39,7 @@ impl Journal {
             requested,
             progress: None,
             content: vec![],
+            images: vec![],
             failed: false,
             start: Instant::now(),
             steps: vec![],
@@ -50,6 +52,14 @@ impl Journal {
 
     pub fn push(&mut self, message: impl AsRef<str>) {
         self.content.push(text(message));
+    }
+
+    /// Keep binary output separate from the JSON until the connection
+    /// chooses inline MCP data or a shared-ring descriptor.
+    pub fn image(&mut self, image: Encoded) {
+        self.content
+            .push(json!({"type":"image", "mimeType":image.encoding.mime_type()}));
+        self.images.push(image);
     }
 
     pub fn fail(&mut self, message: impl AsRef<str>) {

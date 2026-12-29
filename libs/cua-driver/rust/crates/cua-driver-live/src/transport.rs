@@ -37,7 +37,7 @@ mod media;
 mod output;
 #[cfg(test)]
 mod tests;
-pub(crate) use media::to_stdio;
+pub(crate) use media::{encode_image, to_stdio, Encoded};
 use output::Output;
 
 type Message = serde_json::Result<Request>;
@@ -120,22 +120,28 @@ impl Desktop {
         }))
     }
 
-    async fn forward(&self, request: Request) -> Response {
+    async fn forward(&self, request: Request) -> (Response, Option<Encoded>) {
         let id = request.id.clone().unwrap_or_default();
-        let lifecycle = request
-            .params
-            .as_ref()
-            .and_then(|p| p["name"].as_str())
-            .is_some_and(crate::dispatch::is_session_lifecycle_tool);
+        let name = request.params.as_ref().and_then(|p| p["name"].as_str());
+        let lifecycle = name.is_some_and(crate::dispatch::is_session_lifecycle_tool);
+        let screenshot = matches!(name, Some("get_window_state" | "get_desktop_state"))
+            && !matches!(self.registry, Some(Registry::Mcp { text_only: true }));
         // Poll the platform registry on its own task. Some backends do
         // synchronous work before yielding, and their deep call stacks
         // must not include the entire live actor and connection dispatcher.
         let direct = self.direct.clone();
         let registry = self.registry;
         let task = tokio::spawn(async move {
-            match registry {
-                Some(registry) => direct.daemon_call(request, registry).await,
-                None => direct.call(request, false).await,
+            let call = async {
+                match registry {
+                    Some(registry) => direct.daemon_call(request, registry).await,
+                    None => direct.call(request, false).await,
+                }
+            };
+            if screenshot {
+                cua_driver_core::desktop_state::Dispatch::with_binary_screenshot(call).await
+            } else {
+                (call.await, None)
             }
         });
         // A partially committed session transition must finish its
@@ -148,7 +154,7 @@ impl Desktop {
         }
         let _cancel = (!lifecycle).then(|| Cancel(task.abort_handle()));
         task.await
-            .unwrap_or_else(|_| Response::error(id, -32603, "tool worker stopped"))
+            .unwrap_or_else(|_| (Response::error(id, -32603, "tool worker stopped"), None))
     }
 
     /// The connection's transport session, carried by every call on it.
@@ -323,6 +329,18 @@ async fn send_metadata(
     busy: bool,
     era: mcp_wire::ProtocolEra,
 ) -> Result<()> {
+    if req.method == "resources/read"
+        && !desktop.is_some_and(|d| d.registry.is_some())
+        && req
+            .params
+            .as_ref()
+            .is_some_and(|p| p["uri"] == preview::URI)
+    {
+        if let Some(frame) = viewer.read() {
+            let reply = mcp_wire::finish_response(era, &req.method, frame.resource(id));
+            return out.send_with(reply, media::Attachments::Preview(frame.payload));
+        }
+    }
     let streaming = viewer.streaming();
     let reply = answer(req, id, viewer, tools, desktop, busy, era).await;
     if streaming && !viewer.streaming() {
@@ -445,12 +463,12 @@ async fn run(
             Err(error) => log.fail(error.to_string()),
         },
         Call::Forward(request) => {
-            return Some(
-                desktop
-                    .expect("forwarded call requires desktop surface")
-                    .forward(request)
-                    .await,
-            )
+            let (reply, image) = desktop
+                .expect("forwarded call requires desktop surface")
+                .forward(request)
+                .await;
+            log.images.extend(image);
+            return Some(reply);
         }
     }
     None
@@ -717,7 +735,12 @@ async fn requests(
             progress(out, &token, n, total, ok)?;
         }
         out.epoch(live.ready().map_or(0, |(v, _)| v.id));
+        let attachments = if log.images.is_empty() {
+            media::Attachments::Forwarded
+        } else {
+            media::Attachments::Images(std::mem::take(&mut log.images))
+        };
         let reply = reply.unwrap_or_else(|| Response::ok(id, log.finish(live.ready())));
-        out.send(mcp_wire::finish_response(era, &method, reply))?;
+        out.send_with(mcp_wire::finish_response(era, &method, reply), attachments)?;
     }
 }

@@ -5,20 +5,17 @@
 //! a window the OS vouched for, each within its own deadline, so that neither
 //! waits for the other. Everything after that is a function of what they gave.
 
-use super::{image_content, register};
 use crate::{
     background_input::{BackgroundAction, BackgroundTargetFacts},
-    capture_runtime::CaptureTarget,
     command::Call,
     desktop_state::spawn_blocking,
     image_utils::{capped_dimensions, ScreenshotEncoding},
     observations::{FrameUpdate, Rows, SnapshotUpdate, WindowGeometry},
     os::{
-        backing_scale, Effect, Extent, Os, OsCapabilities, PidWindow, RawTree, Refusal,
-        RefusalCode, ShotRead, ShotRecorder, ShotRequest, TreeSource, TreeWalk, WindowFacts,
-        WindowShot, WindowTarget, FRAME_MISMATCH,
+        backing_scale, Extent, Os, OsCapabilities, PidWindow, RawTree, Refusal, RefusalCode,
+        ShotRead, ShotRecorder, ShotRequest, TreeSource, TreeWalk, WindowFacts, WindowShot,
+        WindowTarget, FRAME_MISMATCH,
     },
-    protocol::Content,
     tool_schema,
     walk_budget::cold_start,
     walk_defaults::WalkDefaults,
@@ -520,14 +517,12 @@ pub(crate) struct ImageSize {
     pub original: (u32, u32),
 }
 
-/// An encoded image, written to a file or held as a content part.
+/// The measured window image and its requested output.
 pub(crate) struct WindowImage {
     pub region: Option<crate::region::Region>,
     pub size: ImageSize,
     pub encoding: ScreenshotEncoding,
-    pub content: Option<Content>,
-    pub file: Option<String>,
-    pub capture_id: Option<String>,
+    pub output: wire::observe::WindowOutput,
     pub extent: Extent,
     pub composited: bool,
     pub overlay: Option<cua_driver_contract::AgentOverlayCapture>,
@@ -554,8 +549,7 @@ fn long_edge((w, h): (u32, u32), cap: u32, pixels: u64) -> u32 {
     edge
 }
 
-/// Encode, register and save the image, in that order. A failure stands in
-/// for the image.
+/// Apply the crop and delivery cap before handing the frame to the caller.
 fn deliver<B: Os>(
     os: &B,
     read: &mut WindowRead,
@@ -582,60 +576,17 @@ fn deliver<B: Os>(
     if region.is_none() && image.dimensions()? != (w, h) && (cap == 0 || native < cap) {
         cap = native;
     }
-    let (bytes, width, height) = image.encode(cap, encoding)?;
+    let image = image.into_capped(cap)?;
     let size = ImageSize {
-        delivered: (width, height),
+        delivered: (image.width, image.height),
         original: shot.pixels.native,
     };
-    let session = read.call.session();
-    let ended = session.is_some_and(crate::session::is_session_ended);
-    // The registry holds PNGs that actions may name, so not a JPEG, a preview
-    // or the read of a session that is gone.
-    let actionable = encoding == ScreenshotEncoding::Png && !read.view.observation_only && !ended;
-    let (content, unsaved, png) = match read.screenshot_out_file.take() {
-        Some(path) => {
-            let png = actionable.then(|| bytes.clone());
-            (None, Some((path, bytes)), png)
-        }
-        None => {
-            let content = image_content(&bytes, encoding);
-            (Some(content), None, actionable.then_some(bytes))
-        }
-    };
-    // Before any byte reaches the disk: the screen can lock at any moment.
-    os.admit_capture()?;
-    let (pid, window_id) = (window.pid.0, window.window.0);
-    let target = CaptureTarget::Window { pid, window_id };
-    let register = |png| {
-        register(
-            os,
-            session,
-            target,
-            png,
-            size.delivered,
-            size.original,
-            region,
-        )
-    };
-    let capture_id = png.map(register).transpose()?.flatten();
-    let file = match unsaved {
-        Some((path, bytes)) => match std::fs::write(&path, bytes) {
-            Ok(()) => Some(path),
-            Err(error) => {
-                let detail = format!("the image could not be written to {path}: {error}");
-                let refusal = Refusal::new(RefusalCode::CaptureUnavailable, detail);
-                return Err(refusal.effect(Effect::Failed));
-            }
-        },
-        None => None,
-    };
+    let output = wire::observe::window_output(os, read, window, image, size, region)?;
     Ok(WindowImage {
         region,
         size,
         encoding,
-        content,
-        file,
-        capture_id,
+        output,
         extent: shot.extent,
         composited: shot.composited,
         overlay: shot.overlay,

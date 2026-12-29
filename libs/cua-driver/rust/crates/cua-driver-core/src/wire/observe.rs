@@ -5,8 +5,12 @@
 //! tree or an image is missing, what else is open, and how long it all took.
 
 mod desktop;
+mod image;
 mod window;
 pub(crate) use desktop::desktop_image;
+#[cfg(test)]
+pub(crate) use image::desktop_response;
+pub(crate) use image::{desktop_output, window_output, WindowOutput};
 pub(crate) use window::{closing, silent_tree, window_response, ResponseParts};
 
 use super::{append_overlay_note, frame};

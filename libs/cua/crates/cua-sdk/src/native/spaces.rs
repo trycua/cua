@@ -1040,7 +1040,7 @@ impl From<cua_spaces::SpaceInfo> for SpaceInfo {
 
 /// Options for [`Spaces::create`]: the same location / kind / runtime model
 /// as sandboxes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Default, PartialEq, Eq, uniffi::Record)]
 pub struct SpaceCreateOptions {
     /// Image (default: the canonical Linux image). `checkpoint:<name>`
     /// starts a fork of that checkpoint, on whichever of your machines
@@ -1201,6 +1201,84 @@ pub struct SpaceCreateOptions {
     /// `None`: off. Only a Space the machine of the runtime runs itself.
     #[uniffi(default = None)]
     pub children: Option<bool>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for SpaceCreateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            image,
+            on,
+            kind,
+            runtime,
+            name,
+            cpus,
+            memory_mb,
+            disk_gb,
+            timeout_ms,
+            wait,
+            reuse,
+            command,
+            env,
+            services,
+            spacesd,
+            gpu,
+            create_id,
+            durable,
+            profile,
+            headless,
+            forkable,
+            files,
+            build,
+            volumes,
+            network,
+            labels,
+            egress,
+            network_settings,
+            parent,
+            widen,
+            instance_type,
+            region,
+            children,
+        } = self;
+        f.debug_struct("SpaceCreateOptions")
+            .field("image", image)
+            .field("on", on)
+            .field("kind", kind)
+            .field("runtime", runtime)
+            .field("name", name)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("disk_gb", disk_gb)
+            .field("timeout_ms", timeout_ms)
+            .field("wait", wait)
+            .field("reuse", reuse)
+            .field("command", command)
+            .field("env", &crate::types::sorted_names(env))
+            .field("services", services)
+            .field("spacesd", spacesd)
+            .field("gpu", gpu)
+            .field("create_id", create_id)
+            .field("durable", durable)
+            .field("profile", profile)
+            .field("headless", headless)
+            .field("forkable", forkable)
+            .field("files", files)
+            .field("build", build)
+            .field("volumes", volumes)
+            .field("network", network)
+            .field("labels", labels)
+            .field("egress", egress)
+            .field("network_settings", network_settings)
+            .field("parent", parent)
+            .field("widen", widen)
+            .field("instance_type", instance_type)
+            .field("region", region)
+            .field("children", children)
+            .finish()
+    }
 }
 
 impl SpaceCreateOptions {
@@ -1606,7 +1684,7 @@ pub struct SpaceOrphan {
 }
 
 /// A command a Space keeps running ([`Space::put_service`]).
-#[derive(Debug, Clone, Default, PartialEq, uniffi::Record, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, uniffi::Record, Serialize, Deserialize)]
 pub struct SpaceServiceDef {
     /// Name: lowercase letters, digits, `-`, `_`, `.` (1 to 63).
     pub name: String,
@@ -1633,6 +1711,32 @@ pub struct SpaceServiceDef {
     #[uniffi(default = None)]
     #[serde(default)]
     pub start_on_boot: Option<bool>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for SpaceServiceDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            command,
+            env,
+            cwd,
+            restart,
+            probe,
+            start_on_boot,
+        } = self;
+        f.debug_struct("SpaceServiceDef")
+            .field("name", name)
+            .field("command", command)
+            .field("env", &crate::types::sorted_names(env))
+            .field("cwd", cwd)
+            .field("restart", restart)
+            .field("probe", probe)
+            .field("start_on_boot", start_on_boot)
+            .finish()
+    }
 }
 
 /// A health check: exactly one of `http`, `tcp`, `command`.
@@ -2997,7 +3101,7 @@ pub struct SiteLoginReport {
 }
 
 /// Options for [`Space::agent_start`] beyond the harness and prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, Default, uniffi::Record)]
 pub struct SpaceAgentOptions {
     /// Provider key variables forwarded from the Spaces host's environment.
     #[uniffi(default)]
@@ -3024,6 +3128,36 @@ pub struct SpaceAgentOptions {
     /// first and saved after every turn (see `Spaces.persistent_agent_send`).
     #[uniffi(default = None)]
     pub home: Option<String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for SpaceAgentOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            env_from_host,
+            env,
+            repo,
+            branch,
+            cwd,
+            model,
+            base_url,
+            exit_when_idle,
+            home,
+        } = self;
+        f.debug_struct("SpaceAgentOptions")
+            .field("env_from_host", env_from_host)
+            .field("env", &crate::types::sorted_names(env))
+            .field("repo", repo)
+            .field("branch", branch)
+            .field("cwd", cwd)
+            .field("model", model)
+            .field("base_url", base_url)
+            .field("exit_when_idle", exit_when_idle)
+            .field("home", home)
+            .finish()
+    }
 }
 
 /// Result of [`Space::agent_message`] / [`Space::agent_stop`].

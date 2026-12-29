@@ -93,7 +93,7 @@ pub enum InstanceStatus {
 }
 
 /// What to start (subset of `cua_vmm::StartSpec`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalStartSpec {
     /// Instance name.
     pub name: String,
@@ -218,6 +218,78 @@ pub struct LocalStartSpec {
     /// this attempt created. `None` when reusing or starting an existing instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_id: Option<String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for LocalStartSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            image,
+            os,
+            cpus,
+            memory_mb,
+            disk_size_gb,
+            ports,
+            env,
+            command,
+            ready_timeout,
+            firmware,
+            sidecars,
+            registry_credentials,
+            container_runtime,
+            kind,
+            runtime,
+            restrict_network,
+            headless,
+            spacesd,
+            egress,
+            network,
+            tree,
+            gpu,
+            probes,
+            ephemeral,
+            warm,
+            mounts,
+            forkable,
+            keep_files,
+            create_id,
+        } = self;
+        f.debug_struct("LocalStartSpec")
+            .field("name", name)
+            .field("image", image)
+            .field("os", os)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("disk_size_gb", disk_size_gb)
+            .field("ports", ports)
+            .field("env", &env.keys().collect::<Vec<_>>())
+            .field("command", command)
+            .field("ready_timeout", ready_timeout)
+            .field("firmware", firmware)
+            .field("sidecars", sidecars)
+            .field("registry_credentials", registry_credentials)
+            .field("container_runtime", container_runtime)
+            .field("kind", kind)
+            .field("runtime", runtime)
+            .field("restrict_network", restrict_network)
+            .field("headless", headless)
+            .field("spacesd", spacesd)
+            .field("egress", egress)
+            .field("network", network)
+            .field("tree", tree)
+            .field("gpu", gpu)
+            .field("probes", probes)
+            .field("ephemeral", ephemeral)
+            .field("warm", warm)
+            .field("mounts", mounts)
+            .field("forkable", forkable)
+            .field("keep_files", keep_files)
+            .field("create_id", create_id)
+            .finish()
+    }
 }
 
 /// A readiness probe handed to the local backend.
@@ -868,5 +940,21 @@ mod guest_display_tests {
             "{e}"
         );
         assert!(parse_files("forever").is_err());
+    }
+
+    #[test]
+    fn a_start_is_shown_without_environment_values() {
+        let spec: super::LocalStartSpec = serde_json::from_value(serde_json::json!({
+            "name": "a", "image": "img", "os": "linux", "cpus": 1, "memory_mb": 1,
+            "ports": [], "env": {"CUA_ENV_TOKEN": "s3cret"},
+            "ready_timeout": {"secs": 1, "nanos": 0},
+        }))
+        .unwrap();
+        let mut create = crate::CreateOptions::new(crate::ProviderKind::Local, "img");
+        create.env = spec.env.clone();
+        for shown in [format!("{spec:?}"), format!("{create:?}")] {
+            assert!(shown.contains("CUA_ENV_TOKEN"), "{shown}");
+            assert!(!shown.contains("s3cret"), "{shown}");
+        }
     }
 }

@@ -34,7 +34,7 @@ impl From<ca::Error> for CuaError {
 
 /// An MCP server a run's agent gets: `url` (streamable HTTP, as reachable
 /// from inside the sandbox) or `command` (stdio, run in the sandbox).
-#[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, Default, uniffi::Record)]
 pub struct AgentRunMcpServer {
     /// Name the agent sees.
     pub name: String,
@@ -51,6 +51,30 @@ pub struct AgentRunMcpServer {
     pub env: HashMap<String, String>,
 }
 
+/// Hand-written so that header and environment values, which may carry
+/// keys and tokens, never reaches a log or an error text: only their names are shown.
+impl std::fmt::Debug for AgentRunMcpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            url,
+            headers,
+            command,
+            args,
+            env,
+        } = self;
+        f.debug_struct("AgentRunMcpServer")
+            .field("name", name)
+            .field("url", url)
+            .field("headers", &crate::types::sorted_names(headers))
+            .field("command", command)
+            .field("args", args)
+            .field("env", &crate::types::sorted_names(env))
+            .finish()
+    }
+}
+
 /// A file for the first prompt or a follow-up.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AgentFile {
@@ -60,7 +84,7 @@ pub struct AgentFile {
 }
 
 /// Options for [`Agents::run`]. Every field is optional.
-#[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, Default, uniffi::Record)]
 pub struct AgentRunOptions {
     /// Working directory in the sandbox (default: the run's own).
     #[uniffi(default = None)]
@@ -106,6 +130,48 @@ pub struct AgentRunOptions {
     pub exit_when_idle: bool,
     #[uniffi(default = None)]
     pub label: Option<String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for AgentRunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            cwd,
+            repo,
+            branch,
+            env,
+            env_from_host,
+            model,
+            base_url,
+            wire,
+            mcp_servers,
+            sandbox_mcp,
+            skills,
+            install,
+            files,
+            exit_when_idle,
+            label,
+        } = self;
+        f.debug_struct("AgentRunOptions")
+            .field("cwd", cwd)
+            .field("repo", repo)
+            .field("branch", branch)
+            .field("env", &crate::types::sorted_names(env))
+            .field("env_from_host", env_from_host)
+            .field("model", model)
+            .field("base_url", base_url)
+            .field("wire", wire)
+            .field("mcp_servers", mcp_servers)
+            .field("sandbox_mcp", sandbox_mcp)
+            .field("skills", skills)
+            .field("install", install)
+            .field("files", files)
+            .field("exit_when_idle", exit_when_idle)
+            .field("label", label)
+            .finish()
+    }
 }
 
 /// One normalized event.

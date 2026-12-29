@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where one proxied request goes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProxyRoute {
     /// Upstream URL for this request, path and query included
     /// (`https://provider.example/sb-mcp/mcp?x=1`).
@@ -43,6 +43,22 @@ pub struct ProxyRoute {
     /// Headers to set on the upstream request (credentials), replacing any
     /// the client sent under the same names.
     pub headers: Vec<(String, String)>,
+}
+
+/// Hand-written so that the credentials in the headers never reach a log or an
+/// error text: only the header names are shown.
+impl std::fmt::Debug for ProxyRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self { url, headers } = self;
+        f.debug_struct("ProxyRoute")
+            .field("url", url)
+            .field(
+                "headers",
+                &headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 /// The answer of a [`ProxyRouter`] for a request path.
@@ -516,6 +532,19 @@ pub fn require_loopback_http(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_route_is_shown_without_its_credentials() {
+        let shown = format!(
+            "{:?}",
+            RouteDecision::Forward(ProxyRoute {
+                url: "https://p.example/mcp".into(),
+                headers: vec![("authorization".into(), "Bearer s3cret".into())],
+            })
+        );
+        assert!(shown.contains("authorization"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
     use cua_spacesd_client::accept::FailFirst;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -696,11 +725,19 @@ mod tests {
             .unwrap();
         let mut s = TcpStream::connect(p.local_addr()).await.unwrap();
         s.write_all(b"GET / HTTP/1.1\r\nhost: local").await.unwrap();
-        let mut out = Vec::new();
-        tokio::time::timeout(Duration::from_secs(600), s.read_to_end(&mut out))
-            .await
-            .expect("the stalled connection is closed")
-            .unwrap();
+        // The simulated clock does not wait for the sockets, which are real:
+        // real time between the tries lets what they carry arrive.
+        let mut buf = [0u8; 256];
+        for _ in 0..500 {
+            match tokio::time::timeout(Duration::from_secs(600), s.read(&mut buf)).await {
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                // An answer before the close.
+                Ok(Ok(n)) if n > 0 => {}
+                // Closed, or reset for the request it left unread.
+                Ok(_) => return,
+            }
+        }
+        panic!("the stalled connection is not closed");
     }
 
     #[tokio::test]

@@ -417,7 +417,9 @@ impl Settings {
     pub fn set(&mut self, key: Key, value: &str) -> Result<String, SettingsError> {
         let value = normalize(key, value)?;
         let (section, name) = key.name.split_once('.').expect("keys are section.name");
-        if !self.doc.contains_table(section) {
+        // `default = { on = "local" }` is a section too: replacing it would
+        // drop the settings it holds.
+        if !self.doc.get(section).is_some_and(|s| s.is_table_like()) {
             self.doc[section] = toml_edit::table();
         }
         let item = match key.name {
@@ -842,6 +844,20 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setting_a_key_keeps_the_others_of_an_inline_section() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        std::fs::write(&path, "default = { on = \"local\", kind = \"vm\" }\n").unwrap();
+        let mut s = settings(d.path(), &[]);
+        s.set(key("default.runtime").unwrap(), "qemu").unwrap();
+        let s = settings(d.path(), &[]);
+        let configured = |name| s.configured(key(name).unwrap());
+        assert_eq!(configured("default.runtime").as_deref(), Some("qemu"));
+        assert_eq!(configured("default.on").as_deref(), Some("local"));
+        assert_eq!(configured("default.kind").as_deref(), Some("vm"));
+    }
     use std::collections::HashMap;
 
     fn settings(dir: &Path, env: &[(&str, &str)]) -> Settings {

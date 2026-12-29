@@ -366,7 +366,7 @@ impl std::fmt::Debug for CreateOptions {
             .field("wait_for", &self.wait_for)
             .field("ready_timeout", &self.ready_timeout)
             .field("ready_timeout_given", &self.ready_timeout_given)
-            .field("env", &self.env)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("command", &self.command)
             .field("env_token", &self.env_token.as_ref().map(|_| "<redacted>"))
             .field("firmware", &self.firmware)

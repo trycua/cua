@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.46.29](https://github.com/trycua/cua/compare/cua-spaces-v0.46.28...cua-spaces-v0.46.29) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-daemon,cua-teleport:** confine child Space images and budgets, keep private browser data out ([#11113](https://github.com/trycua/cua/issues/11113)) ([c904222](https://github.com/trycua/cua/commit/c904222b809dec8944e866646728cc3233b49dff))
+* **cua-mesh,cua-viewer,cua-media-transport:** bound what peers can make a node hold, send and retry ([#11086](https://github.com/trycua/cua/issues/11086)) ([7f91b5c](https://github.com/trycua/cua/commit/7f91b5c32d94942f27c2d77187b55bbe5f8c3fbd))
+* **cua-sdk:** stop workspace data loss and harden the TypeScript and Swift SDKs ([#11112](https://github.com/trycua/cua/issues/11112)) ([2e3ebd4](https://github.com/trycua/cua/commit/2e3ebd41264de23d70ff566a0cb3dde9517be710))
+* **cua-spaces,cua-spaces-ext,cua-spaces-cli:** keep prompts, pauses, builds and deliveries to what was asked ([#11141](https://github.com/trycua/cua/issues/11141)) ([c585340](https://github.com/trycua/cua/commit/c5853404b14aa01dec6829f61458e1cc4636f7c1))
+* **cua-spaces:** keep one account's data off the next one's screen and never lose what was typed ([#11147](https://github.com/trycua/cua/issues/11147)) ([0c2a03c](https://github.com/trycua/cua/commit/0c2a03cfcc73a1b910d426d95fafb4232664a44a))
+* **cua:** harden keyvault, auth, host setup and repo cache recovery ([#11111](https://github.com/trycua/cua/issues/11111)) ([9f08d55](https://github.com/trycua/cua/commit/9f08d55e488483454d24c6b3ee0ceca96196b039))
+* **cua:** harden site grouping, usage unlinking, cloud links and chaos tooling ([#11115](https://github.com/trycua/cua/issues/11115)) ([b6b5bb0](https://github.com/trycua/cua/commit/b6b5bb0b9f2ddf39677c0c7c99b7de4accf3eb78))
+* **cua:** keep process input, audio tracks and cloud host installs reliable ([#11075](https://github.com/trycua/cua/issues/11075)) ([18b1918](https://github.com/trycua/cua/commit/18b1918071e5a1218581783f93d4bdc375c55f34))
+* **spaces-macos:** bundle cua 0.36.10 in Cua Spaces ([#11146](https://github.com/trycua/cua/issues/11146)) ([1a8bfd9](https://github.com/trycua/cua/commit/1a8bfd934ae653a8ba2452529196e73713cc38e6))
+* **spaces:** harden sign-out, updates, Keyvault and Teleport in the desktop apps ([#11116](https://github.com/trycua/cua/issues/11116)) ([7809648](https://github.com/trycua/cua/commit/7809648f75f646c90624049638b1456c551b0173))
+
 ## [0.46.28](https://github.com/trycua/cua/compare/cua-spaces-v0.46.27...cua-spaces-v0.46.28) (2026-12-29)
 
 

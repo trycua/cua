@@ -65,6 +65,9 @@ while [ "$#" -gt 0 ]; do
       INSTALL_DIR="$2"
       shift
       ;;
+    --install-dir=*)
+      INSTALL_DIR="${1#*=}"
+      ;;
     --port)
       LUME_PORT="$2"
       shift

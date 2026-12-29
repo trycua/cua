@@ -88,7 +88,7 @@ final class Server: @unchecked Sendable {
                 method: "GET", path: "/lume/vms",
                 handler: { [weak self] request in
                     guard let self else { throw HTTPError.internalError }
-                    let storage = self.extractQueryParam(request: request, name: "storage")
+                    let storage = try self.extractQueryParam(request: request, name: "storage")
                     return try await self.handleListVMs(storage: storage)
                 }),
             Route(
@@ -99,7 +99,7 @@ final class Server: @unchecked Sendable {
                     guard let name = params["name"] else {
                         return HTTPResponse(statusCode: .badRequest, body: "Missing VM name")
                     }
-                    let storage = self.extractQueryParam(request: request, name: "storage")
+                    let storage = try self.extractQueryParam(request: request, name: "storage")
                     return try await self.handleGetVM(name: name, storage: storage)
                 }),
             Route(
@@ -110,7 +110,7 @@ final class Server: @unchecked Sendable {
                     guard let name = params["name"] else {
                         return HTTPResponse(statusCode: .badRequest, body: "Missing VM name")
                     }
-                    let storage = self.extractQueryParam(request: request, name: "storage")
+                    let storage = try self.extractQueryParam(request: request, name: "storage")
                     return try await self.handleDeleteVM(name: name, storage: storage)
                 }),
             Route(
@@ -287,9 +287,9 @@ final class Server: @unchecked Sendable {
                 method: "GET", path: "/lume/logs",
                 handler: { [weak self] request in
                     guard let self else { throw HTTPError.internalError }
-                    let type = self.extractQueryParam(request: request, name: "type")
+                    let type = try self.extractQueryParam(request: request, name: "type")
                     var lines: Int?
-                    if let value = self.extractQueryParam(request: request, name: "lines") {
+                    if let value = try self.extractQueryParam(request: request, name: "lines") {
                         guard let count = Int(value), count >= 0 else {
                             return .badRequest(message: "'lines' must be a non-negative integer")
                         }
@@ -325,18 +325,19 @@ final class Server: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    func extractQueryParam(request: HTTPRequest, name: String) -> String? {
+    /// The decoded value of query parameter `name`, or nil when the request has
+    /// none. One without a readable value is refused: read as absent, a request
+    /// for a VM in one storage would act on its namesake in the default one.
+    func extractQueryParam(request: HTTPRequest, name: String) throws -> String? {
         let parts = request.path.split(separator: "?", maxSplits: 1)
         guard parts.count > 1 else { return nil }
-        let queryString = String(parts[1])
-        if let urlComponents = URLComponents(string: "http://placeholder.com?" + queryString),
-            let queryItems = urlComponents.queryItems
-        {
-            // Already decoded; decoding again would turn a value such as "50%"
-            // into nil, and the request would act on the default storage.
-            return queryItems.first(where: { $0.name == name })?.value
+        guard let components = URLComponents(string: "http://placeholder.com?" + parts[1]) else {
+            throw HTTPError.invalidQuery(name)
         }
-        return nil
+        guard let item = components.queryItems?.first(where: { $0.name == name }) else { return nil }
+        // Already decoded: decoding again would change a value such as "50%".
+        guard let value = item.value else { throw HTTPError.invalidQuery(name) }
+        return value
     }
 
     /// The decoded path parameters. One with a malformed escape is left out, so
@@ -488,7 +489,11 @@ final class Server: @unchecked Sendable {
         let startedAt = Date()
         let response: HTTPResponse
         do {
-            response = try await route.handler(request)
+            do {
+                response = try await route.handler(request)
+            } catch HTTPError.invalidQuery(let name) {
+                response = .badRequest(message: "Query parameter '\(name)' has no valid value")
+            }
             let deferredToAsyncCompletion =
                 response.statusCode == .accepted
                 && Self.asyncCompletionOperations.contains(operation)

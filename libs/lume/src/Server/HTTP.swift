@@ -3,6 +3,8 @@ import Network
 
 enum HTTPError: Error {
     case internalError
+    /// The named query parameter has no value, or one that is not valid UTF-8.
+    case invalidQuery(String)
 }
 
 struct HTTPRequest {

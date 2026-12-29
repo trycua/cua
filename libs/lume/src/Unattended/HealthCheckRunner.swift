@@ -114,15 +114,30 @@ struct HealthCheckRunner: Sendable {
 
     /// How to run `command` so that each `sudo` in it gets the password.
     ///
+    /// sudo asks a helper script for the password (`-A`), so its input stays the
+    /// command's own: `echo x | sudo tee file` writes x. The script holds no
+    /// secret, it prints a variable that only this command's processes get.
+    ///
     /// The login shell reads the command from its input, because arguments show
-    /// up in the process list. `printf` is part of the shell, so the password is
-    /// in no process's arguments. The braces make the shell read everything
-    /// before it runs anything, and keep the rest of the input from the command.
+    /// up in the process list. The braces make the shell read everything before
+    /// it runs anything, and keep the rest of the input from the command.
     static func remoteCommand(_ command: String, password: String) -> (String, Data?) {
         guard command.contains("sudo ") else { return (command, nil) }
-        let withPassword = command.replacingOccurrences(
-            of: "sudo ", with: "printf '%s\\n' \(SSH.shellEscape(password)) | sudo -S ")
-        return ("exec \"$SHELL\" -s", Data("{\n\(withPassword)\n} </dev/null\n".utf8))
+        // One with its own `-S` reads the password from its input already.
+        let asking = command.replacingOccurrences(
+            of: "sudo (?!-S )", with: "sudo -A ", options: .regularExpression)
+        let script = """
+            {
+            SUDO_ASKPASS=$(mktemp /tmp/lume-askpass.XXXXXX) || exit 1
+            trap 'rm -f "$SUDO_ASKPASS"' EXIT
+            export SUDO_ASKPASS LUME_SUDO_PASSWORD=\(SSH.shellEscape(password))
+            printf '%s\\n' '#!/bin/sh' 'printf "%s\\n" "$LUME_SUDO_PASSWORD"' >"$SUDO_ASKPASS"
+            chmod 700 "$SUDO_ASKPASS"
+            \(asking)
+            } </dev/null
+
+            """
+        return ("exec \"$SHELL\" -s", Data(script.utf8))
     }
 
     /// Run post-setup commands via SSH

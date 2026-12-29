@@ -23,7 +23,12 @@ struct VMDirContext {
     }
 
     var name: String { dir.name }
-    var initialized: Bool { dir.initialized() }
+    /// The disk and NVRAM count where this run finds them, which with an
+    /// override is not in the VM directory.
+    var initialized: Bool {
+        dir.initialized()
+            || (dir.configPath.exists() && diskPath.exists() && nvramPath.exists())
+    }
     var diskPath: Path { diskPathOverride ?? dir.diskPath }
     var nvramPath: Path { nvramPathOverride ?? dir.nvramPath }
 

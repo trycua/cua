@@ -826,7 +826,7 @@ extension Server {
     }
 
     func handleGetImages(_ request: HTTPRequest) async throws -> HTTPResponse {
-        let organization = extractQueryParam(request: request, name: "organization") ?? "trycua"
+        let organization = try extractQueryParam(request: request, name: "organization") ?? "trycua"
 
         do {
             let vmController = LumeController()

@@ -114,7 +114,8 @@ extension VMDirectory {
     /// Checks if the VM directory is initialized (either fully ready or provisioning)
     /// A VM is considered initialized if it has:
     /// - All required files (config + disk + nvram), OR
-    /// - Config + provisioning marker (VM is being created)
+    /// - Config + provisioning marker (VM is being created), OR
+    /// - Config + held run lock (VM runs with a disk or NVRAM kept elsewhere)
     func initialized() -> Bool {
         let configExists = configPath.exists()
         let diskExists = diskPath.exists()
@@ -131,7 +132,7 @@ extension VMDirectory {
             return true
         }
 
-        return false
+        return configExists && heldRunLock() != nil
     }
 
     /// Checks if the VM directory exists

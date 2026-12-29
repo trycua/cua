@@ -156,14 +156,18 @@ class EntrypointTest(ScriptTest):
         self.stub("pkill", f'echo "$*" >>"{self.tmp}/pkill.log"')
         self.stub("sleep", "exec /bin/sleep 0.05")
         paths = {"/home/androidusr/docker-android/mixins/scripts/run.sh": str(runner)}
-        return self.start(
-            self.script("android/src/entry.sh", paths), EMULATOR_DEVICE="Phone", **env
-        )
+        return self.start(self.script("android/src/entry.sh", paths), **env)
 
     def android(self, adb=""):
         process = self.start_android(adb)
         self.wait_for_output("control it over ADB")
         return process
+
+    def test_the_emulator_gets_the_requested_device_or_the_default_one(self):
+        for env, device in (({}, "Nexus 5"), ({"EMULATOR_DEVICE": "Phone"}, "Phone")):
+            with self.subTest(device):
+                self.start_android(**env)
+                self.wait_for_output(f'Emulator "{device}" is ready')
 
     def test_android_leaves_other_emulators_alone(self):
         self.android()

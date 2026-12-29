@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.88.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.88.0...cua-driver-rs-v0.88.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-driver:** bound shared_display worker budget and record in-flight capture attempts on timeout ([#11038](https://github.com/trycua/cua/issues/11038)) ([27ef31a](https://github.com/trycua/cua/commit/27ef31a5fae042c84e153517f0e876293042a44f))
+* **cua-driver:** document isolated browser profiles and live grants ([#11136](https://github.com/trycua/cua/issues/11136)) ([7a0f77c](https://github.com/trycua/cua/commit/7a0f77cd5224e3c77bdca74ef6876bef792cdc61))
+* **cua-driver:** enforce a single shared deadline across macOS launch_app ([#11167](https://github.com/trycua/cua/issues/11167)) ([b01266b](https://github.com/trycua/cua/commit/b01266b557ea1135a30ab51932527168755f8853))
+* **cua-driver:** focus and type into macOS date and time segments ([#11139](https://github.com/trycua/cua/issues/11139)) ([7dec11f](https://github.com/trycua/cua/commit/7dec11f43ddee39a300e217b35d076e6a8ea4022))
+* **cua-driver:** give packed browser calls a named session ([#11142](https://github.com/trycua/cua/issues/11142)) ([4baeca8](https://github.com/trycua/cua/commit/4baeca8d4400ef1b8f4209c5f58a7a0ec1ab20df)), closes [#11093](https://github.com/trycua/cua/issues/11093)
+* **cua-driver:** let background typing in different windows run in parallel on Windows ([#11090](https://github.com/trycua/cua/issues/11090)) ([f2ed77f](https://github.com/trycua/cua/commit/f2ed77f3274488995d897fbc863ad5ecf8413182))
+* **cua-driver:** remove 2.5 s shared_display sub-budget cap ([#11088](https://github.com/trycua/cua/issues/11088)) ([34ad5cd](https://github.com/trycua/cua/commit/34ad5cd98ce9caf4f0f4882e4a51465bb2e4c640)), closes [#11038](https://github.com/trycua/cua/issues/11038)
+* **cua-driver:** restore CLI commands, telemetry, doctor probes, installers, and regression guards ([#11178](https://github.com/trycua/cua/issues/11178)) ([8635087](https://github.com/trycua/cua/commit/8635087bd19fa480055585c95a0943ced4abcb70))
+* **cua-driver:** return Firefox control frames on the first read on Linux ([#11156](https://github.com/trycua/cua/issues/11156)) ([feab8fa](https://github.com/trycua/cua/commit/feab8fa074139340f6bdb9d20605901af9588945))
+* **cua-driver:** stop Windows autostart from elevating repeatedly ([#10315](https://github.com/trycua/cua/issues/10315)) ([25ba33a](https://github.com/trycua/cua/commit/25ba33aba24f062a09118b4f3301050c46be1cd7)), closes [#10295](https://github.com/trycua/cua/issues/10295)
+
+
+### Performance Improvements
+
+* reuse full monitor buffers for Windows DXGI captures ([#11092](https://github.com/trycua/cua/issues/11092)) ([ef642f3](https://github.com/trycua/cua/commit/ef642f31eb0d79054c793d57ee1f46bbffb1a0b0))
+
 ## [0.88.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.87.0...cua-driver-rs-v0.88.0) (2026-12-29)
 
 

@@ -177,27 +177,40 @@ export function useSpacesSync(
     [live, publish],
   );
 
+  // Reads overlap (the timer, the shell's changes, one after each action): one asked before the newest answer is
+  // dropped, or a deleted Space would come back until the next read.
+  const listAsked = useRef(0);
+  const listAnswered = useRef(0);
   const refresh = useCallback(async () => {
+    const mine = ++listAsked.current;
+    let rows: SpaceRow[] | null = null;
     try {
-      rowsRef.current = await bridge.listSpaces();
+      rows = await bridge.listSpaces();
+    } catch {
+      // Told below, unless a newer read already answered.
+    }
+    if (mine < listAnswered.current) return;
+    listAnswered.current = mine;
+    if (rows) {
+      rowsRef.current = rows;
       rosterLoaded.current = true;
       setRosterError(null);
       // Finished creates the registry lists, finished deletes it dropped
       // (by id: the timestamp does not matter).
       createsRef.current = settleCreates(
         createsRef.current,
-        rowsRef.current.map((row) => rowToSpace(row, 0)),
+        rows.map((row) => rowToSpace(row, 0)),
       );
-    } catch {
-      // Do not display server bodies or credential-bearing URLs.
-      const message = rosterLoaded.current
-        ? t("errors:errors.spaces.refresh_failed")
-        : t("errors:errors.spaces.load_failed");
-      setRosterError(message);
-      throw new Error(message);
-    } finally {
       publish();
+      return;
     }
+    // Do not display server bodies or credential-bearing URLs.
+    const message = rosterLoaded.current
+      ? t("errors:errors.spaces.refresh_failed")
+      : t("errors:errors.spaces.load_failed");
+    setRosterError(message);
+    publish();
+    throw new Error(message);
   }, [bridge, publish]);
 
   /** Show the new Space's row while `create` runs (following its

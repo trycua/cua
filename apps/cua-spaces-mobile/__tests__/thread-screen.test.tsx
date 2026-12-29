@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { fireEvent, screen, waitFor } from "@testing-library/react-native";
+import { Alert } from "react-native";
 
 import { ThreadScreen } from "../src/features/thread/ThreadScreen";
 import { installFixtureCore, uninstallCore } from "./helpers/core";
@@ -66,5 +67,18 @@ describe("a Space as a chat", () => {
     await fireEvent.changeText(screen.getByTestId("composer-input"), "@bookkeeper status?");
     await fireEvent.press(screen.getByTestId("composer-send"));
     expect(await screen.findByText(/Got it: "status\?"/, undefined, { timeout: 3000 })).toBeTruthy();
+  });
+
+  it("says so when Stop did not reach the agent", async () => {
+    const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
+    const stopAgent = jest.fn(async () => {
+      throw new Error("The machine is not reachable");
+    });
+    await renderWithApp(<ThreadScreen spaceId="relay:sample-ledger" onBack={() => {}} onFullStream={() => {}} />, {
+      wrap: (b) => ({ ...b, stopAgent, members: async (id) => (await b.members(id)).map((m) => ({ ...m, status: "working" as const })) }),
+    });
+    await fireEvent.press(await screen.findByTestId("composer-send"));
+    await waitFor(() => expect(alert).toHaveBeenCalledWith("Could not stop the agent", "The machine is not reachable"));
+    alert.mockRestore();
   });
 });

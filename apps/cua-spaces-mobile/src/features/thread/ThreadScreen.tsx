@@ -478,7 +478,11 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
           onCancelReply={() => setReplyTo(null)}
           onSend={(t, how) => send(t, how)}
           onSendWithScreen={(t) => send(t, "send", true)}
-          onStop={() => backend.stopAgent(spaceId, thread.live[0]?.agent.replace(/^@/, "") ?? thread.members.find((m) => m.status === "working")?.name ?? "")}
+          onStop={() =>
+            void backend
+              .stopAgent(spaceId, runningAgent ?? "")
+              .catch((e: unknown) => Alert.alert("Could not stop the agent", e instanceof Error ? e.message : String(e)))
+          }
         />
       </View>
       <MembersSheet open={members} onClose={() => setMembersOpen(false)} space={space} members={thread.members} />

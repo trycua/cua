@@ -125,6 +125,30 @@ describe("a thread and the Space it is of", () => {
     await act(async () => expect(await state.refresh()).toBeUndefined());
     expect(state.error).toBe("Network request failed");
   });
+
+  it("Try again on a thread that did not open reads it at once and opens it", async () => {
+    let up = false;
+    let firsts = 0;
+    const b = backendWith(async (_id, o) => {
+      if (o?.followMs) return never;
+      if (o?.limit === 100) firsts++;
+      if (!up) throw new Error("The Space is waking up");
+      return pageOf(range(1, 2, "a"));
+    });
+    await render(ui(b, "a"));
+    await waitFor(() => expect(state.status).toBe("error"));
+    up = true;
+    const before = firsts;
+    await act(async () => {
+      await state.refresh();
+    });
+    await waitFor(() => expect(state.status).toBe("ready"), { timeout: 500 });
+    expect(state.error).toBeNull();
+    expect(texts()).toEqual(["a 1", "a 2"]);
+    // One reading loop, not one more: the one that was waiting to try again is gone.
+    await new Promise((r) => setTimeout(r, 1_200));
+    expect(firsts).toBe(before + 1);
+  });
 });
 
 describe("the list of Spaces", () => {

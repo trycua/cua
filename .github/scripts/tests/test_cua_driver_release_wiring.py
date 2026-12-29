@@ -634,6 +634,21 @@ fi
         self.assertIn("  id-token: write\n", workflow)
         self.assertIn("uses: ./.github/workflows/cd-rust-cua-driver.yml", workflow)
 
+    def test_driver_release_is_independent_of_cloud_staging(self) -> None:
+        workflow = self.read(".github/workflows/cd-rust-cua-driver.yml")
+        for marker in (
+            "trycua/cloud",
+            "repositories: cloud",
+            "staging-smoke",
+            "staging-gate",
+            "staging_smoke.sh",
+            "STAGING_",
+        ):
+            self.assertNotIn(marker, workflow)
+        # A separate status listener could still rerun CD after it completes.
+        for path in (REPO_ROOT / ".github/workflows").glob("*.y*ml"):
+            self.assertNotIn("staging-smoke/cua-driver", path.read_text(), path.name)
+
     def test_driver_tag_push_publishes_only_after_automatic_e2e_gate(self) -> None:
         workflow = self.read(".github/workflows/cd-rust-cua-driver.yml")
         tag_push = (

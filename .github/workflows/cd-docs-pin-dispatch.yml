@@ -6,10 +6,9 @@ name: "CD: Docs Pin Dispatch"
 # best-effort: repository_dispatch events can be dropped, so the cloud cron
 # still converges the pin if a notification is lost.
 #
-# The dispatch uses the release GitHub App (RELEASE_APP_ID /
-# RELEASE_APP_PRIVATE_KEY, as cd-cua-spaces.yml and cd-rust-cua-driver.yml use
-# it to dispatch on trycua/cloud), downscoped to contents write on
-# trycua/cloud. It used to use the Copybara App from AWS Secrets Manager; that
+# Like cd-cua-spaces.yml, the dispatch uses the release GitHub App
+# (RELEASE_APP_ID / RELEASE_APP_PRIVATE_KEY) with contents write access to
+# trycua/cloud. It used to use the Copybara App from AWS Secrets Manager. That
 # App lost its installation on 5 Nov 2026 (it lists no installations), so
 # every run failed with "Not Found" while minting the token.
 

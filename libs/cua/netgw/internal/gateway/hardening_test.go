@@ -566,3 +566,27 @@ func TestControlRequestsAreLimited(t *testing.T) {
 		c.Close()
 	}
 }
+
+// Without the host's addresses the guest could reach the host through them,
+// so the gateway does not start; once it has a list, a later failure keeps it.
+func TestHostAddrsFailClosed(t *testing.T) {
+	broken := errors.New("no descriptors left")
+	if _, err := hostAddrs(func() ([]net.Addr, error) { return nil, broken }); !errors.Is(err, broken) {
+		t.Fatalf("started without the host's addresses: %v", err)
+	}
+	fail := false
+	addrs, err := hostAddrs(func() ([]net.Addr, error) {
+		if fail {
+			return nil, broken
+		}
+		return []net.Addr{&net.IPNet{IP: net.IPv4(192, 0, 2, 7), Mask: net.CIDRMask(24, 32)}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fail = true
+	time.Sleep(2100 * time.Millisecond)
+	if got := addrs(); len(got) != 1 || got[0] != netip.MustParseAddr("192.0.2.7") {
+		t.Fatalf("%v", got)
+	}
+}

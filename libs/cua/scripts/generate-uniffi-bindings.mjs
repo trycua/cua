@@ -63,6 +63,7 @@ import {
 import { homedir, tmpdir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { postprocessKotlin } from "./uniffi-kotlin-postprocess.mjs"
 import { postprocessPython } from "./uniffi-python-postprocess.mjs"
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url))
@@ -171,6 +172,7 @@ function fingerprint() {
   for (const path of [
     "VERSION",
     "scripts/generate-uniffi-bindings.mjs",
+    "scripts/uniffi-kotlin-postprocess.mjs",
     "scripts/uniffi-python-postprocess.mjs",
     "typescript/package-lock.json",
   ]) {
@@ -352,8 +354,8 @@ try {
       bindgen(library, "kotlin", out)
       const relative = "ai/cua/sdk/cua_sdk.kt"
       applyGroup(kotlinRoot, {
-        [`src/main/kotlin/${relative}`]: normalizeWhitespace(
-          readFileSync(join(out, relative), "utf8"),
+        [`src/main/kotlin/${relative}`]: postprocessKotlin(
+          normalizeWhitespace(readFileSync(join(out, relative), "utf8")),
         ),
       })
     }

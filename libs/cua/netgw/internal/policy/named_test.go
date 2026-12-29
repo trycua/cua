@@ -133,3 +133,26 @@ func TestAHostRuleKeepsNoAnswer(t *testing.T) {
 		}
 	}
 }
+
+// A rule ValidDomain accepts takes effect however it is written: a deny with
+// a space in it passed the check and then matched nothing.
+func TestDomainsAreNormalized(t *testing.T) {
+	f, err := Parse([]byte(`{"version":1,"rules":[],"default_accept":true,
+		"domains":{"deny":[" Evil.example. ","\t*.Bad.example"],"allow":[" ok.example "]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]int{
+		"evil.example.":  -1,
+		"a.bad.example.": -1,
+		"ok.example.":    1,
+		"other.example.": 0,
+	} {
+		if got := f.DomainVerdict(name); got != want {
+			t.Errorf("%s: %d, want %d", name, got, want)
+		}
+	}
+	if f.DNSAllowed("evil.example.") {
+		t.Error("a denied name is resolved")
+	}
+}

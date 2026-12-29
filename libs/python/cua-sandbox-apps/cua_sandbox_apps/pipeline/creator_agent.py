@@ -829,7 +829,9 @@ async def create_app_installer(
     file_handler.close()
 
     if result_holder:
-        result = result_holder[0]
+        # An agent can give up and then succeed: the last verified result counts.
+        verified = [r for r in result_holder if r.get("verification_passed")]
+        result = (verified or result_holder)[-1]
 
         # Early exit: nothing was checked, so save the reason but none of the scripts
         if result.get("verification_passed") is False:

@@ -8,6 +8,7 @@ import os
 import posixpath
 import stat as _stat
 import tempfile
+import threading
 from datetime import datetime, timezone
 from typing import IO, Dict, List, Literal, Optional, Union, overload
 
@@ -85,6 +86,32 @@ def _spool(data, path: str):
         os.unlink(name)
         raise
     return name
+
+
+async def _spooled(data, path: str) -> str:
+    """`_spool` in a thread. Nothing can interrupt the thread, so when the
+    caller is cancelled the file is deleted once it is written."""
+    lock = threading.Lock()
+    made: List[str] = []
+    abandoned = False
+
+    def work() -> str:
+        name = _spool(data, path)
+        with lock:
+            if not abandoned:
+                made.append(name)
+                return name
+        os.unlink(name)
+        return name
+
+    try:
+        return await asyncio.to_thread(work)
+    except asyncio.CancelledError:
+        with lock:
+            abandoned = True
+        for name in made:  # it finished, but the cancellation came first
+            os.unlink(name)
+        raise
 
 
 def _entry_path_data(f):
@@ -318,7 +345,7 @@ class Filesystem:
                             request_timeout,
                         )
                     else:
-                        tmp = await asyncio.to_thread(_spool, d, p)
+                        tmp = await _spooled(d, p)
                         try:
                             await _bounded(
                                 self._m.upload(

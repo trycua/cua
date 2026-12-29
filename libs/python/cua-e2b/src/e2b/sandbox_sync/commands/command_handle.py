@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import queue
-from typing import Callable, Optional, Union
+from typing import Any, Awaitable, Callable, Optional, Union
 
 from e2b.sandbox.commands.command_handle import (
     CommandExitException,
@@ -27,42 +27,42 @@ class CommandHandle:
     your thread (inside `wait()` or the iteration), not on that one.
     """
 
-    def __init__(self, inner: AsyncCommandHandle, events: "queue.Queue"):
+    def __init__(
+        self,
+        inner: AsyncCommandHandle,
+        events: "queue.Queue",
+        on_stdout: Optional[Callable[[Stdout], None]] = None,
+        on_stderr: Optional[Callable[[Stderr], None]] = None,
+    ):
         self._h = inner
         self._events = events
+        self._on_stdout = on_stdout
+        self._on_stderr = on_stderr
         self._iteration_done = False
 
     @classmethod
-    def _attach(cls, make: Callable[..., AsyncCommandHandle], **callbacks) -> "CommandHandle":
-        """Builds the async handle with callbacks that feed the queue."""
+    def _attach(
+        cls,
+        process: Awaitable[Any],
+        on_stdout: Optional[Callable[[Stdout], None]] = None,
+        on_stderr: Optional[Callable[[Stderr], None]] = None,
+    ) -> "CommandHandle":
+        """The handle on the process that `process` starts or finds."""
         q: "queue.Queue" = queue.Queue()
-        user_out, user_err, user_pty = (
-            callbacks.get("on_stdout"),
-            callbacks.get("on_stderr"),
-            callbacks.get("on_pty"),
-        )
-
-        def out(text):
-            q.put((text, None, None))
-            if user_out:
-                user_out(text)
-
-        def err(text):
-            q.put((None, text, None))
-            if user_err:
-                user_err(text)
-
-        def pty(data):
-            q.put((None, None, data))
-            if user_pty:
-                user_pty(data)
 
         async def build() -> AsyncCommandHandle:
-            h = make(on_stdout=out, on_stderr=err, on_pty=pty)  # needs the running loop
+            proc = await process
+            h = AsyncCommandHandle(
+                pid=proc.pid,
+                process=proc,
+                on_stdout=lambda text: q.put((text, None, None)),
+                on_stderr=lambda text: q.put((None, text, None)),
+                on_pty=lambda data: q.put((None, None, data)),
+            )
             h._wait.add_done_callback(lambda _t: q.put(_END))
             return h
 
-        return cls(Loop.run(build()), q)
+        return cls(Loop.run(build()), q, on_stdout, on_stderr)
 
     pid = property(lambda self: self._h.pid)
     # e2b's synchronous handle has no live `stdout`/`stderr`/`error`/`exit_code`
@@ -78,6 +78,11 @@ class CommandHandle:
                 self._iteration_done = True
                 self._events.put(_END)  # a second iteration ends at once
                 break
+            stdout, stderr, _ = item
+            if stdout is not None and self._on_stdout:
+                self._on_stdout(stdout)
+            elif stderr is not None and self._on_stderr:
+                self._on_stderr(stderr)
             yield item
         if self._h._iteration_exception is not None:
             raise self._h._iteration_exception

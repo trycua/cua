@@ -1345,6 +1345,10 @@ name), or updates the pool of that name. `kind`, `runtime`, `cpu`,
 `Sandbox.create`. Returns at once; its sandboxes start in the
 background (see the module docs for `min`, `max` and `idle`).
 
+The daemon starts the sandboxes from the image itself, so an image with
+steps to build (`.run()`, `.copy()` ...) or a registry secret raises
+`cua_sandbox.Unsupported`.
+
 ### SandboxPool
 
 ```python

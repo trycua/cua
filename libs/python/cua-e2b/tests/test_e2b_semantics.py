@@ -272,6 +272,20 @@ async def test_get_host_is_sync_and_cached(backend):
     assert "://" not in host
 
 
+async def test_get_host_after_a_cold_boot_is_the_new_address(backend, monkeypatch):
+    sb = await _sandbox(backend)
+    m = backend.machines[sb.sandbox_id]
+
+    async def forward(port):  # a reboot ends the forwards, as in the real backend
+        return f"127.0.0.1:{40000 + port + m.reboots}"
+
+    monkeypatch.setattr(m, "forward", forward)
+    assert sb.get_host(8080) == "127.0.0.1:48080"
+    await sb.pause()
+    await sb.connect(on_resume="reboot")
+    assert sb.get_host(8080) == "127.0.0.1:48081"
+
+
 async def test_kill_deletes_once(backend):
     sb = await _sandbox(backend)
     assert await sb.kill(request_timeout=120) is True

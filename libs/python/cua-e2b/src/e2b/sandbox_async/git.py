@@ -502,9 +502,14 @@ class Git:
         timeout=None,
         request_timeout=None,
     ):
-        args = ["commit", "-m", message, *(["--allow-empty"] if allow_empty else [])]
-        if author_name or author_email:
-            args += ["--author", f"{author_name or ''} <{author_email or ''}>"]
+        # Settings, not `--author`: git also needs a committer, and takes the half
+        # that is not given from the sandbox's own configuration.
+        args = [
+            *(["-c", f"user.name={author_name}"] if author_name else []),
+            *(["-c", f"user.email={author_email}"] if author_email else []),
+            *["commit", "-m", message],
+            *(["--allow-empty"] if allow_empty else []),
+        ]
         return await self._git(args, path, envs, user, cwd, timeout, request_timeout)
 
     async def reset(

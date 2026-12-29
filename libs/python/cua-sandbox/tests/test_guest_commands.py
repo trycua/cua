@@ -7,6 +7,7 @@ privileged commands and the package managers replaced by stubs.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 import plistlib
@@ -526,3 +527,56 @@ async def test_the_name_of_an_apk_is_quoted(tmp_path):
     await guest.execute_layer(_layer("apk", [str(apk)]))
     (command,) = guest.commands
     assert shlex.split(command) == ["pm", "install", "-r", f"/data/local/tmp/{apk.name}"]
+
+
+# -- copied files --------------------------------------------------------------
+
+
+@pytest.fixture
+def source(tmp_path_factory):
+    path = tmp_path_factory.mktemp("source") / "it's a file.json"
+    path.write_text("content")
+    return path
+
+
+def _copy(guest, source, dst):
+    return asyncio.run(guest.execute_layer({"type": "copy", "src": str(source), "dst": dst}))
+
+
+@posix
+@pytest.mark.parametrize("os_type", ["linux", "macos"])
+@pytest.mark.parametrize("dst", ["/etc/app/", "/etc/there", "/etc/there/"])
+def test_a_file_copied_to_a_directory_keeps_its_name(tmp_path, source, os_type, dst):
+    guest = Guest(tmp_path, os_type)
+    (guest.etc / "there").mkdir()
+    assert _copy(guest, source, dst)["success"]
+    copied = guest.etc / dst.split("/")[2] / source.name
+    assert copied.read_text() == "content"
+    assert list(copied.parent.iterdir()) == [copied]
+    assert list(guest.tmp.iterdir()) == []
+
+
+@posix
+def test_a_copy_replaces_the_file_it_names(tmp_path, source):
+    guest = Guest(tmp_path)
+    for dst in ("/etc/new/deep/config", "/etc/new/deep/config"):
+        assert _copy(guest, source, dst)["success"]
+    assert (guest.etc / "new/deep/config").read_text() == "content"
+    uploads = list(guest.files)
+    assert len(uploads) == 2  # nobody in the guest can guess, and claim, the next one
+
+
+@posix
+def test_a_copy_that_cannot_make_its_directory_says_so(tmp_path, source):
+    guest = Guest(tmp_path)
+    (guest.etc / "file").write_text("")
+    result = _copy(guest, source, "/etc/file/config")
+    assert not result["success"]
+    assert "mkdir" in result["stderr"]
+    assert list(guest.tmp.iterdir()) == []
+
+
+def test_a_file_copied_to_a_windows_directory_keeps_its_name(source):
+    guest = Recorder("windows")
+    assert _copy(guest, source, "C:\\app\\")["success"]
+    assert list(guest.files) == ["C:\\app\\" + source.name]

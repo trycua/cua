@@ -619,6 +619,7 @@ class AsyncSandbox(SandboxApi):
             if state != "running":
                 raise map_error(e)
         self._paused = False
+        self._hosts.clear()  # a cold boot ended the forwards
         if timeout is not None:
             await self._set_lifetime(timeout)
         return self

@@ -209,6 +209,28 @@ def origin(repo) -> str:
     return r.stdout.strip()
 
 
+def test_a_commit_author_needs_no_configured_identity(guest):
+    """As in e2b, the author given is the committer too, and the half that is
+    not given comes from the sandbox's configuration."""
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.init(str(repo)))
+
+    def last():
+        r = subprocess.run(
+            ["git", "-C", str(repo), "log", "-1", "--format=%an <%ae>|%cn <%ce>"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return r.stdout.strip()
+
+    do(git.commit(str(repo), "one", author_name="Ada", allow_empty=True))
+    assert last() == "Ada <t@example.com>|Ada <t@example.com>"
+    (guest.home / ".gitconfig").write_text("[user]\n\tuseConfigOnly = true\n")
+    do(git.commit(str(repo), "two", "Ada", "ada@example.com", allow_empty=True))
+    assert last() == "Ada <ada@example.com>|Ada <ada@example.com>"
+
+
 def test_clone_pull_and_push_with_a_password(guest, remote):
     git, repo = guest.sb.git, guest.home / "r"
     do(git.clone(remote.url, str(repo), branch="main", depth=1, username=USER, password=PASSWORD))

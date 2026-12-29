@@ -305,11 +305,24 @@ fn route_recording<T>(
     (None, attempts)
 }
 
-/// Run native capture routing after a `shared_display` skip. When
-/// `shared_display` timed out under its sub-budget
-/// (`AttemptOutcome::SkippedBudget`) while budget remains before `deadline`,
-/// native fallback still runs; routing is skipped only once `deadline` itself
-/// has been exhausted.
+/// Whether a declined `shared_display` attempt should hand the remaining
+/// budget to native capture.
+///
+/// `shared_display` runs against the whole capture deadline, so it returns a
+/// budget skip (`SkippedBudget`) only once WindowServer failed to answer its
+/// metadata lookups in time. Starting cold ScreenCaptureKit and SkyLight
+/// captures against that saturated WindowServer adds load and fails too, so
+/// the capture ends there. Clean refusals (covered, off screen, stale, panel,
+/// invalid frame, ...), a wedged worker (`Stalled`) and worker start failures
+/// hand off.
+fn shared_display_hands_off(skip: &ShotAttempt) -> bool {
+    skip.outcome != AttemptOutcome::SkippedBudget
+}
+
+/// Run native capture routing after a `shared_display` attempt, unless it
+/// was declined because WindowServer is saturated (see
+/// [`shared_display_hands_off`]). With no staged frame (`None`) native
+/// routing always runs, keeping the full SkyLight reserve.
 fn route_after_shared_display<T>(
     off_space: bool,
     tool_off: bool,
@@ -319,14 +332,13 @@ fn route_after_shared_display<T>(
     ask: impl FnMut(ShotBackend, Instant) -> Result<T, Miss>,
     recorder: &ShotRecorder,
 ) -> (Option<T>, Vec<ShotAttempt>) {
-    let exhausted = shared_display_skip
+    let hand_off = shared_display_skip
         .as_ref()
-        .is_some_and(|skip| skip.outcome == AttemptOutcome::SkippedBudget)
-        && deadline.saturating_duration_since(now()).is_zero();
-    let (taken, mut attempts) = if exhausted {
-        (None, Vec::new())
-    } else {
+        .is_none_or(shared_display_hands_off);
+    let (taken, mut attempts) = if hand_off {
         route_recording(off_space, tool_off, deadline, now, ask, recorder)
+    } else {
+        (None, Vec::new())
     };
     if let Some(skip) = shared_display_skip {
         attempts.insert(0, skip);
@@ -337,9 +349,9 @@ fn route_after_shared_display<T>(
 /// Why no backend had an image.
 fn failure(window: u32, off_space: bool, attempts: &[ShotAttempt], took: Duration) -> Refusal {
     use AttemptOutcome::{Disabled, SkippedBudget, Timeout};
-    // `shared_display` runs under an opportunistic sub-budget so its own
-    // `SkippedBudget` counts as `timed_out` only when no native backend ran or
-    // when a native backend itself returned `Timeout` or `SkippedBudget`.
+    // A `shared_display` budget skip ends the capture without native
+    // fallback, so it counts as `timed_out` when no native backend ran; once
+    // native backends ran, their own outcomes decide.
     let is_native = |attempt: &ShotAttempt| attempt.backend != shared_display::BACKEND_NAME;
     let native_ran = attempts
         .iter()

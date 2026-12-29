@@ -30,8 +30,9 @@ pub(crate) use covering::{
     Cover, TargetedPopupCheck, DOCK_WINDOW_LAYER,
 };
 pub(crate) use services::{
-    is_description_indicator_shaped, is_indicator_shaped, is_open_save_panel, panel_key_recipient,
-    window_sharing_indicator_ids, window_sharing_indicator_ids_in, PanelRoute,
+    is_description_indicator_shaped, is_indicator_shaped, is_open_save_panel,
+    is_open_save_panel_among, panel_key_recipient, window_sharing_indicator_ids,
+    window_sharing_indicator_ids_in, PanelRoute,
 };
 
 use crate::input::skylight::SpaceQuery;
@@ -446,6 +447,8 @@ struct OnScreenSnapshot {
     descriptions: Arc<[WindowDescription]>,
     snap: cua_driver_core::desktop_state::DesktopSnapshot,
     is_null: bool,
+    /// When the scan behind this snapshot started.
+    started_at: Instant,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -475,6 +478,7 @@ fn finish_on_screen_scan_with(
                 descriptions,
                 snap,
                 is_null: false,
+                started_at,
             }
         }
         None => {
@@ -483,6 +487,7 @@ fn finish_on_screen_scan_with(
                 descriptions: Arc::from([]),
                 snap,
                 is_null: true,
+                started_at,
             }
         }
     }
@@ -773,17 +778,44 @@ pub(crate) fn on_screen_descriptions_shared() -> Arc<[WindowDescription]> {
     on_screen_descriptions_shared_inner().descriptions
 }
 
-/// Like [`on_screen_descriptions_shared`], returning [`Bounded::TimedOut`] when
-/// `deadline` is reached before starting a scan or while waiting on an
-/// in-flight leader.
-pub(crate) fn on_screen_descriptions_shared_within(
+/// Like [`on_screen_descriptions_shared`], from a scan that started at or
+/// after `not_before`, returning [`Bounded::TimedOut`] when `deadline` is
+/// reached before starting a scan or while waiting on an in-flight leader.
+///
+/// A caller that needs the window list as it is after some step (for example
+/// after cropping a staged display frame) must not be answered by an in-flight
+/// scan that started earlier. Such a scan is waited out and a new one is
+/// joined or started; that one always starts after the earlier scan ended,
+/// so at most one extra scan is needed.
+pub(crate) fn on_screen_descriptions_since_within(
+    not_before: Instant,
     deadline: Option<Instant>,
 ) -> crate::event_cache::Bounded<Arc<[WindowDescription]>> {
-    match on_screen_descriptions_shared_inner_within(deadline) {
-        crate::event_cache::Bounded::Ready(snapshot) => {
-            crate::event_cache::Bounded::Ready(snapshot.descriptions)
+    first_scan_since(
+        not_before,
+        || match on_screen_descriptions_shared_inner_within(deadline) {
+            crate::event_cache::Bounded::Ready(snapshot) => {
+                crate::event_cache::Bounded::Ready((snapshot.started_at, snapshot.descriptions))
+            }
+            crate::event_cache::Bounded::TimedOut => crate::event_cache::Bounded::TimedOut,
+        },
+    )
+}
+
+/// The first `scan` result whose scan started at or after `not_before`.
+/// `scan` is responsible for honoring its deadline.
+fn first_scan_since<T>(
+    not_before: Instant,
+    mut scan: impl FnMut() -> crate::event_cache::Bounded<(Instant, T)>,
+) -> crate::event_cache::Bounded<T> {
+    loop {
+        match scan() {
+            crate::event_cache::Bounded::Ready((started_at, value)) if started_at >= not_before => {
+                return crate::event_cache::Bounded::Ready(value);
+            }
+            crate::event_cache::Bounded::Ready(_) => continue,
+            crate::event_cache::Bounded::TimedOut => return crate::event_cache::Bounded::TimedOut,
         }
-        crate::event_cache::Bounded::TimedOut => crate::event_cache::Bounded::TimedOut,
     }
 }
 
@@ -2174,6 +2206,38 @@ mod tests {
     }
 
     #[test]
+    fn first_scan_since_skips_scans_that_started_too_early() {
+        use crate::event_cache::Bounded;
+
+        let t0 = Instant::now();
+        let early = t0 - Duration::from_millis(5);
+        let late = t0 + Duration::from_millis(5);
+        let mut scans = vec![
+            Bounded::Ready((late, "fresh")),
+            Bounded::Ready((early, "joined an older scan")),
+        ];
+        assert_eq!(
+            first_scan_since(t0, || scans.pop().unwrap()),
+            Bounded::Ready("fresh")
+        );
+        assert!(scans.is_empty(), "exactly one extra scan");
+
+        let mut calls = 0;
+        assert_eq!(
+            first_scan_since(t0, || {
+                calls += 1;
+                Bounded::Ready((t0, calls))
+            }),
+            Bounded::Ready(1),
+            "a scan that starts exactly at the bound counts"
+        );
+        assert_eq!(
+            first_scan_since::<u32>(t0, || Bounded::TimedOut),
+            Bounded::TimedOut
+        );
+    }
+
+    #[test]
     fn on_screen_descriptions_shared_inner_stays_zero_ttl_while_cache_is_warm() {
         let _serial = WINDOW_CACHE_TEST_LOCK
             .lock()
@@ -2342,7 +2406,10 @@ mod tests {
             Bounded::TimedOut
         );
         assert_eq!(
-            on_screen_descriptions_shared_within(Some(Instant::now() - Duration::from_millis(1))),
+            on_screen_descriptions_since_within(
+                Instant::now(),
+                Some(Instant::now() - Duration::from_millis(1))
+            ),
             Bounded::TimedOut
         );
 

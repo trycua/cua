@@ -19,7 +19,6 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use tokio::io::AsyncWriteExt as _;
 
 use crate::key::NodeIdentity;
 use crate::packet::MAX_UDP_PAYLOAD;
@@ -53,6 +52,8 @@ impl std::fmt::Debug for StreamHeader {
     }
 }
 
+/// The QUIC code of a stream whose local connection broke.
+const ABORTED: quinn::VarInt = quinn::VarInt::from_u32(1);
 /// The largest stream header.
 const MAX_HEADER: usize = 4096;
 
@@ -249,11 +250,38 @@ pub fn join(send: quinn::SendStream, recv: quinn::RecvStream) -> MeshStream {
 
 /// Copies between a local TCP connection and a mesh stream until both
 /// sides finish.
-pub(crate) async fn splice(mut tcp: tokio::net::TcpStream, mut stream: MeshStream) {
+///
+/// A connection that breaks, or whose forward stops, is reset on both
+/// sides: closing it cleanly would pass off the bytes that made it as the
+/// whole transfer.
+pub(crate) async fn splice(tcp: tokio::net::TcpStream, stream: MeshStream) {
     let _ = tcp.set_nodelay(true);
-    let _ =
-        tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut stream, 64 << 10, 64 << 10).await;
-    let _ = stream.shutdown().await;
+    let mut s = Spliced {
+        tcp,
+        stream,
+        finished: false,
+    };
+    s.finished =
+        tokio::io::copy_bidirectional_with_sizes(&mut s.tcp, &mut s.stream, 64 << 10, 64 << 10)
+            .await
+            .is_ok();
+}
+
+/// Both ends of a [`splice`], reset on drop unless it finished: on their own
+/// a dropped QUIC stream and a dropped socket each end cleanly.
+struct Spliced {
+    tcp: tokio::net::TcpStream,
+    stream: MeshStream,
+    finished: bool,
+}
+
+impl Drop for Spliced {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.stream.writer_mut().reset(ABORTED);
+            let _ = self.tcp.set_zero_linger();
+        }
+    }
 }
 
 #[cfg(test)]

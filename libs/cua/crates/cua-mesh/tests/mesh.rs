@@ -1045,3 +1045,97 @@ async fn a_dropped_node_leaves_the_coordinator() {
     }
     panic!("the dropped node is still connected");
 }
+
+/// Two nodes, a forward from one to the other and a connection through it
+/// that carried a few bytes: the local socket and the peer's stream.
+async fn spliced(
+    dir: &std::path::Path,
+) -> (
+    FakeCoordinator,
+    [Mesh; 2],
+    cua_mesh::Forward,
+    tokio::net::TcpStream,
+    cua_mesh::MeshStream,
+) {
+    let coord = FakeCoordinator::start(Mode::Account).await;
+    let machine = node(&coord, NodeKind::Machine, dir, "m", false).await;
+    let client = node(&coord, NodeKind::Client, dir, "c", false).await;
+    wait_peer(&client, &machine.node_key()).await;
+    let fwd = client
+        .forward(machine.node_key(), "echo", None)
+        .await
+        .unwrap();
+    let mut tcp = tokio::net::TcpStream::connect(fwd.local).await.unwrap();
+    tcp.write_all(b"ping").await.unwrap();
+    let mut far = tokio::time::timeout(READY, machine.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .stream;
+    let mut got = [0u8; 4];
+    far.read_exact(&mut got).await.unwrap();
+    far.write_all(b"half").await.unwrap();
+    tcp.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"half");
+    (coord, [machine, client], fwd, tcp, far)
+}
+
+/// A read that must fail: the transfer was cut, so a clean end (`Ok(0)`)
+/// would pass off what arrived as all of it.
+async fn assert_cut(from: &mut (impl tokio::io::AsyncRead + Unpin), what: &str) {
+    let mut rest = [0u8; 16];
+    let end = tokio::time::timeout(READY, from.read(&mut rest))
+        .await
+        .unwrap_or_else(|_| panic!("{what}: still open"));
+    assert!(
+        end.is_err(),
+        "{what}: a cut transfer ended cleanly: {end:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_passes_on_that_its_stream_broke() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_coord, _nodes, _fwd, mut tcp, mut far) = spliced(dir.path()).await;
+    far.writer_mut().reset(9u32.into()).unwrap();
+    assert_cut(&mut tcp, "stream reset").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_passes_on_that_its_client_broke() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_coord, _nodes, _fwd, tcp, mut far) = spliced(dir.path()).await;
+    tcp.set_zero_linger().unwrap();
+    drop(tcp);
+    assert_cut(&mut far, "client reset").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_forward_cuts_both_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_coord, _nodes, fwd, mut tcp, mut far) = spliced(dir.path()).await;
+    drop(fwd);
+    assert_cut(&mut tcp, "local side").await;
+    assert_cut(&mut far, "mesh side").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_forward_connection_ends_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_coord, _nodes, _fwd, mut tcp, mut far) = spliced(dir.path()).await;
+    let body = vec![7u8; 3 << 20];
+    let sent = body.clone();
+    let far = tokio::spawn(async move {
+        far.write_all(&sent).await.unwrap();
+        far.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        far.read_to_end(&mut rest).await.unwrap();
+        rest
+    });
+    let mut got = Vec::new();
+    tcp.read_to_end(&mut got).await.unwrap();
+    assert!(got == body, "{} of {} bytes", got.len(), body.len());
+    tcp.write_all(b"bye").await.unwrap();
+    drop(tcp);
+    assert_eq!(far.await.unwrap(), b"bye");
+}

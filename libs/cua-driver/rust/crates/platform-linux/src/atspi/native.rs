@@ -13362,41 +13362,49 @@ fn window_shift(
     shifts.get(&web_view?).copied()
 }
 
-/// Firefox can expose a page control before its first GetExtents has
-/// populated the accessibility cache. A valid web control already proves
-/// the cache is live. Ignore later sentinels from permanently hidden nodes.
-/// Otherwise only queries already waiting for the first refresh retry.
-async fn firefox_extents_retry(
-    refresh: &tokio::sync::OnceCell<bool>,
-    raw: (i32, i32, i32, i32),
-    process: impl std::future::Future<Output = Option<String>>,
-    deadline: tokio::time::Instant,
-) -> bool {
-    const SETTLE: Duration = Duration::from_millis(5);
-    if refresh.initialized() {
-        return false;
+/// Firefox answers GetExtents for page controls with -1, -1, -1, -1 until its
+/// accessibility cache fills, and for hidden ones permanently. A real box
+/// proves the cache is live, so only sentinels seen before one are asked again.
+#[derive(Default)]
+struct FirefoxExtents {
+    live: std::cell::Cell<bool>,
+    unanswered: std::cell::RefCell<Vec<usize>>,
+}
+
+impl FirefoxExtents {
+    fn observe(&self, idx: usize, raw: (i32, i32, i32, i32)) {
+        if crate::snapshot_queries::plausible_raw_extents(raw) {
+            self.live.set(true);
+        } else if raw == (-1, -1, -1, -1) && !self.live.get() {
+            self.unanswered.borrow_mut().push(idx);
+        }
     }
-    if crate::snapshot_queries::plausible_raw_extents(raw) {
-        let _ = refresh.set(false);
-        return false;
-    }
-    if raw != (-1, -1, -1, -1) || tokio::time::Instant::now() + SETTLE >= deadline {
-        return false;
-    }
-    *refresh
-        .get_or_init(|| async {
-            let name = process.await;
-            if !matches!(
-                name.as_deref(),
+
+    /// The controls to ask once more, after a short wait if none had a real
+    /// box. Marks the cache live so that the second pass records nothing.
+    async fn requery(
+        &self,
+        process: impl std::future::Future<Output = Option<String>>,
+        deadline: tokio::time::Instant,
+    ) -> Vec<usize> {
+        const SETTLE: Duration = Duration::from_millis(5);
+        let unanswered = self.unanswered.take();
+        if unanswered.is_empty()
+            || !matches!(
+                process.await.as_deref(),
                 Some("firefox" | "firefox-bin" | "firefox-esr")
-            ) || tokio::time::Instant::now() + SETTLE >= deadline
-            {
-                return false;
+            )
+        {
+            return Vec::new();
+        }
+        if !self.live.replace(true) {
+            if tokio::time::Instant::now() + SETTLE >= deadline {
+                return Vec::new();
             }
             tokio::time::sleep(SETTLE).await;
-            true
-        })
-        .await
+        }
+        unanswered
+    }
 }
 
 async fn element_and_display_bounds(
@@ -13715,11 +13723,10 @@ async fn element_and_display_bounds(
         HashMap::new()
     };
     let shifts = &shifts;
-    let refresh = &tokio::sync::OnceCell::new();
-    let queries = scoped_component_nodes(&action_nodes, scoped_frame, |node| {
-        (node.frame_ordinal, node.has_component)
-    })
-    .map(|(idx, node)| async move {
+    let firefox = &FirefoxExtents::default();
+    let action_nodes = &action_nodes;
+    let query = |idx: usize| async move {
+        let node = action_nodes[idx];
         let in_web_content = node.in_web_doc || is_web_document_role(&node.role);
         let scale = client_scale
             .or(web_scale.filter(|_| in_web_content))
@@ -13740,18 +13747,9 @@ async fn element_and_display_bounds(
             } else {
                 wanted
             };
-            let mut raw = call(comp.get_extents(space)).await?.ok()?;
-            if idx < action_count
-                && node.in_web_doc
-                && firefox_extents_retry(
-                    refresh,
-                    raw,
-                    async { bounded_blocking(move || process_name(pid)).await.flatten() },
-                    deadline,
-                )
-                .await
-            {
-                raw = call(comp.get_extents(space)).await?.ok()?;
+            let raw = call(comp.get_extents(space)).await?.ok()?;
+            if idx < action_count && node.in_web_doc {
+                firefox.observe(idx, raw);
             }
             let (x, y, w, h) = raw;
             let (dx, dy) = shift.unwrap_or_default();
@@ -13789,8 +13787,19 @@ async fn element_and_display_bounds(
                 .map(|bounds| (idx, bounds));
         }
         None
-    });
-    let collected = crate::snapshot_queries::collect_indexed(queries, deadline).await;
+    };
+    let queries = scoped_component_nodes(action_nodes, scoped_frame, |node| {
+        (node.frame_ordinal, node.has_component)
+    })
+    .map(|(idx, _)| query(idx));
+    let mut collected = crate::snapshot_queries::collect_indexed(queries, deadline).await;
+    let process = async { bounded_blocking(move || process_name(pid)).await.flatten() };
+    let unanswered = firefox.requery(process, deadline).await;
+    if !unanswered.is_empty() {
+        let queries = unanswered.into_iter().map(query);
+        collected.extend(crate::snapshot_queries::collect_indexed(queries, deadline).await);
+        collected.sort_unstable_by_key(|(idx, _)| *idx);
+    }
     let complete = tokio::time::Instant::now() < deadline;
     if !complete {
         dlog!(
@@ -14512,57 +14521,72 @@ mod coord_tests {
     use atspi::{State, StateSet};
     use std::time::Duration;
 
-    #[tokio::test(start_paused = true)]
-    async fn firefox_extents_refresh_is_shared_and_only_runs_once_per_snapshot() {
-        let refresh = tokio::sync::OnceCell::new();
+    const UNANSWERED: (i32, i32, i32, i32) = (-1, -1, -1, -1);
+    const REAL_BOX: (i32, i32, i32, i32) = (20, 30, 40, 50);
+
+    /// The controls asked again and the time waited for them.
+    async fn firefox_requery(
+        firefox: &super::FirefoxExtents,
+        answers: &[(i32, i32, i32, i32)],
+        app: &str,
+        budget_ms: u64,
+    ) -> (Vec<usize>, Duration) {
         let start = tokio::time::Instant::now();
-        let deadline = start + Duration::from_secs(1);
-        let retry = || {
-            super::firefox_extents_retry(
-                &refresh,
-                (-1, -1, -1, -1),
-                async { Some("firefox".into()) },
-                deadline,
-            )
-        };
-        assert_eq!(tokio::join!(retry(), retry()), (true, true));
-        assert!(!retry().await);
-        assert_eq!(start.elapsed(), Duration::from_millis(5));
+        for (idx, raw) in answers.iter().enumerate() {
+            firefox.observe(idx, *raw);
+        }
+        let deadline = start + Duration::from_millis(budget_ms);
+        let again = firefox
+            .requery(async { Some(app.to_owned()) }, deadline)
+            .await;
+        (again, start.elapsed())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn firefox_extents_refresh_skips_other_apps_and_short_budgets() {
-        let start = tokio::time::Instant::now();
-        for (app, budget) in [("chromium", 100), ("firefox", 4)] {
-            assert!(
-                !super::firefox_extents_retry(
-                    &tokio::sync::OnceCell::new(),
-                    (-1, -1, -1, -1),
-                    async { Some(app.into()) },
-                    start + Duration::from_millis(budget),
-                )
-                .await
-            );
-        }
-        assert_eq!(start.elapsed(), Duration::ZERO);
+    async fn firefox_cold_page_waits_once_and_requeries() {
+        let firefox = super::FirefoxExtents::default();
+        assert_eq!(
+            firefox_requery(&firefox, &[UNANSWERED, UNANSWERED], "firefox", 1000).await,
+            (vec![0, 1], Duration::from_millis(5))
+        );
+        // Still unanswered in the second pass: not asked a third time.
+        assert_eq!(
+            firefox_requery(&firefox, &[UNANSWERED, UNANSWERED], "firefox", 1000).await,
+            (Vec::new(), Duration::ZERO)
+        );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn firefox_valid_web_bounds_prevent_a_warm_wait_for_hidden_nodes() {
-        let start = tokio::time::Instant::now();
-        let refresh = tokio::sync::OnceCell::new();
-        for raw in [(20, 30, 40, 50), (-1, -1, -1, -1)] {
-            assert!(
-                !super::firefox_extents_retry(
-                    &refresh,
-                    raw,
-                    async { panic!("a warm read should not query the process") },
-                    start + Duration::from_secs(1),
-                )
-                .await
+    async fn firefox_real_box_requeries_only_earlier_controls_without_a_wait() {
+        let firefox = super::FirefoxExtents::default();
+        let answers = [UNANSWERED, REAL_BOX, UNANSWERED];
+        assert_eq!(
+            firefox_requery(&firefox, &answers, "firefox", 1000).await,
+            (vec![0], Duration::ZERO)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_warm_page_does_not_look_up_the_process() {
+        let firefox = super::FirefoxExtents::default();
+        firefox.observe(0, REAL_BOX);
+        firefox.observe(1, UNANSWERED);
+        let again = firefox.requery(
+            async { panic!("looked up a warm page") },
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        );
+        assert!(again.await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_requery_skips_other_apps_and_short_budgets() {
+        for (app, budget_ms) in [("chromium", 1000), ("firefox", 4)] {
+            let firefox = super::FirefoxExtents::default();
+            assert_eq!(
+                firefox_requery(&firefox, &[UNANSWERED], app, budget_ms).await,
+                (Vec::new(), Duration::ZERO)
             );
         }
-        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[test]

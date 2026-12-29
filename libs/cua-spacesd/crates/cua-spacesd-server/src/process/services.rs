@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use cua_proto::env::v1::{
     HealthProbe, ProcessConfig, ProcessEnd, RestartPolicy, ServiceAction, ServiceSpec,
-    ServiceState, ServiceStatus, Signal, StartProcessRequest,
+    ServiceState, ServiceStatus, StartProcessRequest,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
@@ -650,29 +650,30 @@ impl ServiceManager {
     async fn halt(&self, unit: &Unit) {
         unit.stop.cancel();
         let tag = format!("{TAG_PREFIX}{}", unit.spec.name);
-        for (signal, grace) in [(Signal::Term, STOP_GRACE), (Signal::Kill, KILL_GRACE)] {
-            let deadline = Instant::now() + grace;
-            let mut signalled = HashSet::new();
-            loop {
-                // Read before the processes: a supervisor that has ended
-                // cannot add one after the list is taken.
-                let done = unit.supervisor_done();
-                let running = self.processes.running_with_tag(&tag);
-                if done && running.is_empty() {
-                    return;
+        let deadline = Instant::now() + STOP_GRACE + KILL_GRACE;
+        let mut signalled = HashSet::new();
+        // Tasks of their own: a caller that goes away does not stop them.
+        let mut ending = Vec::new();
+        while Instant::now() < deadline {
+            // Read before the processes: a supervisor that has ended
+            // cannot add one after the list is taken.
+            let done = unit.supervisor_done();
+            let running = self.processes.running_with_tag(&tag);
+            if done && running.is_empty() {
+                // The run is over, but not yet what it left in its group.
+                for task in ending {
+                    let _ = task.await;
                 }
-                // Listed each time: the supervisor may have been starting a
-                // run when it was told to stop.
-                for p in running {
-                    if signalled.insert(p.pid()) {
-                        let _ = p.signal_group(signal);
-                    }
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                return;
             }
+            // Listed each time: the supervisor may have been starting a
+            // run when it was told to stop.
+            for p in running {
+                if signalled.insert(p.pid()) {
+                    ending.push(tokio::spawn(super::terminate(p, STOP_GRACE)));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         tracing::warn!(service = %unit.spec.name, "still ending after SIGKILL");
     }
@@ -758,15 +759,26 @@ impl ServiceManager {
                 let (manager, entry, spec) = (self.clone(), entry.clone(), spec.clone());
                 tokio::spawn(async move { manager.pump_logs(&spec, &entry).await })
             };
-            let probe = spec.probe.clone().map(|p| {
-                let (manager, unit, entry) = (self.clone(), unit.clone(), entry.clone());
-                tokio::spawn(async move { probe_loop(&manager.processes, &unit, &entry, p).await })
+            let mut probe = spec.probe.clone().map(|p| {
+                let (manager, unit) = (self.clone(), unit.clone());
+                tokio::spawn(async move { probe_loop(&manager.processes, &unit, p).await })
             });
+            let gave_up = async {
+                match probe.as_mut() {
+                    Some(p) => p.await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            };
             let end = tokio::select! {
                 end = entry.ended() => Some(end),
                 _ = unit.stop.cancelled() => None,
+                true = gave_up => {
+                    // All of it, before the next run needs its ports.
+                    super::terminate(entry.clone(), STOP_GRACE).await;
+                    Some(entry.ended().await)
+                }
             };
-            if let Some(p) = probe {
+            if let Some(p) = probe.filter(|p| !p.is_finished()) {
                 p.abort();
                 // It may be mid-write to the state on another thread.
                 let _ = p.await;
@@ -893,14 +905,9 @@ fn describe_end(end: &ProcessEnd) -> String {
     }
 }
 
-/// Checks a run's health until it ends; `threshold` failures in a row end
-/// the run (the policy then restarts it).
-async fn probe_loop(
-    processes: &ProcessManager,
-    unit: &Unit,
-    entry: &super::ProcessEntry,
-    probe: HealthProbe,
-) {
+/// Checks a run's health; returns after `threshold` failures in a row, when
+/// the run is to be ended (the policy then restarts it).
+async fn probe_loop(processes: &ProcessManager, unit: &Unit, probe: HealthProbe) {
     let interval = duration(probe.interval.as_ref())
         .filter(|d| !d.is_zero())
         .unwrap_or(DEFAULT_PROBE_INTERVAL);
@@ -951,9 +958,6 @@ async fn probe_loop(
         };
         if give_up {
             tracing::warn!(service = %unit.spec.name, "health check failed {threshold} times; restarting");
-            let _ = entry.signal_group(Signal::Term);
-            tokio::time::sleep(STOP_GRACE).await;
-            let _ = entry.signal_group(Signal::Kill);
             return;
         }
     }
@@ -1175,6 +1179,7 @@ mod tests {
 
     #[cfg(unix)]
     mod running {
+        use super::super::super::testing;
         use super::*;
         use std::os::unix::fs::{symlink, PermissionsExt as _};
 
@@ -1210,6 +1215,51 @@ mod tests {
             m.processes
                 .running_with_tag(&format!("{TAG_PREFIX}{name}"))
                 .len()
+        }
+
+        #[tokio::test]
+        async fn a_stopped_service_leaves_no_member_that_ignores_sigterm() {
+            let data = tempfile::tempdir().unwrap();
+            let beat = data.path().join("beat");
+            let m = start(data.path());
+            m.put(shell("web", &testing::stubborn(&beat)))
+                .await
+                .unwrap();
+            eventually("a beat", || testing::beats(&beat) > 0).await;
+            m.control("web", ServiceAction::Stop).await.unwrap();
+            testing::assert_silent(&beat).await;
+        }
+
+        #[tokio::test]
+        async fn an_unhealthy_run_is_gone_before_the_next_one_starts() {
+            let data = tempfile::tempdir().unwrap();
+            let (beat, runs) = (data.path().join("beat"), data.path().join("runs"));
+            let m = start(data.path());
+            // Only the first run has the stubborn member.
+            let script = format!(
+                "[ -e \"{0}\" ] && {{ echo again >> \"{0}\"; exec sleep 600; }}; echo first > \"{0}\"; {1}",
+                runs.display(),
+                testing::stubborn(&beat)
+            );
+            let mut spec = shell("web", &script);
+            spec.probe = Some(HealthProbe {
+                exec: Some(ProcessConfig {
+                    command: "false".into(),
+                    ..Default::default()
+                }),
+                interval: Some(crate::util::proto_duration(Duration::from_millis(500))),
+                start_period: Some(Default::default()),
+                failure_threshold: 1,
+                ..Default::default()
+            });
+            m.put(spec).await.unwrap();
+            eventually("a second run", || {
+                std::fs::read_to_string(&runs).is_ok_and(|r| r.contains("again"))
+            })
+            .await;
+            assert!(testing::beats(&beat) > 0, "the member never ran");
+            testing::assert_silent(&beat).await;
+            m.delete("web").await.unwrap();
         }
 
         #[tokio::test]

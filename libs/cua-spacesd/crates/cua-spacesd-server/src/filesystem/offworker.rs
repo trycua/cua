@@ -66,6 +66,25 @@ impl<T: Send + 'static> Drop for OffWorker<T> {
     }
 }
 
+/// Finds blocking filesystem work on an async worker.
+#[cfg(test)]
+pub(crate) mod testing {
+    std::thread_local! {
+        static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Marks this thread as an async worker (a `#[tokio::test]` body and the
+    /// tasks it spawns share one).
+    pub(crate) fn this_is_a_worker() {
+        WORKER.set(true);
+    }
+
+    /// Called by what blocks on the filesystem.
+    pub(crate) fn blocks() {
+        assert!(!WORKER.get(), "filesystem work on an async worker");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

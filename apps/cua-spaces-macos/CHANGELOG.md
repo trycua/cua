@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.30](https://github.com/trycua/cua/compare/cua-spaces-v0.46.29...cua-spaces-v0.46.30) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-daemon-core:** leave no port open, share live or permission behind for a deleted Space ([#11157](https://github.com/trycua/cua/issues/11157)) ([32ed318](https://github.com/trycua/cua/commit/32ed3180888bcb21bcf68b1e6af72f38503e9a5d))
+
 ## [0.46.29](https://github.com/trycua/cua/compare/cua-spaces-v0.46.28...cua-spaces-v0.46.29) (2026-12-29)
 
 

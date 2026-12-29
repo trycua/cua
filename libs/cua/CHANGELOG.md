@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.17](https://github.com/trycua/cua/compare/cua-sdk-v0.36.16...cua-sdk-v0.36.17) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-cli, cua-spaces-cli:** keep recordings private, terminals safe and reads bounded ([#11010](https://github.com/trycua/cua/issues/11010)) ([a69d405](https://github.com/trycua/cua/commit/a69d405e1f015a571f585594dd7abb0944c04f5a))
+
 ## [0.36.16](https://github.com/trycua/cua/compare/cua-sdk-v0.36.15...cua-sdk-v0.36.16) (2026-12-29)
 
 

@@ -31,9 +31,10 @@ use crate::daemon::site_login::{SpaceDriver, fill_with_driver};
 use crate::teleport::{AppSessions, TeleportScope};
 use base64::Engine as _;
 use cua_keyvault::broker::{
-    AccessRequest, Backend, Broker, BrokerConfig, Captured, CookieFilter, DeliveryOutcome,
-    DomainInventory, ImportSpec, Inventory, LoginFill, LoginFilled, PasswordImportSpec, Readiness,
-    Selector, Target, TargetEnd, TeleportRequest, TeleportStage, UserPresence,
+    AccessRequest, Backend, Broker, BrokerConfig, Captured, CookieFilter, DeliveryOptions,
+    DeliveryOutcome, DomainInventory, ImportSpec, Inventory, LoginFill, LoginFilled,
+    PasswordImportSpec, Readiness, Selector, Target, TargetEnd, TeleportRequest, TeleportStage,
+    UserPresence,
 };
 use cua_keyvault::caller::{CallerIdentity, Signing};
 use cua_keyvault::model::{ItemKind, LoginRecord, PayloadEntry};
@@ -906,43 +907,26 @@ impl Backend for DaemonBackend {
         entries: Vec<PayloadEntry>,
         expires_ms: u64,
     ) -> KvResult<DeliveryOutcome> {
-        self.deliver_with_progress(
+        self.deliver_with_options(
             target,
             provider_id,
             scope,
             entries,
             expires_ms,
             Arc::new(|_| {}),
+            false,
+            DeliveryOptions::default(),
         )
         .await
     }
 
     /// Packs, uploads (with bytes) and imports, telling `stage` each step.
-    async fn deliver_with_progress(
-        &self,
-        target: &Target,
-        provider_id: &str,
-        scope: &str,
-        entries: Vec<PayloadEntry>,
-        expires_ms: u64,
-        stage: cua_keyvault::broker::StageSink,
-    ) -> KvResult<DeliveryOutcome> {
-        self.deliver_launching(
-            target,
-            provider_id,
-            scope,
-            entries,
-            expires_ms,
-            stage,
-            false,
-        )
-        .await
-    }
-
-    /// [`Self::deliver_with_progress`], with the receiver launching the app
-    /// afterwards (`launch`) and reporting whether it did.
+    /// The receiver launches the app afterwards (`launch`) and reports
+    /// whether it did. `options` reach the upload as the user chose them: it
+    /// seals to the Space when it can, and refuses an unsealed relay
+    /// delivery the user did not accept.
     #[allow(clippy::too_many_arguments)]
-    async fn deliver_launching(
+    async fn deliver_with_options(
         &self,
         target: &Target,
         provider_id: &str,
@@ -951,6 +935,7 @@ impl Backend for DaemonBackend {
         expires_ms: u64,
         stage: cua_keyvault::broker::StageSink,
         launch: bool,
+        options: DeliveryOptions,
     ) -> KvResult<DeliveryOutcome> {
         let space = self.open_target(target).await?;
         stage(TeleportStage::Packing);
@@ -996,6 +981,8 @@ impl Backend for DaemonBackend {
             &sha,
             &SendOptions {
                 launch_after: launch,
+                close_running_app: options.close_running_app,
+                relay_plaintext_ack: options.relay_plaintext_ack,
                 expires_at_ms: expires_ms,
                 // Every delivery through here was authorized by the broker.
                 broker_grant: Some("keyvault".into()),

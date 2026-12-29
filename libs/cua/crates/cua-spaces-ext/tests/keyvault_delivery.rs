@@ -111,13 +111,22 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_behind(None).await
+}
+
+/// [`rig`], with the target behind the relay path `prefix` when one is given
+/// (relay emulation; see `MockAuth::prefix`). Its Space reports no sealing
+/// key.
+async fn rig_behind(prefix: Option<&str>) -> Rig {
     let mock = Arc::new(
         MockServer::start(MockAuth {
             token: Some(TOKEN_MOCK.into()),
+            prefix: prefix.map(str::to_owned),
             ..Default::default()
         })
         .await,
     );
+    let url = format!("{}{}", mock.url(), prefix.unwrap_or_default());
     let reg = tempfile::tempdir().unwrap();
     let spaces = Spaces::builder()
         .home(reg.path())
@@ -125,7 +134,7 @@ async fn rig() -> Rig {
         .probe_timeout(Duration::from_secs(20))
         .build();
     let info = spaces
-        .add(&mock.url(), Some(TOKEN_MOCK.into()), Some("target".into()))
+        .add(&url, Some(TOKEN_MOCK.into()), Some("target".into()))
         .await
         .unwrap();
 
@@ -428,4 +437,65 @@ async fn a_direct_teleport_reports_its_stages_through_the_daemon_backend() {
     let imports = r.mock.state.teleport_imports();
     assert_eq!(imports.len(), 1);
     assert_eq!(imports[0].options.expires_at_ms, 0);
+}
+
+/// The user's choices reach the Space: closing the running app is asked for
+/// only when chosen, and a delivery the relay could read goes out only when
+/// the user accepted that.
+#[tokio::test]
+async fn the_users_delivery_options_reach_the_target() {
+    use cua_keyvault::broker::{DeliveryOptions, ImportSpec};
+    let chrome = || ImportSpec {
+        app: "chrome".into(),
+        whole_app: true,
+        ..Default::default()
+    };
+    let send = async |r: &Rig, options: DeliveryOptions| {
+        r.broker
+            .import_and_teleport_with_options(
+                &r.cua,
+                chrome(),
+                r.target.clone(),
+                false,
+                true,
+                options,
+                None,
+            )
+            .await
+    };
+
+    let direct = rig().await;
+    for close_running_app in [false, true] {
+        let options = DeliveryOptions {
+            close_running_app,
+            ..Default::default()
+        };
+        send(&direct, options).await.unwrap();
+        let imports = direct.mock.state.teleport_imports();
+        let sent = &imports.last().unwrap().options;
+        assert_eq!(sent.close_running_app, close_running_app);
+        assert!(sent.launch_after);
+    }
+
+    // The sealing keys seen over a relay are read from the Cua home.
+    let home = tempfile::tempdir().unwrap();
+    // SAFETY: no other test of this binary reads or sets it.
+    unsafe { std::env::set_var("CUA_HOME", home.path()) };
+    let relayed = rig_behind(Some("/m/keyless-delivery")).await;
+    let refused = send(&relayed, DeliveryOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains(cua_teleport::RELAY_UNSEALED_WARNING),
+        "{refused}"
+    );
+    assert!(relayed.mock.state.teleport_imports().is_empty());
+    let accepted = DeliveryOptions {
+        relay_plaintext_ack: true,
+        ..Default::default()
+    };
+    send(&relayed, accepted).await.unwrap();
+    assert_eq!(relayed.mock.state.teleport_imports().len(), 1);
 }

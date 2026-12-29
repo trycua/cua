@@ -7,8 +7,8 @@
 //!
 //! Each scenario does what the apps do after a launch or a daemon restart:
 //! read this machine's Spaces, read the whole list (the relay directory),
-//! then reach every Space (this machine's and the computers') at once with
-//! the app's per-Space deadline. It asserts the budgets:
+//! then reach every Space (this machine's and the computers'), [`DIALS`] at
+//! once, with the app's per-Space deadline. It asserts the budgets:
 //!
 //! - this machine's Spaces list within [`LOCAL_BUDGET`], and the list is
 //!   never empty while they exist;
@@ -24,6 +24,11 @@
 //!
 //! Sizes: `CUA_SCALE_HOSTS` (default 20) computers with `CUA_SCALE_SPACES`
 //! (default 10) Spaces each. Each scenario prints a `SCALE` line.
+//!
+//! The scenarios run one at a time ([`World`] holds the turn): each measures
+//! time and opens a few thousand loopback connections, and together they ran
+//! this process out of descriptors and the computer out of ports, which
+//! failed Spaces that answer.
 
 use cua_host::relay::RegisterRequest;
 use cua_host::testing::{FakeRelay, FakeSpacesApi};
@@ -45,6 +50,13 @@ const APP_PROBE: Duration = Duration::from_millis(2500);
 /// This machine's own Spaces.
 const LOCAL_SPACES: usize = 10;
 const TOKEN: &str = "ada-token";
+/// Spaces reached at once. They share one relay address, and macOS resets
+/// what does not fit in a listener's queue of 128 connections, which happens
+/// whenever this many dials outrun the fake relay's accept loop. A Space has
+/// one connection waiting there at a time, so this many always fit.
+const DIALS: usize = 100;
+/// The scenarios' turns.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn size(var: &str, default: usize) -> usize {
     std::env::var(var)
@@ -97,6 +109,8 @@ struct World {
     local: Vec<String>,
     _local_env: MockServer,
     _local_links: Vec<FaultProxy>,
+    /// Last: the next scenario starts when the rest of this one is gone.
+    _turn: tokio::sync::MutexGuard<'static, ()>,
 }
 
 fn machine_id(n: usize) -> String {
@@ -105,6 +119,7 @@ fn machine_id(n: usize) -> String {
 
 impl World {
     async fn new(hosts: usize, per_host: usize) -> Self {
+        let turn = TURN.lock().await;
         let relay = FakeRelay::start().await;
         relay.add_account(TOKEN, "ada", Some("ada@example.com"));
         relay.set_refuse_offline(true);
@@ -208,6 +223,7 @@ impl World {
             local,
             _local_env: local_env,
             _local_links: local_links,
+            _turn: turn,
         };
         for i in 0..w.computers.len() {
             w.set(i, Health::Online);
@@ -283,7 +299,7 @@ struct Run {
 }
 
 /// What an app does after a launch: this machine's Spaces, the whole list,
-/// then every Space at once (each bounded by the app's deadline).
+/// then every Space, [`DIALS`] at once (each bounded by the app's deadline).
 async fn app_poll(w: &World, spaces: &Spaces, health: &[Health]) -> Run {
     let mut run = Run::default();
     let t = Instant::now();
@@ -306,6 +322,7 @@ async fn app_poll(w: &World, spaces: &Spaces, health: &[Health]) -> Run {
     let reads_before = spaces.registry().spaces_reads();
     let start = Instant::now();
     let mut tasks = Vec::new();
+    let dials = Arc::new(tokio::sync::Semaphore::new(DIALS));
     // This machine's Spaces (registered) and every computer's (not).
     let targets =
         w.local
@@ -318,7 +335,9 @@ async fn app_poll(w: &World, spaces: &Spaces, health: &[Health]) -> Run {
             }));
     for (id, answers) in targets {
         let spaces = spaces.clone();
+        let dials = dials.clone();
         tasks.push(tokio::spawn(async move {
+            let _dial = dials.acquire_owned().await.unwrap();
             let r = tokio::time::timeout(APP_PROBE, spaces.space(&id)).await;
             let ok = matches!(r, Ok(Ok(_)));
             let why = match r {
@@ -566,8 +585,6 @@ async fn scale_recovery_and_backoff() {
         .delete(TOKEN, &gone)
         .await
         .unwrap();
-    // Past the directory's cache age.
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let listed = spaces.list_all().await.unwrap();
     assert!(
         !listed.iter().any(|i| i.id == format!("relay:{gone}")),
@@ -597,7 +614,14 @@ async fn scale_restart_mid_sync() {
             }
         })
     };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The first Space is being reached: the list is there, the rest is not.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while w.relay.proxied().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the first sync reaches a Space");
     polling.abort();
     drop(first);
     let second = w.spaces();

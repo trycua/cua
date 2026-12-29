@@ -184,3 +184,41 @@ fn an_agents_shell_is_refused_and_a_persons_is_not() {
     assert!(e.to_string().contains("only a person can"), "{e}");
     assert_eq!(e.tag(), "permission_denied");
 }
+
+/// A tool call needs the stack of the tool it runs, not of every tool the
+/// server has: one that reaches a Space and one that does not fit in half of
+/// a default thread stack, unoptimized. (CI gives test threads more, so the
+/// size is set here.)
+#[test]
+fn a_tool_call_fits_a_small_stack() {
+    let calls = || async {
+        let w = world();
+        let caller = Caller::Relay {
+            account: "user-2".into(),
+            name: None,
+            role: "shared".into(),
+        };
+        let o = caller
+            .scope(w.mcp.call("cloud_budget_set", json!({})))
+            .await;
+        assert!(o.is_error);
+        for tool in ["space_bash", "agent_status", "agent_start"] {
+            let arguments = json!({
+                "space": "local:none", "command": "true", "run_id": "r", "agent": "codex", "prompt": "hi",
+            });
+            assert!(refused(&as_agent(&w, tool, arguments).await), "{tool}");
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(calls())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

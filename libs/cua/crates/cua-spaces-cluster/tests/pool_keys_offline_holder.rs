@@ -418,3 +418,39 @@ async fn a_relay_that_keeps_saying_rekey_is_not_flooded() {
     let (status, body) = agent.request("pool", "submit", submit).await;
     assert_eq!(status, 502, "{body}");
 }
+
+/// A submit without a run id is given one before it is sent, so asking again
+/// (the answer was lost, the keys changed) finds that run and starts no
+/// second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submit_that_is_sent_again_names_the_same_run() {
+    let pool = MemPool::new();
+    let fake = Fake {
+        keys: pool.keys(ACCOUNT),
+        devices: Arc::default(),
+        rpcs: Arc::default(),
+        rekeys: Arc::new(AtomicU32::new(1)),
+    };
+    let base = serve(fake.clone()).await;
+    let me = Signer::new();
+    fake.devices
+        .lock()
+        .unwrap()
+        .insert(me.device(), (me.public_key(), "box".into()));
+    let host = Arc::new(NewDevice {
+        relay: RelayPool::new(&base, ACCOUNT, Arc::new(Auth(me.device()))),
+        signer: me,
+        secret: PoolSecret::generate(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let agent = PoolAgent::start(dir.path().join("pool"), host, AgentConfig::default())
+        .await
+        .unwrap();
+    let submit = json!({"command": ["echo", "hi"], "on": "cloud:hetzner"});
+    agent.request("pool", "submit", submit).await;
+    let rpcs = fake.rpcs.lock().unwrap();
+    let runs: Vec<&Value> = rpcs.iter().map(|r| &r["meta"]["run"]).collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs[0].as_str().is_some_and(|r| !r.is_empty()), "{runs:?}");
+    assert_eq!(runs[0], runs[1]);
+}

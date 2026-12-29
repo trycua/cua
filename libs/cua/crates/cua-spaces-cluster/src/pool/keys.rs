@@ -13,6 +13,9 @@
 //! - a device that holds the keys wraps them to any device of the account
 //!   that has none (a new machine gets the keys for the runs to come, and
 //!   the earlier ones, so it can take over);
+//! - it wraps them to itself too: the wrap it was given opens only while
+//!   the device that made it is one of the account's, and that one may be
+//!   the next to leave;
 //! - when a device that holds them has left (revoked, or re-keyed), the
 //!   next generation is made and wrapped only to the devices still there,
 //!   and the relay refuses anything sealed under an older generation from
@@ -294,14 +297,19 @@ impl PoolKeys {
     fn keep(&self, b: Bundle, ring: &Keyring, members: &[Member]) -> Arc<Bundle> {
         let b = Arc::new(b);
         *self.bundle.lock().expect("keys") = Some(b.clone());
-        let names = ring
-            .wraps
-            .iter()
-            .map(|w| {
+        let mut wrapped: Vec<&str> = Vec::new();
+        for w in &ring.wraps {
+            if !wrapped.contains(&w.device.as_str()) {
+                wrapped.push(&w.device);
+            }
+        }
+        let names = wrapped
+            .into_iter()
+            .map(|d| {
                 members
                     .iter()
-                    .find(|m| m.device == w.device && !m.name.is_empty())
-                    .map_or_else(|| w.device.clone(), |m| m.name.clone())
+                    .find(|m| m.device == d && !m.name.is_empty())
+                    .map_or_else(|| d.to_string(), |m| m.name.clone())
             })
             .collect();
         *self.view.lock().expect("keys view") = KeysView {
@@ -408,6 +416,12 @@ impl PoolKeys {
                         Err(e) => return Err(e),
                     }
                 }
+                // The device that wrapped them left before this one wrapped
+                // them to itself: the keys it has are these.
+                Err(SealError::UnknownSender(from)) => match self.cached() {
+                    Some(b) if b.generation() == ring.generation => (*b).clone(),
+                    _ => return Err(SealError::UnknownSender(from).into()),
+                },
                 Err(e) => return Err(e.into()),
             };
             if let Some(old) = self.cached() {
@@ -435,8 +449,22 @@ impl PoolKeys {
                 .filter(|m| !ring.has(&m.device, &m.pool_key))
                 .cloned()
                 .collect();
+            let mut ring2 = ring.clone();
+            if !ring.has_own(&me) {
+                ring2.add_own(&b, &me, &me_member)?;
+                if missing.is_empty() {
+                    // Nobody waits for it and the keys are good without it:
+                    // when it is not stored now, the next sync tries again.
+                    return Ok(match self.dir.put(st.version, &ring2, false).await {
+                        Ok(_) => self.keep(b, &ring2, &members),
+                        Err(e) => {
+                            tracing::debug!("this device's own wrap of the pool's keys: {e}");
+                            self.keep(b, &ring, &members)
+                        }
+                    });
+                }
+            }
             if !missing.is_empty() {
-                let mut ring2 = ring.clone();
                 ring2.add(&b, &me, &missing)?;
                 match self.dir.put(st.version, &ring2, false).await {
                     Ok(_) => {
@@ -769,6 +797,66 @@ mod tests {
         let mut want = vec![first.device(), new.device()];
         want.sort();
         assert_eq!(held, want);
+    }
+
+    /// The device that wrapped the keys to the others is the one that is
+    /// revoked: those left go on with the same keys and make the next
+    /// generation, also one that was restarted since (it has only what the
+    /// keyring holds).
+    #[tokio::test]
+    async fn the_devices_left_keep_the_pool_when_the_one_that_shared_its_keys_is_revoked() {
+        for restarted in [false, true] {
+            let pool = MemPool::new();
+            let first = keys_of(&pool);
+            let old = first.sync().await.unwrap();
+            let (signer, secret) = (Signer::new(), PoolSecret::generate());
+            let open = || {
+                PoolKeys::new(
+                    "acct",
+                    signer.clone(),
+                    secret.clone(),
+                    Arc::new(pool.keys("acct")),
+                )
+            };
+            let mut left = open();
+            left.sync().await.unwrap_err();
+            first.sync().await.unwrap();
+            left.sync().await.unwrap();
+            assert_eq!(left.view().shared_with.len(), 2, "each device once");
+            let env = old.seal(b"aad", b"before");
+
+            pool.revoke(&first.device());
+            if restarted {
+                left = open();
+            }
+            let b = left.sync().await.expect("the keys are still this device's");
+            assert_eq!(b.generation(), 2, "a device left: new keys");
+            assert_eq!(b.open(b"aad", &env).unwrap(), b"before");
+            let ring = pool.keyring().unwrap();
+            assert!(ring.wraps.iter().all(|w| w.device == left.device()));
+        }
+    }
+
+    /// Keys of the same generation that were wrapped by a device that left
+    /// before this one wrapped them to itself: the ones in memory count.
+    #[tokio::test]
+    async fn keys_in_memory_outlive_the_device_that_wrapped_them() {
+        let pool = MemPool::new();
+        let first = keys_of(&pool);
+        first.sync().await.unwrap();
+        let left = keys_of(&pool);
+        left.sync().await.unwrap_err();
+        first.sync().await.unwrap();
+        let st = left.dir.fetch().await.unwrap();
+        let (device, ring) = (left.device(), st.keyring.unwrap());
+        let me = Me {
+            device: &device,
+            secret: &left.secret,
+        };
+        let b = ring.open("acct", &me, &st.members).unwrap();
+        *left.bundle.lock().unwrap() = Some(Arc::new(b));
+        pool.revoke(&first.device());
+        assert_eq!(left.sync().await.unwrap().generation(), 2);
     }
 
     #[test]

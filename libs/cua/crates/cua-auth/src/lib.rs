@@ -1225,17 +1225,38 @@ impl Store {
     fn load_secret_in(&self, name: &str, home: &Path) -> Result<Option<Vec<u8>>> {
         let mut text = self.read_secret_text(name)?;
         if text.is_none() {
-            if let Some(legacy) = self.file_secret_to_migrate(name, home) {
-                text = self.move_into_vault(name, &legacy)?;
-            } else {
-                text = self.read_vault_fallback(name);
-            }
+            text = match self.file_secret_to_migrate(name, home) {
+                Some(legacy) => self.migrate_secret(name, &legacy)?,
+                None => self.read_vault_fallback(name),
+            };
         }
         text.map(|t| decode_secret(name, &t)).transpose()
     }
 
+    /// The secret a file-backed build left at `legacy`, moved into this
+    /// vault store, which had none a moment ago. Another process may be
+    /// moving it at the same time: it is in the vault before the file goes,
+    /// so the vault is looked at again (under the store lock) before the
+    /// secret counts as missing. A caller that is told there is none makes
+    /// a new one over it.
+    fn migrate_secret(&self, name: &str, legacy: &Path) -> Result<Option<String>> {
+        if read_optional(legacy)?.is_none() {
+            return self.read_secret_text(name);
+        }
+        let held = self.lock()?;
+        match self.read_secret_text(name)? {
+            Some(text) => Ok(Some(text)),
+            None => self.move_into_vault(&held, name, legacy),
+        }
+    }
+
     /// Moves the secret at `legacy` into this vault store, returning it.
-    fn move_into_vault(&self, name: &str, legacy: &Path) -> Result<Option<String>> {
+    fn move_into_vault(
+        &self,
+        _held: &StoreLock,
+        name: &str,
+        legacy: &Path,
+    ) -> Result<Option<String>> {
         let Some(text) = read_optional(legacy)? else {
             return Ok(None);
         };
@@ -1279,7 +1300,8 @@ impl Store {
             if read_optional(&legacy)?.is_some() {
                 // Replaces the store's own only once the file's is read and
                 // written: a failure must not leave the store without one.
-                self.move_into_vault(name, &legacy)?;
+                let held = self.lock()?;
+                self.move_into_vault(&held, name, &legacy)?;
             }
             return Ok(());
         }
@@ -4020,6 +4042,38 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// Processes that start together (the app, the daemon, a CLI) after a
+    /// signed build replaced an unsigned one all find the one key: none is
+    /// told there is none while another moves it, which would make it write
+    /// a new device key over it.
+    #[test]
+    fn a_key_being_moved_into_the_vault_is_never_reported_missing() {
+        for round in 0..20 {
+            let home = tempfile::tempdir().unwrap();
+            let key = format!("key-{round}").into_bytes();
+            Store::File(home.path().join("credentials.json"))
+                .save_secret("device-key", &key)
+                .unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                let loads: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let vault = Store::TestKeychain(home.path().join("vault"));
+                            start.wait();
+                            vault.load_secret_in("device-key", home.path())
+                        })
+                    })
+                    .collect();
+                for load in loads {
+                    let got = load.join().unwrap();
+                    assert_eq!(got.unwrap().as_deref(), Some(&key[..]), "round {round}");
+                }
+            });
+            assert!(!home.path().join("device-key").exists());
+        }
     }
 
     #[test]

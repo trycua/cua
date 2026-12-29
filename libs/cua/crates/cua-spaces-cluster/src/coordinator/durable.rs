@@ -477,6 +477,11 @@ pub(crate) fn save_json(c: &Connection, row: &serde_json::Value) -> Result<bool,
     Ok(before.as_ref() != Some(&r))
 }
 
+/// The setting that keeps the last fencing token of a deleted Space `name`.
+fn fence_key(name: &str) -> String {
+    format!("durable_fence:{name}")
+}
+
 /// [`store::Op::DurableRemove`](super::store::Op::DurableRemove).
 pub(crate) fn remove_named(c: &Connection, name: &str) -> Result<bool, String> {
     c.execute("DELETE FROM durable WHERE name=?1", [name])
@@ -536,13 +541,22 @@ impl Coordinator {
         Ok(r)
     }
 
-    async fn durable_remove(&self, name: &str) -> Result<(), CoordError> {
-        self.persist_ops(vec![super::store::Op::DurableRemove {
-            name: name.to_string(),
-        }])
-        .await
-        .map(|_| ())
-        .map_err(CoordError::Store)
+    /// Forgets `r`, but for its last fencing token: a new Space of the name
+    /// goes on from it.
+    async fn durable_remove(&self, r: &Row) -> Result<(), CoordError> {
+        let mut ops = vec![super::store::Op::DurableRemove {
+            name: r.name.clone(),
+        }];
+        if r.fence > 0 {
+            ops.push(super::store::Op::Meta {
+                k: fence_key(&r.name),
+                v: r.fence.to_string(),
+            });
+        }
+        self.persist_ops(ops)
+            .await
+            .map(|_| ())
+            .map_err(CoordError::Store)
     }
 
     fn node_way(&self, name: &str) -> Option<(Health, Arc<dyn NodeLink>)> {
@@ -583,9 +597,8 @@ impl Coordinator {
             )));
         }
         let _g = self.durable_lock(&clean).await;
-        if let Some(r) = self.durable_load(&clean).await?
-            && r.state != state::DELETED
-        {
+        let old = self.durable_load(&clean).await?;
+        if let Some(r) = old.as_ref().filter(|r| r.state != state::DELETED) {
             if r.spec != spec {
                 return Err(CoordError::Invalid(format!(
                     "{clean} already exists with another image or size; delete it first"
@@ -593,12 +606,26 @@ impl Coordinator {
             }
             return Ok(r.view());
         }
+        // Of a deleted one of this name: the copies still to be deleted (their
+        // host did not answer yet), and the last fencing token, so that a
+        // token of its leases never counts for this one.
+        let old = old.unwrap_or_default();
+        let k = fence_key(&clean);
+        let fence: u64 = self
+            .store
+            .call(move |c| super::store::meta_get(c, &k))
+            .await
+            .map_err(CoordError::Store)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let now = now_ms();
         let row = Row {
             name: clean.clone(),
             spec,
             state: state::PENDING.into(),
             created_ms: now,
+            fence: old.fence.max(fence),
+            stale: old.stale,
             ..Default::default()
         };
         let row = self.durable_save(row).await?;
@@ -925,7 +952,7 @@ impl Coordinator {
         r.lease_expires_ms = 0;
         let r = self.durable_clean(r).await;
         if r.stale.is_empty() {
-            self.durable_remove(name).await?;
+            self.durable_remove(&r).await?;
         } else {
             self.durable_save(r).await?;
         }
@@ -1023,7 +1050,7 @@ impl Coordinator {
         match row.state.as_str() {
             state::DELETED => {
                 if row.stale.is_empty() {
-                    let _ = self.durable_remove(name).await;
+                    let _ = self.durable_remove(&row).await;
                 }
             }
             state::PENDING => {

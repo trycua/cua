@@ -22,11 +22,14 @@ import { BridgeProvider } from "../index";
 import { useLinks, useShareSettings, type ShareLink, type ShareSettings } from "../links";
 import type { ThreadEntry, ThreadPage } from "../ops/thread";
 import { usePairingCode } from "../pairing";
+import type { ShareEntry, ShareInput, ShareSheetAction, ShareSheetState } from "../contracts/share";
 import { createSettingsFeature, type NotificationsData } from "../settings-feature";
+import { ShareStore } from "../share";
 import { SpaceDetailStore, WINDOWS_REFRESH_MS } from "../space-detail";
 import { BridgeStore, type SessionData } from "../store";
 import { TeleportStore } from "../teleport";
 import { useSpaceThread } from "../thread";
+import { useVolume, VOLUME_SYNC_POLL_MS } from "../volume";
 import { testCore, until, wasmBuilt } from "./testCore";
 
 function deferred<T>() {
@@ -761,5 +764,84 @@ describe("public shares", () => {
       await flush();
     });
     expect(result.current.links).toEqual([]);
+  });
+});
+
+describe("who a Space is shared with", () => {
+  const space = { id: "relay:mac/web", name: "web", sdk: null } as never;
+  const ada: ShareEntry = { who: "ada@x.test", role: "editor" };
+  const bob: ShareEntry = { who: "bob@x.test", role: "viewer" };
+
+  /** The sheet's state machine, as far as these need it: Remove asks for an unshare. */
+  const sheetCore = {
+    status: "ready",
+    call: (method: string, args: { input: ShareInput; state: ShareSheetState; action: ShareSheetAction }) => {
+      if (method === "share.initial") return { who: "", role: "viewer", busy: false, error: null, request: null };
+      if (method === "share.view") return {};
+      return args.action.type === "remove"
+        ? { ...args.state, busy: true, request: { kind: "unshare", space: args.input.spaceId, who: args.action.who } }
+        : { ...args.state, busy: false, request: null };
+    },
+    tryCall: () => undefined,
+  } as unknown as CoreClient;
+
+  it("a list asked for before someone was removed does not bring them back", async () => {
+    const late = deferred<ShareEntry[]>();
+    const store = new ShareStore(host({ "sharing.list": () => late.promise, "sharing.unshare": async () => [ada] } as unknown as Override), sheetCore);
+    store.open(space, true);
+    await store.send({ type: "remove", who: bob.who });
+    expect(store.getSession()?.input.shares).toEqual([ada]);
+    late.resolve([ada, bob]);
+    await flush();
+    expect(store.getSession()?.input.shares).toEqual([ada]);
+  });
+
+  it("the list of a sheet closed before does not show over the one read since", async () => {
+    const reads: ReturnType<typeof deferred<ShareEntry[]>>[] = [];
+    const adapter = host({
+      "sharing.list": () => {
+        const d = deferred<ShareEntry[]>();
+        reads.push(d);
+        return d.promise;
+      },
+    });
+    const store = new ShareStore(adapter, sheetCore);
+    store.open(space, true);
+    store.close();
+    store.open(space, true);
+    reads[1]!.resolve([ada]);
+    await flush();
+    reads[0]!.resolve([ada, bob]);
+    await flush();
+    expect(store.getSession()?.input.shares).toEqual([ada]);
+  });
+});
+
+describe("the Volume page", () => {
+  it("a revoked grant does not come back from a read asked for before it was revoked", async () => {
+    vi.useFakeTimers();
+    const grant = { id: "g1", principal: "agent:writer", prefix: "public/", mode: "rw", revoked: false };
+    const overview = (grants: unknown[]) => ({ requests: [], grants, mount: null, sync: null, home: null });
+    const late = deferred<unknown>();
+    let reads = 0;
+    let grants = [grant];
+    const adapter = host({
+      "volume.overview": () => (++reads === 2 ? late.promise : Promise.resolve(overview(grants))),
+      "volume.revoke": async () => void (grants = []),
+    });
+    const { result } = renderHook(() => useVolume(), { wrapper: wrap(adapter) });
+    await act(flush);
+    expect(result.current.view?.grants).toHaveLength(1);
+    // The page's own read, answered by the host before the revoke, is still on its way.
+    await act(() => vi.advanceTimersByTimeAsync(VOLUME_SYNC_POLL_MS));
+    expect(reads).toBe(2);
+    await act(async () => {
+      result.current.act({ type: "revoke", id: "g1" });
+      await flush();
+      late.resolve(overview([grant]));
+      await flush();
+    });
+    expect(result.current.view?.grants).toEqual([]);
+    expect(result.current.view?.busy).toBe(false);
   });
 });

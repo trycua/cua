@@ -88,6 +88,9 @@ pub enum Callers {
     ///   none. A web app opened through the forward sends the forward's own
     ///   origin (`http://127.0.0.1:<port>`) and keeps working; every other
     ///   origin is refused, other loopback ports included.
+    /// - What a page only loads (an image, a script) has no `Origin`.
+    ///   Browsers say in `Sec-Fetch-Site` that another site's page asked for
+    ///   it: refused too, unless it is a navigation (a link to the forward).
     /// - A reverse proxy on this computer (the share gateway) names the
     ///   address its visitor used in `X-Forwarded-Host`, so that origin
     ///   counts as the proxy's own too. A page cannot use this: a browser
@@ -115,8 +118,19 @@ impl Callers {
         {
             return Some("the request target must name localhost, 127.0.0.1 or [::1]");
         }
+        const OTHER_PAGE: &str = "requests from other web pages are refused";
         if !headers.contains_key(header::ORIGIN) {
-            return None;
+            let says = |name: &'static str, values: &[&str]| {
+                headers
+                    .get_all(name)
+                    .iter()
+                    .any(|v| values.iter().any(|want| v.as_bytes() == want.as_bytes()))
+            };
+            // The gateway's visitors come from the gateway's site.
+            let loaded_by_another = !headers.contains_key("x-forwarded-host")
+                && says("sec-fetch-site", &["cross-site", "same-site"])
+                && !says("sec-fetch-mode", &["navigate"]);
+            return loaded_by_another.then_some(OTHER_PAGE);
         }
         let own = only(headers, header::ORIGIN)
             .and_then(|o| o.split_once("://"))
@@ -126,7 +140,7 @@ impl Callers {
                         && only(headers, HeaderName::from_static("x-forwarded-host"))
                             .is_some_and(|h| authority.eq_ignore_ascii_case(h))
             });
-        (!own).then_some("requests from other web pages are refused")
+        (!own).then_some(OTHER_PAGE)
     }
 }
 
@@ -851,6 +865,37 @@ mod tests {
             ("origin", "http://attacker.example"),
         ];
         assert_eq!(ask(&p, "/", &rebound).await, (403, false));
+    }
+
+    /// Images, scripts and the like of another page carry no `Origin`.
+    #[tokio::test]
+    async fn the_token_is_not_lent_to_what_another_page_loads() {
+        let p = with_token().await;
+        let host = p.local_addr().to_string();
+        for (site, mode, lent) in [
+            ("cross-site", "no-cors", false),
+            ("same-site", "no-cors", false),
+            // The forwarded app's own, a typed address and a followed link.
+            ("same-origin", "no-cors", true),
+            ("none", "navigate", true),
+            ("cross-site", "navigate", true),
+        ] {
+            let h = [
+                ("host", host.as_str()),
+                ("sec-fetch-site", site),
+                ("sec-fetch-mode", mode),
+            ];
+            let want = if lent { (200, true) } else { (403, false) };
+            assert_eq!(ask(&p, "/", &h).await, want, "{site} {mode}");
+        }
+        // The share gateway's visitors come from its site.
+        let shared = [
+            ("host", host.as_str()),
+            ("x-forwarded-host", "app.example"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "no-cors"),
+        ];
+        assert_eq!(ask(&p, "/", &shared).await, (200, true));
     }
 
     /// What the share gateway sends for a visitor of a shared web app.

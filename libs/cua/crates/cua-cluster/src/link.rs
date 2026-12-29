@@ -580,8 +580,16 @@ impl NodeLink for FailoverLink {
 
     async fn create_space(
         &self,
-        req: pb::CreateHostSpaceRequest,
+        mut req: pb::CreateHostSpaceRequest,
     ) -> Result<pb::HostSpace, LinkError> {
+        // A way can fail after the host got the request. Asked again another
+        // way under one key, the host answers with the Space it made; without
+        // a key it would make a second one that nobody knows of.
+        let keyed = !req.create_key.trim().is_empty()
+            || (req.attach.as_ref()).is_some_and(|a| !a.machine_id.trim().is_empty());
+        if !keyed {
+            req.create_key = format!("link-{:032x}", rand::random::<u128>());
+        }
         self.each(|l| {
             let req = req.clone();
             async move { l.create_space(req).await }
@@ -803,6 +811,8 @@ mod tests {
         name: &'static str,
         up: std::sync::atomic::AtomicBool,
         calls: std::sync::atomic::AtomicUsize,
+        /// The keys of the creates it was asked for.
+        creates: std::sync::Mutex<Vec<String>>,
     }
 
     impl Way {
@@ -811,6 +821,7 @@ mod tests {
                 name,
                 up: up.into(),
                 calls: 0.into(),
+                creates: Default::default(),
             })
         }
         fn calls(&self) -> usize {
@@ -855,9 +866,14 @@ mod tests {
         }
         async fn create_space(
             &self,
-            _: pb::CreateHostSpaceRequest,
+            req: pb::CreateHostSpaceRequest,
         ) -> Result<pb::HostSpace, LinkError> {
-            Err(LinkError::Unreachable("x".into()))
+            self.creates.lock().unwrap().push(req.create_key);
+            if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(pb::HostSpace::default())
+            } else {
+                Err(LinkError::Unreachable("the answer was lost".into()))
+            }
         }
         async fn delete_space(&self, _: &str) -> Result<String, LinkError> {
             Err(LinkError::Unreachable("x".into()))
@@ -890,6 +906,28 @@ mod tests {
         let before = mesh.calls();
         assert_eq!(link.host().await.unwrap().name, "direct");
         assert_eq!(mesh.calls(), before);
+    }
+
+    /// A create asked again another way is the same create to the host, and
+    /// two creates are never one.
+    #[tokio::test]
+    async fn a_create_sent_two_ways_has_one_key() {
+        let (direct, relay) = (Way::new("direct", false), Way::new("relay", true));
+        let link = FailoverLink::new(vec![direct.clone(), relay.clone()]);
+        link.create_space(Default::default()).await.unwrap();
+        let sent = |w: &Way| w.creates.lock().unwrap().clone();
+        assert_eq!(sent(&direct).len(), 1);
+        assert_eq!(sent(&direct), sent(&relay));
+        assert!(!sent(&relay)[0].is_empty());
+        link.create_space(Default::default()).await.unwrap();
+        assert_ne!(sent(&relay)[0], sent(&relay)[1]);
+        // The caller's own key stays.
+        let req = pb::CreateHostSpaceRequest {
+            create_key: "mine".into(),
+            ..Default::default()
+        };
+        link.create_space(req).await.unwrap();
+        assert_eq!(sent(&relay)[2], "mine");
     }
 
     #[test]

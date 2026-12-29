@@ -149,6 +149,29 @@ def test_plain_http_is_refused_before_anything_is_sent(serve, url):
     assert fetched == [] and _cached() == []
 
 
+def test_the_credentials_of_a_url_are_not_shown(serve, caplog):
+    caplog.set_level("DEBUG")
+    signed = "https://example.test/disk.qcow2?X-Amz-Signature=s3cret"
+    hop = "http://me:s3cret@cdn.example.test/disk?sig=s3cret"
+    shown = []
+    serve(qcow2(), length=1 << 20)
+    with pytest.raises(RuntimeError, match="ended after") as error:
+        Image.from_file(signed)
+    shown.append(str(error.value))
+    serve(qcow2(), redirects={signed: hop})
+    with pytest.raises(ValueError, match="insecure connection") as error:
+        Image.from_file(signed)
+    shown.append(str(error.value))
+    serve(qcow2())
+    with pytest.raises(ValueError, match="does not match its sha256") as error:
+        Image.from_file(signed, sha256="0" * 64)
+    shown.append(str(error.value))
+    Image.from_file(signed)
+    shown.append(caplog.text)
+    for text in shown:
+        assert "example.test/disk" in text and "s3cret" not in text
+
+
 def test_a_redirect_to_http_is_refused(serve):
     hop, plain = "https://cdn.example.test/disk", "http://cdn.example.test/disk"
     fetched = serve(qcow2(), redirects={URL: hop, hop: plain})

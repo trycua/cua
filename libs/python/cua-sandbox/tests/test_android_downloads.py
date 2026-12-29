@@ -20,6 +20,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from cua_sandbox._atomic import publish_dir
 from cua_sandbox.builder import windows_unattend
 from cua_sandbox.runtime import android_emulator as android
 from cua_sandbox.runtime._twa_manifest import BUBBLEWRAP_VERSION
@@ -195,13 +196,13 @@ def test_a_directory_another_process_finished_is_kept(tmp_path):
     for directory, text in ((staged, "mine"), (dest, "theirs")):
         directory.mkdir()
         (directory / "marker").write_text(text)
-    android._publish_dir(staged, dest, Path("marker"))
+    publish_dir(staged, dest, Path("marker"))
     assert (dest / "marker").read_text() == "theirs"
 
 
 def test_a_failed_publish_is_an_error(tmp_path):
     with pytest.raises(FileNotFoundError):
-        android._publish_dir(tmp_path / "missing", tmp_path / "dest", Path("marker"))
+        publish_dir(tmp_path / "missing", tmp_path / "dest", Path("marker"))
 
 
 # -- bubblewrap ----------------------------------------------------------------

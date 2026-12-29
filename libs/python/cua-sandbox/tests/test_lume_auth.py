@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import shlex
 
 import httpx
 import pytest
@@ -110,7 +109,7 @@ async def test_the_token_of_this_mac_never_goes_through_a_proxy(home, monkeypatc
     assert bool(seen) is proxied
 
 
-async def test_the_vnc_password_is_quoted_and_a_hung_delivery_is_ended(home, monkeypatch):
+async def test_the_vnc_password_stays_here_and_a_hung_delivery_is_ended(home, monkeypatch):
     class Process:
         returncode = None
         killed = False
@@ -127,7 +126,7 @@ async def test_the_vnc_password_is_quoted_and_a_hung_delivery_is_ended(home, mon
     commands = []
 
     async def spawn(*argv, **kwargs):
-        commands.append(argv[-1])
+        commands.append(argv)
         return process
 
     vm = {"vncUrl": "vnc://:it's;$(id)@127.0.0.1:5901"}
@@ -142,5 +141,8 @@ async def test_the_vnc_password_is_quoted_and_a_hung_delivery_is_ended(home, mon
     runtime = LumeRuntime()
     await runtime._deliver_vnc_config("vm", runtime._lume_url)
 
-    assert "VNC_PORT=5901\nVNC_PASSWORD=it's;$(id)" in shlex.split(commands[0])
+    [argv] = commands
+    assert "echo VNC_PORT=5901 > ~/.vnc.env" in argv[-1]
+    # Every local user can read the command line of a process.
+    assert "it's" not in " ".join(argv) and "PASSWORD" not in " ".join(argv)
     assert process.killed

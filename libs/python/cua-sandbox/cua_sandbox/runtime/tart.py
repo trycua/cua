@@ -93,6 +93,15 @@ async def _tart(*args: str) -> tuple[int, str, str]:
     return proc.returncode or 0, stdout.decode(), stderr.decode()
 
 
+async def _drain(stream: asyncio.StreamReader, tail: Optional[bytearray] = None) -> None:
+    """Read ``stream`` to its end, keeping its last bytes in ``tail``. A process
+    whose output nobody reads stops once the pipe is full."""
+    while chunk := await stream.read(65536):
+        if tail is not None:
+            tail += chunk
+            del tail[:-4096]
+
+
 async def _vm_exists(name: str) -> bool:
     if os.path.lexists(_vm_dir(name)):
         return True
@@ -149,6 +158,7 @@ class TartRuntime(Runtime):
         self.ssh_username = ssh_username
         self.ssh_password = ssh_password
         self._proc: Optional[asyncio.subprocess.Process] = None
+        self._drains: list[asyncio.Task] = []
         self._vm_name: Optional[str] = None
         self.vnc_host: Optional[str] = None
         self.vnc_port: Optional[int] = None
@@ -236,9 +246,14 @@ class TartRuntime(Runtime):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        assert self._proc.stdout and self._proc.stderr
+        errors = bytearray()
+        stderr_drain = asyncio.create_task(_drain(self._proc.stderr, errors))
+        self._drains = [stderr_drain]
 
         # Parse VNC URL from stdout (e.g. "vnc://:password@127.0.0.1:61777")
         vnc_line = await self._read_vnc_line(timeout=10)
+        self._drains.append(asyncio.create_task(_drain(self._proc.stdout)))
         if vnc_line:
             m = re.search(r"vnc://:([^@]+)@([^:]+):(\d+)", vnc_line)
             if m:
@@ -252,8 +267,8 @@ class TartRuntime(Runtime):
 
         # Brief check that it didn't crash
         if self._proc.returncode is not None:
-            err = await self._proc.stderr.read() if self._proc.stderr else b""
-            raise RuntimeError(f"Tart VM crashed on launch: {err.decode()}")
+            await stderr_drain
+            raise RuntimeError(f"Tart VM crashed on launch: {errors.decode(errors='replace')}")
 
         # Get VM IP for SSH
         ip = await self._get_ip(name, timeout=120)
@@ -298,17 +313,10 @@ class TartRuntime(Runtime):
 
     async def _get_ip(self, name: str, timeout: int = 120) -> Optional[str]:
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "tart",
-                "ip",
-                name,
-                "--wait",
-                str(timeout),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            _, stdout, _ = await asyncio.wait_for(
+                _tart("ip", name, "--wait", str(timeout)), timeout=timeout + 10
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout + 10)
-            ip = stdout.decode().strip()
+            ip = stdout.strip()
             if ip:
                 logger.info(f"VM {name} IP: {ip}")
                 return ip
@@ -358,9 +366,10 @@ class TartRuntime(Runtime):
         if self._vm_name == name and self._proc and self._proc.returncode is None:
             self._proc.terminate()
             try:
-                await asyncio.wait_for(self._proc.communicate(), timeout=10)
+                await asyncio.wait_for(self._proc.wait(), timeout=10)
             except asyncio.TimeoutError:
                 self._proc.kill()
+                await self._proc.wait()
             self._proc = None
 
         if delete or record.get("ephemeral") is True:

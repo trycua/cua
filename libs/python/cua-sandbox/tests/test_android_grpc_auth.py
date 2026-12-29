@@ -613,6 +613,22 @@ async def test_plain_http_apk_is_refused(url):
         await android.AndroidEmulatorRuntime._resolve_apk(url)
 
 
+async def test_the_credentials_of_an_apk_url_are_not_shown(monkeypatch, tmp_path, caplog):
+    def refuse(*_):
+        raise OSError("offline")
+
+    monkeypatch.setattr(android, "cua_home", lambda: tmp_path)
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", refuse)
+    caplog.set_level("DEBUG")
+    secret = "me:s3cret@example.com/a.apk?sig=s3cret"
+    with pytest.raises(OSError):
+        await android.AndroidEmulatorRuntime._resolve_apk(f"https://{secret}")
+    with pytest.raises(ValueError) as refused:
+        await android.AndroidEmulatorRuntime._resolve_apk(f"http://{secret}")
+    for text in (caplog.text, str(refused.value)):
+        assert "example.com/a.apk" in text and "s3cret" not in text
+
+
 def test_http_apk_opt_in_is_loopback_only(monkeypatch):
     monkeypatch.setenv("CUA_ALLOW_LOCALHOST_HTTP_APK", "1")
     android._check_apk_url("http://127.0.0.1:8000/a.apk")

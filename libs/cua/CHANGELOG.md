@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.16](https://github.com/trycua/cua/compare/cua-sdk-v0.36.15...cua-sdk-v0.36.16) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua:** stop CLI and volume errors from reaching the wrong thing ([#11189](https://github.com/trycua/cua/issues/11189)) ([5c4f3ee](https://github.com/trycua/cua/commit/5c4f3ee5bbd8c63794f7349b1356bd894054a108))
+
 ## [0.36.15](https://github.com/trycua/cua/compare/cua-sdk-v0.36.14...cua-sdk-v0.36.15) (2026-12-29)
 
 

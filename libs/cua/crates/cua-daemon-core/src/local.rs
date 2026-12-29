@@ -103,6 +103,39 @@ async fn delete_from(name: &str, answers: Vec<BackendAnswer>) -> RuntimeResult<(
     }
 }
 
+/// Deletes what create `create_id` made under `name`, on the backends in
+/// `answers` that have the name. [`DeleteOwned::NotFound`] only when every
+/// one answered and none has it: the caller then forgets the create, and
+/// nothing would ever delete what a backend that could not be asked holds.
+///
+/// [`DeleteOwned::NotFound`]: cua_sandbox_core::DeleteOwned::NotFound
+async fn delete_owned_from(
+    name: &str,
+    create_id: &str,
+    answers: Vec<BackendAnswer>,
+) -> RuntimeResult<cua_sandbox_core::DeleteOwned> {
+    use cua_sandbox_core::DeleteOwned;
+    let mut not_owned = false;
+    let mut failed = None;
+    for (_, status, rt) in answers {
+        match status {
+            Ok(()) => match rt.delete_if_owned(name, create_id).await {
+                Ok(DeleteOwned::Deleted) => return Ok(DeleteOwned::Deleted),
+                Ok(DeleteOwned::NotOwned) => not_owned = true,
+                Ok(DeleteOwned::NotFound) => {}
+                Err(e) => failed = Some(e),
+            },
+            Err(VmmError::NotFound(_)) => {}
+            Err(e) => failed = Some(e),
+        }
+    }
+    match failed {
+        _ if not_owned => Ok(DeleteOwned::NotOwned),
+        Some(e) => Err(rt_err(e)),
+        None => Ok(DeleteOwned::NotFound),
+    }
+}
+
 fn rt_err(e: VmmError) -> RuntimeError {
     match e {
         VmmError::NotFound(n) => RuntimeError::NotFound(n),
@@ -3394,38 +3427,7 @@ impl LocalRuntime for VmmLocal {
         name: &str,
         create_id: &str,
     ) -> RuntimeResult<cua_sandbox_core::DeleteOwned> {
-        use cua_sandbox_core::DeleteOwned;
-        let asks = Self::backends().into_iter().map(|kind| async move {
-            let rt = self.runtime(kind).await.ok()?;
-            // Check status first so stopped engines (Lume, built-in Linux VM,
-            // Apple Containerization) are not started just to answer NotFound.
-            match rt.status(name).await {
-                Ok(_) => Some(rt.delete_if_owned(name, create_id).await.map_err(rt_err)),
-                Err(VmmError::NotFound(_)) => None,
-                Err(_) => None,
-            }
-        });
-        let mut saw_not_owned = false;
-        let mut last_err = None;
-        for res in futures_util::future::join_all(asks)
-            .await
-            .into_iter()
-            .flatten()
-        {
-            match res {
-                Ok(DeleteOwned::Deleted) => return Ok(DeleteOwned::Deleted),
-                Ok(DeleteOwned::NotOwned) => saw_not_owned = true,
-                Ok(DeleteOwned::NotFound) => {}
-                Err(e) => last_err = Some(e),
-            }
-        }
-        if saw_not_owned {
-            Ok(DeleteOwned::NotOwned)
-        } else if let Some(e) = last_err {
-            Err(e)
-        } else {
-            Ok(DeleteOwned::NotFound)
-        }
+        delete_owned_from(name, create_id, self.probe_backends(name).await?).await
     }
 
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
@@ -4955,6 +4957,38 @@ mod tests {
         .unwrap();
         assert_eq!(owner.deletes.load(SeqCst), 1);
         assert!(orphan_down.exists());
+    }
+
+    /// An engine that could not be asked may have what a failed create made:
+    /// "not found" would drop the create's lease, and nothing would ever
+    /// delete the instance.
+    #[tokio::test]
+    async fn a_failed_creates_instance_is_not_gone_while_an_engine_does_not_answer() {
+        let rt: Arc<dyn VmmRuntime> = Arc::new(QemuRuntime::new(QemuConfig {
+            root: tempfile::tempdir().unwrap().path().join("qemu"),
+            ..Default::default()
+        }));
+        let gone = || Err(VmmError::NotFound("box".into()));
+        let down = || Err(VmmError::other("the engine does not answer"));
+        for answers in [
+            vec![
+                (BackendKind::Container, down(), rt.clone()),
+                (BackendKind::Qemu, gone(), rt.clone()),
+            ],
+            vec![
+                (BackendKind::Qemu, gone(), rt.clone()),
+                (BackendKind::Container, down(), rt.clone()),
+            ],
+        ] {
+            let e = delete_owned_from("box", "c1", answers).await.unwrap_err();
+            assert!(e.to_string().contains("does not answer"), "{e}");
+        }
+        assert_eq!(
+            delete_owned_from("box", "c1", vec![(BackendKind::Qemu, gone(), rt)])
+                .await
+                .unwrap(),
+            cua_sandbox_core::DeleteOwned::NotFound
+        );
     }
 
     /// A start the backend refuses outright (Lume's argument check, or an

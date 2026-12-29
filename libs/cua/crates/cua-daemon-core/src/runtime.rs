@@ -2094,7 +2094,15 @@ impl Runtime {
     /// that set it has gone. Returns the sandboxes it ended.
     pub async fn reap_expired(&self) -> Vec<String> {
         let mut ended = Vec::new();
-        for (name, action) in self.inner.sandboxes.expired_local(SystemTime::now()) {
+        let sandboxes = &self.inner.sandboxes;
+        for due in sandboxes.expired_local(SystemTime::now()) {
+            // Ending the ones before it took time, in which its lifetime may
+            // have been extended or its name become another sandbox's: judged
+            // again on what is recorded now.
+            if !sandboxes.expired_local(SystemTime::now()).contains(&due) {
+                continue;
+            }
+            let (name, action) = due;
             let key = format!("local:{name}");
             let r = match action {
                 cua_sandbox_core::LocalExpiry::Suspend => self.suspend(&key).await,

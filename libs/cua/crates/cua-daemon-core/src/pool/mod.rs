@@ -357,7 +357,8 @@ struct Chosen {
 struct Member {
     name: String,
     secret: String,
-    footprint_mb: u64,
+    /// Measured memory (MiB); `None` when its runtime can't say (a VM).
+    footprint_mb: Option<u64>,
     /// The agent stack of the shape's harnesses is in it already.
     prepared: bool,
 }
@@ -544,6 +545,16 @@ impl Shape {
             BackendKind::Container => CONTAINER_FOOTPRINT_MB,
             _ => self.template.memory_mb,
         })
+    }
+
+    /// The memory (MiB) `m` holds: as measured, else the estimate.
+    fn held_by(&self, m: &Member) -> u64 {
+        m.footprint_mb.unwrap_or_else(|| self.estimate_mb())
+    }
+
+    /// The memory (MiB) its ready members hold.
+    fn held_mb(&self) -> u64 {
+        self.members.iter().map(|m| self.held_by(m)).sum()
     }
 }
 
@@ -991,7 +1002,7 @@ impl WarmPool {
         for s in shapes.values() {
             st.members += s.members.len() as u32;
             st.starting += s.starting;
-            st.memory_mb += s.members.iter().map(|m| m.footprint_mb).sum::<u64>();
+            st.memory_mb += s.held_mb();
         }
         let busiest = shapes
             .values()
@@ -1758,8 +1769,8 @@ impl WarmPool {
                 Ok(m) => {
                     s.failures = 0;
                     s.failed_at = None;
-                    if s.footprint_mb.is_none() || m.footprint_mb > 0 {
-                        s.footprint_mb = Some(m.footprint_mb);
+                    if m.footprint_mb.is_some() {
+                        s.footprint_mb = m.footprint_mb;
                     }
                     s.members.push(m);
                     self.undefer(key);
@@ -1806,10 +1817,7 @@ impl WarmPool {
             shapes
                 .values()
                 .filter(|s| same_memory(s.backend, backend))
-                .map(|s| {
-                    s.members.iter().map(|m| m.footprint_mb).sum::<u64>()
-                        + u64::from(s.starting) * s.estimate_mb()
-                })
+                .map(|s| s.held_mb() + u64::from(s.starting) * s.estimate_mb())
                 .sum()
         };
         let (pct, held) = if one_warm_home && held == 0 {
@@ -2306,7 +2314,7 @@ impl WarmPool {
             self.inner.starting.lock().unwrap().remove(&name);
             return Err("the pool closed".to_string());
         }
-        let footprint_mb = self.inner.host.used_mb(backend, &name).await.unwrap_or(0);
+        let footprint_mb = self.measured_mb(backend, &name).await;
         if let Some(s) = self.inner.shapes.lock().unwrap().get_mut(key) {
             // The boot alone: preparing and saving are measured on their own.
             s.boot_s = ewma(s.boot_s, booted.as_secs_f64());
@@ -2318,7 +2326,7 @@ impl WarmPool {
             claimable_after_start_s = self.inner.epoch.elapsed().as_secs_f64().round() as u64,
             prepared_for = %prepare.join(","),
             from = saved.as_ref().map_or("the image", |(t, _)| t.as_str()),
-            footprint_mb,
+            ?footprint_mb,
             "warm-pool member ready"
         );
         // The saved filesystem is built beside the members, never from one
@@ -2521,11 +2529,14 @@ impl WarmPool {
                         .values_mut()
                         .filter(|s| same_memory(s.backend, b) && !s.members.is_empty())
                         .max_by_key(|s| s.estimate_mb())
-                        .and_then(|s| s.members.pop().map(|m| (s.rt.clone(), m)))
+                        .and_then(|s| {
+                            let m = s.members.pop()?;
+                            Some((s.rt.clone(), s.held_by(&m), m))
+                        })
                 };
-                let Some((rt, m)) = victim else { break };
+                let Some((rt, held, m)) = victim else { break };
                 tracing::info!(member = %m.name, "warm pool: memory is short; removing a member");
-                short = short.saturating_sub(m.footprint_mb.max(1));
+                short = short.saturating_sub(held.max(1));
                 self.discard(rt, m.name.clone());
             }
         }
@@ -2580,12 +2591,7 @@ impl WarmPool {
                 continue;
             }
             let _ = self.inner.leases.write_lease(&r.name, self.inner.pid);
-            let footprint_mb = self
-                .inner
-                .host
-                .used_mb(r.backend, &r.name)
-                .await
-                .unwrap_or(0);
+            let footprint_mb = self.measured_mb(r.backend, &r.name).await;
             let mut shapes = self.inner.shapes.lock().unwrap();
             let shape = shapes.entry(r.key.clone()).or_insert_with(|| {
                 let mut s = Shape::new(r.template.clone(), r.backend, rt.clone());
@@ -2605,8 +2611,8 @@ impl WarmPool {
                 }
                 s
             });
-            if footprint_mb > 0 {
-                shape.footprint_mb = Some(footprint_mb);
+            if footprint_mb.is_some() {
+                shape.footprint_mb = footprint_mb;
             }
             tracing::info!(member = %r.name, "warm pool: adopted a member");
             shape.members.push(Member {
@@ -2616,6 +2622,12 @@ impl WarmPool {
                 prepared: r.prepared,
             });
         }
+    }
+
+    /// What member `name` uses (MiB), when its runtime can say.
+    async fn measured_mb(&self, backend: BackendKind, name: &str) -> Option<u64> {
+        let used = self.inner.host.used_mb(backend, name).await;
+        used.filter(|mb| *mb > 0)
     }
 
     fn held_off(&self) -> bool {
@@ -2673,7 +2685,7 @@ impl WarmPool {
             }
             removed += 1;
             cpu -= i64::from(cpus) * 1000;
-            mem -= m.footprint_mb.max(memory_mb) as i64;
+            mem -= m.footprint_mb.unwrap_or(0).max(memory_mb) as i64;
         }
         if removed > 0 {
             *self.inner.held_off_until.lock().unwrap() = Some(Instant::now() + HOLD_OFF);
@@ -3150,6 +3162,8 @@ mod tests {
         prepared: Mutex<Vec<Vec<String>>>,
         fail_prepare: AtomicBool,
         prepare_ms: std::sync::atomic::AtomicU64,
+        /// The runtime can't say what a member uses (every VM).
+        unmeasured: AtomicBool,
         /// The runtime is not up and waking it takes a minute (the built-in Linux runtime installing and booting).
         runtime_down: AtomicBool,
         wake_ms: std::sync::atomic::AtomicU64,
@@ -3173,6 +3187,7 @@ mod tests {
                 prepared: Mutex::new(vec![]),
                 fail_prepare: AtomicBool::new(false),
                 prepare_ms: Default::default(),
+                unmeasured: AtomicBool::new(false),
                 runtime_down: AtomicBool::new(false),
                 wake_ms: Default::default(),
                 wakes: Default::default(),
@@ -3245,7 +3260,7 @@ mod tests {
             Some(*self.memory.lock().unwrap())
         }
         async fn used_mb(&self, _: BackendKind, _: &str) -> Option<u64> {
-            Some(400)
+            (!self.unmeasured.load(SeqCst)).then_some(400)
         }
         async fn wake(&self, _: BackendKind) {
             self.wakes.fetch_add(1, SeqCst);
@@ -3321,6 +3336,26 @@ mod tests {
         let rt: Arc<dyn VmmRuntime> = f.rt.clone();
         f.pool
             .observe(s, BackendKind::Container, true, rt, Instant::now(), start_s);
+    }
+
+    /// A VM's memory is not measured: each member still counts, at the memory
+    /// it was given, against the share of the machine the pool may hold.
+    #[tokio::test]
+    async fn members_that_are_not_measured_count_against_the_memory_share() {
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        f.host.unmeasured.store(true, SeqCst);
+        let rt: Arc<dyn VmmRuntime> = f.rt.clone();
+        let s = spec("warm", "t");
+        let key = f.pool.keep(&s, BackendKind::Qemu, true, rt, 6).unwrap();
+        f.pool.refill(&key).await;
+        // 15 percent of 96 GiB holds three of 4 GiB.
+        assert_eq!(f.rt.members().len(), 3);
+        assert_eq!(f.pool.status().memory_mb, 3 * 4096);
+        // Short of memory by less than one member: one goes, not all.
+        let floor = memory_floor_mb(96 * 1024);
+        f.host.memory.lock().unwrap().available_mb = floor - 1024;
+        f.pool.shrink_under_pressure().await;
+        assert_eq!(f.pool.status().members, 2);
     }
 
     #[test]

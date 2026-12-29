@@ -169,10 +169,12 @@ impl LinkContext {
         }
         let mut ids = Vec::new();
         for t in &snap.teams {
-            let machines = api
-                .org_machines(&token, &t.org.id)
-                .await
-                .unwrap_or_default();
+            let machines = api.org_machines(&token, &t.org.id).await.map_err(|e| {
+                Error::Unsupported(format!(
+                    "could not read the machines of your team {}: {e}",
+                    t.org.label()
+                ))
+            })?;
             if machines.iter().any(|m| m.machine_id == self.machine.id) {
                 ids.push(t.org.id.clone());
             }
@@ -293,5 +295,52 @@ mod tests {
             Access::Public,
         );
         assert_eq!(p, format!("http://127.0.0.1:8080/m/{ID}/share/pub/tok/"));
+    }
+
+    /// A team whose machines could not be read is no team without this
+    /// machine: the owner is told so, not to add a machine that is there, and
+    /// a link never leaves that team's members out without a word.
+    #[tokio::test]
+    async fn a_team_that_could_not_be_read_is_an_error_and_not_left_out() {
+        let api = cua_host::testing::FakeSpacesApi::start().await;
+        api.add_account("ada", "sub-ada", "ada@example.com");
+        let tokens: Arc<dyn AccountTokens> = Arc::new(cua_host::StaticToken("ada".into()));
+        let relay = "http://127.0.0.1:9";
+        let ctx = LinkContext {
+            client: RelayClient::new(relay).unwrap(),
+            tokens: tokens.clone(),
+            account: cua_spaces::RelayAccount::new(relay, tokens).with_spaces_api(&api.url),
+            machine: Machine {
+                id: ID.into(),
+                ..Default::default()
+            },
+            owner_account: "sub-ada".into(),
+            owner_email: None,
+        };
+        let spaces_api = ctx.account.spaces_api().unwrap();
+        let mut orgs = Vec::new();
+        for alias in ["acme", "beta"] {
+            let org = api.add_org(alias, alias, "sub-ada", &["team_machines"]);
+            spaces_api
+                .add_org_machine("ada", &org, ID, "macos", "studio")
+                .await
+                .unwrap();
+            orgs.push(org);
+        }
+        let mut teams = ctx.owner_teams().await.unwrap();
+        teams.sort();
+        orgs.sort();
+        assert_eq!(teams, orgs);
+
+        for (org, left) in orgs.iter().zip([1, 0]) {
+            api.machines_down(org);
+            let e = ctx
+                .owner_teams()
+                .await
+                .expect_err(&format!("{left} team(s) answer"))
+                .to_string();
+            assert!(e.contains("could not read"), "{e}");
+            assert!(!e.contains("add-machine"), "{e}");
+        }
     }
 }

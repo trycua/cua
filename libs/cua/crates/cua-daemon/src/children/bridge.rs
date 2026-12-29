@@ -28,6 +28,9 @@ const NO_FEATURE_RETRY: Duration = Duration::from_secs(60);
 /// How long a Space counts as just started.
 const YOUNG: Duration = Duration::from_secs(180);
 
+/// The most runs asked for in one list (the most a coordinator gives).
+const RUNS_LISTED: u32 = 1000;
+
 /// How often orphaned children are judged.
 const REAP_EVERY: Duration = Duration::from_secs(60);
 
@@ -105,7 +108,9 @@ pub(crate) fn reap(shared: &Arc<Shared>) {
     {
         tracing::warn!(error = %e, "could not save the orphan records");
     }
-    let links = super::api::links_of(shared.runtime.spaces());
+    let Ok(links) = super::api::links_of(shared.runtime.spaces()) else {
+        return;
+    };
     for (id, verdict) in verdicts {
         let Verdict::End { why } = verdict else {
             continue;
@@ -243,34 +248,85 @@ pub(crate) async fn write_job_rows(shared: &Arc<Shared>) {
         }
         return;
     }
-    // What the pool says of each run: the pool's list, and the local coordinator's.
-    let mut known: std::collections::BTreeMap<String, serde_json::Value> = Default::default();
-    for target in ["pool", "local"] {
-        let owner = crate::server::Svc(shared.clone());
+    let owner = crate::server::Svc(shared.clone());
+    let ask = async |target: &str, method: &str, params: serde_json::Value| {
         let r = owner
             .pool_request(tonic::Request::new(
                 cua_proto::daemon::v1::PoolRequestRequest {
                     target: target.into(),
-                    method: "runs".into(),
-                    params_json: "{}".into(),
+                    method: method.into(),
+                    params_json: params.to_string(),
                 },
             ))
-            .await;
-        let Ok(r) = r else { continue };
-        let body: serde_json::Value =
-            serde_json::from_str(&r.into_inner().body_json).unwrap_or_default();
+            .await
+            .ok()?
+            .into_inner();
+        let body: serde_json::Value = serde_json::from_str(&r.body_json).unwrap_or_default();
+        Some((r.status, body))
+    };
+    // What the pool says of each run: the pool's list, and the local coordinator's.
+    let mut known: BTreeMap<String, serde_json::Value> = Default::default();
+    let mut answered: BTreeSet<&str> = Default::default();
+    for target in ["pool", "local"] {
+        let limit = serde_json::json!({ "limit": RUNS_LISTED });
+        let Some((200, body)) = ask(target, "runs", limit).await else {
+            continue;
+        };
+        answered.insert(target);
         for run in body["runs"].as_array().into_iter().flatten() {
             if let Some(id) = run["run"].as_str() {
                 known.insert(id.to_string(), run.clone());
             }
         }
     }
-    let rows: Vec<super::runs::JobRowOut> = ledger
-        .runs
-        .iter()
-        .filter(|(_, owned)| !owned.pending)
-        .filter_map(|(run, owned)| super::runs::job_row(run, owned, known.get(run)))
+    let before: BTreeMap<String, super::runs::JobRowOut> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<super::runs::JobRowOut>>(&b).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.run.clone(), r))
         .collect();
+    let mut over = shared
+        .children
+        .as_deref()
+        .map(|c| c.runs_over.lock().unwrap().clone())
+        .unwrap_or_default();
+    over.retain(|run| ledger.runs.contains_key(run));
+    let mut rows: Vec<super::runs::JobRowOut> = Vec::new();
+    for (run, owned) in ledger.runs.iter().filter(|(_, o)| !o.pending) {
+        if let Some(said) = known.get(run) {
+            over.remove(run);
+            rows.extend(super::runs::job_row(run, owned, said));
+            continue;
+        }
+        if over.contains(run) {
+            continue;
+        }
+        // Not in the list (it holds the newest runs only): asked by name.
+        let target = super::runs::target_of_run(run);
+        let said = if answered.contains(target) {
+            ask(target, "run", serde_json::json!({ "run": run })).await
+        } else {
+            None
+        };
+        match said {
+            Some((200, said)) => match super::runs::job_row(run, owned, &said) {
+                Some(row) => rows.push(row),
+                None => {
+                    over.insert(run.clone());
+                }
+            },
+            // The pool has no such run any more.
+            Some((404, _)) => {
+                over.insert(run.clone());
+            }
+            // Nobody says: its row stays as it was.
+            _ => rows.extend(before.get(run).cloned()),
+        }
+    }
+    if let Some(c) = shared.children.as_deref() {
+        *c.runs_over.lock().unwrap() = over;
+    }
     if !home.is_dir() {
         return;
     }
@@ -428,7 +484,16 @@ async fn run(shared: Arc<Shared>, id: String) {
         let Some(authority) = shared.spawn_authority() else {
             return;
         };
-        let (root, depth) = super::api::position(spaces, &id);
+        // A capability says where in its tree the Space is, so none is made
+        // while that can't be read: never one that makes it a tree's root.
+        let (root, depth) = match super::api::try_position(spaces, &id) {
+            Ok(at) => at,
+            Err(e) => {
+                tracing::warn!(space = %id, error = %e, "spawn channel waits for the Space's record");
+                tokio::time::sleep(RETRY).await;
+                continue;
+            }
+        };
         let limit = if root == id {
             DEFAULT_MAX_DEPTH
         } else {

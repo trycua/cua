@@ -1783,6 +1783,8 @@ struct ApiState {
     /// `POST /v1/orgs/{org}/machines` answers `402 feature_required` this
     /// many more times (a plan bought a moment ago).
     feature_lag: usize,
+    /// The orgs whose machines can't be read now (503).
+    machines_down: std::collections::BTreeSet<String>,
     entitlement_reads: usize,
     /// Every org route answers 410, as a server without Teams.
     gone: bool,
@@ -1954,6 +1956,11 @@ impl FakeSpacesApi {
     /// The next `n` machine additions answer `402 feature_required`.
     pub fn feature_lag(&self, n: usize) {
         self.state.lock().unwrap().feature_lag = n;
+    }
+
+    /// `GET /v1/orgs/{org}/machines` answers 503 for `org`.
+    pub fn machines_down(&self, org: &str) {
+        self.state.lock().unwrap().machines_down.insert(org.into());
     }
 
     /// Every org route answers 410 Gone, as a server without Teams.
@@ -2226,6 +2233,9 @@ async fn api_machines(State(s): State<A>, h: HeaderMap, Path(org): Path<String>)
     let st = s.lock().unwrap();
     let (sub, _) = tri!(api_caller(&st, &h));
     let (id, _) = tri!(api_org(&st, &org, &sub, "member"));
+    if st.machines_down.contains(&id) {
+        return api_fail(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "");
+    }
     Json(serde_json::json!({ "machines": st.orgs[&id].machines })).into_response()
 }
 

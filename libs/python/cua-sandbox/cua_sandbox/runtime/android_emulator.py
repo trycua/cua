@@ -428,10 +428,7 @@ def _reusable_avd(name: str, env: dict) -> bool:
     """
     directory = _avd_dir(name)
     if sandbox_state._state_path(name).exists():
-        raise RuntimeError(
-            f"A sandbox named {name!r} already exists; delete it first with "
-            f"Sandbox.delete({name!r}), or use another name"
-        )
+        raise sandbox_state.name_taken(name)
     if not any(os.path.lexists(p) for p in (directory, directory.with_suffix(".ini"))):
         return False
     if not _owns_avd(name):

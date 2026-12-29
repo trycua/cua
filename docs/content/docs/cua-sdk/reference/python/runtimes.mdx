@@ -218,6 +218,7 @@ RuntimeInfo(
     native: Any = None,
     env_ready_timeout: Optional[float] = None,
     env_token: Optional[str] = None,
+    preexisting: bool = False,
 )
 ```
 
@@ -247,6 +248,7 @@ Connection info returned after a runtime spins up.
 | `native` | `Any` |  |
 | `env_ready_timeout` | `Optional[float]` |  |
 | `env_token` | `Optional[str]` |  |
+| `preexisting` | `bool` |  |
 
 ### DockerRuntime
 

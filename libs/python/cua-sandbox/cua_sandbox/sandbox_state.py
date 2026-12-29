@@ -228,6 +228,14 @@ def load(name: str) -> Optional[dict]:
     return _read(path) if _check_dir(path.parent) else None
 
 
+def name_taken(name: str) -> RuntimeError:
+    """The error for a create that must not reuse the sandbox ``name``."""
+    return RuntimeError(
+        f"A sandbox named {name!r} already exists; delete it first with "
+        f"Sandbox.delete({name!r}), or use another name"
+    )
+
+
 def update(name: str, **fields: Any) -> None:
     """Update specific fields in an existing state file."""
     path = _state_path(name)

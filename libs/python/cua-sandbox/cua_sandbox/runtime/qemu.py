@@ -783,6 +783,27 @@ def _netdev(forwards: str, *, restrict: bool = False) -> str:
     return f"user,id=net0,{'restrict=on,' if restrict else ''}{forwards}"
 
 
+#: The computer-server of an Android-x86 image.
+_ANDROID_API_PORT = 8000
+
+
+def _guest_agent_port(image: Image) -> int:
+    """The guest port behind the API port: Android's computer-server, the OSWorld
+    Flask server, else cua-spacesd."""
+    if image.os_type == "android":
+        return _ANDROID_API_PORT
+    return 5000 if image._agent_type == "osworld" else SPACESD_PORT
+
+
+def _exposed_forwards(ports: dict[int, int], agent_port: int) -> list[str]:
+    """``-netdev`` forwards for ``ports`` (guest to host). The agent port has its own."""
+    return [
+        f"hostfwd=tcp:127.0.0.1:{host}-:{guest}"
+        for guest, host in ports.items()
+        if guest != agent_port
+    ]
+
+
 def _find_free_vnc_display(start: int = 0, span: int = 64) -> int:
     """Return a VNC display number whose TCP port (5900+N) is free.
 
@@ -1117,7 +1138,12 @@ class QEMUBaremetalRuntime(Runtime):
         build_disk: Optional[Path] = None,
         **opts,
     ) -> RuntimeInfo:
+        from cua_sandbox import sandbox_state
+
         self._check_arch(image)
+        if build_disk is None and sandbox_state.load(name) is not None:
+            # Its record is the only trace of its disk, and stop() works by name.
+            raise sandbox_state.name_taken(name)
 
         # The SDK-backed path above takes the readiness budget; this one waits
         # on its own timeouts.
@@ -1172,8 +1198,7 @@ class QEMUBaremetalRuntime(Runtime):
             hostfwd_port = int(opts.get("api_port") or _find_free_port(self.api_port))
             enable_kvm = opts.get("enable_kvm", True)
 
-            # Guest agent port: the OSWorld Flask server, else cua-spacesd.
-            guest_port = 5000 if image._agent_type == "osworld" else SPACESD_PORT
+            guest_port = _guest_agent_port(image)
 
             # Image.expose() ports. Without these the port is silently unreachable
             # from the host: the guest listens, nothing forwards, and nothing errors.
@@ -1184,7 +1209,11 @@ class QEMUBaremetalRuntime(Runtime):
                     exposed_ports[exposed] = hostfwd_port
                     continue
                 host_port = _find_free_port(exposed)
-                while host_port in exposed_ports.values() or host_port == hostfwd_port:
+                # Android also forwards the port after the API port, to adb.
+                while host_port in exposed_ports.values() or host_port in (
+                    hostfwd_port,
+                    hostfwd_port + 1,
+                ):
                     host_port = _find_free_port(host_port + 1)
                 exposed_ports[exposed] = host_port
             if exposed_ports:
@@ -1267,7 +1296,7 @@ class QEMUBaremetalRuntime(Runtime):
                 qmp_port=qmp_port if use_qmp else None,
                 environment=image.os_type if use_qmp else None,
                 agent_type=image._agent_type,
-                guest_server_port=guest_port if not is_android else 8000,
+                guest_server_port=guest_port,
             )
 
             # For ISO boots, send Enter key via QMP to skip GRUB countdown
@@ -1279,8 +1308,6 @@ class QEMUBaremetalRuntime(Runtime):
             await self.is_ready(info, timeout=boot_timeout)
 
             if not ephemeral:
-                from cua_sandbox import sandbox_state
-
                 sandbox_state.save(
                     name,
                     runtime_type="qemu-baremetal",
@@ -1365,6 +1392,7 @@ class QEMUBaremetalRuntime(Runtime):
                 machine.vnc_display,
                 machine.enable_kvm,
                 qmp_socket,
+                exposed_ports=machine.exposed_ports,
                 restrict=machine.restrict,
             )
         else:
@@ -1399,11 +1427,9 @@ class QEMUBaremetalRuntime(Runtime):
                     ]
                 cmd += ["-drive", f"file={opt_value(disk.path)},format={disk.format},if=virtio"]
 
-            forwards = [f"hostfwd=tcp:127.0.0.1:{machine.api_port}-:{machine.guest_port}"]
-            forwards += [
-                f"hostfwd=tcp:127.0.0.1:{host}-:{guest}"
-                for guest, host in machine.exposed_ports.items()
-                if guest != machine.guest_port
+            forwards = [
+                f"hostfwd=tcp:127.0.0.1:{machine.api_port}-:{machine.guest_port}",
+                *_exposed_forwards(machine.exposed_ports, machine.guest_port),
             ]
             cmd += [
                 "-netdev",
@@ -1477,6 +1503,7 @@ class QEMUBaremetalRuntime(Runtime):
         enable_kvm: bool,
         qmp_socket: str | Path,
         *,
+        exposed_ports: Optional[dict[int, int]] = None,
         restrict: bool = False,
     ) -> list[str]:
         """Build QEMU command for Android x86_64 VM.
@@ -1513,13 +1540,14 @@ class QEMUBaremetalRuntime(Runtime):
 
         # Networking — forward API (8000); ADB forwarded on api_port+1
         adb_port = hostfwd_port + 1
+        forwards = [
+            f"hostfwd=tcp:127.0.0.1:{hostfwd_port}-:{_ANDROID_API_PORT}",
+            f"hostfwd=tcp:127.0.0.1:{adb_port}-:5555",
+            *_exposed_forwards(exposed_ports or {}, _ANDROID_API_PORT),
+        ]
         cmd += [
             "-netdev",
-            _netdev(
-                f"hostfwd=tcp:127.0.0.1:{hostfwd_port}-:8000,"
-                f"hostfwd=tcp:127.0.0.1:{adb_port}-:5555",
-                restrict=restrict,
-            ),
+            _netdev(",".join(forwards), restrict=restrict),
             "-device",
             "virtio-net-pci,netdev=net0",
         ]
@@ -1758,7 +1786,7 @@ class QEMUBaremetalRuntime(Runtime):
             qmp_port=qmp_port if use_qmp else None,
             environment=image.os_type if use_qmp else None,
             agent_type=image._agent_type,
-            guest_server_port=machine.guest_port if image.os_type != "android" else 8000,
+            guest_server_port=machine.guest_port,
         )
         sandbox_state.update(
             name,
@@ -1809,7 +1837,7 @@ class QEMUBaremetalRuntime(Runtime):
             # Not part of the machine: another VM may have taken it meanwhile.
             vnc_display=_find_free_vnc_display(int(state.get("vnc_display") or 0)),
             api_port=int(state.get("api_port") or self.api_port),
-            guest_port=5000 if image._agent_type == "osworld" else SPACESD_PORT,
+            guest_port=_guest_agent_port(image),
             exposed_ports={int(guest): int(host) for guest, host in ports.items()},
             restrict=state.get("network") == "none",
             enable_kvm=state.get("enable_kvm", True),
@@ -2005,6 +2033,12 @@ class QEMUWSL2Runtime(Runtime):
                 f"QEMURuntime(mode='wsl2') boots x86_64 guests only, got arch={self.arch!r}; "
                 "use mode='bare-metal'"
             )
+
+        from cua_sandbox import sandbox_state
+
+        if sandbox_state.load(name) is not None:
+            # stop() works by name, so it would stop that VM too.
+            raise sandbox_state.name_taken(name)
 
         overlay, caller_disk = await _create_session_overlay(image, name, opts.get("disk_path"))
         disk_path = str(overlay) if overlay is not None else None

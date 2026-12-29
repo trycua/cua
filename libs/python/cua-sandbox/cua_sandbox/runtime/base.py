@@ -58,6 +58,9 @@ class RuntimeInfo:
     env_ready_timeout: Optional[float] = None
     # spacesd token, when the runtime configured one.
     env_token: Optional[str] = field(default=None, repr=False)
+    # start() returned a sandbox that was already there, so a caller that fails
+    # afterwards must not delete it.
+    preexisting: bool = False
 
 
 class Runtime(ABC):

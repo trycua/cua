@@ -931,21 +931,23 @@ async def test_a_failed_launch_removes_its_socket(monkeypatch, tmp_path, launch)
     monkeypatch.setattr(qemu.subprocess, "run", run)
     monkeypatch.setattr("cua_sandbox.builder.overlay._qemu_img", lambda: "qemu-img")
     monkeypatch.setattr(QEMUBaremetalRuntime, "_qemu_bin", lambda self: "qemu-system-x86_64")
-    sandbox_state.save(
-        "vm",
-        runtime_type="qemu-baremetal",
-        image={},
-        host="localhost",
-        api_port=1,
-        vnc_display=1,
-        disk_path=str(disk),
-        status="suspended",
-    )
+    if launch == "resume":
+        sandbox_state.save(
+            "vm",
+            runtime_type="qemu-baremetal",
+            image={},
+            host="localhost",
+            api_port=1,
+            vnc_display=1,
+            disk_path=str(disk),
+            status="suspended",
+        )
     with pytest.raises(RuntimeError, match="no such machine"):
         await getattr(QEMUBaremetalRuntime(), launch)(image, "vm")
     [path] = launched
     assert not path.parent.exists() and _qmp.port_of_sandbox("vm") is None
-    assert sandbox_state.load("vm")["status"] == "suspended"  # it can be tried again
+    if launch == "resume":  # it can be tried again
+        assert sandbox_state.load("vm")["status"] == "suspended"
 
 
 QEMU = shutil.which("qemu-system-aarch64") or shutil.which("qemu-system-x86_64")

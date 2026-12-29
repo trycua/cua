@@ -91,6 +91,9 @@ TIMEOUT="${TIMEOUT:-300}" SCALE="${SCALE:-1}" BOOT_TIMEOUT="${BOOT_TIMEOUT:-1200
 OUT="${OUT:-$PWD/doctor-out/$LANE}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
+# The verdict below is read from report.json, so an earlier run's outputs in
+# the same directory must never stand in for this run's.
+rm -f "$OUT/report.json" "$OUT/report.xml" "$OUT/report.txt" "$OUT/lane.json"
 
 args=(doctor --format human --progress --effects "$EFFECTS" --timeout "$TIMEOUT"
       --out /tmp/cua-doctor/report.json --junit /tmp/cua-doctor/report.xml --artifacts /tmp/cua-doctor/artifacts)

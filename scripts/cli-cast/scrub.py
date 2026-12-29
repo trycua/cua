@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import sys
 
-from record import _SCRUB_RULES, scrub
+from record import _SCRUB_RULES, operator_home, scrub_events, scrub_value
 
 
 def scrub_file(path: str) -> int:
@@ -23,17 +23,12 @@ def scrub_file(path: str) -> int:
     if not lines:
         return 0
 
-    header = json.loads(lines[0])
-    changed = 0
-    out = []
-    for line in lines[1:]:
-        event = json.loads(line)
-        before = event[2]
-        after = scrub(before.encode(), None).decode("utf-8", "replace")
-        if after != before:
-            changed += 1
-            event[2] = after
-        out.append(json.dumps(event, ensure_ascii=False))
+    header = scrub_value(json.loads(lines[0]), operator_home())
+    events = [json.loads(line) for line in lines[1:]]
+    recorded = [(t, kind, data.encode("utf-8", "replace")) for t, kind, data in events]
+    cleaned = scrub_events(recorded, operator_home())
+    changed = sum(before[2] != after[2] for before, after in zip(events, cleaned))
+    out = [json.dumps(event, ensure_ascii=False) for event in cleaned]
 
     known = set(header.get("cua_scrubbed", []))
     for pattern, _ in _SCRUB_RULES:

@@ -75,7 +75,12 @@ elif [ ! -d "$WORK/app/Cua Spacesd.app" ]; then
     rm -f "$WORK/$ASSET" "$WORK/SHA256SUMS"
     gh release download "$TAG" -R "$REPO_SLUG" -D "$WORK" -p "$ASSET" -p SHA256SUMS
     (cd "$WORK" && grep " $ASSET\$" SHA256SUMS | shasum -a 256 -c -)
-    ditto -x -k "$WORK/$ASSET" "$WORK/app"
+    # Unpacked next to its place, then renamed: a run that stops halfway leaves
+    # no partial app for the next run to reuse and ship.
+    rm -rf "$WORK/app.partial"
+    ditto -x -k "$WORK/$ASSET" "$WORK/app.partial"
+    [ -d "$WORK/app.partial/Cua Spacesd.app" ] || { echo "$ASSET has no Cua Spacesd.app" >&2; exit 1; }
+    mv "$WORK/app.partial/Cua Spacesd.app" "$WORK/app/Cua Spacesd.app"
 fi
 [ "$DRY" = 1 ] || [ -d "$WORK/app/Cua Spacesd.app" ] || { echo "$ASSET has no Cua Spacesd.app" >&2; exit 1; }
 

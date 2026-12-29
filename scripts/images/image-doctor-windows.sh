@@ -41,6 +41,8 @@ done
 [ -w /dev/kvm ] || { echo "the Windows lane needs a writable /dev/kvm" >&2; exit 2; }
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
+# An earlier run's report must never stand in for this run's.
+rm -f "$OUT/report.json" "$OUT/report.xml" "$OUT/report.txt" "$OUT/lane.json"
 WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cua-e2e-windoctor.XXXXXX")"
 QEMU_PID=""
 cleanup() { [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"; }

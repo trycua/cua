@@ -235,9 +235,13 @@ if [ "$INDEXES_ONLY" = 1 ]; then
     for a in $ALL_ARCHES; do
         for kind in rootfs disk; do
             tag="$VER-$STAMP-$a"; [ "$kind" = disk ] && tag="$VER-disk-$STAMP-$a"
-            m="$(crane manifest "$REPO:$tag")"
-            jq -n --arg d "$(crane digest "$REPO:$tag")" --argjson size "$(crane manifest "$REPO:$tag" | wc -c | tr -d ' ')" \
-                --arg mt "$(jq -r .mediaType <<<"$m")" --arg a "$a" \
+            # One read of one digest, each step on its own line: a lookup that
+            # fails inside another command's arguments does not stop the script.
+            child="$(crane digest "$REPO:$tag")"
+            crane manifest "$REPO@$child" >"$WORK/$kind-$a.manifest.json"
+            mt="$(jq -er .mediaType "$WORK/$kind-$a.manifest.json")"
+            jq -n --arg d "$child" --argjson size "$(wc -c <"$WORK/$kind-$a.manifest.json" | tr -d ' ')" \
+                --arg mt "$mt" --arg a "$a" \
                 '{mediaType: $mt, digest: $d, size: $size, platform: {architecture: $a, os: "linux"}}' >"$WORK/$kind-$a.desc.json"
             if [ "$kind" = rootfs ]; then rootfs_descs+=(--rootfs "$WORK/$kind-$a.desc.json"); else disk_descs+=(--disk "$WORK/$kind-$a.desc.json"); fi
         done

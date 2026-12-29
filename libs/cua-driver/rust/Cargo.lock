@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "cua-telemetry"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "hex",
  "rand 0.9.5",

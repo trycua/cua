@@ -95,10 +95,9 @@ impl CredentialStore {
         }
         let body = serde_json::to_vec_pretty(m)?;
         let (tmp, mut f) = create_private_beside(&self.path)?;
-        let done = f
-            .write_all(&body)
-            .and_then(|()| f.sync_all())
-            .and_then(|()| std::fs::rename(&tmp, &self.path));
+        let written = f.write_all(&body).and_then(|()| f.sync_all());
+        drop(f);
+        let done = written.and_then(|()| std::fs::rename(&tmp, &self.path));
         if done.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }

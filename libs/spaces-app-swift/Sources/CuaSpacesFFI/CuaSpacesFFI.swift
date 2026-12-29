@@ -1420,7 +1420,10 @@ public func FfiConverterTypeKeyvaultClient_lower(_ value: KeyvaultClient) -> UIn
 
 
 /**
- * Receives decoded audio. Must return quickly.
+ * Receives decoded audio. Must return quickly. The end of a track
+ * (`audio_track_state` with `state: "ended"`) and of the session (`closed`)
+ * reach [`DecodedFrameSink::on_event`], on the same thread and after the
+ * last [`PcmSink::on_pcm`] of that track.
  */
 public protocol PcmSink: AnyObject, Sendable {
 
@@ -1431,7 +1434,10 @@ public protocol PcmSink: AnyObject, Sendable {
 
 }
 /**
- * Receives decoded audio. Must return quickly.
+ * Receives decoded audio. Must return quickly. The end of a track
+ * (`audio_track_state` with `state: "ended"`) and of the session (`closed`)
+ * reach [`DecodedFrameSink::on_event`], on the same thread and after the
+ * last [`PcmSink::on_pcm`] of that track.
  */
 open class PcmSinkImpl: PcmSink, @unchecked Sendable {
     fileprivate let handle: UInt64

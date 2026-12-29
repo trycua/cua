@@ -13,10 +13,6 @@ use cua_proto::env::v1::{
 use futures_util::FutureExt as _;
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
     time::Duration,
 };
 use tonic::Streaming;
@@ -454,8 +450,9 @@ pub struct ProcessHandle {
     exited: Option<ExitStatus>,
     keepalives: u64,
     reconnects: u64,
-    writer_id: String,
-    sequence: Arc<AtomicU64>,
+    /// Held for a whole write, so chunks arrive in the order they were
+    /// numbered.
+    input: tokio::sync::Mutex<InputWriter>,
     pending_exit: bool,
     /// Messages of the current stream read ahead of the caller.
     ahead: VecDeque<Ahead>,
@@ -792,7 +789,9 @@ impl ProcessHandle {
     }
 
     /// Writes stdin (or PTY input for PTY processes) with exactly-once
-    /// sequencing across retries (`SendInput`, gRPC-Web safe).
+    /// sequencing across retries (`SendInput`, gRPC-Web safe). Concurrent
+    /// writes are applied one after another. After an error the chunk may or
+    /// may not have been written; later writes are not affected.
     pub async fn write_stdin(&self, data: impl Into<Bytes>) -> Result<()> {
         self.send_input(Input::Stdin(data.into().to_vec())).await
     }
@@ -803,12 +802,21 @@ impl ProcessHandle {
     }
 
     async fn send_input(&self, input: Input) -> Result<()> {
-        let seq = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut writer = self.input.lock().await;
+        // Whether the Space applied an unacknowledged chunk is unknown. Its
+        // number can be neither reused (the new chunk could be taken for a
+        // duplicate and dropped) nor skipped (a gap fails every later
+        // write), so the next chunk starts a new writer.
+        if writer.unsettled {
+            *writer = InputWriter::new();
+        }
+        writer.unsettled = true;
+        let sequence = writer.applied + 1;
         let req = pb::SendInputRequest {
             process: Some(self.selector()),
             input: Some(pb::ProcessInput { input: Some(input) }),
-            sequence: seq,
-            writer_id: self.writer_id.clone(),
+            sequence,
+            writer_id: writer.id.clone(),
         };
         self.client
             .retry_policy()
@@ -821,7 +829,10 @@ impl ProcessHandle {
                     Ok(())
                 }
             })
-            .await
+            .await?;
+        writer.applied = sequence;
+        writer.unsettled = false;
+        Ok(())
     }
 
     /// Closes stdin.
@@ -871,8 +882,24 @@ impl ProcessHandle {
     }
 }
 
-fn writer_id() -> String {
-    format!("cua-env-{:016x}", rand::random::<u64>())
+/// One numbered run of input chunks (`SendInputRequest.sequence`).
+struct InputWriter {
+    id: String,
+    /// The last sequence the Space acknowledged.
+    applied: u64,
+    /// A chunk was sent and not acknowledged: it failed, or its caller
+    /// stopped waiting.
+    unsettled: bool,
+}
+
+impl InputWriter {
+    fn new() -> Self {
+        Self {
+            id: format!("cua-env-{:016x}", rand::random::<u64>()),
+            applied: 0,
+            unsettled: false,
+        }
+    }
 }
 
 impl ProcessHandle {
@@ -894,8 +921,7 @@ impl ProcessHandle {
             exited: None,
             keepalives: 0,
             reconnects: 0,
-            writer_id: writer_id(),
-            sequence: Arc::new(AtomicU64::new(0)),
+            input: tokio::sync::Mutex::new(InputWriter::new()),
             pending_exit: false,
             ahead: VecDeque::new(),
             ahead_bytes: 0,

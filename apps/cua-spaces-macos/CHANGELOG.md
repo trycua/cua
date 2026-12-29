@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.46.39](https://github.com/trycua/cua/compare/cua-spaces-v0.46.38...cua-spaces-v0.46.39) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-cli, cua-spaces-cli:** keep recordings private, terminals safe and reads bounded ([#11010](https://github.com/trycua/cua/issues/11010)) ([a69d405](https://github.com/trycua/cua/commit/a69d405e1f015a571f585594dd7abb0944c04f5a))
+* **cua-spaces:** keep cancelled updates open, late reads out and phone keys whole ([#11271](https://github.com/trycua/cua/issues/11271)) ([a484811](https://github.com/trycua/cua/commit/a4848114342fb52085f43221fec97842733d6b49))
+
 ## [0.46.38](https://github.com/trycua/cua/compare/cua-spaces-v0.46.37...cua-spaces-v0.46.38) (2026-12-29)
 
 

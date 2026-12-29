@@ -729,6 +729,8 @@ impl ContainerRuntime {
     /// ([`Runtime::fork_apart`]).
     async fn fork_with(&self, source: &str, new_name: &str, apart: bool) -> Result<()> {
         validate_name(new_name)?;
+        // It names record files and an image too.
+        validate_name(source).map_err(|_| VmmError::NotFound(source.into()))?;
         if self.inspect_named(new_name).await?.is_some() {
             return Err(VmmError::AlreadyExists(new_name.into()));
         }
@@ -1524,17 +1526,31 @@ impl ContainerRuntime {
     }
 
     /// Removes container `id`, ignoring errors.
-    async fn remove_force(&self, id: &str) {
-        let _ = self
-            .docker
-            .remove_container(
-                id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await;
+    /// Removes container `id` and its anonymous volumes. Whether it is gone.
+    async fn remove_force(&self, id: &str) -> bool {
+        let opts = RemoveContainerOptions {
+            force: true,
+            v: true,
+            ..Default::default()
+        };
+        match self.docker.remove_container(id, Some(opts)).await {
+            Ok(()) => true,
+            Err(e) if is_not_found(&e) => true,
+            Err(e) => {
+                tracing::warn!(container = id, error = %e, "could not remove a container");
+                false
+            }
+        }
+    }
+
+    /// Removes the container a start of `name` made and gave up on, then its
+    /// network rules: never while it may still run, so one the engine did not
+    /// remove keeps them.
+    async fn discard_created(&self, name: &str, created: &CreatedContainer) {
+        if self.remove_force(&created.id).await {
+            self.unpolice(name, Some(&created.mac), created.resolv_key.as_deref())
+                .await;
+        }
     }
 
     /// Commit a container to `repo:tag`.
@@ -1594,33 +1610,61 @@ impl ContainerRuntime {
         let exec = self.exec_handle(name);
         let script = "cd / && exec tar -cf - $(ls -A / | grep -vxE 'proc|sys|dev')";
         let (stream, exec_id) = exec.stream_stdout(script).await?;
+        // Without a name: the engine takes whatever arrives for the whole
+        // archive, so it is named only once `tar` says it was.
         let opts = CreateImageOptions {
             from_src: Some("-".into()),
-            repo: Some(repo.into()),
-            tag: Some(tag.into()),
             changes,
             ..Default::default()
         };
         let body = bollard::body_try_stream(stream);
         let bulk = self.bulk_docker();
         let mut progress = bulk.create_image(Some(opts), Some(body), None);
+        let mut image = None;
         while let Some(item) = progress.next().await {
-            item.map_err(|e| bulk_err(&format!("import checkpoint {tag}"), e))?;
+            let item = item.map_err(|e| bulk_err(&format!("import checkpoint {tag}"), e))?;
+            image = item.status.as_deref().and_then(imported_image).or(image);
         }
-        let code = self
-            .docker
-            .inspect_exec(&exec_id)
-            .await
-            .map_err(engine_err)?
-            .exit_code
-            .unwrap_or(-1);
-        // GNU tar exits 1 for "file changed as we read it"; the archive is still valid.
-        if code != 0 && code != 1 {
-            return Err(VmmError::other(format!(
-                "rootfs export of '{name}' failed: tar exited {code}"
-            )));
+        let image = image.ok_or_else(|| {
+            VmmError::Engine(format!(
+                "import checkpoint {tag}: the engine did not say which image it made"
+            ))
+        })?;
+        let named = async {
+            let code = self
+                .docker
+                .inspect_exec(&exec_id)
+                .await
+                .map_err(engine_err)?
+                .exit_code
+                .unwrap_or(-1);
+            // GNU tar exits 1 for "file changed as we read it"; the archive is still valid.
+            if code != 0 && code != 1 {
+                return Err(VmmError::other(format!(
+                    "rootfs export of '{name}' failed: tar exited {code}"
+                )));
+            }
+            let as_checkpoint = bollard::query_parameters::TagImageOptions {
+                repo: Some(repo.into()),
+                tag: Some(tag.into()),
+            };
+            self.docker
+                .tag_image(&image, Some(as_checkpoint))
+                .await
+                .map_err(engine_err)
         }
-        Ok(())
+        .await;
+        if named.is_err() {
+            let _ = self
+                .docker
+                .remove_image(
+                    &image,
+                    None::<bollard::query_parameters::RemoveImageOptions>,
+                    None,
+                )
+                .await;
+        }
+        named
     }
 
     /// The engine client for requests that move a whole rootfs (checkpoint
@@ -2085,13 +2129,7 @@ impl Runtime for ContainerRuntime {
                     if let Some(secret) = &secret
                         && let Err(e) = self.write_token_file(target, secret).await
                     {
-                        self.unpolice(
-                            &spec.name,
-                            Some(&created.mac),
-                            created.resolv_key.as_deref(),
-                        )
-                        .await;
-                        self.remove_force(target).await;
+                        self.discard_created(&spec.name, &created).await;
                         return Err(e);
                     }
                     crate::progress::report(crate::progress::Progress::phase(
@@ -2100,13 +2138,7 @@ impl Runtime for ContainerRuntime {
                     match boxed(|| self.start_policed(&spec.name, target)).await {
                         Ok(()) => break created.id,
                         Err(e) => {
-                            self.unpolice(
-                                &spec.name,
-                                Some(&created.mac),
-                                created.resolv_key.as_deref(),
-                            )
-                            .await;
-                            self.remove_force(target).await;
+                            self.discard_created(&spec.name, &created).await;
                             let msg = e.to_string();
                             if attempt < PORT_CONFLICT_ATTEMPTS && is_port_conflict(&msg) {
                                 tracing::info!(name = spec.name, attempt, error = %msg, "host port taken; starting with new ones");
@@ -2349,6 +2381,9 @@ impl Runtime for ContainerRuntime {
     }
 
     async fn delete_checkpoint(&self, checkpoint: &str) -> Result<()> {
+        // It names record files, one of which says what the engine's root
+        // helper removes.
+        validate_name(checkpoint).map_err(|_| VmmError::NotFound(checkpoint.into()))?;
         egress::forget_checkpoint(checkpoint);
         if let Some(rec) = snapshot::read_record("checkpoints", checkpoint) {
             if rec.engine == self.endpoint.uri {
@@ -2531,7 +2566,7 @@ impl Runtime for ContainerRuntime {
         let Some(i) = self.inspect_named(name).await? else {
             // Already gone: what this home still has of it goes too.
             for sc in self.sidecar_ids(name, None).await.unwrap_or_default() {
-                self.remove_with_volumes(&sc).await;
+                self.remove_force(&sc).await;
             }
             egress::forget_unchanged(name, record.as_ref());
             return Err(VmmError::NotFound(name.into()));
@@ -2987,6 +3022,13 @@ impl ContainerRuntime {
             self.ensure_image_with(&sc.image, platform.as_deref(), creds.as_ref())
                 .await?;
             let mut body = sidecar_body(&spec.name, sc, runtime.clone());
+            // It shares the sandbox's network, so it is held to the same: no
+            // raw sockets under a policy ([`egress`]).
+            if egress::blocks(&spec.name)
+                && let Some(hc) = body.host_config.as_mut()
+            {
+                hc.cap_drop = Some(vec!["NET_RAW".into()]);
+            }
             if let Some(cid) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty()) {
                 body.labels
                     .get_or_insert_with(Default::default)
@@ -3009,16 +3051,6 @@ impl ContainerRuntime {
                 .map_err(|e| VmmError::Engine(format!("sidecar {}: {e}", sc.name)))?;
         }
         Ok(())
-    }
-
-    /// Removes container `id` and its anonymous volumes, ignoring errors.
-    async fn remove_with_volumes(&self, id: &str) {
-        let opts = RemoveContainerOptions {
-            force: true,
-            v: true,
-            ..Default::default()
-        };
-        let _ = self.docker.remove_container(id, Some(opts)).await;
     }
 
     /// Deletes sandbox `name`'s verified container, its sidecars and what
@@ -3049,7 +3081,7 @@ impl ContainerRuntime {
             .await
             .unwrap_or_default()
         {
-            self.remove_with_volumes(&sc).await;
+            self.remove_force(&sc).await;
         }
         match self.docker.remove_container(&id, Some(opts)).await {
             Ok(()) => {}
@@ -3199,13 +3231,7 @@ impl ContainerRuntime {
         }
         .await;
         if booted.is_err() {
-            self.unpolice(
-                &spec.name,
-                Some(&created.mac),
-                created.resolv_key.as_deref(),
-            )
-            .await;
-            self.remove_force(target).await;
+            self.discard_created(&spec.name, &created).await;
         }
         booted
     }
@@ -3336,6 +3362,44 @@ impl ContainerRuntime {
     }
 }
 
+/// The image an import made, from its final status: the image's id.
+fn imported_image(status: &str) -> Option<String> {
+    let id = status.trim();
+    let hex = id.strip_prefix("sha256:").unwrap_or(id);
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_string())
+}
+
+/// `v` as a word of a Dockerfile instruction, as it is: the engine expands
+/// `$name` and takes quotes and backslashes out of what it reads.
+fn dockerfile_word(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        if matches!(c, '\\' | '$' | '"' | '\'') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// [`dockerfile_word`] in double quotes, which keep its spaces.
+fn dockerfile_quoted(v: &str) -> String {
+    let mut out = String::from('"');
+    for c in v.chars() {
+        if matches!(c, '\\' | '$' | '"') {
+            out.push('\\');
+        }
+        match c {
+            // An instruction is one line.
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Dockerfile-style `changes` that restore a container's config on import.
 fn config_changes(cfg: Option<&bollard::models::ContainerConfig>) -> Vec<String> {
     let Some(c) = cfg else { return vec![] };
@@ -3343,10 +3407,7 @@ fn config_changes(cfg: Option<&bollard::models::ContainerConfig>) -> Vec<String>
     let mut out = Vec::new();
     for e in c.env.iter().flatten() {
         if let Some((k, v)) = e.split_once('=') {
-            out.push(format!(
-                "ENV {k}={}",
-                serde_json::to_string(v).unwrap_or_default()
-            ));
+            out.push(format!("ENV {k}={}", dockerfile_quoted(v)));
         }
     }
     if let Some(ep) = c.entrypoint.as_ref().filter(|v| !v.is_empty()) {
@@ -3356,10 +3417,10 @@ fn config_changes(cfg: Option<&bollard::models::ContainerConfig>) -> Vec<String>
         out.push(format!("CMD {}", json(cmd)));
     }
     if let Some(wd) = c.working_dir.as_ref().filter(|s| !s.is_empty()) {
-        out.push(format!("WORKDIR {wd}"));
+        out.push(format!("WORKDIR {}", dockerfile_word(wd)));
     }
     if let Some(u) = c.user.as_ref().filter(|s| !s.is_empty()) {
-        out.push(format!("USER {u}"));
+        out.push(format!("USER {}", dockerfile_word(u)));
     }
     for p in c.exposed_ports.iter().flatten() {
         out.push(format!("EXPOSE {p}"));
@@ -3991,6 +4052,9 @@ fn layer_id(digest: &str) -> String {
 fn pull_fraction(download: Option<f64>, extract: Option<f64>) -> Option<f64> {
     download.map(|d| DOWNLOAD_SHARE * d + (1.0 - DOWNLOAD_SHARE) * extract.unwrap_or(0.0))
 }
+
+#[cfg(all(test, unix))]
+mod hardening_tests;
 
 #[cfg(test)]
 mod tests {

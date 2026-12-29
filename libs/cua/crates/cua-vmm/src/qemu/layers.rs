@@ -213,7 +213,7 @@ impl QemuRuntime {
             let entry = name
                 .to_str()
                 .ok_or_else(|| unknown(&path, "its name is not UTF-8"))?;
-            match self.load(entry) {
+            match self.read_state(entry) {
                 Ok(other) => {
                     used.insert(resolved(&other.disk));
                     let snapshots = other.restore_from.iter().chain(&other.memory);
@@ -356,7 +356,7 @@ impl QemuRuntime {
         let name = name
             .to_str()
             .ok_or_else(|| unknown(dir, "its name is not UTF-8"))?;
-        let st = match self.load(name) {
+        let st = match self.read_state(name) {
             Ok(st) => st,
             Err(VmmError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(unknown(&self.state_path(name), e)),
@@ -368,7 +368,7 @@ impl QemuRuntime {
         if present(&st.disk, std::fs::metadata(&st.disk))?.is_none() {
             // Deleted meanwhile, state and all; or its disk is a layer (a
             // checkpoint an older cua cut short) and which one is not clear.
-            return match self.load(name) {
+            return match self.read_state(name) {
                 Err(VmmError::NotFound(_)) => Ok(None),
                 _ => Err(unknown(
                     &st.disk,

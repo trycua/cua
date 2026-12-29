@@ -299,6 +299,106 @@ fn cloud_init_finished(serial: &Path) -> bool {
 /// so their VMs boot cold, each with secrets of its own.
 static NO_GOLDEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Undoes a memory snapshot that failed or was dropped half way: the files
+/// it wrote go, and the VM it stopped runs again. Its state says it is
+/// running, so no later start would resume it.
+struct SaveGuard {
+    /// The VM's monitor, and its lock: held until the VM runs again.
+    resume: Option<(String, super::Owner)>,
+    /// The snapshot's directory, and its files elsewhere.
+    made: Option<(PathBuf, [PathBuf; 2])>,
+}
+
+impl Drop for SaveGuard {
+    fn drop(&mut self) {
+        if let Some((dir, files)) = self.made.take() {
+            let _ = std::fs::remove_dir_all(dir);
+            for f in files {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        if let Some((monitor, owner)) = self.resume.take() {
+            crate::cleanup::spawn(async move {
+                let _owner = owner;
+                let resumed = async {
+                    let mut q = QmpClient::connect_retry(&monitor, Duration::from_secs(10)).await?;
+                    q.abandon_migration(Duration::from_secs(30)).await?;
+                    if q.status().await? != "running" {
+                        q.cont().await?;
+                    }
+                    Ok::<_, VmmError>(())
+                };
+                if let Err(e) = resumed.await {
+                    tracing::warn!(error = %e, "a VM may still be paused after an interrupted snapshot");
+                }
+            });
+        }
+    }
+}
+
+/// The key of the golden snapshot that `st` of `spec` may start from: what
+/// the recorded guest was booted with.
+fn key_of(
+    st: &QemuState,
+    spec: &StartSpec,
+    accel: &str,
+    bin: &Path,
+    backing: &Path,
+) -> Option<String> {
+    let meta = |p: &Path| {
+        std::fs::metadata(p).ok().map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}:{}:{mtime}", p.display(), m.len())
+        })
+    };
+    let backing = std::fs::canonicalize(backing).unwrap_or_else(|_| backing.to_path_buf());
+    let env: Vec<(&String, &String)> = spec
+        .env
+        .iter()
+        .filter(|(k, _)| k.as_str() != crate::cloudinit::ENV_TOKEN_VAR)
+        .collect();
+    let mut probes: Vec<String> = spec.probes.iter().map(|p| format!("{p:?}")).collect();
+    probes.sort();
+    let code = match &st.firmware {
+        super::Firmware::UefiPflash { code, .. } | super::Firmware::UefiBios { code } => meta(code),
+        super::Firmware::Bios => Some("bios".into()),
+    };
+    let doc = json!({
+        "v": 1,
+        "backing": meta(&backing)?,
+        "qemu": meta(bin)?,
+        "firmware": code,
+        "arch": st.arch,
+        "accel": accel,
+        "cpus": spec.cpus,
+        "memory_mb": spec.memory_mb,
+        "disk_gb": spec.disk_size_gb,
+        "env": env,
+        "command": spec.command,
+        "probes": probes,
+        "restrict": spec.restrict_network,
+        // What the recorded guest could reach: one that ran under other
+        // rules is not this VM's.
+        "network": st.network.as_ref().map(|n| crate::network::NetworkSettings {
+            // Who widened it and when, not a rule.
+            widened_by: None,
+            ..n.clone()
+        }),
+        "egress": st.egress,
+        // A snapshot only loads into the device set it was written
+        // from, so VMs with and without the bulk-lane disk need their
+        // own.
+        "bulk": crate::bulk::enabled(),
+    });
+    let h = Sha256::digest(doc.to_string().as_bytes());
+    Some(h.iter().take(12).map(|b| format!("{b:02x}")).collect())
+}
+
 impl QemuRuntime {
     /// The token a running entry's guest accepts, as recorded at its start.
     pub(crate) fn guest_token(&self, dir: &Path) -> Option<String> {
@@ -359,52 +459,7 @@ impl QemuRuntime {
             return None;
         }
         let bin = self.binary(st.arch).await.ok()?;
-        let meta = |p: &Path| {
-            std::fs::metadata(p).ok().map(|m| {
-                let mtime = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                format!("{}:{}:{mtime}", p.display(), m.len())
-            })
-        };
-        let backing = std::fs::canonicalize(backing).unwrap_or_else(|_| backing.to_path_buf());
-        let env: Vec<(&String, &String)> = spec
-            .env
-            .iter()
-            .filter(|(k, _)| k.as_str() != crate::cloudinit::ENV_TOKEN_VAR)
-            .collect();
-        let mut probes: Vec<String> = spec.probes.iter().map(|p| format!("{p:?}")).collect();
-        probes.sort();
-        let code = match &st.firmware {
-            super::Firmware::UefiPflash { code, .. } | super::Firmware::UefiBios { code } => {
-                meta(code)
-            }
-            super::Firmware::Bios => Some("bios".into()),
-        };
-        let doc = json!({
-            "v": 1,
-            "backing": meta(&backing)?,
-            "qemu": meta(&bin)?,
-            "firmware": code,
-            "arch": st.arch,
-            "accel": accel,
-            "cpus": spec.cpus,
-            "memory_mb": spec.memory_mb,
-            "disk_gb": spec.disk_size_gb,
-            "env": env,
-            "command": spec.command,
-            "probes": probes,
-            "restrict": spec.restrict_network,
-            // A snapshot only loads into the device set it was written
-            // from, so VMs with and without the bulk-lane disk need their
-            // own.
-            "bulk": crate::bulk::enabled(),
-        });
-        let h = Sha256::digest(doc.to_string().as_bytes());
-        Some(h.iter().take(12).map(|b| format!("{b:02x}")).collect())
+        key_of(st, spec, &accel, &bin, backing)
     }
 
     /// The golden snapshot for `key`, recorded from `st`'s configuration
@@ -491,6 +546,36 @@ impl QemuRuntime {
         Ok((snap, hold))
     }
 
+    /// The template VM in `tmp` that a golden snapshot of `st`'s configuration
+    /// is recorded from.
+    fn template_state(&self, st: &QemuState, tmp: &Path) -> Result<QemuState> {
+        Ok(QemuState {
+            disk: tmp.join("disk.qcow2"),
+            seed_iso: None,
+            firmware: self.copy_vars(&st.firmware, tmp)?,
+            ports: Default::default(),
+            vnc_display: None,
+            qmp_port: None,
+            qmp_socket: None,
+            vnc_password: None,
+            pid: None,
+            process_id: None,
+            snapshots: vec![],
+            paused: false,
+            restore_from: None,
+            memory: None,
+            last_start: None,
+            // `egress` and `network` stay the Space's: the template boots
+            // with its environment and command, so what runs in it may reach
+            // only what the Space may.
+            netns: false,
+            pasta_pid: None,
+            shared_memory: false,
+            pinned: false,
+            ..st.clone()
+        })
+    }
+
     /// Boots a template VM of `st`'s configuration with a golden secret as
     /// its token, waits until it settled and writes its golden snapshot to
     /// `target`.
@@ -511,33 +596,7 @@ impl QemuRuntime {
         Self::clean_stale_recordings(&root, &self.cfg.root).await;
         let tmp = root.join(format!("{REC_PREFIX}{}", super::unique_suffix()));
         std::fs::create_dir_all(&tmp)?;
-        let mut tpl = QemuState {
-            disk: tmp.join("disk.qcow2"),
-            seed_iso: None,
-            firmware: self.copy_vars(&st.firmware, &tmp)?,
-            ports: Default::default(),
-            vnc_display: None,
-            qmp_port: None,
-            qmp_socket: None,
-            vnc_password: None,
-            pid: None,
-            process_id: None,
-            snapshots: vec![],
-            paused: false,
-            restore_from: None,
-            memory: None,
-            last_start: None,
-            // The recording boots the image before any Space has it (no
-            // identity, no workload): the Space's own run is the one its
-            // policy applies to, from its restore on.
-            egress: None,
-            network: None,
-            netns: false,
-            pasta_pid: None,
-            shared_memory: false,
-            pinned: false,
-            ..st.clone()
-        };
+        let mut tpl = self.template_state(st, &tmp)?;
         let res: Result<()> = async {
             let disk = img::create_overlay(backing, &tpl.disk).await?;
             if let Some(gb) = spec.disk_size_gb {
@@ -904,12 +963,14 @@ impl QemuRuntime {
     /// Writes running `st`'s full state into `target` (created): its RAM
     /// and devices, a copy of its disk layer and UEFI variables, its SSH
     /// key and the token its guest accepts. The VM is paused meanwhile and
-    /// resumed after unless it was paused.
+    /// resumed after unless it was paused, also when this fails or is dropped
+    /// half way ([`SaveGuard`]); `owner` is the caller's lock on the VM.
     pub(crate) async fn save_memory(
         &self,
         st: &QemuState,
         target: &Path,
         one_shot: bool,
+        owner: &super::Owner,
     ) -> Result<(MemorySnapshot, super::Firmware, Option<SshAccess>)> {
         self.has_run(st).await?;
         // A fork's one-time snapshot keeps its disk layer; a checkpoint's
@@ -937,6 +998,7 @@ impl QemuRuntime {
             } + std::fs::metadata(&st.disk).map(|m| m.len()).unwrap_or(0),
             &format!("snapshot {}", st.name),
         )?;
+        let monitor = super::qmp_addr(st)?;
         std::fs::create_dir_all(target)?;
         // A fork's one-time stream is read once, right away: on tmpfs it is
         // a memory copy instead of a disk write and read.
@@ -945,6 +1007,10 @@ impl QemuRuntime {
             false => None,
         };
         let state_path = state.clone().unwrap_or_else(|| target.join(STATE));
+        let mut guard = SaveGuard {
+            resume: (!st.paused).then(|| (monitor, owner.clone())),
+            made: Some((target.to_path_buf(), [disk.clone(), state_path.clone()])),
+        };
         let res: Result<_> = async {
             let mut q = self.qmp_at(st).await?;
             // A plain stream: `mapped-ram` (fixed offsets per page) writes
@@ -994,8 +1060,12 @@ impl QemuRuntime {
                 .and_then(|()| self.copy_vars(&st.firmware, target)),
                 Err(_) => Err(VmmError::other("not copied")),
             };
-            if !st.paused && q.status().await? != "running" {
+            let stopped = !st.paused && q.status().await? != "running";
+            if stopped {
                 q.cont().await?;
+            }
+            guard.resume = None;
+            if stopped {
                 // A paused guest's clock stood still.
                 if let Some(identity) = &self.cfg.identity
                     && let Err(e) = identity
@@ -1041,10 +1111,8 @@ impl QemuRuntime {
             ))
         }
         .await;
-        if res.is_err() {
-            let _ = std::fs::remove_dir_all(target);
-            let _ = std::fs::remove_file(&disk);
-            let _ = std::fs::remove_file(&state_path);
+        if res.is_ok() {
+            guard.made = None;
         }
         res
     }
@@ -1370,6 +1438,58 @@ mod tests {
             pasta_pid: None,
             gateway_control: None,
         }
+    }
+
+    /// A guest that was recorded with an open network has run its workload
+    /// there: a VM under other rules must not take over its memory.
+    #[test]
+    fn a_golden_snapshot_is_only_for_vms_of_the_same_network_rules() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let spec = StartSpec::new("vm", crate::ImageSource::Existing);
+        let key = |network, egress| {
+            let mut st = entry("vm", file.clone());
+            (st.network, st.egress) = (network, egress);
+            key_of(&st, &spec, "hvf", &file, &file).unwrap()
+        };
+        let (none, open) = (
+            crate::network::NetworkSettings::none(),
+            crate::network::NetworkSettings::internet(),
+        );
+        let deny = crate::egress::EgressPolicy {
+            deny: vec!["all".into()],
+            ..Default::default()
+        };
+        let keys = [
+            key(None, None),
+            key(Some(none.clone()), None),
+            key(Some(open.clone()), None),
+            key(None, Some(deny)),
+        ];
+        for (i, k) in keys.iter().enumerate() {
+            assert!(!keys[..i].contains(k), "{i}: {keys:?}");
+        }
+        // Who widened the rules is not one of them.
+        let mut widened = open.clone();
+        widened.widened_by = Some("someone".into());
+        assert_eq!(key(Some(widened), None), keys[2]);
+    }
+
+    /// The template boots with the Space's environment and command, so it may
+    /// reach only what the Space may.
+    #[test]
+    fn a_golden_template_boots_under_the_spaces_network_rules() {
+        let d = tempfile::tempdir().unwrap();
+        let mut st = entry("vm", d.path().join("disk.qcow2"));
+        st.network = Some(crate::network::NetworkSettings::none());
+        st.egress = Some(crate::egress::EgressPolicy {
+            deny: vec!["all".into()],
+            ..Default::default()
+        });
+        let tpl = rt(d.path(), 3).template_state(&st, d.path()).unwrap();
+        assert_eq!(tpl.network, st.network);
+        assert_eq!(tpl.egress, st.egress);
     }
 
     #[test]

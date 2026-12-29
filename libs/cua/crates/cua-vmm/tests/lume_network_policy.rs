@@ -503,3 +503,18 @@ async fn setting_a_network_needs_a_vm_name() {
     }
     assert!(vm.state.lock().unwrap().calls.is_empty());
 }
+
+/// `runtime.lume_vnc = "disabled"` also holds for a Linux VM, which boots
+/// through Lume's command line.
+#[tokio::test]
+async fn a_linux_vm_gets_no_vnc_server_when_it_is_turned_off() {
+    let vm = Vm::new("linux", "vnc", "stopped").await;
+    let home = temp_home().join(".cua");
+    std::fs::create_dir_all(&home).unwrap();
+    let config = "[runtime]\nlume_vnc = \"disabled\"\n";
+    std::fs::write(home.join("config.toml"), config).unwrap();
+    vm.boot().await.expect("booted");
+    let args = fake_bins().join(format!("{}.args", vm.name));
+    let args = std::fs::read_to_string(args).unwrap();
+    assert!(args.contains("--vnc disabled"), "{args}");
+}

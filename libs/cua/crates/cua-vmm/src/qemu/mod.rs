@@ -803,8 +803,18 @@ impl QemuRuntime {
         self.cfg.root.join(LAYERS)
     }
 
-    /// Load persisted state for `name`.
+    /// Load persisted state for `name`. Nothing is ever saved under a name
+    /// that is not one ([`validate_name`]), so such a name is not found: it
+    /// must not lead to a state file, and what is done with it, elsewhere on
+    /// the host.
     pub fn load(&self, name: &str) -> Result<QemuState> {
+        validate_name(name).map_err(|_| VmmError::NotFound(name.to_string()))?;
+        self.read_state(name)
+    }
+
+    /// The state in directory entry `name` of the root, whatever it is called
+    /// (a scan of what is there).
+    fn read_state(&self, name: &str) -> Result<QemuState> {
         let p = self.state_path(name);
         let raw = std::fs::read(&p).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -2166,6 +2176,8 @@ impl QemuRuntime {
     /// Restore an internal snapshot taken by [`Runtime::checkpoint`] on a
     /// running instance (in place, RAM included).
     pub async fn restore(&self, name: &str, snapshot: &str) -> Result<()> {
+        // It goes into a monitor command line.
+        validate_name(snapshot)?;
         let _owner = self.own(name).await;
         refuse_tpm(
             &self.load(name)?,
@@ -2373,7 +2385,7 @@ impl QemuRuntime {
             {
                 continue;
             }
-            if let Ok(st) = self.load(&name) {
+            if let Ok(st) = self.read_state(&name) {
                 out.push(st);
             }
         }
@@ -4027,7 +4039,9 @@ impl Runtime for QemuRuntime {
             Some((a, b)) => (a, Some(b)),
             None => (source, None),
         };
-        let _owner = self.own(src_name).await;
+        // It goes into a file name and a `qemu-img` option.
+        snapshot.map_or(Ok(()), validate_name)?;
+        let owner = self.own(src_name).await;
         self.recover_disk(src_name).await?;
         let _g = self.lock.lock().await;
         // The source's disk may be layered on a golden snapshot, and the
@@ -4044,6 +4058,18 @@ impl Runtime for QemuRuntime {
             refuse_tpm(&src, "a live fork")?;
         }
         let dir = self.dir(new_name);
+        // A fork that fails or is dropped before its state is saved leaves
+        // nothing: a directory without a state file is listed and deleted by
+        // nothing, and would keep its name taken.
+        // Made by this call alone, as [`Self::create_instance`] does.
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(VmmError::AlreadyExists(new_name.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let mut made = DirGuard(Some(dir.clone()));
         // A running VM forks with its memory: a one-time snapshot in the
         // fork's own directory, restored at the fork's first start.
         if snapshot.is_none() && self.is_running(&src) {
@@ -4052,16 +4078,11 @@ impl Runtime for QemuRuntime {
                     "'{src_name}' is running; stop it (or checkpoint it) before forking"
                 )));
             }
-            let (snap, firmware, ssh) = self.save_memory(&src, &dir.join("snapshot"), true).await?;
+            let (snap, firmware, ssh) = self
+                .save_memory(&src, &dir.join("snapshot"), true, &owner)
+                .await?;
             let disk = dir.join("disk.qcow2");
-            let made = match self.admitted_disk(&snap.disk()) {
-                Ok(d) => img::create_overlay(&d, &disk).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = made {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(e);
-            }
+            img::create_overlay(&self.admitted_disk(&snap.disk())?, &disk).await?;
             let st = QemuState {
                 name: new_name.into(),
                 kind: EntryKind::Instance,
@@ -4092,7 +4113,9 @@ impl Runtime for QemuRuntime {
                 create_id: None,
                 ..src
             };
-            return self.save(&st);
+            self.save(&st)?;
+            made.0 = None;
+            return Ok(());
         }
         if self.known_running(&src)? {
             return Err(VmmError::invalid(format!(
@@ -4147,10 +4170,7 @@ impl Runtime for QemuRuntime {
             EntryKind::Base => self.setup_firmware(&dir, src.arch, src.os, None).await?,
             _ => self.copy_vars(&src.firmware, &dir)?,
         };
-        if let Err(e) = self.copy_tpm(&src, &dir) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
-        }
+        self.copy_tpm(&src, &dir)?;
         let st = QemuState {
             name: new_name.into(),
             kind: EntryKind::Instance,
@@ -4188,12 +4208,14 @@ impl Runtime for QemuRuntime {
             ssh,
             ..src
         };
-        self.save(&st)
+        self.save(&st)?;
+        made.0 = None;
+        Ok(())
     }
 
     async fn checkpoint(&self, name: &str, checkpoint: &str) -> Result<CheckpointInfo> {
         validate_name(checkpoint)?;
-        let _owner = self.own(name).await;
+        let owner = self.own(name).await;
         self.recover_disk(name).await?;
         let _g = self.lock.lock().await;
         // The disk may be layered on a golden snapshot, and the checkpoint's
@@ -4213,7 +4235,8 @@ impl Runtime for QemuRuntime {
             let dir = self.dir(checkpoint);
             let started = std::time::Instant::now();
             let seed = st.seed_iso.clone();
-            let (snap, firmware, ssh) = self.save_memory(&st, &dir, false).await?;
+            let (snap, firmware, ssh) = self.save_memory(&st, &dir, false, &owner).await?;
+            let mut made = DirGuard(Some(dir.clone()));
             let saved = started.elapsed();
             let mut ck = QemuState {
                 name: checkpoint.into(),
@@ -4251,13 +4274,13 @@ impl Runtime for QemuRuntime {
                 match self.share_ram(&ck, &snap, seed.as_deref()).await {
                     Ok(shared) => ck.memory = Some(shared),
                     Err(e) => {
-                        let _ = std::fs::remove_dir_all(&dir);
                         let _ = std::fs::remove_file(snap.disk());
                         return Err(e);
                     }
                 }
             }
             self.save(&ck)?;
+            made.0 = None;
             tracing::info!(
                 name,
                 checkpoint,
@@ -4520,6 +4543,8 @@ impl Runtime for QemuRuntime {
 
     async fn delete_checkpoint(&self, checkpoint: &str) -> Result<()> {
         if let Some((vm, snap)) = checkpoint.split_once('@') {
+            // It goes into a monitor command line and `qemu-img` arguments.
+            validate_name(snap)?;
             let _owner = self.own(vm).await;
             self.recover_disk(vm).await?;
             let mut st = self.load(vm)?;

@@ -457,7 +457,8 @@ async fn linux_disk_create_failure_preserves_dir_on_get_error() {
         .filter(|(m, p, _)| m == "POST" && p == "/lume/vms")
         .count();
     assert_eq!(creates, 1);
-    assert_eq!(gets, 2);
+    // At the start, before its disk is put in place, and after the failure.
+    assert_eq!(gets, 3);
 }
 
 #[cfg(unix)]
@@ -491,7 +492,8 @@ async fn linux_disk_create_failure_preserves_dir_on_concurrent_winner() {
         .iter()
         .filter(|(m, p, _)| m == "GET" && p == &format!("/lume/vms/{name}"))
         .count();
-    assert_eq!(gets, 2);
+    // At the start, before its disk is put in place, and after the failure.
+    assert_eq!(gets, 3);
 }
 
 #[cfg(unix)]
@@ -535,7 +537,10 @@ async fn linux_disk_create_failure_removes_only_new_dir_when_confirmed_absent() 
         .iter()
         .filter(|(m, p, _)| m == "GET" && p == &format!("/lume/vms/{pre_name}"))
         .count();
-    assert_eq!(pre_gets, 1, "unowned dir should not trigger a second GET");
+    assert_eq!(
+        pre_gets, 2,
+        "unowned dir should not trigger a GET after the failure"
+    );
 }
 
 #[cfg(unix)]
@@ -637,5 +642,64 @@ async fn linux_disk_prepare_failure_preserves_dir_unless_confirmed_absent() {
             .filter(|(m, p, _)| m == "GET" && p == &format!("/lume/vms/{err_name}"))
             .count(),
         2
+    );
+}
+
+/// A disk that is there before the VM is another one's, or what an
+/// interrupted create left: the VM gets the disk it was asked for.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_leftover_disk_is_never_booted() {
+    temp_home();
+    cua_vmm::disk::set_probe(Some(Arc::new(Roomy)));
+    let disk = ensure_linux_test_disk();
+    let name = "cua-pf-linux-leftover";
+    let dir = temp_home().join("lume-root").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("disk.img"), b"cut off").unwrap();
+    let state = Arc::new(Mutex::new(FakeLume {
+        on_create: Some(|_, _| (500, serde_json::json!({ "message": "create failed" }))),
+        ..Default::default()
+    }));
+    let url = serve(state).await;
+    let _ = fake_lume::runtime(url)
+        .start(&linux_disk_spec_seeded(name, &disk))
+        .await
+        .unwrap_err();
+    let got = std::fs::read(dir.join("disk.img")).unwrap();
+    assert!(got == std::fs::read(&disk).unwrap(), "{} bytes", got.len());
+    assert!(!std::fs::read_dir(&dir).unwrap().any(|e| {
+        let name = e.unwrap().file_name();
+        name.to_string_lossy().starts_with(".disk.img.")
+    }));
+}
+
+/// Another create of the same name finished while this one converted its
+/// disk: that VM keeps its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_disk_is_never_put_under_a_vm_made_meanwhile() {
+    temp_home();
+    cua_vmm::disk::set_probe(Some(Arc::new(Roomy)));
+    let disk = ensure_linux_test_disk();
+    let name = "cua-pf-linux-overtaken";
+    let dir = temp_home().join("lume-root").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("disk.img"), b"the winner's").unwrap();
+    let state = Arc::new(Mutex::new(FakeLume {
+        after_get: Some(|st, vm| {
+            st.vms.insert(vm.to_string(), linux_vm_record(vm));
+        }),
+        ..Default::default()
+    }));
+    let url = serve(state).await;
+    let err = fake_lume::runtime(url)
+        .start(&linux_disk_spec_seeded(name, &disk))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VmmError::AlreadyExists(_)), "{err}");
+    assert_eq!(
+        std::fs::read(dir.join("disk.img")).unwrap(),
+        b"the winner's"
     );
 }

@@ -15,6 +15,7 @@
 //! `perform_action` and `set_value` index into that same ordered set.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -13365,13 +13366,22 @@ fn window_shift(
 /// Firefox answers GetExtents for page controls with -1, -1, -1, -1 until its
 /// accessibility cache fills, and for hidden ones permanently. A real box
 /// proves the cache is live, so only sentinels seen before one are asked again.
-#[derive(Default)]
-struct FirefoxExtents {
+struct FirefoxExtents<'a> {
     live: std::cell::Cell<bool>,
     unanswered: std::cell::RefCell<Vec<usize>>,
+    /// Identity of the last controls that stayed unanswered after a wait.
+    probed: &'a AtomicU64,
 }
 
-impl FirefoxExtents {
+impl<'a> FirefoxExtents<'a> {
+    fn new(probed: &'a AtomicU64) -> Self {
+        Self {
+            live: Default::default(),
+            unanswered: Default::default(),
+            probed,
+        }
+    }
+
     fn observe(&self, idx: usize, raw: (i32, i32, i32, i32)) {
         if crate::snapshot_queries::plausible_raw_extents(raw) {
             self.live.set(true);
@@ -13380,16 +13390,26 @@ impl FirefoxExtents {
         }
     }
 
+    /// The unanswered controls in tree order, as answers arrive in any order.
+    fn take_unanswered(&self) -> Vec<usize> {
+        let mut unanswered = self.unanswered.take();
+        unanswered.sort_unstable();
+        unanswered
+    }
+
     /// The controls to ask once more, after a short wait if none had a real
-    /// box. Marks the cache live so that the second pass records nothing.
+    /// box. Nothing if the last such wait did not help the same controls.
     async fn requery(
         &self,
+        identity: impl Fn(&[usize]) -> u64,
         process: impl std::future::Future<Output = Option<String>>,
         deadline: tokio::time::Instant,
     ) -> Vec<usize> {
         const SETTLE: Duration = Duration::from_millis(5);
-        let unanswered = self.unanswered.take();
+        let unanswered = self.take_unanswered();
+        let live = self.live.get();
         if unanswered.is_empty()
+            || (!live && self.probed.load(Ordering::Relaxed) == identity(&unanswered))
             || !matches!(
                 process.await.as_deref(),
                 Some("firefox" | "firefox-bin" | "firefox-esr")
@@ -13397,13 +13417,22 @@ impl FirefoxExtents {
         {
             return Vec::new();
         }
-        if !self.live.replace(true) {
+        if !live {
             if tokio::time::Instant::now() + SETTLE >= deadline {
                 return Vec::new();
             }
             tokio::time::sleep(SETTLE).await;
         }
         unanswered
+    }
+
+    /// After the second pass, remembers the controls it left unanswered
+    /// unless any control has had a real box.
+    fn remember_unanswered(&self, identity: impl Fn(&[usize]) -> u64) {
+        let unanswered = self.take_unanswered();
+        if !self.live.get() && !unanswered.is_empty() {
+            self.probed.store(identity(&unanswered), Ordering::Relaxed);
+        }
     }
 }
 
@@ -13723,7 +13752,8 @@ async fn element_and_display_bounds(
         HashMap::new()
     };
     let shifts = &shifts;
-    let firefox = &FirefoxExtents::default();
+    static PROBED: AtomicU64 = AtomicU64::new(0);
+    let firefox = &FirefoxExtents::new(&PROBED);
     let action_nodes = &action_nodes;
     let query = |idx: usize| async move {
         let node = action_nodes[idx];
@@ -13794,11 +13824,23 @@ async fn element_and_display_bounds(
     .map(|(idx, _)| query(idx));
     let mut collected = crate::snapshot_queries::collect_indexed(queries, deadline).await;
     let process = async { bounded_blocking(move || process_name(pid)).await.flatten() };
-    let unanswered = firefox.requery(process, deadline).await;
+    let identity = |unanswered: &[usize]| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut key = DefaultHasher::new();
+        pid.hash(&mut key);
+        for &idx in unanswered {
+            let control = action_nodes[idx].acc.inner();
+            control.destination().as_str().hash(&mut key);
+            control.path().as_str().hash(&mut key);
+        }
+        key.finish()
+    };
+    let unanswered = firefox.requery(identity, process, deadline).await;
     if !unanswered.is_empty() {
         let queries = unanswered.into_iter().map(query);
         collected.extend(crate::snapshot_queries::collect_indexed(queries, deadline).await);
         collected.sort_unstable_by_key(|(idx, _)| *idx);
+        firefox.remember_unanswered(identity);
     }
     let complete = tokio::time::Instant::now() < deadline;
     if !complete {
@@ -14519,71 +14561,108 @@ mod coord_tests {
         Node, ParentChain, RowNote,
     };
     use atspi::{State, StateSet};
+    use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
-    const UNANSWERED: (i32, i32, i32, i32) = (-1, -1, -1, -1);
-    const REAL_BOX: (i32, i32, i32, i32) = (20, 30, 40, 50);
+    type Extents = (i32, i32, i32, i32);
+    const UNANSWERED: Extents = (-1, -1, -1, -1);
+    const REAL_BOX: Extents = (20, 30, 40, 50);
 
-    /// The controls asked again and the time waited for them.
-    async fn firefox_requery(
-        firefox: &super::FirefoxExtents,
-        answers: &[(i32, i32, i32, i32)],
-        app: &str,
+    /// One read of `controls`, given as (id, first answer, second answer).
+    /// Returns the controls asked again and the time waited for them. Panics
+    /// on a process lookup if `app` is None.
+    async fn firefox_read(
+        probed: &AtomicU64,
+        controls: &[(u64, Extents, Extents)],
+        app: Option<&str>,
         budget_ms: u64,
     ) -> (Vec<usize>, Duration) {
+        let firefox = super::FirefoxExtents::new(probed);
+        let identity = |unanswered: &[usize]| {
+            unanswered
+                .iter()
+                .fold(0, |key, &idx| key * 100 + controls[idx].0)
+        };
         let start = tokio::time::Instant::now();
-        for (idx, raw) in answers.iter().enumerate() {
-            firefox.observe(idx, *raw);
+        for (idx, (_, first, _)) in controls.iter().enumerate() {
+            firefox.observe(idx, *first);
         }
+        let process = async { Some(app.expect("looked up the process").to_owned()) };
         let deadline = start + Duration::from_millis(budget_ms);
-        let again = firefox
-            .requery(async { Some(app.to_owned()) }, deadline)
-            .await;
+        let again = firefox.requery(identity, process, deadline).await;
+        // Answers can arrive in any order.
+        for &idx in again.iter().rev() {
+            firefox.observe(idx, controls[idx].2);
+        }
+        firefox.remember_unanswered(identity);
         (again, start.elapsed())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn firefox_cold_page_waits_once_and_requeries() {
-        let firefox = super::FirefoxExtents::default();
+    async fn firefox_hidden_page_waits_once_until_its_controls_change() {
+        let probed = AtomicU64::new(0);
+        let hidden = |id| (id, UNANSWERED, UNANSWERED);
+        let waited = Duration::from_millis(5);
         assert_eq!(
-            firefox_requery(&firefox, &[UNANSWERED, UNANSWERED], "firefox", 1000).await,
-            (vec![0, 1], Duration::from_millis(5))
+            firefox_read(&probed, &[hidden(1), hidden(2)], Some("firefox"), 1000).await,
+            (vec![0, 1], waited)
         );
-        // Still unanswered in the second pass: not asked a third time.
+        for _ in 0..2 {
+            assert_eq!(
+                firefox_read(&probed, &[hidden(1), hidden(2)], None, 1000).await,
+                (Vec::new(), Duration::ZERO)
+            );
+        }
         assert_eq!(
-            firefox_requery(&firefox, &[UNANSWERED, UNANSWERED], "firefox", 1000).await,
+            firefox_read(&probed, &[hidden(1), hidden(3)], Some("firefox"), 1000).await,
+            (vec![0, 1], waited)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_page_that_answers_after_the_wait_is_not_remembered() {
+        let probed = AtomicU64::new(0);
+        let controls = [(1, UNANSWERED, UNANSWERED), (2, UNANSWERED, REAL_BOX)];
+        for _ in 0..2 {
+            assert_eq!(
+                firefox_read(&probed, &controls, Some("firefox"), 1000).await,
+                (vec![0, 1], Duration::from_millis(5))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_real_box_requeries_only_earlier_controls_without_a_wait() {
+        let probed = AtomicU64::new(0);
+        let controls = [
+            (1, UNANSWERED, UNANSWERED),
+            (2, REAL_BOX, REAL_BOX),
+            (3, UNANSWERED, UNANSWERED),
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                firefox_read(&probed, &controls, Some("firefox"), 1000).await,
+                (vec![0], Duration::ZERO)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_warm_page_does_not_look_up_the_process() {
+        let controls = [(1, REAL_BOX, REAL_BOX), (2, UNANSWERED, UNANSWERED)];
+        assert_eq!(
+            firefox_read(&AtomicU64::new(0), &controls, None, 1000).await,
             (Vec::new(), Duration::ZERO)
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn firefox_real_box_requeries_only_earlier_controls_without_a_wait() {
-        let firefox = super::FirefoxExtents::default();
-        let answers = [UNANSWERED, REAL_BOX, UNANSWERED];
-        assert_eq!(
-            firefox_requery(&firefox, &answers, "firefox", 1000).await,
-            (vec![0], Duration::ZERO)
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn firefox_warm_page_does_not_look_up_the_process() {
-        let firefox = super::FirefoxExtents::default();
-        firefox.observe(0, REAL_BOX);
-        firefox.observe(1, UNANSWERED);
-        let again = firefox.requery(
-            async { panic!("looked up a warm page") },
-            tokio::time::Instant::now() + Duration::from_secs(1),
-        );
-        assert!(again.await.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn firefox_requery_skips_other_apps_and_short_budgets() {
+        let probed = AtomicU64::new(0);
+        let controls = [(1, UNANSWERED, UNANSWERED)];
         for (app, budget_ms) in [("chromium", 1000), ("firefox", 4)] {
-            let firefox = super::FirefoxExtents::default();
             assert_eq!(
-                firefox_requery(&firefox, &[UNANSWERED], app, budget_ms).await,
+                firefox_read(&probed, &controls, Some(app), budget_ms).await,
                 (Vec::new(), Duration::ZERO)
             );
         }

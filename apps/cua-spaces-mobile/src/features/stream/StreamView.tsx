@@ -238,6 +238,19 @@ function LiveDesktop({ spaceId, scene, mode, embedded, controlled, onClose, onEx
     };
   }, [backend, spaceId, controlled]);
   const send = useCallback((a: InputAction) => queue.current?.push(a), []);
+  /** A key with the modifiers that are on, which it uses up. */
+  const pressKey = (key: string) => {
+    send({ type: "key", key, modifiers: mods });
+    setMods([]);
+  };
+  const typeText = (text: string) => {
+    const [first, ...rest] = text;
+    if (!first) return;
+    if (!mods.length) return send({ type: "type", text });
+    // Ctrl and then "c" is the shortcut, not the letter.
+    pressKey(first);
+    if (rest.length) send({ type: "type", text: rest.join("") });
+  };
   const at = (p: Pt) => (trackpad ? { x: cursor.x, y: cursor.y } : toDesktop(p));
 
   const full = mode === "full";
@@ -437,10 +450,7 @@ function LiveDesktop({ spaceId, scene, mode, embedded, controlled, onClose, onEx
                     onPress={() => {
                       Haptics.selectionAsync().catch(() => {});
                       if (isMod) setMods((m) => (on ? m.filter((x) => x !== key) : [...m, key]));
-                      else {
-                        send({ type: "key", key, modifiers: mods });
-                        setMods([]);
-                      }
+                      else pressKey(key);
                     }}
                     style={{
                       minWidth: 46,
@@ -489,8 +499,8 @@ function LiveDesktop({ spaceId, scene, mode, embedded, controlled, onClose, onEx
         <TextInput
           ref={hiddenInput}
           value=""
-          onChangeText={(t) => t && send({ type: "type", text: t })}
-          onSubmitEditing={() => send({ type: "key", key: "return" })}
+          onChangeText={typeText}
+          onSubmitEditing={() => pressKey("return")}
           onBlur={() => setTyping(false)}
           autoCapitalize="none"
           autoCorrect={false}

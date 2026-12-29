@@ -841,6 +841,23 @@ export function App({
     [],
   );
 
+  const selectSpace = useCallback(
+    (id: string) => {
+      dispatch({ type: "select", id, now: now() });
+      // Switching to a cloud Space focuses (or opens) its desktop window;
+      // macOS then handles the actual Space switch when it is fullscreen.
+      const space = stateRef.current.spaces.find((s) => s.id === id);
+      if (!space || !spacesBridge.isNative) return;
+      const request = viewerRequestFor(space);
+      if (request) {
+        spacesBridge.openSpaceWindow(request).catch((error: unknown) => {
+          reportBridgeError(`open Space window for ${id}`, error);
+        });
+      }
+    },
+    [now, spacesBridge],
+  );
+
   // Global keyboard handling.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -902,7 +919,7 @@ export function App({
           if (state.focusIndex === NEW_TILE_INDEX) openCreate();
           else {
             const space = state.spaces[state.focusIndex];
-            if (space) dispatch({ type: "select", id: space.id, now: now() });
+            if (space) selectSpace(space.id);
           }
           break;
         }
@@ -914,7 +931,7 @@ export function App({
     state.mode,
     state.focusIndex,
     state.spaces,
-    now,
+    selectSpace,
     env,
     setDisplayStyle,
     openCreate,
@@ -932,19 +949,7 @@ export function App({
       openCreate,
       cancelCreate: () => dispatch({ type: "cancel-create" }),
       focus: (index: number) => dispatch({ type: "focus", index }),
-      select: (id: string) => {
-        dispatch({ type: "select", id, now: now() });
-        // Switching to a cloud Space focuses (or opens) its desktop window —
-        // macOS then handles the actual Space switch when it is fullscreen.
-        const space = stateRef.current.spaces.find((s) => s.id === id);
-        if (!space || !spacesBridge.isNative) return;
-        const request = viewerRequestFor(space);
-        if (request) {
-          spacesBridge.openSpaceWindow(request).catch((error: unknown) => {
-            reportBridgeError(`open Space window for ${id}`, error);
-          });
-        }
-      },
+      select: selectSpace,
       pin: (space: Space) => {
         if (!spacesBridge.isNative) return;
         const request = viewerRequestFor(space);
@@ -959,7 +964,7 @@ export function App({
         beginTeleport(space.id, space.name);
       },
     }),
-    [now, openCreate, spacesBridge, beginTeleport],
+    [openCreate, selectSpace, spacesBridge, beginTeleport],
   );
 
   // The popped-out Spaces list window owns no Spaces state, so its whole-Space

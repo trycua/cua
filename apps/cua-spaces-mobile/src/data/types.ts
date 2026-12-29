@@ -123,6 +123,7 @@ export type InputAction =
   | { type: "click"; x: number; y: number; button?: "left" | "right" | "double" }
   | { type: "scroll"; x: number; y: number; dx: number; dy: number }
   | { type: "type"; text: string }
+  /** `key` is a named key (`return`, `up`) or the one character it types. */
   | { type: "key"; key: string; modifiers?: string[] }
   | { type: "drag"; from: { x: number; y: number }; to: { x: number; y: number } };
 

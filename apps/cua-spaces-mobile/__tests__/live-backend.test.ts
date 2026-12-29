@@ -3,7 +3,9 @@
 
 import { createLiveBackend } from "../src/data/live/backend";
 import { ControlNotAllowedError, NeedsUpdateError } from "../src/data/types";
+import { Key } from "../src/data/live/gen/cua/env/v1/computer_pb";
 import { RelayClient } from "../src/data/live/relay";
+import { isNetworkError } from "../src/store/network";
 import { installFixtureCore, uninstallCore } from "./helpers/core";
 import { fakeRelay } from "./helpers/fakeDaemon";
 
@@ -131,6 +133,16 @@ describe("the live backend against a fake relay and a fake host daemon", () => {
     await expect(backend.post("relay:space-aaaa1111", "hi")).rejects.toThrow("You can watch this Space only.");
   });
 
+  it("a refusal is the computer's answer, not a lost connection, whatever its words", async () => {
+    for (const words of ["the agent is offline", "the command timed out", "no socket for that agent"]) {
+      const { backend } = setup({ isError: (n) => n === "thread_post", tools: () => words });
+      await backend.listSpaces().catch(() => {});
+      const e = await backend.post("relay:space-aaaa1111", "hi").catch((x: unknown) => x);
+      expect((e as Error).message).toContain(words);
+      expect(isNetworkError(e)).toBe(false);
+    }
+  });
+
   it("mints a viewer ticket on the Space's own machine and builds the page URL", async () => {
     const { backend, fake } = setup();
     await backend.listSpaces();
@@ -158,6 +170,15 @@ describe("the live backend against a fake relay and a fake host daemon", () => {
     expect(fake.seen.at(-1)!.keyboard!.action).toMatchObject({ case: "type", value: { text: "ls" } });
     await backend.sendInput("relay:space-aaaa1111", { type: "key", key: "escape", modifiers: ["cmd"] });
     expect(fake.seen.at(-1)!.keyboard!.action.case).toBe("press");
+    // A shortcut's letter is the key that types it.
+    await backend.sendInput("relay:space-aaaa1111", { type: "key", key: "c", modifiers: ["ctrl"] });
+    expect(fake.seen.at(-1)!.keyboard!.action).toMatchObject({
+      case: "press",
+      value: { key: { key: { case: "character", value: "c" } }, modifiers: [Key.CONTROL] },
+    });
+    const calls = fake.seen.length;
+    await backend.sendInput("relay:space-aaaa1111", { type: "key", key: "no-such-key" });
+    expect(fake.seen.length).toBe(calls);
   });
 
   it("says a Space needs an update when its computer predates phones, and passes other refusals on", async () => {

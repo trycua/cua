@@ -96,6 +96,14 @@ struct SpacesControlServerTests {
         #expect(!FileManager.default.fileExists(atPath: file.path))
     }
 
+    @Test func aListenerThatFailedLeavesNoFileBehind() async throws {
+        let (server, file, _) = try makeServer()
+        defer { server.stop() }
+        _ = try await waitForFile(file)
+        server.listenerState(.failed(.posix(.ENETDOWN)))
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test func theControlFileLivesInTheCuaHomeOfTheChannel() {
         let home = "/Users/ada"
         #expect(SpacesControlServer.controlFile(info: nil, environment: [:], home: home)?.path == "/Users/ada/.cua/spaces-control.json")

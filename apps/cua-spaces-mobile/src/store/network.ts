@@ -9,7 +9,16 @@ const WORDS =
 /** Connect error codes that mean the connection: `Unavailable` (14), `DeadlineExceeded` (4), `Aborted` (10). */
 const CONNECT_CODES = new Set([14, 4, 10]);
 
+/**
+ * What a computer answered when it refused a request. The connection worked, whatever the words say ("the build timed
+ * out", "that agent is offline"), so it counts against the request.
+ */
+export class RefusedError extends Error {
+  override name = "RefusedError";
+}
+
 export function isNetworkError(e: unknown): boolean {
+  if (e instanceof RefusedError) return false;
   if (!e || typeof e !== "object") return typeof e === "string" && WORDS.test(e);
   const err = e as { name?: string; code?: unknown; message?: string; status?: unknown };
   if (err.name === "TypeError") return true;

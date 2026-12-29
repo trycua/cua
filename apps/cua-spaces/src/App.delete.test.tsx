@@ -52,6 +52,16 @@ async function openSwitcher(rows: SpaceRow[], overrides: Partial<SpacesBridge> =
   return { trash, deleteSpace, removeSpace, openSpaceWindow };
 }
 
+describe("Enter on a tile", () => {
+  it("opens the Space's desktop window, as a click does", async () => {
+    const { openSpaceWindow } = await openSwitcher([cloudRow("{}")]);
+    fireEvent.click(screen.getByRole("option", { name: /^research-box/ }));
+    expect(openSpaceWindow).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Enter", code: "Enter" });
+    expect(openSpaceWindow).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("the notch's trash button", () => {
   it("asks the core's question first; Keep, Escape and a click outside delete nothing", async () => {
     const { trash, deleteSpace, openSpaceWindow } = await openSwitcher([row({})]);

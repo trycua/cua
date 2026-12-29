@@ -95,17 +95,19 @@ public final class SpacesControlServer: @unchecked Sendable {
     /// Stops listening and removes the control file, so a client says the
     /// app isn't running instead of connecting to a dead port.
     public func stop() {
-        queue.sync {
-            listener?.cancel()
-            listener = nil
-            // Another copy of the app that started since wrote its own: that
-            // one is still running, and clients find it by this file.
-            guard Self.controlFileToken(at: file) == token else { return }
-            try? FileManager.default.removeItem(at: file)
-        }
+        queue.sync { shutDown() }
     }
 
-    private func listenerState(_ state: NWListener.State) {
+    private func shutDown() {
+        listener?.cancel()
+        listener = nil
+        // Another copy of the app that started since wrote its own: that
+        // one is still running, and clients find it by this file.
+        guard Self.controlFileToken(at: file) == token else { return }
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    func listenerState(_ state: NWListener.State) {
         switch state {
         case .ready:
             guard let port = listener?.port?.rawValue else { return }
@@ -113,13 +115,11 @@ public final class SpacesControlServer: @unchecked Sendable {
                 try Self.writeControlFile(at: file, port: port, token: token)
             } catch {
                 Self.log("control server disabled: could not write \(file.path): \(error)")
-                listener?.cancel()
-                listener = nil
+                shutDown()
             }
         case let .failed(error):
             Self.log("control server disabled: \(error)")
-            listener?.cancel()
-            listener = nil
+            shutDown()
         default:
             break
         }

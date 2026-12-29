@@ -620,6 +620,14 @@ extension WebUIBridge {
                 out["answer"] = a
             }
             if let session = args["toSession"] as? NSNumber { out["to_session"] = session }
+            // What the person has open, sent with their message.
+            if let view = args["view"] as? [String: Any], let kind = view["kind"] as? String {
+                var v: [String: Any] = ["kind": kind]
+                for (key, name) in [("app", "app"), ("title", "title"), ("windowId", "window_id")] {
+                    if let value = view[key] as? String, !value.isEmpty { v[name] = value }
+                }
+                out["view"] = v
+            }
             return ("thread_post", out)
         case "thread.members":
             // The Agents tab asks for each agent's DM summary too (CUA-2266).
@@ -643,6 +651,7 @@ extension WebUIBridge {
             out["name"] = name
             out["agent"] = harness
             if let model = args["model"] as? String, !model.isEmpty { out["model"] = model }
+            if let effort = args["effort"] as? String, !effort.isEmpty { out["effort"] = effort }
             if let standby = args["standby"] as? Bool { out["standby"] = standby }
             if let brief = args["brief"] as? String, !brief.isEmpty { out["brief"] = brief }
             return ("agent_add", out)

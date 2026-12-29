@@ -43,6 +43,13 @@ describe("the timeline", () => {
     expect(rows.map((r) => r.type)).toEqual(["day", "message", "message", "tools", "day", "message"]);
     expect(rows.filter((r) => r.type === "message").map((r) => (r as { showAuthor: boolean }).showAuthor)).toEqual([true, false, false]);
   });
+  it("names the author again after five quiet minutes, and not before", () => {
+    const now = Date.now();
+    const at = (seq: number, min: number) => entry(seq, now - 60 * 60_000 + min * 60_000, CLAUDE, `m${seq}`);
+    const items = foldThread([at(1, 0), at(2, 4), at(3, 10)], { me: ME.id });
+    const rows = buildRows({ items, me: ME.id, live: [], pending: [], tools: [], now, agentName: (h) => h });
+    expect(rows.flatMap((r) => (r.type === "message" ? [r.showAuthor] : []))).toEqual([true, false, true]);
+  });
   it("adds the live agent's words and the messages the machine has not taken at the end, and an answer shows on its card instead", () => {
     const pending = (id: string, kind: string, state: "waiting" | "sending" | "failed") => ({
       id,

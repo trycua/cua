@@ -55,6 +55,24 @@ struct DevicesTests {
         #expect(m.relayOnline["m2"] == true)
     }
 
+    /// Two reads at once (a poll, and the one after a revoke): the older
+    /// one's late answer does not bring the revoked device back.
+    @Test func aLateAnswerDoesNotReplaceANewerOne() async {
+        let relay = RelayAnswering(state: "enrolled")
+        let m = DevicesModel(devices: relay, presence: FixturePresence())
+        m.signedIn = true
+        let (held, release) = AsyncStream.makeStream(of: Void.self)
+        relay.holdNext = held
+        let older = Task { await m.refresh() }
+        while relay.holdNext != nil { await Task.yield() }
+        relay.fixture.current.devices.removeAll { $0.id == "dev_studio" }
+        await m.refresh()
+        #expect(m.deviceStates["dev_studio"] == nil)
+        release.finish()
+        await older.value
+        #expect(m.deviceStates["dev_studio"] == nil)
+    }
+
     @Test func aDeviceAskingIsAnnouncedOnceAndOpensTheSheet() async {
         let m = model()
         var announced: [String] = []
@@ -216,7 +234,17 @@ final class RelayAnswering: DevicesRunning, @unchecked Sendable {
     var state: String
     init(state: String) { self.state = state }
 
-    func snapshot() async throws -> DevicesSnapshot { try await fixture.snapshot() }
+    /// The next `snapshot` reads now and answers once this ends.
+    var holdNext: AsyncStream<Void>?
+
+    func snapshot() async throws -> DevicesSnapshot {
+        let read = try await fixture.snapshot()
+        if let held = holdNext {
+            holdNext = nil
+            for await _ in held {}
+        }
+        return read
+    }
     func enroll() async throws -> DeviceEnrollment { try await fixture.enroll() }
     func checkEnrolled() async -> Bool { await fixture.checkEnrolled() }
     func approve(code: String?, deviceId: String?) async throws {
@@ -296,6 +324,15 @@ struct RelayUsageTests {
         #expect(notice.upgrade == "Upgrade")
         #expect(notice.upgradeUrl?.hasSuffix("/buy/teams?from=plan_limit") == true)
         m.dismissRelayNotice()
+        #expect(m.relayNotice == nil)
+    }
+
+    @Test func aRefusalStaysWithTheAccountItWasFor() {
+        let (m, _) = model(FixtureDevices())
+        m.noteRefusal("relay: You have 5 of 5 computers in use at once on Pro. Close one or upgrade to Teams.")
+        #expect(m.relayNotice != nil)
+        m.signedIn = false
+        m.signedIn = true
         #expect(m.relayNotice == nil)
     }
 

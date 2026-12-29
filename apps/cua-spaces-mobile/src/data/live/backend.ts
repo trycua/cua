@@ -43,7 +43,7 @@ import {
   type ThreadEntry,
   type ThreadPage,
 } from "../thread/protocol";
-import { errorText } from "../../store/network";
+import { errorText, RefusedError } from "../../store/network";
 import { ControlNotAllowedError, NeedsUpdateError, OLD_COMPUTER_REFUSAL } from "../types";
 import type { Backend, Capabilities, InputAction, MachineInfo, SpaceList, StreamTicket, TaskOptions } from "../types";
 import { CoordinateSpace } from "./gen/cua/env/v1/common_pb";
@@ -87,7 +87,7 @@ export function toolJson(contentJson: string, isError: boolean): unknown {
     .filter((p) => p.type === "text")
     .map((p) => p.text ?? "")
     .join("\n");
-  if (isError) throw new Error(text || "the daemon refused");
+  if (isError) throw new RefusedError(text || "the daemon refused");
   try {
     return JSON.parse(text);
   } catch {
@@ -466,12 +466,13 @@ export function createLiveBackend(d: LiveDeps): Backend {
             return;
           case "key": {
             const named = KEYS[a.key];
-            if (named === undefined) return;
+            // One character is the key that types it (Ctrl+C); any other name is not a key here.
+            if (named === undefined && [...a.key].length !== 1) return;
             await c.keyboard({
               action: {
                 case: "press",
                 value: {
-                  key: create(KeyInputSchema, { key: { case: "named", value: named } }),
+                  key: create(KeyInputSchema, { key: named === undefined ? { case: "character", value: a.key } : { case: "named", value: named } }),
                   modifiers: (a.modifiers ?? []).flatMap((m) => (KEYS[m] !== undefined ? [KEYS[m]!] : [])),
                 },
               },

@@ -453,6 +453,39 @@ async fn network_settings_a_provider_cannot_keep_refuse_the_start() {
     }
 }
 
+/// A direct caller asking for `NetworkPreset::None` without also setting
+/// `restrict_network` is refused when the provider cannot restrict the network,
+/// and sends `"restrict_network": true` when it can.
+#[tokio::test]
+async fn network_preset_none_requires_and_sets_restrict_network() {
+    use cua_vmm::network::NetworkSettings;
+    let dir = tempfile::tempdir().unwrap();
+    let without = Fixture::install(dir.path(), "plain", manifest("plain"));
+    let rt_without = runtime(dir.path(), "plain");
+
+    let mut s = spec("s1", Some("plain"));
+    s.network = Some(NetworkSettings::none());
+    s.restrict_network = false;
+    let got = rt_without.start(&s).await;
+    assert!(
+        matches!(&got, Err(RuntimeError::Unsupported { backend, .. }) if backend == "plain"),
+        "{got:?}"
+    );
+    assert_eq!(without.verbs(), ["info"], "the provider was never asked");
+
+    let mut m = manifest("restricted");
+    m["capabilities"]["restrict_network"] = json!(true);
+    let with = Fixture::install(dir.path(), "restricted", m);
+    with.answer("start", running("s1", 3211, 55001));
+    let rt_with = runtime(dir.path(), "restricted");
+
+    s.runtime = Some("restricted".into());
+    rt_with.start(&s).await.unwrap();
+    let (verb, _, req) = with.calls().pop().unwrap();
+    assert_eq!(verb, "start");
+    assert_eq!(req["restrict_network"], json!(true));
+}
+
 #[tokio::test]
 async fn errors_map_to_runtime_errors_with_the_stderr_tail() {
     let dir = tempfile::tempdir().unwrap();

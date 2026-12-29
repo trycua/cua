@@ -2334,11 +2334,10 @@ impl Runtime {
             client,
             ws_headers: vec![],
         };
-        self.inner
-            .envs
-            .lock()
-            .await
-            .insert(name.to_string(), (run, a.clone()));
+        let mut envs = self.inner.envs.lock().await;
+        if run.is_current(&self.incarnation(name)) {
+            envs.insert(name.to_string(), (run, a.clone()));
+        }
         Ok(a)
     }
 

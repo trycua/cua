@@ -1008,7 +1008,12 @@ impl ExternalRuntime {
         if !spec.mounts.is_empty() {
             return Err(self.unsupported("host directories mounted into the guest".into()));
         }
-        if spec.restrict_network && !caps.restrict_network {
+        let wants_restrict = spec.restrict_network
+            || spec
+                .network
+                .as_ref()
+                .is_some_and(|n| n.preset == cua_vmm::network::NetworkPreset::None);
+        if wants_restrict && !caps.restrict_network {
             return Err(self.unsupported("a restricted network".into()));
         }
         if !spec.egress.is_empty() {
@@ -1204,6 +1209,10 @@ impl LocalRuntime for ExternalRuntime {
     ) -> RuntimeResult<(LocalInstance, Option<ImageInfo>)> {
         self.check_spec(spec)?;
         let mut spec = spec.clone();
+        spec.restrict_network |= spec
+            .network
+            .as_ref()
+            .is_some_and(|n| n.preset == cua_vmm::network::NetworkPreset::None);
         spec.ports = spec.ports.iter().map(|p| self.to_guest_port(*p)).collect();
         spec.ports.sort_unstable();
         spec.ports.dedup();

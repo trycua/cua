@@ -78,6 +78,9 @@ public final class WindowDragWatcher: ObservableObject {
     var capturesThumbnails = true
     private let teleport: Teleport
     private var monitor: TeleportWindowDragMonitor?
+    /// Bumped by `stop`: an event still on its way to the main actor then
+    /// belongs to a watch that is over.
+    private var watch: UInt64 = 0
 
     public init(teleport: Teleport) { self.teleport = teleport }
 
@@ -88,13 +91,24 @@ public final class WindowDragWatcher: ObservableObject {
     /// `Teleport.requestWindowDragPermission`) and off macOS.
     public func start() throws {
         guard monitor == nil else { return }
-        let relay = DragRelay { [weak self] e in Task { @MainActor in self?.handle(e) } }
-        monitor = try teleport.startWindowDrag(listener: relay)
+        monitor = try teleport.startWindowDrag(listener: relay())
+    }
+
+    /// Hands events to the main actor for as long as the current watch lasts.
+    func relay() -> DragRelay {
+        let watch = watch
+        return DragRelay { [weak self] e in
+            Task { @MainActor in
+                guard let self, self.watch == watch else { return }
+                self.handle(e)
+            }
+        }
     }
 
     public func stop() {
         monitor?.stop()
         monitor = nil
+        watch &+= 1
         state = WindowDropState()
     }
 

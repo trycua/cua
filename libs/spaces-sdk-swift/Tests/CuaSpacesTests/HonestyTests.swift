@@ -135,6 +135,26 @@ import Testing
         XCTAssertEqual(TranscriptWindow.split(stripped), ["green", "next"])
     }
 
+    /// Every kind of escape sequence goes, whole, and the text around it
+    /// stays: `tput sgr0` ends each styled word with `ESC ( B`, which used to
+    /// leave a stray "B" or "(B" in the transcript.
+    @Test(arguments: [
+        ("\u{1B}[1mbold\u{1B}(B\u{1B}[m text", "bold text"),
+        ("\u{1B}7\u{1B}=a\u{1B}8\u{1B}>b", "ab"),
+        ("\u{1B}#8a\u{1B} Fb", "ab"),
+        ("\u{1B}]0;title\u{07}a", "a"),
+        ("\u{1B}]8;;https://cua.ai\u{1B}\\link\u{1B}]8;;\u{1B}\\", "link"),
+        ("\u{1B}P1;2|junk\u{07}more\u{1B}\\a\u{1B}_apc\u{1B}\\b", "ab"),
+        ("\u{1B}]0;cut\u{1B}[1mbold", "bold"),
+        ("a\u{1B}\nb", "a\nb"),
+        ("a\u{1B}[12", "a"),
+        ("a\u{1B}", "a"),
+    ])
+    func everyEscapeSequenceIsStrippedWhole(_ raw: String, _ plain: String) {
+        #expect(TranscriptWindow.stripANSI(raw) == plain)
+        #expect(AgentOutputParser.strippingANSI(raw) == plain)
+    }
+
     @Test func testOutputPagesCarryACursorAndSayWhenTheyTruncated() async throws {
         let space = try await localSpace()
         let run = try await space.startAgent(prompt: "x")

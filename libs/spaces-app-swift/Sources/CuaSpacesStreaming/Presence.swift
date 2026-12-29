@@ -446,13 +446,19 @@ extension SpacePresenceProtocol {
     public func waitFor(timeoutMs: UInt64, maxEvents: Int = 50,
                         roster: inout PresenceRoster,
                         where matches: (CuaSDK.PresenceEvent) -> Bool) async throws -> CuaSDK.PresenceEvent {
-        let deadline = ContinuousClock.now + .milliseconds(Int64(timeoutMs))
+        let deadline = ContinuousClock.now + .milliseconds(Int64(clamping: timeoutMs))
         for _ in 0..<max(0, maxEvents) {
             let left = deadline - ContinuousClock.now
             guard left > .zero else { break }
             let ms = Double(left.components.seconds) * 1_000
                 + Double(left.components.attoseconds) / 1e15
-            guard let event = try await nextEvent(timeoutMs: UInt64(max(1, ms))) else { break }
+            let next: CuaSDK.PresenceEvent?
+            do {
+                next = try await nextEvent(timeoutMs: UInt64(max(1, ms)))
+            } catch CuaError.Timeout {
+                break
+            }
+            guard let event = next else { break }
             _ = roster.apply(event: event)
             if matches(event) { return event }
         }

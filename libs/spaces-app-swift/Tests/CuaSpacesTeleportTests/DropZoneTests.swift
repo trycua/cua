@@ -56,6 +56,34 @@ import Testing
         XCTAssertEqual(commits.count, 1)
     }
 
+    /// The drag events reach the main actor a moment after they happen. One
+    /// that lands after `stop()` neither commits nor leaves a drag on screen.
+    @Test func anEventThatLandsAfterStopIsIgnored() async throws {
+        let watcher = WindowDragWatcher(teleport: try Cua.embedded().teleport())
+        watcher.capturesThumbnails = false
+        watcher.registerZone("local:dev") { CGRect(x: 100, y: 100, width: 200, height: 120) }
+        var commits = 0
+        watcher.onCommit = { _ in commits += 1 }
+        let w = TeleportWindow(windowId: 7, pid: 70, appName: "Visual Studio Code", title: "main.rs", bundlePath: nil)
+        let start = TeleportWindowDragEvent(phase: "start", x: 150, y: 150, window: w, app: vscode)
+        let end = TeleportWindowDragEvent(phase: "end", x: 150, y: 150, window: nil, app: nil)
+
+        let old = watcher.relay()
+        old.onEvent(event: start)
+        old.onEvent(event: end)
+        old.onEvent(event: start)
+        watcher.stop()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(commits == 0 && !watcher.state.active)
+
+        // Watching again works.
+        let new = watcher.relay()
+        new.onEvent(event: start)
+        new.onEvent(event: end)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(commits == 1)
+    }
+
     /// The pane shows another Space and SwiftUI keeps the zone's view: a
     /// window dropped there goes to the Space on screen, and a zone that is
     /// gone takes nothing.

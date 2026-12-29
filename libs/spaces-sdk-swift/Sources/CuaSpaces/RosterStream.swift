@@ -176,7 +176,10 @@ public final class RosterStream: AsyncSequence, Sendable {
                         if rotateUnwatched > 0 {
                             let unwatched = snapshots.indices.filter { !wanted.contains(snapshots[$0].id) }
                             if !unwatched.isEmpty {
-                                for step in 0..<Swift.min(rotateUnwatched, unwatched.count) {
+                                // Never the policy's own number, which may be `.max`
+                                // ("all of them") and overflow the cursor.
+                                let batch = Swift.min(rotateUnwatched, unwatched.count)
+                                for step in 0..<batch {
                                     let index = unwatched[(rotationCursor + step) % unwatched.count]
                                     if let detail = try? await space.run(snapshots[index].id)
                                         .status(tail: tail) {
@@ -185,7 +188,7 @@ public final class RosterStream: AsyncSequence, Sendable {
                                         trips += 1
                                     }
                                 }
-                                rotationCursor = (rotationCursor + rotateUnwatched) % unwatched.count
+                                rotationCursor = (rotationCursor + batch) % unwatched.count
                             }
                         }
                         var changed: Set<RunID> = []

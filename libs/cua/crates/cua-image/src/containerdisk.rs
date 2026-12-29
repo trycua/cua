@@ -23,6 +23,7 @@ use crate::media_types::{
     CONTAINER_DISK_PATH, CONTAINER_DISK_UID, OCI_LAYER_GZIP, is_vm_media_type,
 };
 use crate::registry::RegistryClient;
+use crate::untar::Untar;
 
 /// Open a layer file, transparently gunzipping it (by magic bytes). `read`
 /// counts the layer's bytes consumed so far.
@@ -112,6 +113,16 @@ fn cached(dir: &Path, disk: &Path) -> bool {
     Admission::recorded(dir).is_some_and(|was| Admission::of(disk).is_ok_and(|now| now == was))
 }
 
+/// [`cached`], marked as used. Looked at again after the mark: a cache
+/// cleanup moves the disk away before it looks at the mark once more, so one
+/// of the two sees the other.
+fn reuse(dir: &Path, disk: &Path) -> bool {
+    cached(dir, disk) && {
+        cua_vmm::disk::mark_used(dir);
+        cached(dir, disk)
+    }
+}
+
 /// [`cached`], settling an entry that is not, under its lock: a disk from
 /// before admissions were recorded is admitted now, one that is refused is
 /// deleted, and one that is not the file recorded is pulled again (over it).
@@ -148,8 +159,8 @@ pub fn extract_disk(layer: &Path, dest: &Path) -> Result<bool> {
 
 /// [`extract_disk`], counting the layer bytes read into `read`.
 fn extract_disk_counting(layer: &Path, dest: &Path, read: Arc<AtomicU64>) -> Result<bool> {
-    let mut archive = tar::Archive::new(open_layer(layer, read)?);
-    for entry in archive.entries()? {
+    let mut tar = Untar::new(open_layer(layer, read)?);
+    for entry in tar.entries()? {
         let mut entry = entry?;
         if entry.header().entry_type().is_file() && is_disk_entry(&entry.path()?) {
             cua_vmm::disk::ensure_space(
@@ -254,22 +265,17 @@ pub async fn pull(
     let (pinned, manifest, digest) = client.resolve_platform(reference, arch).await?;
     let dir = cache.disk_dir(&digest)?;
     let disk = dir.join("disk.qcow2");
-    if cached(&dir, &disk) {
-        cache.record_ref(reference, &digest)?;
-        cua_vmm::disk::mark_used(&dir);
-        return Ok(disk);
-    }
     let lock_path = dir.join(".lock");
-    let (dir_done, disk_done) = (dir.clone(), disk.clone());
-    let Some(_lock) = CacheLock::acquire(
-        &lock_path,
-        move || cached(&dir_done, &disk_done),
-        LOCK_STALE,
-    )
-    .await?
-    else {
-        cua_vmm::disk::mark_used(&dir);
-        return Ok(disk);
+    let _lock = loop {
+        if reuse(&dir, &disk) {
+            cache.record_ref(reference, &digest)?;
+            return Ok(disk);
+        }
+        if let Some(lock) =
+            CacheLock::acquire(&lock_path, || cached(&dir, &disk), LOCK_STALE).await?
+        {
+            break lock;
+        }
     };
     if settle(&dir, &disk)? {
         cua_vmm::disk::mark_used(&dir);
@@ -464,6 +470,26 @@ impl cua_vmm::DiskResolver for ContainerDiskResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_of_any_size_is_not_read_into_memory() {
+        let d = tempfile::tempdir().unwrap();
+        let layer = d.path().join("layer.tar");
+        let mut h = tar::Header::new_gnu();
+        h.set_path("long").unwrap();
+        h.set_entry_type(tar::EntryType::GNULongName);
+        h.set_size(256 << 20);
+        h.set_cksum();
+        let mut f = std::fs::File::create(&layer).unwrap();
+        f.write_all(h.as_bytes()).unwrap();
+        // Zeros that take no space.
+        f.set_len(512 + (256 << 20)).unwrap();
+        let read = Arc::new(AtomicU64::new(0));
+        let r = extract_disk_counting(&layer, &d.path().join("disk"), read.clone());
+        assert!(r.is_err());
+        let read = read.load(Ordering::Relaxed);
+        assert!(read < 16 << 20, "{read} bytes");
+    }
 
     #[tokio::test]
     async fn a_pull_reports_one_fraction_over_download_then_extraction() {

@@ -167,6 +167,27 @@ async fn a_damaged_cached_layer_is_downloaded_again() {
         }
     }
 
+    // The archive another runtime loads, which checks each digest.
+    let (archived, blob) = cache("archive", &layer, zeros(&layer));
+    let out = dir.path().join("image.tar");
+    match rootfs::pull_oci_archive(&client, &archived, &app, "amd64", &out).await {
+        Ok(_) if std::fs::read(&blob).unwrap() == layer => {}
+        Ok(_) => failed.push("archive, zeros: packed as it was".into()),
+        Err(e) => failed.push(format!("archive, zeros: {e}")),
+    }
+
+    // A layer taken from the cache is in use: the cleanup goes by its age.
+    let (used, blob) = cache("used", &layer, layer.clone());
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    cua_vmm::disk::mark_used_at(&blob, old);
+    rootfs::pull_layers(&client, &used, &app, "amd64")
+        .await
+        .unwrap();
+    let at = cua_vmm::disk::last_used(&blob).unwrap();
+    if at.elapsed().unwrap_or_default() > std::time::Duration::from_secs(3600) {
+        failed.push("layers, used: not marked".into());
+    }
+
     cua_vmm::disk::set_probe(None);
     server.abort();
     assert!(failed.is_empty(), "{failed:#?}");

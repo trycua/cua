@@ -299,7 +299,8 @@ impl BlockCache {
     }
 
     /// Fetches block `block` of `key@version` into the cache unless it is
-    /// there or on its way. Concurrent callers share one fetch.
+    /// there or on its way. Concurrent callers share one fetch. A block this
+    /// disk cannot keep (it is full, say) is no error: the store has it.
     pub async fn ensure(
         &self,
         backend: &dyn Backend,
@@ -328,7 +329,10 @@ impl BlockCache {
                     self.prefetched
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 }
-                self.insert(&id, &bytes)
+                if let Err(e) = self.insert(&id, &bytes) {
+                    tracing::warn!(error = %e, "drive: a block could not be cached");
+                }
+                Ok(())
             })
             .await
             .clone();
@@ -369,8 +373,9 @@ impl BlockCache {
                     let id = self.ensure(backend, key, version, block, false).await?;
                     match self.read_cached(&id, within, take) {
                         Some(b) => b,
-                        // Evicted between the fetch and the read (a tiny
-                        // cache under pressure): read the range directly.
+                        // Not kept, or evicted between the fetch and the
+                        // read (a tiny cache under pressure): read the range
+                        // directly.
                         None => backend.get_range(key, version, pos, take).await?,
                     }
                 }
@@ -487,6 +492,25 @@ mod tests {
     fn only_block(dir: &Path) -> PathBuf {
         let sub = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
         fs::read_dir(sub).unwrap().next().unwrap().unwrap().path()
+    }
+
+    /// The store has the file: a cache that cannot take a block (a full disk,
+    /// a folder that cannot be made) is no reason not to read it.
+    #[tokio::test]
+    async fn a_cache_that_cannot_be_written_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path().join("data"));
+        let m = b
+            .put("x", b"hello".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let c = BlockCache::open(dir.path().join("cache"), MIN_CAPACITY).unwrap();
+        // A file where the block's folder goes.
+        let block = c.path(&block_id(&b.identity(), "x", &m.version, 0));
+        fs::write(block.parent().unwrap(), b"").unwrap();
+        let got = c.read(&b, "x", &m.version, m.size, 1, 3).await.unwrap();
+        assert_eq!(got, b"ell");
+        assert_eq!(c.stats().blocks, 0);
     }
 
     /// A crash can leave a block's file cut short, and a cleaner can remove

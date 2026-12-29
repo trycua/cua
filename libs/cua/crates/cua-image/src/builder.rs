@@ -20,6 +20,7 @@ use cua_vmm::{
     Arch, ExecRequest, GuestExec, ImageSource, Probe, Runtime, SshAccess, SshExec, StartSpec,
 };
 
+use crate::cache::{CacheLock, LOCK_STALE};
 use crate::error::{ImageError, Result};
 use crate::layout::PackedImage;
 use crate::registry::RegistryClient;
@@ -243,6 +244,16 @@ impl BuildOptions {
     }
 }
 
+/// Makes `out_dir` and holds its lock for the time of a build, which may put
+/// nothing there for hours: the cache cleanup would take it for an old one.
+fn claim_output(out_dir: &Path) -> Result<CacheLock> {
+    let lock = CacheLock::try_acquire(&out_dir.join(".lock"), LOCK_STALE)?;
+    lock.ok_or_else(|| ImageError::Build {
+        step: "prepare".into(),
+        detail: format!("another build is writing to {}", out_dir.display()),
+    })
+}
+
 struct Clock {
     start: Instant,
     last: Instant,
@@ -293,7 +304,7 @@ pub async fn build_vm(
         "build a VM image",
     )
     .map_err(cua_vmm::VmmError::from)?;
-    std::fs::create_dir_all(&opts.out_dir)?;
+    let _claim = claim_output(&opts.out_dir)?;
     let key = cua_vmm::cloudinit::ensure_ssh_key(
         &cua_vmm::host::cua_home().join("build").join("id_ed25519"),
     )
@@ -385,7 +396,7 @@ pub async fn build_container(
         "build a container image",
     )
     .map_err(cua_vmm::VmmError::from)?;
-    std::fs::create_dir_all(&opts.out_dir)?;
+    let _claim = claim_output(&opts.out_dir)?;
     let name = format!("cua-build-ctr-{:x}", std::process::id());
     let platform = format!("linux/{}", opts.arch.oci());
     rt.ensure_image(base, Some(&platform)).await?;
@@ -633,6 +644,28 @@ pub async fn build_container_into_engine(
 mod tests {
     use super::*;
     use crate::spec::{ImageRecipe, ImageResource};
+
+    /// The lock tells the cache cleanup, and another build, to keep off.
+    #[tokio::test]
+    async fn a_build_holds_the_lock_of_its_output() {
+        let d = tempfile::tempdir().unwrap();
+        let qemu = cua_vmm::qemu::QemuRuntime::new(cua_vmm::qemu::QemuConfig {
+            root: d.path().join("qemu"),
+            ..Default::default()
+        });
+        let opts = BuildOptions::new(d.path().join("out"));
+        let lock = opts.out_dir.join(".lock");
+        let other = CacheLock::try_acquire(&lock, LOCK_STALE);
+        let other = other.unwrap().unwrap();
+        let e = build_vm(&qemu, &d.path().join("none"), &[], &opts).await;
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("another build"), "{e}");
+        drop(other);
+        let mine = claim_output(&opts.out_dir).unwrap();
+        assert!(lock.exists());
+        drop(mine);
+        assert!(!lock.exists());
+    }
 
     #[test]
     fn spec_maps_to_ordered_steps() {

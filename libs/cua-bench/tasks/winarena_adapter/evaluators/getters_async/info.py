@@ -26,22 +26,28 @@ async def get_vm_window_size(session, config: Dict[str, Any]) -> Optional[Dict[s
     raise NotImplementedError("vm_window_size is not available through the session")
 
 
-async def get_vm_wallpaper(session, config: Dict[str, Any]) -> Optional[bytes]:
-    """Get the current wallpaper image.
+async def get_vm_wallpaper(session, config: Dict[str, Any]) -> Optional[str]:
+    """Save the current wallpaper image locally.
+
+    Config:
+        dest (str): Local file name
 
     Returns:
-        Wallpaper image as bytes, or None
+        Path of the local copy, or None if there is no wallpaper image
     """
     result = await run_powershell(
         session, "(Get-ItemProperty 'HKCU:\\Control Panel\\Desktop' -Name Wallpaper).Wallpaper"
     )
+    if result["exit_code"] != 0:
+        raise RuntimeError(f"cannot read the wallpaper setting: {result['stderr']}")
 
-    if result["exit_code"] == 0 and result["stdout"]:
-        wallpaper_path = result["stdout"].strip()
-        if wallpaper_path:
-            return await session.read_bytes(wallpaper_path)
-
-    return None
+    wallpaper_path = result["stdout"].strip()
+    content = await session.read_bytes(wallpaper_path) if wallpaper_path else None
+    if content is None:
+        return None
+    local_path = session.new_file(require(config, "dest"))
+    local_path.write_bytes(content)
+    return str(local_path)
 
 
 async def get_list_directory(session, config: Dict[str, Any]) -> Optional[List[str]]:

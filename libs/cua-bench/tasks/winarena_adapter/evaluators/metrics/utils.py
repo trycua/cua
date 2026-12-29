@@ -3,8 +3,10 @@ import functools
 import itertools
 import logging
 import operator
+import posixpath
 import re
 import zipfile
+from numbers import Number
 from typing import (
     Any,
     Callable,
@@ -55,6 +57,27 @@ _sheet_name_selector = lxml.cssselect.CSSSelector("oo|sheets>oo|sheet", namespac
 _sparklines_selector = lxml.cssselect.CSSSelector("x14|sparkline", namespaces=_xlsx_ns_mapping)
 
 
+_RELATIONSHIPS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def _open_sheet(book: zipfile.ZipFile, sheet_name: str) -> Optional[_Element]:
+    """The XML of a worksheet; None if the book has no such sheet.
+
+    The file of a sheet is named by the workbook's relationships. Its number is
+    neither the ``sheetId`` nor the position once sheets were added or moved.
+    """
+    workbook = lxml.etree.fromstring(book.read("xl/workbook.xml"))
+    ids = {
+        sh.get("name"): sh.get(f"{{{_RELATIONSHIPS}}}id") for sh in _sheet_name_selector(workbook)
+    }
+    if sheet_name not in ids:
+        return None
+    relationships = lxml.etree.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+    targets = {rel.get("Id"): rel.get("Target") for rel in relationships}
+    part = posixpath.normpath(posixpath.join("/xl", targets[ids[sheet_name]])).lstrip("/")
+    return lxml.etree.fromstring(book.read(part))
+
+
 def load_sparklines(xlsx_file: str, sheet_name: str) -> Dict[str, str]:
     #  function load_sparklines {{{ #
     """
@@ -72,13 +95,10 @@ def load_sparklines(xlsx_file: str, sheet_name: str) -> Dict[str, str]:
     # read xlsx
     try:
         with zipfile.ZipFile(xlsx_file, "r") as z_f:
-            with z_f.open("xl/workbook.xml") as f:
-                workbook_database: _Element = lxml.etree.fromstring(f.read())
-                sheets: List[_Element] = _sheet_name_selector(workbook_database)
-                sheet_names: Dict[str, str] = {sh.get("name"): sh.get("sheetId") for sh in sheets}
-            with z_f.open("xl/worksheets/sheet{:}.xml".format(sheet_names[sheet_name])) as f:
-                sheet: _Element = lxml.etree.fromstring(f.read())
-                sparklines: List[_Element] = _sparklines_selector(sheet)
+            sheet = _open_sheet(z_f, sheet_name)
+            if sheet is None:
+                return {}
+            sparklines: List[_Element] = _sparklines_selector(sheet)
     except zipfile.BadZipFile:
         return {}
 
@@ -162,7 +182,7 @@ def load_charts(xlsx_file: Workbook, sheet_name: str, **options) -> Dict[str, An
             info["anchor"] = [
                 ch.anchor.editAs,
                 ch.anchor._from.col,
-                ch.anchor.to.row,
+                ch.anchor._from.row,
                 ch.anchor.to.col,
                 ch.anchor.to.row,
             ]
@@ -306,32 +326,32 @@ def read_cell_value(xlsx_file: str, sheet_name: str, coordinate: str) -> Any:
     #  read_cell_value {{{ #
     try:
         with zipfile.ZipFile(xlsx_file, "r") as z_f:
+            shared_strs: List[str] = []
             try:
                 with z_f.open("xl/sharedStrings.xml") as f:
                     shared_str_xml: _Element = lxml.etree.fromstring(f.read())
                     str_elements: List[_Element] = _shared_str_selector(shared_str_xml)
-                    shared_strs: List[str] = [
-                        "".join(t.text for t in _shared_str_value_selector(elm))
+                    shared_strs = [
+                        "".join(t.text or "" for t in _shared_str_value_selector(elm))
                         for elm in str_elements
                     ]
             except Exception:
                 logger.debug("Read shared strings error: %s", xlsx_file)
 
-            with z_f.open("xl/workbook.xml") as f:
-                workbook_database: _Element = lxml.etree.fromstring(f.read())
-                sheets: List[_Element] = _sheet_name_selector(workbook_database)
-                sheet_names: Dict[str, str] = {sh.get("name"): sh.get("sheetId") for sh in sheets}
-
-            with z_f.open("xl/worksheets/sheet{:}.xml".format(sheet_names[sheet_name])) as f:
-                sheet: _Element = lxml.etree.fromstring(f.read())
-                cells: List[_Element] = lxml.cssselect.CSSSelector(
-                    'oo|row>oo|c[r="{:}"]'.format(coordinate), namespaces=_xlsx_ns_mapping
-                )(sheet)
-                if len(cells) == 0:
-                    return None
-                cell: _Element = cells[0]
+            sheet = _open_sheet(z_f, sheet_name)
+            if sheet is None:
+                return None
+            cells: List[_Element] = lxml.cssselect.CSSSelector(
+                'oo|row>oo|c[r="{:}"]'.format(coordinate), namespaces=_xlsx_ns_mapping
+            )(sheet)
+            if len(cells) == 0:
+                return None
+            cell: _Element = cells[0]
     except zipfile.BadZipFile:
         return None
+
+    if cell.get("t") == "inlineStr":
+        return "".join(t.text or "" for t in _shared_str_value_selector(cell))
 
     cell: Dict[str, str] = xmltodict.parse(
         lxml.etree.tostring(cell, encoding="unicode"),
@@ -346,7 +366,7 @@ def read_cell_value(xlsx_file: str, sheet_name: str, coordinate: str) -> Any:
             return shared_strs[int(cell["c"]["v"])]
         if cell["c"]["@t"] == "str":
             return cell["c"]["v"]
-    except (KeyError, ValueError):
+    except (IndexError, KeyError, ValueError):
         return None
     #  }}} read_cell_value #
 
@@ -367,26 +387,31 @@ def read_cell_value(xlsx_file: str, sheet_name: str, coordinate: str) -> Any:
 def _read_cell_style(
     style_name: str, cell: Cell, diff_style: Optional[DifferentialStyle] = None
 ) -> Any:
+    # A differential style leaves out what it does not change.
+    font = (diff_style.font if diff_style is not None else None) or cell.font
+    number_format = diff_style.numFmt if diff_style is not None else None
     if style_name == "number_format":
         return (
-            (cell.number_format if diff_style is None else diff_style.numFmt.formatCode)
+            (cell.number_format if number_format is None else number_format.formatCode)
             if cell.value is not None and cell.data_type == "n"
             else None
         )
     elif style_name == "font_name":
-        return (diff_style or cell).font.name if cell.value is not None else None
+        return font.name if cell.value is not None else None
     elif style_name == "font_family":
-        return (diff_style or cell).font.family if cell.value is not None else None
+        return font.family if cell.value is not None else None
     elif style_name == "font_color":
-        return (diff_style or cell).font.color.rgb if cell.value is not None else None
+        if cell.value is None or font.color is None:
+            return None
+        return font.color.rgb
     elif style_name == "font_bold":
-        return (diff_style or cell).font.bold if cell.value is not None else None
+        return font.bold if cell.value is not None else None
     elif style_name == "font_italic":
-        return (diff_style or cell).font.italic if cell.value is not None else None
+        return font.italic if cell.value is not None else None
     elif style_name == "font_underline":
-        return (diff_style or cell).font.underline if cell.value is not None else None
+        return font.underline if cell.value is not None else None
     elif style_name == "font_size":
-        return (diff_style or cell).font.size if cell.value is not None else None
+        return font.size if cell.value is not None else None
     elif style_name == "fill_type":
         try:
             return (diff_style or cell).fill.tagname
@@ -472,7 +497,7 @@ def load_xlsx_styles(
                 )
                 for m in absolute_range_match:
                     logger.debug("Absolute ranges: %s", repr(m))
-                    if m[2] is None and m[3] is None:
+                    if not m[2]:  # one cell: findall gives "" for the missing end
                         arguments.append(
                             read_cell_value(
                                 book_name, sheet_name, coordinate="{:}{:}".format(m[0], m[1])
@@ -633,6 +658,11 @@ def _multicellrange_containsby(
     return all(r in superset_candidate for r in subset_candidate)
 
 
+def _ordered(a: Any, b: Any) -> bool:
+    """Whether ``a < b`` means something."""
+    return (isinstance(a, Number) and isinstance(b, Number)) or type(a) is type(b) is not type(None)
+
+
 def _match_value_to_rule(value: V, rule: Dict[str, Union[str, V]]) -> bool:
     """
     Args:
@@ -646,6 +676,18 @@ def _match_value_to_rule(value: V, rule: Dict[str, Union[str, V]]) -> bool:
     Returns:
         bool
     """
+
+    # An empty cell, or text where a number belongs, is a wrong value. It is not
+    # a reason to give up grading.
+    ref = rule["ref"]
+    if rule["method"].startswith(("re", "str_")) and not isinstance(value, str):
+        return False
+    if rule["method"] in {"le", "lt", "ge", "gt"} and not _ordered(value, ref):
+        return False
+    if rule["method"].startswith("range.") and not _ordered(value, ref[0]):
+        return False
+    if rule["method"] == "spreadsheet_range" and value is None:
+        return False
 
     if rule["method"].startswith("re"):  # re.FLAGs
         flags: List[str] = rule["method"].split(".")[1:]

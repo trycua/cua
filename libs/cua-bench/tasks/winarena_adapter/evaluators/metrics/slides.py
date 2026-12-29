@@ -49,9 +49,12 @@ def check_image_stretch_and_center(modified_ppt, original_ppt):
     the_image = original_slide_images[0]
 
     # Get the images that modified in width and height
+    the_modified_image = None
     for modified_image in modified_slide_images:
         if the_image.image.blob == modified_image.image.blob:
             the_modified_image = modified_image
+    if the_modified_image is None:
+        return 0.0
 
     if (
         abs(the_modified_image.width - original_pres.slide_width) > Inches(0.5)
@@ -98,6 +101,7 @@ def check_slide_numbers_color(pptx_file_path):
                     # "SlidePlaceholder" is the name of the placeholder in the master slide
                     font_color = get_master_placeholder_color(presentation)
                     return 1 if font_color is not None and is_red_color(font_color) else 0
+    return 0
 
 
 # import numpy as np
@@ -592,5 +596,7 @@ def check_auto_saving_time(pptx_file, rules):
 
     except ET.ParseError as e:
         logger.error(f"Error parsing XML: {e}")
+        return 0
     except FileNotFoundError:
         logger.error(f"File not found: {pptx_file}")
+        return 0

@@ -1,0 +1,477 @@
+"""The image scripts keep to their own files, processes and inputs.
+
+Runs the real scripts, or the block of one under test, with fake tools on
+PATH: no root, network, VM or container.
+"""
+
+from __future__ import annotations
+
+import bz2
+import gzip
+import hashlib
+import http.client
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import types
+import unittest
+import unittest.mock
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+IMAGES = Path(__file__).resolve().parents[3]
+LOG = 'printf "%s %s\\n" "${0##*/}" "$*" >>"$TMP_DIR/log"\n'
+
+
+def load(path: Path) -> types.ModuleType:
+    loader = importlib.machinery.SourceFileLoader(re.sub(r"\W", "_", path.stem), str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class ScriptCase(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.env = {
+            **os.environ,
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "TMP_DIR": str(self.tmp),
+            "HOME": str(self.tmp),
+        }
+
+    def stub(self, name: str, body: str) -> None:
+        path = self.bin / name
+        path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+
+    def run_cmd(self, *cmd: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd, env={**self.env, **env}, capture_output=True, text=True, timeout=40
+        )
+
+    def log(self) -> str:
+        path = self.tmp / "log"
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+class GvisorBuild(ScriptCase):
+    """runtime-gvisor/build.sh mounts the host's /dev inside its work directory."""
+
+    # A mount is a line in $TMP_DIR/mounts; the bind mount of /dev shows a
+    # file that stands for the host's devices.
+    MOUNTS = {
+        "mount": 'for t; do :; done\nmkdir -p "$t"; echo "$t" >>"$TMP_DIR/mounts"\n'
+        'case "$*" in *--bind*) echo host >"$t/host-device" ;; esac\n'
+        'case "$t" in */root) mkdir -p "$t/dev" "$t/etc" ;; esac\n',
+        "mountpoint": 'for t; do :; done\ngrep -qxF -- "$t" "$TMP_DIR/mounts" 2>/dev/null\n',
+        "umount": """[ -z "${STUCK:-}" ] || exit 32
+recursive=0; [ "$1" != -R ] || { recursive=1; shift; }
+for t; do
+  if grep -qF -- "$t/" "$TMP_DIR/mounts"; then
+    [ "$recursive" = 1 ] || { echo "umount: $t: target is busy" >&2; exit 32; }
+  fi
+  # What was mounted is no longer seen there, and still exists
+  rm -f "$t/dev/host-device"; echo "$t" >>"$TMP_DIR/unmounted"
+  python3 - "$TMP_DIR/mounts" "$t" <<'PY'
+import sys
+path, gone = sys.argv[1:]
+left = [m for m in open(path).read().splitlines() if m != gone and not m.startswith(gone + "/")]
+open(path, "w").write("".join(m + "\\n" for m in left))
+PY
+done
+""",
+        # Says so when it reaches the host's devices
+        "rm": """for t; do
+  [ ! -e "$t/root/dev/host-device" ] || echo "deleted the host's /dev" >>"$TMP_DIR/log"
+done
+args=(); for a; do [ "$a" = --one-file-system ] || args+=("$a"); done
+exec /bin/rm "${args[@]}"
+""",
+    }
+
+    def build(self, **env: str) -> subprocess.CompletedProcess[str]:
+        for name, body in self.MOUNTS.items():
+            self.stub(name, body)
+        for name in ("udevadm", "sync"):
+            self.stub(name, "exit 0\n")
+        self.stub("id", "echo 0\n")
+        self.stub("losetup", LOG + 'case "$*" in *--find*) echo /dev/loop9 ;; esac\n')
+        self.stub("sha512sum", 'exec shasum -a 512 "$@"\n')
+        self.stub("chroot", LOG + "exit 1\n")  # the step that fails while everything is mounted
+        served = self.tmp / "served"
+        served.mkdir()
+        (served / "base").write_bytes(gzip.compress(b"disk"))
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as tar:
+            for name in ("runsc", "gvisor-bin/gvisor_sentry"):
+                tar.addfile(tarfile.TarInfo(name), io.BytesIO())
+        (served / "gvisor").write_bytes(bz2.compress(data.getvalue()))
+        self.stub(
+            "curl",
+            'while [ $# -gt 0 ]; do [ "$1" != -o ] || { out="$2"; shift; }; url="$1"; shift; done\n'
+            'cp "$TMP_DIR/served/${url##*/}" "$out"\n',
+        )
+        recipe = self.tmp / "recipe"
+        recipe.mkdir()
+        shutil.copy(IMAGES / "runtime-gvisor/build.sh", recipe)
+        pins = (IMAGES / "runtime-gvisor/versions.env").read_text(encoding="utf-8")
+        for key, name in (("BASE", "base"), ("GVISOR", "gvisor")):
+            digest = hashlib.sha512((served / name).read_bytes()).hexdigest()
+            pins += f"\n{key}_URL_amd64=https://example.com/{name}\n{key}_SHA512_amd64={digest}\n"
+        (recipe / "versions.env").write_text(pins, encoding="utf-8")
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        return self.run_cmd(
+            "bash",
+            str(recipe / "build.sh"),
+            "amd64",
+            str(self.tmp / "out"),
+            TMPDIR=str(self.work),
+            **env,
+        )
+
+    def test_a_failed_build_unmounts_everything_before_it_deletes(self) -> None:
+        res = self.build()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("chroot", self.log(), res.stderr)
+        self.assertNotIn("deleted the host's /dev", self.log())
+        self.assertEqual((self.tmp / "mounts").read_text(), "")
+        self.assertIn("losetup -d /dev/loop9", self.log())
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_nothing_is_deleted_while_a_mount_is_stuck(self) -> None:
+        res = self.build(STUCK="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("deleted the host's /dev", self.log())
+        self.assertIn("still mounted", res.stderr)
+        self.assertEqual(len(list(self.work.iterdir())), 1)
+
+
+class GvisorPush(ScriptCase):
+    @unittest.skipUnless(
+        sys.platform == "darwin", "bash 3.2 (macOS) only: later versions accept it"
+    )
+    def test_push_works_without_a_registry_config(self) -> None:
+        recipe = self.tmp / "libs/images/runtime-gvisor"
+        recipe.mkdir(parents=True)
+        for name in ("push.sh", "versions.env"):
+            shutil.copy(IMAGES / "runtime-gvisor" / name, recipe)
+        guard = self.tmp / "scripts/images/check-tag-safety.sh"
+        guard.parent.mkdir(parents=True)
+        guard.write_text("#!/bin/sh\n", encoding="utf-8")
+        guard.chmod(0o755)
+        self.stub("oras", LOG)
+        version = re.search(r"(?m)^RUNTIME_VERSION=(\S+)", (recipe / "versions.env").read_text())
+        assert version
+        out = self.tmp / "out"
+        out.mkdir()
+        disk = f"runtime-gvisor-{version.group(1)}-arm64.raw.gz"
+        (out / disk).write_bytes(b"disk")
+        (out / f"{disk}.sha256").write_text(f"{hashlib.sha256(b'disk').hexdigest()}  {disk}\n")
+        env = {"REGISTRY_CONFIG": ""}
+        res = self.run_cmd("/bin/bash", str(recipe / "push.sh"), version.group(1), str(out), **env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("oras push ghcr.io/", self.log())
+
+
+class MacosVms(ScriptCase):
+    """The macOS gates only stop and delete the VM, and end the process, of their own run."""
+
+    LUME = (
+        LOG
+        + """
+case "$1" in
+  clone) [ -z "${CLONE_FAILS:-}" ] || { echo "VM already exists" >&2; exit 1; } ;;
+  get) echo '{"memorySize": 1, "status": "stopped"}' ;;
+  run)
+    # As a detached run: a process that goes on, and its PID
+    nohup "$TMP_DIR/lume-vm" run "$@" >/dev/null 2>&1 &
+    echo $! >"$TMP_DIR/own-pid"
+    echo "Started 'vm' in the background (PID $!)."
+    exit "${RUN_STATUS:-0}" ;;
+  ssh) exit 1 ;;
+esac
+"""
+    )
+
+    def gate(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        self.stub("lume", self.LUME)
+        self.stub("sleep", "exit 0\n")
+        vm = self.tmp / "lume-vm"
+        vm.write_text(
+            "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12; do /bin/sleep 1; done\n",
+            encoding="utf-8",
+        )
+        vm.chmod(0o755)
+        return self.run_cmd(
+            "bash",
+            str(IMAGES / "macos/dev-image-gate.sh"),
+            "--base-vm",
+            "base",
+            "--out",
+            str(self.tmp / "out"),
+            *args,
+            CUA_LUME_BIN=str(self.bin / "lume"),
+            CUA_LUME_STORAGE="",
+            **env,
+        )
+
+    def test_an_existing_vm_of_that_name_is_left_alone(self) -> None:
+        res = self.gate("--name", "mine", CLONE_FAILS="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("lume clone", self.log())
+        self.assertNotIn("lume stop", self.log())
+        self.assertNotIn("lume delete", self.log())
+
+    def test_only_the_process_of_this_run_is_ended(self) -> None:
+        # Another VM, whose name contains this one's
+        name = f"gate-{os.getpid()}"
+        (self.tmp / "lume").mkdir()
+        other_bin = self.tmp / "lume" / "lume"
+        other_bin.write_text(
+            "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12; do /bin/sleep 1; done\n"
+        )
+        other_bin.chmod(0o755)
+        other = subprocess.Popen([str(other_bin), "run", "--display", "none", f"other-{name}-2"])
+        try:
+            res = self.gate("--name", name)
+            self.assertNotEqual(res.returncode, 0)  # the fake guest never answers
+            self.assertIn("lume delete", self.log(), res.stderr)
+            time.sleep(0.3)
+            self.assertIsNone(other.poll(), "ended the process of another VM")
+            own = (self.tmp / "own-pid").read_text().strip()
+            state = subprocess.run(
+                ["ps", "-o", "stat=", "-p", own], capture_output=True, text=True
+            ).stdout.strip()
+            self.assertIn(state[:1], ("", "Z"), "its own process still runs")
+        finally:
+            other.terminate()
+            other.wait()
+
+    def test_build_and_input_gate_use_the_same_rules(self) -> None:
+        for name in ("build.sh", "dev-image-gate.sh", "live-input-gate.sh"):
+            text = (IMAGES / "macos" / name).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"pgrep -f \"lume run", name)
+            self.assertIn("end_lume_run", text, name)
+        build = (IMAGES / "macos/build.sh").read_text(encoding="utf-8")
+        cleanup = build[build.index("cleanup() {") :]
+        self.assertLess(cleanup.index('[ "$CREATED" = 1 ] || return 0'), cleanup.index("lume stop"))
+        self.assertLess(cleanup.index("\n}\n"), cleanup.index("\nCREATED=1\n"))
+
+    def test_doctor_arguments_reach_the_guest_as_given(self) -> None:
+        self.stub(
+            "lume",
+            'printf "%s\\0" "$@" >>"$TMP_DIR/lume-args"\ncase "$*" in *http_code*) echo 204 ;; esac\n',
+        )
+        expect = "audio=a b; touch 'x' $HOME"
+        self.run_cmd(
+            "bash",
+            str(IMAGES / "macos/doctor-gate.sh"),
+            "--vm",
+            "vm",
+            "--out",
+            str(self.tmp / "out"),
+            "--expect",
+            expect,
+        )
+        commands = (self.tmp / "lume-args").read_bytes().decode().split("\0")
+        doctor = next(c for c in commands if "cua-spacesd doctor" in c)
+        words = shlex.split(doctor)
+        self.assertEqual(words[words.index("--expect") + 1], expect)
+        self.assertIn("--strict", words)
+
+
+class SshKeys(ScriptCase):
+    """The container entrypoints run as root in a home the user controls."""
+
+    ENTRYPOINTS = ("common/desktop/entrypoint.sh", "plain/ubuntu-server/files/entrypoint.sh")
+
+    def install_keys(self, entrypoint: str) -> Path:
+        text = (IMAGES / entrypoint).read_text(encoding="utf-8")
+        block = re.search(r'(?ms)^if \[ -n "\$\{SSH_AUTHORIZED_KEYS:-\}" \]; then$.*?^fi$', text)
+        assert block
+        home = self.tmp / "home"
+        code = "set -euo pipefail\nDESKTOP_USER=cua\n" + block.group(0).replace(
+            "/home/", f"{home}/"
+        )
+        res = self.run_cmd("bash", "-c", code, SSH_AUTHORIZED_KEYS="ssh-ed25519 NEW")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return home / "cua/.ssh/authorized_keys"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.stub(
+            "runuser", LOG + 'while [ "$1" != -- ]; do shift; done; shift; AS_USER=1 exec "$@"\n'
+        )
+        # Root changing the owner or mode of something in the user's home
+        self.stub("chown", LOG)
+        self.stub(
+            "install",
+            'args=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift ;; *) args+=("$1") ;; esac; shift; done\n'
+            'exec /usr/bin/install "${args[@]}"\n',
+        )
+
+    def test_a_link_left_by_the_user_is_not_followed(self) -> None:
+        for entrypoint in self.ENTRYPOINTS:
+            with self.subTest(entrypoint):
+                ssh = self.tmp / "home/cua/.ssh"
+                shutil.rmtree(self.tmp / "home", ignore_errors=True)
+                ssh.mkdir(parents=True)
+                target = self.tmp / "system-file"
+                target.write_text("system")
+                (ssh / "authorized_keys").symlink_to(target)
+                keys = self.install_keys(entrypoint)
+                self.assertEqual(target.read_text(), "system")
+                self.assertNotIn("chown", self.log())
+                self.assertIn("runuser -u cua --", self.log())
+                self.assertFalse(keys.is_symlink())
+                self.assertEqual(keys.read_text(), "ssh-ed25519 NEW\n")
+                self.assertEqual(stat.S_IMODE(keys.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(ssh.stat().st_mode), 0o700)
+                self.assertEqual([p.name for p in ssh.iterdir()], ["authorized_keys"])
+
+
+class VncPassword(ScriptCase):
+    def test_the_password_file_is_never_readable_by_others(self) -> None:
+        text = (IMAGES / "common/desktop/start-desktop.sh").read_text(encoding="utf-8")
+        block = re.search(r'(?ms)^if \[ "\$X_SERVER" = xvnc \].*?^fi$', text)
+        assert block
+        # Notes the file's mode while it is being written
+        self.stub("vncpasswd", 'ls -l "$HOME/.vnc/passwd" | cut -c1-10 >"$TMP_DIR/mode"; cat\n')
+        for name, before in (("first start", False), ("file of an earlier start", True)):
+            with self.subTest(name):
+                shutil.rmtree(self.tmp / ".vnc", ignore_errors=True)
+                if before:
+                    (self.tmp / ".vnc").mkdir()
+                    (self.tmp / ".vnc/passwd").write_text("old")
+                    (self.tmp / ".vnc/passwd").chmod(0o644)
+                code = "set -euo pipefail\numask 022\nX_SERVER=xvnc\n" + block.group(0)
+                res = self.run_cmd("bash", "-c", code, VNC_PASSWORD="secret")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual((self.tmp / "mode").read_text().strip(), "-rw-------")
+                self.assertEqual((self.tmp / ".vnc/passwd").read_text(), "secret\n")
+
+
+class BootQemu(ScriptCase):
+    def test_the_token_reaches_cloud_init_unchanged(self) -> None:
+        token = 'it\'s a "token": #1 \\ {x}'
+        self.stub("qemu-img", "exit 0\n")
+        # Keeps the seed and ends the script before it boots anything
+        self.stub("hdiutil", 'for d; do :; done; cp "$d/user-data" "$TMP_DIR/user-data"; exit 9\n')
+        disk = self.tmp / "disk.img"
+        disk.touch()
+        self.run_cmd("bash", str(IMAGES / "common/boot-qemu.sh"), str(disk), "--env-token", token)
+        text = (self.tmp / "user-data").read_text(encoding="utf-8")
+        found = re.search(r"(?m)path: /etc/cua/env-token, .*content: (.*)\}$", text)
+        assert found
+        self.assertEqual(json.loads(found.group(1)), token)
+
+
+class FirefoxRepo(ScriptCase):
+    """The full tier takes only Firefox from Mozilla's APT repo, by a checked key."""
+
+    def build(self, key: str) -> subprocess.CompletedProcess[str]:
+        text = (IMAGES / "linux/Dockerfile").read_text(encoding="utf-8")
+        blocks = re.findall(r"(?m)^RUN ((?:.*\\\n)*.*)$", text)
+        code = next(b for b in blocks if "packages.mozilla.org/apt/repo-signing-key.gpg" in b)
+        for name in ("etc/apt/keyrings", "etc/apt/sources.list.d", "etc/apt/preferences.d"):
+            (self.tmp / name).mkdir(parents=True, exist_ok=True)
+        code = re.sub(r"(?<![\w.])/(etc/apt|usr/lib/firefox|var/lib/apt)", rf"{self.tmp}/\1", code)
+        self.stub(
+            "curl",
+            f'out=; while [ $# -gt 0 ]; do [ "$1" != -o ] || out="$2"; shift; done\n'
+            f'if [ -n "$out" ]; then echo {key} >"$out"; else echo {key}; fi\n',
+        )
+        self.stub(
+            "gpg",
+            'case "$1" in --dearmor) cat ;; *) for f; do :; done; echo "fpr:::::::::$(cat "$f"):" ;; esac\n',
+        )
+        self.stub("apt-get", LOG)
+        self.stub("firefox", "echo 1\n")
+        pin = re.search(r"(?m)^ARG MOZILLA_APT_KEY=(\S+)$", text)
+        return self.run_cmd("sh", "-c", code, MOZILLA_APT_KEY=pin.group(1) if pin else "")
+
+    def test_another_key_stops_the_build(self) -> None:
+        res = self.build("0" * 40)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("apt-get", self.log())
+
+    def test_only_firefox_may_come_from_the_repo(self) -> None:
+        res = self.build("35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        text = (self.tmp / "etc/apt/preferences.d/mozilla").read_text()
+        rules = [
+            dict(line.split(": ", 1) for line in rule.splitlines())
+            for rule in text.strip().split("\n\n")
+        ]
+        priorities = {rule["Package"]: int(rule["Pin-Priority"]) for rule in rules}
+        self.assertEqual(set(priorities), {"*", "firefox"})
+        self.assertLess(priorities["*"], 0)
+        self.assertGreater(priorities["firefox"], 1000)
+
+
+class ContentLength(unittest.TestCase):
+    """A negative length must not make a server read until the client hangs up."""
+
+    def post(self, handler: type, path: str, length: str) -> int:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            conn.putrequest("POST", path)
+            conn.putheader("Content-Length", length)
+            conn.endheaders()
+            return conn.getresponse().status
+        except (TimeoutError, OSError, http.client.HTTPException) as e:
+            self.fail(f"no answer: {e!r}")
+        finally:
+            conn.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_fixture_server(self) -> None:
+        sys.path.insert(0, str(IMAGES / "linux/fixtures"))
+        self.addCleanup(sys.path.remove, str(IMAGES / "linux/fixtures"))
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            unittest.mock.patch.dict(os.environ, CUA_FIXTURE_LOG_DIR=tmp),
+        ):
+            module = load(IMAGES / "linux/fixtures/http_server.py")
+        module.LOG._fh.close()
+        module.LOG = types.SimpleNamespace(emit=lambda *a, **k: None)
+        for length in ("-1", "x"):
+            with self.subTest(length):
+                self.assertEqual(self.post(module.Handler, "/echo", length), 400)
+        self.assertEqual(self.post(module.Handler, "/echo", "0"), 200)
+
+    def test_bench_web_ctl(self) -> None:
+        # websocket-client is in the image, not needed here
+        with unittest.mock.patch.dict(sys.modules, websocket=types.ModuleType("websocket")):
+            module = load(IMAGES / "bench/web/files/bench-web-ctl.py")
+        module.Handler.log_message = lambda *a: None
+        self.assertEqual(self.post(module.Handler, "/nothing", "-1"), 500)
+        self.assertEqual(self.post(module.Handler, "/nothing", "0"), 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

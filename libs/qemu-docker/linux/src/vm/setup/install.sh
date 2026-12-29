@@ -16,9 +16,11 @@ log "=== Starting OEM Setup ==="
 # Run main setup script
 if [ -f "$SCRIPT_DIR/setup.sh" ]; then
     log "Running setup.sh..."
-    if ! bash "$SCRIPT_DIR/setup.sh" 2>&1 | tee -a "$LOG_FILE"; then
-        log "ERROR: setup.sh failed"
-        exit 1
+    status=0
+    bash "$SCRIPT_DIR/setup.sh" 2>&1 | tee -a "$LOG_FILE" || status=$?
+    if [ "$status" -ne 0 ]; then
+        log "ERROR: setup.sh failed with exit code: $status"
+        exit "$status"
     fi
     log "setup.sh completed"
 else

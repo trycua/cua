@@ -6,6 +6,7 @@ machine. Run with ``python3 -m unittest discover libs/lumier/tests``.
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -34,6 +35,8 @@ CURL = f"""#!{sys.executable}
 import json, os, sys
 with open(os.environ["CURL_LOG"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
+if os.environ.get("PULL_HANGS") and sys.argv[-1].endswith("/pull"):
+    os.execv("/bin/sleep", ["sleep", "8"])
 failing = os.environ.get("API_FAILS")
 if failing and "-X" in sys.argv and sys.argv[-1].endswith(failing):
     print('{{"message": "refused by the API"}}')
@@ -56,6 +59,8 @@ with open(os.environ["SSH_LOG"], "a") as log:
     log.write(command + "\\n")
 with open(os.environ["SSH_LOG"] + ".args", "a") as log:
     log.write(" ".join(sys.argv[1:]) + "\\n")
+with open(os.environ["SSH_LOG"] + ".passwords", "a") as log:
+    log.write(os.environ.get("SSHPASS", "") + "\\n")
 if os.environ.get("SSH_HANGS"):
     os.execv("/bin/sleep", ["sleep", "8"])
 if command == "exit":
@@ -167,6 +172,35 @@ class LumierScripts(unittest.TestCase):
         self.assertIn(settings, [body for _, _, body in requests])
         self.assertFalse((self.tmp / "injected").exists())
 
+    def test_a_vm_name_stays_one_part_of_the_url(self):
+        name = "my vm/../other?x=1#y"
+        self.bash('lume_get "$NAME" s; lume_delete "$NAME" s; lume_stop "$NAME" s', NAME=name)
+        self.bash('lume_set "$NAME" s 4 8192 1x1; lume_run --storage s "$NAME"', NAME=name)
+        paths = [path for path, _, _ in self.requests()]
+        self.assertEqual(len(paths), 5)
+        for path in paths:
+            self.assertEqual(unquote(path.split("/")[3]), name)
+        self.assertEqual([len(path.split("/")) for path in paths], [4, 4, 5, 4, 5])
+
+    def test_a_pull_names_its_image_and_registry(self):
+        self.bash('lume_pull "$IMAGE" vm s ghcr.io org', IMAGE=NASTY)
+        _, _, body = self.request("/pull")
+        self.assertEqual(
+            body,
+            {
+                "image": NASTY,
+                "name": "vm",
+                "registry": "ghcr.io",
+                "organization": "org",
+                "storage": "s",
+            },
+        )
+
+    def test_a_cpu_count_cannot_add_fields(self):
+        result = self.bash("""lume_set vm s '4, "storage": "other"' 8192 1024x768""")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.requests(), [])
+
     def test_debug_mode_starts_the_vm_and_hides_the_vnc_password(self):
         result = self.bash('start_vm && echo "port=$VNC_PORT"', LUMIER_DEBUG="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -253,7 +287,14 @@ class LumierScripts(unittest.TestCase):
         for call in calls:
             self.assertIn("-o ConnectTimeout=10 ", call)
 
-    def test_docker_stop_while_waiting_for_ssh_stops_the_vm(self):
+    def test_no_command_line_shows_the_ssh_password(self):
+        result = self.bash("start_vm", HOST_PASSWORD="ssh-secret")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("ssh-secret", (self.tmp / "ssh.log.args").read_text())
+        # Once to wait for SSH, once for the hook.
+        self.assertEqual((self.tmp / "ssh.log.passwords").read_text(), "ssh-secret\n" * 2)
+
+    def start_entry(self, **env):
         text = (SRC / "bin" / "entry.sh").read_text(encoding="utf-8")
         for old, new in {"/run/config": SRC / "config", "/run/lib": SRC / "lib"}.items():
             self.assertIn(old, text)
@@ -265,10 +306,14 @@ class LumierScripts(unittest.TestCase):
                 ["bash", str(entry)],
                 stdout=output,
                 stderr=output,
-                env=self.env(CURL_REPLY=f"{STOPPED}\n{RUNNING}", SSH_HANGS="1"),
+                env=self.env(**env),
             )
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
+        return process
+
+    def test_docker_stop_while_waiting_for_ssh_stops_the_vm(self):
+        process = self.start_entry(CURL_REPLY=f"{STOPPED}\n{RUNNING}", SSH_HANGS="1")
         deadline = time.monotonic() + 8
         while not (self.tmp / "ssh.log.args").exists():
             self.assertLess(time.monotonic(), deadline, (self.tmp / "output").read_text())
@@ -276,6 +321,18 @@ class LumierScripts(unittest.TestCase):
         process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(timeout=5), 0)
         self.assertEqual(self.changes(), ["vm", "run", "stop"])
+
+    def test_docker_stop_during_a_pull_is_handled_at_once(self):
+        missing = '{"message": "Virtual machine not found"}'
+        process = self.start_entry(CURL_REPLY=missing, PULL_HANGS="1")
+        deadline = time.monotonic() + 8
+        while "/lume/pull" not in (self.tmp / "curl.log").read_text():
+            self.assertLess(time.monotonic(), deadline, (self.tmp / "output").read_text())
+            time.sleep(0.02)
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertIn("Interrupted during image pull", (self.tmp / "output").read_text())
+        self.assertEqual(self.changes(), ["pull"])
 
 
 class LumierImage(unittest.TestCase):
@@ -285,9 +342,28 @@ class LumierImage(unittest.TestCase):
         for name in ("NOVNC", "WEBSOCKIFY"):
             self.assertRegex(dockerfile, rf"(?m)^ARG {name}_COMMIT=[0-9a-f]{{40}}$")
         # Where novnc_proxy looks before it clones the default branch.
-        self.assertRegex(
-            dockerfile, r'"\$WEBSOCKIFY_COMMIT" /opt/noVNC/utils/websockify;'
-        )
+        self.assertRegex(dockerfile, r'"\$WEBSOCKIFY_COMMIT" /opt/noVNC/utils/websockify;')
+
+    def test_the_build_stops_when_a_commit_cannot_be_fetched(self):
+        dockerfile = (SRC.parent / "Dockerfile").read_text(encoding="utf-8")
+        runs = re.findall(r"(?m)^RUN ((?:.*\\\n)*.*)$", dockerfile)
+        [code] = [run for run in runs if "$NOVNC_COMMIT" in run]
+        with tempfile.TemporaryDirectory() as tmp:
+            git = Path(tmp) / "git"
+            git.write_text('#!/bin/sh\ncase "$*" in *fetch*) exit 1 ;; esac\n')
+            git.chmod(0o755)
+            result = subprocess.run(
+                ["sh", "-c", code.replace("/opt/noVNC", f"{tmp}/noVNC") + "\necho done"],
+                env={
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "NOVNC_COMMIT": "a",
+                    "WEBSOCKIFY_COMMIT": "b",
+                },
+                capture_output=True,
+                text=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("done", result.stdout)
 
 
 if __name__ == "__main__":

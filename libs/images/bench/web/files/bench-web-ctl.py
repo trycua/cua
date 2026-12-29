@@ -172,6 +172,8 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("content-length") or 0)
         if n > MAX_BODY:
             raise CdpError("body too large")
+        if n < 0:  # read() would take it as "until the client hangs up"
+            raise CdpError("bad content-length")
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
 
     def do_GET(self):  # noqa: N802

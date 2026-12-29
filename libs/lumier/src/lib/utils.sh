@@ -29,7 +29,7 @@ wait_for_ssh() {
     while true; do
         # Try to connect via SSH
         # Add -q for completely silent operation, redirect stderr to /dev/null
-        interruptible sshpass -p "$password" ssh "${SSH_OPTIONS[@]}" "$user@$host_ip" "exit" 2>/dev/null
+        SSHPASS="$password" interruptible sshpass -e ssh "${SSH_OPTIONS[@]}" "$user@$host_ip" "exit" 2>/dev/null
 
         # Check the exit status of the SSH command
         if [ $? -eq 0 ]; then
@@ -94,7 +94,7 @@ execute_remote_script() {
         echo "[DEBUG] Executing $script_path on $user@$host"
     fi
 
-    if ! interruptible sshpass -p "$password" ssh "${SSH_OPTIONS[@]}" "$user@$host" "bash -s" 2>"$errors" <<<"$script_content"; then
+    if ! SSHPASS="$password" interruptible sshpass -e ssh "${SSH_OPTIONS[@]}" "$user@$host" "bash -s" 2>"$errors" <<<"$script_content"; then
         echo "Failed to execute script on remote host $host." >&2
         return 1
     fi

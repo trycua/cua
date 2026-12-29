@@ -275,8 +275,9 @@ lume_pull() {
     echo "Pulling image $image from $registry/$organization..."
     echo "You can check the pull progress using: lume logs -f"
 
+    # A pull can take an hour, and `docker stop` must not wait for it.
     local status=0
-    lume_send POST pull "$(lume_json "image=$image" "name=$vm_name" "registry=$registry" \
+    interruptible lume_send POST pull "$(lume_json "image=$image" "name=$vm_name" "registry=$registry" \
         "organization=$organization" "storage=$storage")" || status=1
 
     export PULL_IN_PROGRESS=0

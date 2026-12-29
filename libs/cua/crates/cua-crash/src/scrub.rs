@@ -103,6 +103,33 @@ fn is_sep(c: char) -> bool {
     matches!(c, '/' | '\\') || c.is_whitespace() || matches!(c, '"' | '\'' | ':' | ',' | ')')
 }
 
+/// The length of the user name that starts `s` (the text after `/Users/`).
+/// Windows user names may hold spaces and apostrophes, so the name runs to the
+/// next path separator; it ends at the first space only where no separator
+/// follows in the same path.
+fn user_name_len(s: &str) -> usize {
+    let mut space = None;
+    let mut before = None;
+    for (i, c) in s.char_indices() {
+        let next = s[i + c.len_utf8()..].chars().next();
+        match c {
+            // A separator after a space starts another path.
+            '/' | '\\' if before.is_some_and(char::is_whitespace) => return space.unwrap_or(i),
+            '/' | '\\' => return i,
+            // Inside a name, as in `O'Brien`.
+            '\'' if before.is_some_and(char::is_alphanumeric)
+                && next.is_some_and(char::is_alphanumeric) => {}
+            c if c.is_control() || (is_sep(c) && !c.is_whitespace()) => {
+                return space.unwrap_or(i);
+            }
+            c if c.is_whitespace() => space = space.or(Some(i)),
+            _ => {}
+        }
+        before = Some(c);
+    }
+    space.unwrap_or(s.len())
+}
+
 fn scrub_home_dirs(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -116,7 +143,7 @@ fn scrub_home_dirs(s: &str) -> String {
             return out;
         };
         let after = &rest[i + mlen..];
-        let seg_len = after.find(is_sep).unwrap_or(after.len());
+        let seg_len = user_name_len(after);
         if seg_len == 0 {
             out.push_str(&rest[..i + mlen]);
             rest = after;
@@ -332,6 +359,23 @@ mod tests {
         assert_eq!(scrub_text("/Users/"), "/Users/");
         assert_eq!(scrub_text("/usr/lib/libc.dylib"), "/usr/lib/libc.dylib");
         assert_eq!(scrub_text("/Users/a/x and /Users/b/y"), "~/x and ~/y");
+    }
+
+    /// Windows user names hold spaces: no part of one is left behind.
+    #[test]
+    fn a_user_name_with_spaces_leaves_nothing_behind() {
+        for (input, want) in [
+            (r"C:\Users\Jane Q Doe\AppData\x", r"~\AppData\x"),
+            ("C:/Users/Jane Doe/x.rs:3", "~/x.rs:3"),
+            (r"C:\Users\Pat O'Brien\x", r"~\x"),
+            ("'/Users/jane' is gone", "'~' is gone"),
+            ("in /Users/jane then stopped", "in ~ then stopped"),
+            ("/Users/jane /opt/x", "~ /opt/x"),
+            ("/Users/jane: no such file /opt/x", "~: no such file /opt/x"),
+            ("/Users/jane\n/opt/x", "~\n/opt/x"),
+        ] {
+            assert_eq!(scrub_text(input), want, "{input}");
+        }
     }
 
     /// A home folder whose name starts another user's never cuts that name in

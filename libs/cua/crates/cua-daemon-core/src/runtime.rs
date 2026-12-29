@@ -374,13 +374,65 @@ impl Incarnation {
     }
 }
 
-/// The run of a Space a share's port forward leads to
-/// ([`Runtime::share_run`]).
-#[cfg(feature = "spaces")]
+/// The run of a Space a share leads to ([`share_run`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShareRun {
     incarnation: Incarnation,
     off: bool,
+}
+
+/// The name of the state file of `key`.
+fn state_name(key: &str) -> String {
+    SandboxRef::parse(key)
+        .map(|r| r.name().to_string())
+        .unwrap_or_else(|_| key.to_string())
+}
+
+/// Which sandbox the persisted state of `key` describes ([`Incarnation`]).
+/// A sandbox deleted and created again under the same name has another
+/// one (and none in between), whoever deleted it: this runtime, another
+/// `Spaces`/`Sandboxes` on the same state directory, or another process.
+fn incarnation(sandboxes: &Sandboxes, key: &str) -> Incarnation {
+    let Some(state) = sandboxes.state().load(&state_name(key)) else {
+        return Incarnation::Absent;
+    };
+    if state.sandbox_ref().to_string() != key {
+        return Incarnation::Other;
+    }
+    Incarnation::Is(match &state {
+        cua_sandbox_core::SandboxState::Local(l) => {
+            format!(
+                "{}|{}|{}|{:?}",
+                l.created_at, l.host, l.api_port, l.exposed_ports
+            )
+        }
+        _ => state.name().to_string(),
+    })
+}
+
+/// The run of the Space `key` a share made now goes to: the sandbox, where it
+/// listens and whether it is on. Read from its state, so it changes whoever
+/// stops or starts it: this runtime, the Spaces runtime or another process.
+fn share_run(sandboxes: &Sandboxes, key: &str) -> ShareRun {
+    let incarnation = incarnation(sandboxes, key);
+    ShareRun {
+        off: matches!(incarnation, Incarnation::Is(_))
+            && sandboxes
+                .power_state(&state_name(key))
+                .is_some_and(cua_sandbox_core::PowerState::is_off),
+        incarnation,
+    }
+}
+
+/// [`share_run`], where a record that says off is checked with the engine
+/// first.
+async fn checked_share_run(sandboxes: &Sandboxes, key: &str) -> ShareRun {
+    let run = share_run(sandboxes, key);
+    if !run.off {
+        return run;
+    }
+    let _ = sandboxes.get(&state_name(key)).await;
+    share_run(sandboxes, key)
 }
 
 struct Inner {
@@ -806,26 +858,9 @@ impl Runtime {
         );
     }
 
-    /// Which sandbox the persisted state of `key` describes ([`Incarnation`]).
-    /// A sandbox deleted and created again under the same name has another
-    /// one (and none in between), whoever deleted it: this runtime, another
-    /// `Spaces`/`Sandboxes` on the same state directory, or another process.
+    /// [`incarnation`] of `key` on this runtime.
     fn incarnation(&self, key: &str) -> Incarnation {
-        let Some(state) = self.inner.sandboxes.state().load(&Self::state_name(key)) else {
-            return Incarnation::Absent;
-        };
-        if state.sandbox_ref().to_string() != key {
-            return Incarnation::Other;
-        }
-        Incarnation::Is(match &state {
-            cua_sandbox_core::SandboxState::Local(l) => {
-                format!(
-                    "{}|{}|{}|{:?}",
-                    l.created_at, l.host, l.api_port, l.exposed_ports
-                )
-            }
-            _ => state.name().to_string(),
-        })
+        incarnation(&self.inner.sandboxes, key)
     }
 
     /// Which run of `key` this is ([`crate::service_grants::RunMark`]).
@@ -910,21 +945,32 @@ impl Runtime {
         }
     }
 
-    /// The run of the Space `key` a port forward made now goes to: the
-    /// sandbox, where it listens and whether it is on. Read from its state,
-    /// so it changes whoever stops or starts it: this runtime, the Spaces
-    /// runtime or another process.
+    /// [`share_run`] of `key` on this runtime.
     #[cfg(feature = "spaces")]
     pub(crate) fn share_run(&self, key: &str) -> ShareRun {
-        ShareRun {
-            incarnation: self.incarnation(key),
-            off: self.owns_state(key)
-                && self
-                    .inner
-                    .sandboxes
-                    .power_state(&Self::state_name(key))
-                    .is_some_and(cua_sandbox_core::PowerState::is_off),
-        }
+        share_run(&self.inner.sandboxes, key)
+    }
+
+    /// Whether the public URLs made now for the port of the Space `key` still
+    /// lead to it, asked on every request.
+    fn share_gate(&self, key: &str) -> crate::shares::Gate {
+        let made_for = self.incarnation(key);
+        let sandboxes = self.inner.sandboxes.clone();
+        let key = key.to_string();
+        Arc::new(move || {
+            let (made_for, sandboxes, key) = (made_for.clone(), sandboxes.clone(), key.clone());
+            Box::pin(async move {
+                use crate::shares::Passage;
+                let now = checked_share_run(&sandboxes, &key).await;
+                if made_for.replaced_by(&now.incarnation) || made_for.moved_to(&now.incarnation) {
+                    Passage::Ended
+                } else if now.off {
+                    Passage::Off
+                } else {
+                    Passage::Open
+                }
+            })
+        })
     }
 
     /// [`Self::share_run`] of a Space that is on, or why nothing of it can
@@ -932,11 +978,7 @@ impl Runtime {
     /// now. A record that says off is checked with the engine first.
     #[cfg(feature = "spaces")]
     pub(crate) async fn share_run_on(&self, key: &str) -> Result<ShareRun> {
-        let mut run = self.share_run(key);
-        if run.off {
-            let _ = self.inner.sandboxes.get(&Self::state_name(key)).await;
-            run = self.share_run(key);
-        }
+        let run = checked_share_run(&self.inner.sandboxes, key).await;
         if run.off {
             return Err(Error::InvalidArgument(format!(
                 "{key} is not running; start it to share its ports"
@@ -1118,9 +1160,7 @@ impl Runtime {
 
     /// The plain name a state file uses for the sandbox `key` names.
     fn state_name(key: &str) -> String {
-        SandboxRef::parse(key)
-            .map(|r| r.name().to_string())
-            .unwrap_or_else(|_| key.to_string())
+        state_name(key)
     }
 
     /// Whether the state file named like `key` describes `key` itself: a
@@ -2146,7 +2186,7 @@ impl Runtime {
                 ),
             }
         }
-        self.inner.shares.create(upstream, ttl, name, service).await
+        self.host_share(upstream, ttl, name, service).await
     }
 
     /// Serves `upstream` from this runtime's own share proxy (the daemon's
@@ -2158,7 +2198,10 @@ impl Runtime {
         name: &str,
         service: &str,
     ) -> Result<crate::shares::PublicUrl> {
-        self.inner.shares.create(upstream, ttl, name, service).await
+        self.inner
+            .shares
+            .create(upstream, ttl, name, service, self.share_gate(name))
+            .await
     }
 
     /// Revokes a public URL (a local share).

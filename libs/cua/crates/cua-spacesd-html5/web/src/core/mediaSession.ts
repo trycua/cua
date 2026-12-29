@@ -30,6 +30,7 @@ import {
   CommandSides,
   decodeControl,
   encodeControl,
+  HeldButtons,
   HeldKeys,
   InputSequencer,
   keyEventToInput,
@@ -37,7 +38,6 @@ import {
   modifiersOf,
   normalizePoint,
   parseBinary,
-  pointerButton,
   surfaceContentRect,
   ticketValid,
   type InteractiveInputEvent,
@@ -181,6 +181,9 @@ export class MediaSession {
   private lastSequence: number | null = null;
   private readonly sequenceByTimestamp = new Map<number, number>();
   private imageData: ImageData | null = null;
+  /** The newest PNG frame not yet decoding; older ones are never shown. */
+  private nextPng: { d: VideoDescriptor; blob: Blob; receivedAt: number } | null = null;
+  private pngDecoding = false;
   framesDecoded = 0;
   private readonly counters: MediaCounters = {
     framesReceived: 0,
@@ -205,6 +208,10 @@ export class MediaSession {
   private lastMove = 0;
   private readonly detachInput: Array<() => void> = [];
   private readonly heldKeys = new HeldKeys();
+  // Over the video itself, not the canvas box: `object-fit: contain` letterboxes it.
+  private readonly heldButtons = new HeldButtons((event) =>
+    normalizePoint(event.clientX, event.clientY, surfaceContentRect(this.options.canvas)),
+  );
   private heldInput: HeldInputEntry[] | null = null;
   private pasteTimer: number | null = null;
   private pasteGeneration = 0;
@@ -287,10 +294,12 @@ export class MediaSession {
     // Drop input still waiting on an in-flight paste so it cannot reach a
     // closing stream, flush everything already queued, and release held keys.
     this.dropHeldInput();
+    for (const event of this.heldButtons.cancel()) this.pushPending(event, false);
     this.flushInput();
     this.releaseHeldKeys();
     for (const off of this.detachInput.splice(0)) off();
     this.discardDecoder();
+    this.nextPng = null;
     this.audioPlayer?.close();
     const socket = this.socket;
     this.socket = null;
@@ -562,19 +571,31 @@ export class MediaSession {
   }
 
   private drawPng(d: VideoDescriptor, payload: Uint8Array): void {
-    const ctx = this.context;
-    if (!ctx || typeof createImageBitmap === "undefined") return;
-    const receivedAt = performance.now();
-    const blob = new Blob([payload.slice()], { type: "image/png" });
-    void createImageBitmap(blob).then((bitmap) => {
-      const canvas = this.options.canvas;
-      canvas.width = d.width_px;
-      canvas.height = d.height_px;
-      ctx.drawImage(bitmap, 0, 0);
+    if (!this.context || typeof createImageBitmap === "undefined") return;
+    this.nextPng = { d, blob: new Blob([payload.slice()], { type: "image/png" }), receivedAt: performance.now() };
+    if (!this.pngDecoding) void this.decodePngs(this.context);
+  }
+
+  /** Decodes one PNG at a time, always the newest, so frames appear in order
+   * and a burst can't pile up decoded bitmaps. */
+  private async decodePngs(ctx: CanvasRenderingContext2D): Promise<void> {
+    this.pngDecoding = true;
+    while (this.nextPng) {
+      const { d, blob, receivedAt } = this.nextPng;
+      this.nextPng = null;
+      const bitmap = await createImageBitmap(blob).catch(() => null); // null: a damaged frame
+      if (!bitmap) continue;
+      if (!this.stopped) {
+        const canvas = this.options.canvas;
+        canvas.width = d.width_px;
+        canvas.height = d.height_px;
+        ctx.drawImage(bitmap, 0, 0);
+        this.framesDecoded += 1;
+        this.frameDrawn(d.width_px, d.height_px, receivedAt);
+      }
       bitmap.close();
-      this.framesDecoded += 1;
-      this.frameDrawn(d.width_px, d.height_px, receivedAt);
-    });
+    }
+    this.pngDecoding = false;
   }
 
   private drawH264(d: VideoDescriptor, payload: Uint8Array): void {
@@ -795,6 +816,12 @@ export class MediaSession {
   }
 
   private dropHeldInput(): void {
+    // A button let go meanwhile was pressed before: the guest must still hear of it.
+    for (const entry of this.heldInput ?? []) {
+      if (entry.kind === "input" && entry.event.kind === "pointer" && (entry.event.phase === "up" || entry.event.phase === "cancel")) {
+        this.pushPending(entry.event, false);
+      }
+    }
     this.heldInput = null;
     this.pasteGeneration += 1;
     if (this.pasteTimer !== null) {
@@ -831,9 +858,12 @@ export class MediaSession {
       canvas.addEventListener(type, handler as EventListener, options);
       this.detachInput.push(() => canvas.removeEventListener(type, handler as EventListener, options));
     };
-    // Over the video itself, not the canvas box: `object-fit: contain` letterboxes it.
     const point = (event: MouseEvent) => normalizePoint(event.clientX, event.clientY, surfaceContentRect(canvas));
+    const queueAll = (events: InteractiveInputEvent[]) => {
+      for (const event of events) this.queueInput(event);
+    };
     on("pointermove", (event) => {
+      queueAll(this.heldButtons.move(event));
       const now = performance.now();
       if (now - this.lastMove < POINTER_MOVE_INTERVAL_MS) return;
       this.lastMove = now;
@@ -841,24 +871,13 @@ export class MediaSession {
     });
     on("pointerdown", (event) => {
       canvas.focus();
-      this.queueInput({
-        kind: "pointer",
-        phase: "down",
-        button: pointerButton(event.button),
-        ...point(event),
-        modifiers: modifiersOf(event),
-      });
+      queueAll(this.heldButtons.down(event));
       event.preventDefault();
+      // A drag that ends outside the canvas still ends here.
+      canvas.setPointerCapture?.(event.pointerId);
     });
-    on("pointerup", (event) => {
-      this.queueInput({
-        kind: "pointer",
-        phase: "up",
-        button: pointerButton(event.button),
-        ...point(event),
-        modifiers: modifiersOf(event),
-      });
-    });
+    on("pointerup", (event) => queueAll(this.heldButtons.up(event)));
+    on("pointercancel", () => queueAll(this.heldButtons.cancel()));
     on("contextmenu", (event) => event.preventDefault());
     on(
       "wheel",
@@ -878,6 +897,9 @@ export class MediaSession {
       { passive: false },
     );
     const sides = new CommandSides();
+    /** What went down for each physical key: its release can carry another
+     * name (Ctrl+C with Ctrl let go first). */
+    const pressed = new Map<string, string>();
     const mapSent = (input: InteractiveInputEvent | null, asSuper: boolean): InteractiveInputEvent | null => {
       if (!input) return null;
       return this.options.metaAsControl && !asSuper ? commandAsControl(input) : input;
@@ -888,7 +910,9 @@ export class MediaSession {
       const events: InteractiveInputEvent[] = [];
       const down = mapSent(keyEventToInput(event, "down"), asSuper);
       if (down) events.push(down);
-      if (this.options.wholeCommandChords && event.metaKey && !MODIFIER_KEYS.has(event.key)) {
+      const whole = this.options.wholeCommandChords && event.metaKey && !MODIFIER_KEYS.has(event.key);
+      if (down?.kind === "key" && !whole) pressed.set(event.code || event.key, down.key);
+      if (whole) {
         const up = mapSent(keyEventToInput(event, "up"), asSuper);
         if (up) events.push(up);
       }
@@ -901,14 +925,22 @@ export class MediaSession {
     });
     on("keyup", (event) => {
       event.preventDefault();
-      const sent = mapSent(keyEventToInput(event, "up"), sides.rightOnly(event, "up"));
-      if (sent) this.enqueue(sent, true);
+      const asSuper = sides.rightOnly(event, "up");
+      const code = event.code || event.key;
+      const key = pressed.get(code);
+      pressed.delete(code);
+      const sent =
+        key === undefined
+          ? mapSent(keyEventToInput(event, "up"), asSuper)
+          : mapSent({ kind: "key", key, state: "up", modifiers: modifiersOf(event), repeat: false }, asSuper);
+      if (sent) this.enqueue(sent.kind === "key" && key !== undefined ? { ...sent, key } : sent, true);
     });
     // Focus loss (a click elsewhere, the window deactivated, a host shortcut
     // such as Super+N that moves focus away): the key-ups go elsewhere, so
     // the Space would keep those keys held. Release them now.
     on("blur", () => {
       sides.reset();
+      pressed.clear();
       this.dropHeldInput();
       this.releaseHeldKeys();
     });

@@ -346,13 +346,16 @@ function clamp(value: number, min: number, max: number): number {
 
 export type InputModifier = "command" | "shift" | "option" | "control";
 
+/** The mouse buttons the wire has. */
+export type PointerButton = "left" | "right" | "middle";
+
 export type InteractiveInputEvent =
   | { kind: "text_commit"; text: string }
   | { kind: "key"; key: string; state: "down" | "up"; modifiers: InputModifier[]; repeat: boolean }
   | {
       kind: "pointer";
       phase: "move" | "down" | "up" | "cancel";
-      button: "left" | "right" | "middle" | null;
+      button: PointerButton | null;
       x_normalized: number;
       y_normalized: number;
       modifiers: InputModifier[];
@@ -422,8 +425,78 @@ export function normalizePoint(
 
 const BUTTONS = ["left", "middle", "right"] as const;
 
-export function pointerButton(button: number): "left" | "right" | "middle" {
-  return BUTTONS[button] ?? "left";
+/** The wire's name for `PointerEvent.button`, or null for one it doesn't have
+ * (back, forward, a pen's eraser). */
+export function pointerButton(button: number): PointerButton | null {
+  return BUTTONS[button] ?? null;
+}
+
+/** `PointerEvent.buttons` bits of the buttons the wire has. */
+const BUTTON_BITS: ReadonlyArray<readonly [number, PointerButton]> = [
+  [1, "left"],
+  [2, "right"],
+  [4, "middle"],
+];
+
+type ButtonEvent = ModifierState & Pick<PointerEvent, "button" | "buttons" | "clientX" | "clientY">;
+
+/**
+ * The mouse and pen buttons a viewer holds down in the guest. The browser
+ * fires `pointerdown` for the first button and `pointerup` for the last one
+ * only; those pressed or let go in between arrive as `pointermove`. Each
+ * method returns the events that bring the guest in line.
+ */
+export class HeldButtons {
+  private readonly held = new Set<PointerButton>();
+  /** A press that began in this viewer is still going on. */
+  private pressing = false;
+  private last = { x_normalized: 0, y_normalized: 0 };
+
+  constructor(private readonly point: (event: { clientX: number; clientY: number }) => { x_normalized: number; y_normalized: number }) {}
+
+  /** `pointerdown`. */
+  down(event: ButtonEvent): InteractiveInputEvent[] {
+    this.pressing = true;
+    const button = pointerButton(event.button);
+    return button ? [this.change(event, button, true)] : [];
+  }
+
+  /** `pointermove`. */
+  move(event: ButtonEvent): InteractiveInputEvent[] {
+    // Pressed outside the viewer, then moved over it: not ours.
+    if (!this.pressing) return [];
+    this.last = this.point(event);
+    return BUTTON_BITS.filter(([bit, button]) => ((event.buttons & bit) !== 0) !== this.held.has(button)).map(([, button]) =>
+      this.change(event, button, !this.held.has(button)),
+    );
+  }
+
+  /** `pointerup`: the last button was let go. */
+  up(event: ButtonEvent): InteractiveInputEvent[] {
+    this.pressing = false;
+    return [...this.held].map((button) => this.change(event, button, false));
+  }
+
+  /** The pointer was taken away mid-press, or the viewer goes away. */
+  cancel(): InteractiveInputEvent[] {
+    this.pressing = false;
+    const events = [...this.held].map((button) => ({
+      kind: "pointer" as const,
+      phase: "cancel" as const,
+      button,
+      ...this.last,
+      modifiers: [],
+    }));
+    this.held.clear();
+    return events;
+  }
+
+  private change(event: ButtonEvent, button: PointerButton, down: boolean): InteractiveInputEvent {
+    if (down) this.held.add(button);
+    else this.held.delete(button);
+    this.last = this.point(event);
+    return { kind: "pointer", phase: down ? "down" : "up", button, ...this.last, modifiers: modifiersOf(event) };
+  }
 }
 
 /** A keydown/keyup → input event. Plain printable characters are committed as

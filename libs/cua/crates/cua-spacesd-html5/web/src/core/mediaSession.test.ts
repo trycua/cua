@@ -812,3 +812,127 @@ describe("MediaSession in the Electron shell (hardware decode, keys, scrolls, ti
     });
   });
 });
+
+describe("MediaSession held input", () => {
+  type Sent = { kind: string; phase?: string; button?: string | null; key?: string; state?: string; modifiers?: string[] };
+  const sent = async (socket: MockSocket) => {
+    await Promise.resolve();
+    return socket.of("interactive_input").flatMap((m) => m.payload!.events as Sent[]);
+  };
+  const buttons = async (socket: MockSocket) =>
+    (await sent(socket)).filter((e) => e.kind === "pointer" && e.phase !== "move").map((e) => `${e.phase} ${e.button}`);
+  const pointer = (canvas: HTMLCanvasElement, type: string, init: MouseEventInit = {}) =>
+    canvas.dispatchEvent(new MouseEvent(type, init));
+  const key = (canvas: HTMLCanvasElement, type: string, init: KeyboardEventInit) =>
+    canvas.dispatchEvent(new KeyboardEvent(type, init));
+
+  it("releases a shortcut key whose modifier was let go first", async () => {
+    const { socket, canvas } = start();
+    handshake(socket);
+    key(canvas, "keydown", { key: "Control", code: "ControlLeft", ctrlKey: true });
+    key(canvas, "keydown", { key: "!", code: "Digit1", ctrlKey: true, shiftKey: true });
+    key(canvas, "keyup", { key: "Control", code: "ControlLeft" });
+    key(canvas, "keyup", { key: "1", code: "Digit1" });
+    expect((await sent(socket)).map((e) => `${e.state} ${e.key} ${e.modifiers}`)).toEqual([
+      "down control control",
+      "down ! shift,control",
+      "up control ",
+      "up ! ",
+    ]);
+  });
+
+  it("captures the pointer, so a drag let go outside the canvas is released", async () => {
+    const { socket, canvas } = start();
+    handshake(socket);
+    canvas.setPointerCapture = vi.fn();
+    pointer(canvas, "pointerdown", { button: 0, buttons: 1 });
+    expect(canvas.setPointerCapture).toHaveBeenCalledOnce();
+    pointer(canvas, "pointerup", { button: 0 });
+    expect(await buttons(socket)).toEqual(["down left", "up left"]);
+  });
+
+  it("follows a second button pressed and released during a drag", async () => {
+    const { socket, canvas } = start();
+    handshake(socket);
+    pointer(canvas, "pointerdown", { button: 0, buttons: 1 });
+    pointer(canvas, "pointermove", { button: 2, buttons: 3 });
+    pointer(canvas, "pointermove", { button: 0, buttons: 2 });
+    pointer(canvas, "pointerup", { button: 2, buttons: 0 });
+    expect(await buttons(socket)).toEqual(["down left", "down right", "up left", "up right"]);
+  });
+
+  it("lets go of a button when the pointer is taken away or the session stops", async () => {
+    const { socket, canvas, session } = start();
+    handshake(socket);
+    pointer(canvas, "pointerdown", { button: 0, buttons: 1 });
+    pointer(canvas, "pointercancel");
+    pointer(canvas, "pointerdown", { button: 2, buttons: 2 });
+    session.stop();
+    expect(await buttons(socket)).toEqual(["down left", "cancel left", "down right", "cancel right"]);
+  });
+
+  it("still releases a button when a waiting paste is dropped", async () => {
+    const { socket, canvas } = start({ onBeforePaste: () => new Promise(() => {}) });
+    handshake(socket);
+    pointer(canvas, "pointerdown", { button: 0, buttons: 1 });
+    key(canvas, "keydown", { key: "v", code: "KeyV", ctrlKey: true });
+    pointer(canvas, "pointerup", { button: 0 });
+    canvas.dispatchEvent(new FocusEvent("blur"));
+    canvas.dispatchEvent(new MouseEvent("pointermove")); // flushes what is queued
+    expect(await buttons(socket)).toEqual(["down left", "up left"]);
+  });
+
+  it("sends no click for the mouse's back and forward buttons", async () => {
+    const { socket, canvas } = start();
+    handshake(socket);
+    for (const button of [3, 4]) {
+      pointer(canvas, "pointerdown", { button, buttons: 1 << button });
+      pointer(canvas, "pointerup", { button });
+    }
+    expect(await buttons(socket)).toEqual([]);
+  });
+});
+
+describe("MediaSession PNG video", () => {
+  it("decodes one frame at a time, skips to the newest, and draws nothing after stop", async () => {
+    const drawn: unknown[] = [];
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage: (bitmap: { width: number }) => drawn.push(bitmap.width),
+    } as unknown as CanvasRenderingContext2D);
+    const decodes: Array<{ size: number; finish: () => void; fail: () => void }> = [];
+    let closed = 0;
+    vi.stubGlobal("createImageBitmap", (blob: Blob) =>
+      new Promise((resolve, reject) => {
+        const bitmap = { width: blob.size, close: () => (closed += 1) };
+        decodes.push({ size: blob.size, finish: () => resolve(bitmap), fail: () => reject(new Error("bad png")) });
+      }),
+    );
+    const settle = async () => {
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    };
+    try {
+      const { socket, session } = start();
+      handshake(socket, { codec: "png" });
+      const png = (size: number) => socket.binary(frame({ codec: "png", keyframe: true, sequence: size }, new Uint8Array(size)));
+      for (const size of [1, 2, 3, 4]) png(size);
+      expect(decodes.map((d) => d.size)).toEqual([1]);
+      decodes[0]!.finish();
+      await settle();
+      expect(decodes.map((d) => d.size)).toEqual([1, 4]);
+      decodes[1]!.fail(); // a damaged frame does not end the stream
+      await settle();
+      png(5);
+      decodes[2]!.finish();
+      await settle();
+      expect(drawn).toEqual([1, 5]);
+      png(6);
+      session.stop();
+      decodes[3]!.finish();
+      await settle();
+      expect(drawn).toEqual([1, 5]);
+      expect(closed).toBe(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

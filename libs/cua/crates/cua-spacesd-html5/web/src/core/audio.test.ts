@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AudioPlayer, pcmS16leToPlanes } from "./audio";
 
@@ -71,6 +71,88 @@ describe("AudioPlayer without WebAudio (jsdom)", () => {
       codec: "opus",
       sample_rate_hz: 48_000,
       channels: 1,
+      frame_ms: 20,
+    });
+    expect(player.stats()).toEqual([]);
+  });
+});
+
+describe("AudioPlayer with WebAudio", () => {
+  const config = {
+    track_id: 3,
+    config_epoch: 1,
+    direction: "down",
+    codec: "pcm_s16le",
+    sample_rate_hz: 48_000,
+    channels: 2,
+    frame_ms: 20,
+  };
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** Runs the real worklet processor behind each AudioWorkletNode. */
+  async function webAudio() {
+    const processors: Array<{ process(inputs: unknown[], outputs: Float32Array[][]): boolean }> = [];
+    let Processor!: new () => (typeof processors)[number];
+    vi.stubGlobal("sampleRate", 48_000);
+    vi.stubGlobal(
+      "AudioWorkletProcessor",
+      class {
+        port = { onmessage: null, postMessage: () => {} };
+      },
+    );
+    vi.stubGlobal("registerProcessor", (_name: string, registered: typeof Processor) => (Processor = registered));
+    vi.resetModules();
+    // @ts-expect-error a plain script: it only registers its processor
+    await import("./audioWorklet.js");
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        audioWorklet = { addModule: async () => {} };
+        destination = {};
+        resume = async () => {};
+        close = async () => {};
+      },
+    );
+    vi.stubGlobal(
+      "AudioWorkletNode",
+      class {
+        port: { onmessage: unknown; postMessage: (data: unknown) => void };
+        constructor() {
+          const processor = new Processor() as (typeof processors)[number] & { port: { onmessage(event: { data: unknown }): void } };
+          processors.push(processor);
+          this.port = { onmessage: null, postMessage: (data) => processor.port.onmessage({ data }) };
+        }
+        connect() {}
+        disconnect() {}
+      },
+    );
+    const alive = () => processors.map((p) => p.process([], [[new Float32Array(128), new Float32Array(128)]]));
+    return { alive };
+  }
+
+  it("ends the processor of a track that is replaced or closed", async () => {
+    const { alive } = await webAudio();
+    const player = new AudioPlayer();
+    player.configure(config);
+    await vi.waitFor(() => expect(alive()).toEqual([true]));
+    player.configure({ ...config, config_epoch: 2 });
+    await vi.waitFor(() => expect(alive()).toEqual([false, true]));
+    player.close();
+    expect(alive()).toEqual([false, false]);
+  });
+});
+
+describe("AudioPlayer channel count", () => {
+  it.each([0, -1, 1.5, 9, 4_000_000_000, undefined])("ignores a track of %s channels", (channels) => {
+    const player = new AudioPlayer();
+    player.configure({
+      track_id: 3,
+      config_epoch: 1,
+      direction: "down",
+      codec: "pcm_s16le",
+      sample_rate_hz: 48_000,
+      channels: channels as number,
       frame_ms: 20,
     });
     expect(player.stats()).toEqual([]);

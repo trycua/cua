@@ -25,6 +25,20 @@ export interface UplinkGrant {
   configEpoch: number;
 }
 
+/** Whether audio can be captured and framed as `grant` says. The numbers come
+ * from the server; a frame of no samples would never fill in the worklet. */
+function usableGrant(grant: UplinkGrant): boolean {
+  return (
+    Number.isInteger(grant.channels) &&
+    grant.channels >= 1 &&
+    grant.channels <= 8 &&
+    grant.sampleRate >= 8_000 &&
+    grant.sampleRate <= 192_000 &&
+    grant.frameMs >= 2.5 &&
+    grant.frameMs <= 120
+  );
+}
+
 /** Interleaves float planes into s16le bytes. */
 export function floatToS16le(planes: Float32Array[]): Uint8Array {
   const channels = planes.length;
@@ -97,6 +111,7 @@ export class MicUplink {
 
   /** An `audio_config` for the uplink track changed the encoding. */
   reconfigure(grant: UplinkGrant): void {
+    if (!usableGrant(grant)) return;
     this.grant = grant;
     if (this.encoder) {
       this.encoder.close();
@@ -118,6 +133,11 @@ export class MicUplink {
 
   private async open(): Promise<void> {
     const grant = this.grant;
+    if (!usableGrant(grant)) {
+      throw new Error(
+        `unusable microphone settings: ${grant.channels} channels, ${grant.sampleRate} Hz, ${grant.frameMs} ms frames`,
+      );
+    }
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: grant.channels,

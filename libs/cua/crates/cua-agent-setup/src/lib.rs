@@ -315,14 +315,26 @@ impl HostEnv {
             .filter(|v| !v.is_empty())
     }
 
-    /// `bin` on [`HostEnv::path`].
+    /// The folders of [`HostEnv::path`] programs are run from. A relative one
+    /// (`.`, or the empty entry in `a::b`) is whatever folder cua happens to
+    /// run in, for example a repository someone else wrote.
+    fn bin_dirs(&self) -> impl Iterator<Item = &PathBuf> {
+        self.path.iter().filter(|d| d.is_absolute())
+    }
+
+    /// `PATH` for the programs cua runs.
+    pub(crate) fn path_var(&self) -> Option<std::ffi::OsString> {
+        std::env::join_paths(self.bin_dirs()).ok()
+    }
+
+    /// The absolute path of `bin` on [`HostEnv::path`].
     pub fn which(&self, bin: &str) -> Option<PathBuf> {
         let exts: &[&str] = if self.os == Os::Windows {
             &[".exe", ".cmd", ".bat", ""]
         } else {
             &[""]
         };
-        for dir in &self.path {
+        for dir in self.bin_dirs() {
             for ext in exts {
                 let p = dir.join(format!("{bin}{ext}"));
                 if is_executable(&p) {
@@ -760,11 +772,9 @@ impl AgentSetup {
             .ok_or_else(|| {
                 Error::InvalidArgument(format!("{} isn't installed on this computer", a.name))
             })?;
-        static WAITING: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        if waiting.contains(&a.id) {
+        let Some(signing_in) = SigningIn::start(a.id) else {
             return Ok(());
-        }
+        };
         let program = cmd_shim_target(&bin).unwrap_or_else(|| bin.clone());
         if login.terminal {
             return self.sign_in_in_terminal(a.name, &program, login.args);
@@ -778,7 +788,7 @@ impl AgentSetup {
         }
         // A GUI app has no shell PATH: an npm-installed CLI needs `node`
         // from the same dirs the agent was found in.
-        if let Ok(path) = std::env::join_paths(&self.env.path) {
+        if let Some(path) = self.env.path_var() {
             cmd.env("PATH", path);
         }
         let mut child = cmd
@@ -847,15 +857,10 @@ impl AgentSetup {
             }
             return Ok(());
         }
-        waiting.push(a.id);
-        let id = a.id;
         // Reaped in the background: the sign-in waits for the browser.
         std::thread::spawn(move || {
             let _ = child.wait();
-            WAITING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|w| *w != id);
+            drop(signing_in);
         });
         Ok(())
     }
@@ -1695,15 +1700,9 @@ impl AgentSetup {
             // The edit is worked out on a dry run too: one the format cannot
             // make without losing comments fails here, as it does for real.
             let new = match &r.previous {
-                Some(prev) => {
-                    let fields: edit::Fields = prev
-                        .as_object()
-                        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                        .unwrap_or_default();
-                    Some(edit::upsert(
-                        m.format, file, text, m.key_path, &r.name, &fields,
-                    )?)
-                }
+                Some(prev) => Some(edit::restore(
+                    m.format, file, text, m.key_path, &r.name, prev,
+                )?),
                 None => edit::remove(m.format, file, text, m.key_path, &r.name)?,
             };
             if let (Some(new), false) = (new, dry_run) {
@@ -1933,6 +1932,33 @@ fn cmd_shim_target(shim: &Path) -> Option<PathBuf> {
     })
 }
 
+/// An agent whose sign-in is running, so that it is not started twice. Only
+/// this list is locked meanwhile: other agents can sign in too.
+struct SigningIn(&'static str);
+
+static SIGNING_IN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+impl SigningIn {
+    /// None when `agent` is signing in already.
+    fn start(agent: &'static str) -> Option<Self> {
+        let mut running = SIGNING_IN.lock().unwrap_or_else(|e| e.into_inner());
+        if running.contains(&agent) {
+            return None;
+        }
+        running.push(agent);
+        Some(Self(agent))
+    }
+}
+
+impl Drop for SigningIn {
+    fn drop(&mut self) {
+        SIGNING_IN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|a| *a != self.0);
+    }
+}
+
 /// Makes `name` in config `file` hold `entry` again (`None`: no entry).
 fn put_back(m: &McpSpec, file: &Path, name: &str, entry: Option<&Value>) -> Result<()> {
     fsutil::retry_changed(|| {
@@ -1942,14 +1968,9 @@ fn put_back(m: &McpSpec, file: &Path, name: &str, entry: Option<&Value>) -> Resu
             return Ok(());
         }
         let new = match entry {
-            Some(Value::Object(fields)) => {
-                let fields: edit::Fields =
-                    fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                Some(edit::upsert(
-                    m.format, file, text, m.key_path, name, &fields,
-                )?)
-            }
-            Some(_) => return Err(Error::Internal("it was not an object".into())),
+            Some(entry) => Some(edit::restore(
+                m.format, file, text, m.key_path, name, entry,
+            )?),
             None => edit::remove(m.format, file, text, m.key_path, name)?,
         };
         match new {

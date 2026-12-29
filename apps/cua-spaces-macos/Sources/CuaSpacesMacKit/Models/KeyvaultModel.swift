@@ -306,12 +306,21 @@ public final class KeyvaultModel {
         approval.map { kvApprovalView(overview: overview, state: $0) }
     }
 
+    /// Refreshes asked so far, and the newest one whose answer is shown.
+    @ObservationIgnored private var refreshesAsked: UInt64 = 0
+    @ObservationIgnored private var refreshApplied: UInt64 = 0
+
     /// Re-reads the broker (never throws: unavailability is a page state).
     public func refresh() async {
         guard let client else { return }
         // Only a different answer is a change: the New UI window asks again
         // on every change (`keyvault.changed`), and each ask reads the broker.
+        refreshesAsked += 1
+        let turn = refreshesAsked
         let next = await client.overview()
+        // A refresh asked later has answered already: this one is older.
+        guard turn > refreshApplied else { return }
+        refreshApplied = turn
         if next != overview { overview = next }
         vault = kvVaultPrune(overview: overview, state: vault)
         openNewApps()

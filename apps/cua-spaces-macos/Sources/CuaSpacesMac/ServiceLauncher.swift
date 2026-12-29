@@ -140,7 +140,6 @@ private func wait(_ pid: pid_t) -> Int32 {
 // Stop (launchctl kill SIGTERM, logout, shutdown) reaches the child, and
 // the service then exits 0 so launchd leaves it stopped. Any other end of
 // the child is a failure launchd restarts (KeepAlive SuccessfulExit=false).
-private var serviceChild: pid_t = 0
 private var serviceStopping: sig_atomic_t = 0
 // The app was updated in place: exit non-zero once the child is gone, so
 // launchd starts the new build.
@@ -168,12 +167,7 @@ enum ServiceLauncher {
             log("\(specFile) has no arguments; nothing to run")
             exit(0)
         }
-        for sig in [SIGTERM, SIGINT, SIGHUP] {
-            signal(sig) { s in
-                serviceStopping = 1
-                if serviceChild > 0 { kill(serviceChild, s) }
-            }
-        }
+        ServiceStop.install()
         // Sharing the desktop needs Screen Recording and Accessibility. Once
         // the app has run with its window on this Mac, the app asks for
         // them itself, in its own words, with a guide to System Settings
@@ -197,10 +191,12 @@ enum ServiceLauncher {
             env.removeAll { $0.0 == "CUA_SPACESD_EMBEDDED_DRIVER" }
             env.append(("CUA_SPACESD_EMBEDDED_DRIVER", "0"))
         }
+        // Asked to stop while this got ready: nothing to start.
+        if ServiceStop.requested { exit(0) }
         guard let pid = spawn(spec.args, env: env, logPath: spec.logPath, workingDir: spec.workingDir) else {
             exit(1)
         }
-        serviceChild = pid
+        ServiceStop.adopt(pid)
         // Its files, watched while it runs:
         // * gone (the app was replaced by one without the service, a
         //   downgrade, or the host was removed): stop, so the service that
@@ -239,6 +235,6 @@ enum ServiceLauncher {
         }
         let code = wait(pid)
         if serviceRestarting != 0 { exit(HelperService.restartExitCode) }
-        exit(serviceStopping != 0 ? 0 : (code == 0 ? 1 : code))
+        exit(serviceStopping != 0 || ServiceStop.requested ? 0 : (code == 0 ? 1 : code))
     }
 }

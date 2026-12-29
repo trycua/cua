@@ -70,8 +70,9 @@ public struct TeleportPickerSources: Sendable {
     /// big literal here exceeded the compiler's type-check budget.
     static func remote(_ w: CuaSDK.SpaceWindow) -> AppRemoteWindow {
         let sized = w.bounds.count == 4
-        let width: UInt32? = sized ? UInt32(max(0, w.bounds[2])) : nil
-        let height: UInt32? = sized ? UInt32(max(0, w.bounds[3])) : nil
+        // The Space's own numbers: one no pixel count can hold is no size, not a crash.
+        let width: UInt32? = sized ? UInt32(exactly: max(0, w.bounds[2]).rounded(.down)) : nil
+        let height: UInt32? = sized ? UInt32(exactly: max(0, w.bounds[3]).rounded(.down)) : nil
         let pid: UInt32? = w.pid > 0 ? w.pid : nil
         var origin: AppRemoteWindowOrigin?
         if let o = w.origin {

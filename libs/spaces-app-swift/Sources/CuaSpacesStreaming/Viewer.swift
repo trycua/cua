@@ -280,8 +280,8 @@ public struct Screen {
         case .desktop:
             return .desktop
         case let .window(id):
-            await session.refreshWindows()
-            if let match = session.windows.first(where: { $0.id == id.rawValue }) {
+            let windows = try await session.listWindows()
+            if let match = windows.first(where: { $0.id == id.rawValue }) {
                 return .window(match)
             }
             throw SpacesError.malformedResponse(

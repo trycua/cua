@@ -340,29 +340,31 @@ public final class PersistentModel {
         if plan.seenMs != seen { saveSeenMs(plan.seenMs) }
     }
 
-    public func markAllRead() async {
-        _ = try? await call("notifications_ack", ["ids": [String]()])
+    // A refused change throws: the page must not show it as done.
+
+    public func markAllRead() async throws {
+        _ = try await call("notifications_ack", ["ids": [String]()])
         await pollNotifications()
     }
 
     /// Marks these entries read (one was opened); none marks nothing, never
     /// all (the daemon reads an empty list as every entry).
-    public func markRead(ids: [String]) async {
+    public func markRead(ids: [String]) async throws {
         guard !ids.isEmpty else { return }
-        _ = try? await call("notifications_ack", ["ids": ids])
+        _ = try await call("notifications_ack", ["ids": ids])
         await pollNotifications()
     }
 
     /// Deletes these entries for good; none deletes nothing, never all.
-    public func deleteNotifications(ids: [String]) async {
+    public func deleteNotifications(ids: [String]) async throws {
         guard !ids.isEmpty else { return }
-        _ = try? await call("notifications_delete", ["ids": ids])
+        _ = try await call("notifications_delete", ["ids": ids])
         await pollNotifications()
     }
 
     /// Deletes every entry.
-    public func deleteAllNotifications() async {
-        _ = try? await call("notifications_delete", ["ids": [String](), "all": true])
+    public func deleteAllNotifications() async throws {
+        _ = try await call("notifications_delete", ["ids": [String](), "all": true])
         await pollNotifications()
     }
 

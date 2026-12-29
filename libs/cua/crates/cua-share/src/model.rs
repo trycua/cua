@@ -121,14 +121,15 @@ fn parse_port(p: &str, input: &str) -> Result<u16> {
 }
 
 /// The port of `3000`, `:3000`, `localhost:3000`, `127.0.0.1:3000` or an
-/// `http(s)://` URL of those; `None` for anything else (a path).
-fn loopback_port(s: &str) -> Option<&str> {
-    let s = s
+/// `http(s)://` URL of those; `None` for anything else (a path, such as the
+/// folder `2024/photos`).
+fn loopback_port(input: &str) -> Option<&str> {
+    let url = input
         .strip_prefix("http://")
-        .or_else(|| s.strip_prefix("https://"))
-        .unwrap_or(s);
-    let s = s.split(['/', '?', '#']).next().unwrap_or(s);
-    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        .or_else(|| input.strip_prefix("https://"));
+    let rest = url.unwrap_or(input);
+    let s = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if (url.is_some() || s == input) && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
         return Some(s);
     }
     for host in ["localhost", "127.0.0.1", "[::1]", "0.0.0.0", ""] {
@@ -387,6 +388,14 @@ mod tests {
             Target::parse("build/", cwd).unwrap(),
             Target::Dir { .. }
         ));
+        // A folder named like a number is a folder, not that port.
+        std::fs::create_dir_all(cwd.join("2024/photos")).unwrap();
+        for s in ["2024/photos", "2024/"] {
+            assert!(
+                matches!(Target::parse(s, cwd).unwrap(), Target::Dir { .. }),
+                "{s}"
+            );
+        }
         for bad in [
             "",
             "0",

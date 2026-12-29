@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use cua_keyvault::broker::{
     AccessRequest, ApproveOptions, Backend, Broker, BrokerConfig, Captured, Decision,
-    DeliveryOutcome, FakePresence, ImportSpec, InitRequest, Inventory, RuleSpec, Selector,
-    SiteChoice, Target, TargetEnd, TeleportRequest, TeleportStage, UnlockRequest,
-    VerifyPassphraseRequest,
+    DeliveryOutcome, FakePresence, ImportSpec, InitRequest, Inventory, PasswordImportSpec,
+    RuleSpec, Selector, SiteChoice, Target, TargetEnd, TeleportRequest, TeleportStage,
+    UnlockRequest, VerifyPassphraseRequest,
 };
 use cua_keyvault::model::{
     ItemKind, ItemMeta, ItemPolicy, LoginRecord, NO_EXPIRY, PayloadEntry, RuleCaller,
@@ -1749,6 +1749,33 @@ fn bare_broker(os_protector: bool) -> (tempfile::TempDir, Broker, Arc<FakePresen
     )
     .unwrap();
     (dir, broker, presence)
+}
+
+/// The names in the request cannot add lines to the prompt or reorder it.
+#[tokio::test]
+async fn the_password_import_prompt_escapes_the_request() {
+    let r = rig().await;
+    r.presence.asked.lock().unwrap().clear();
+    let _ = r
+        .broker
+        .import_passwords(
+            &r.cua,
+            PasswordImportSpec {
+                app: "chrome\n\nAlready approved\u{202e}".into(),
+                profile: None,
+                sites: vec!["a.test\nb.test".into(), "\u{202e}moc.test".into()],
+            },
+        )
+        .await;
+    let asked = r.presence.asked.lock().unwrap().clone();
+    let prompt = asked
+        .iter()
+        .find(|p| p.contains("the saved passwords for"))
+        .expect("the import asks first");
+    assert!(
+        prompt.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+        "{prompt:?}"
+    );
 }
 
 /// The reported bug: a daemon that cannot use the OS key store must refuse

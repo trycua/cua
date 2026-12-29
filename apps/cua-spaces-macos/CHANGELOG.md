@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.36](https://github.com/trycua/cua/compare/cua-spaces-v0.46.35...cua-spaces-v0.46.36) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua:** keep the user's images in cleanup and replace damaged cached layers ([#11252](https://github.com/trycua/cua/issues/11252)) ([53691d1](https://github.com/trycua/cua/commit/53691d1f56114e22096be99682591dd854b20730))
+
 ## [0.46.35](https://github.com/trycua/cua/compare/cua-spaces-v0.46.34...cua-spaces-v0.46.35) (2026-12-29)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.15](https://github.com/trycua/cua/compare/cua-sdk-v0.36.14...cua-sdk-v0.36.15) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua:** keep the user's images in cleanup and replace damaged cached layers ([#11252](https://github.com/trycua/cua/issues/11252)) ([53691d1](https://github.com/trycua/cua/commit/53691d1f56114e22096be99682591dd854b20730))
+
 ## [0.36.14](https://github.com/trycua/cua/compare/cua-sdk-v0.36.13...cua-sdk-v0.36.14) (2026-12-29)
 
 

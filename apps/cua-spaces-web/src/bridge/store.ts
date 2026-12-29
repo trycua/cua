@@ -602,6 +602,13 @@ export class BridgeStore {
     this.listNoticeText = null;
     this.listStatusValue = { loaded: false, incomplete: false, reaching: 0, stale: false };
     this.creatingElsewhereValue = [];
+    // What it was creating, or could not create, too. A create still running goes on at the host; its end finds no row.
+    this.creates = { ...NO_CREATES, streaks: this.creates.streaks };
+    this.createRequests.clear();
+    this.createFailures.clear();
+    this.createdIds.clear();
+    this.pendingHosts.clear();
+    this.syncTick();
     if (!this.machinesPinned) {
       this.machineRows = [];
       this.machinesViewSnap = null;
@@ -791,7 +798,7 @@ export class BridgeStore {
     const args = notifyWhenReady ? { config, pendingId, os, notifyWhenReady } : { config, pendingId, os };
     try {
       const row = await this.createOnHost(args, pendingId);
-      this.createdIds.set(pendingId, row.id);
+      if (!left()) this.createdIds.set(pendingId, row.id);
       this.dispatch({ type: "finish", id: pendingId, spaceId: row.id });
       this.createRequests.delete(pendingId);
       await this.refresh("spaces");
@@ -805,7 +812,7 @@ export class BridgeStore {
     } catch (e) {
       const message = toError(e).message;
       // The words it failed with, for a diagnostic report the person may send.
-      this.createFailures.set(pendingId, { error: message, at: this.now() });
+      if (!left()) this.createFailures.set(pendingId, { error: message, at: this.now() });
       if (message.startsWith("cancelled")) this.dispatch({ type: "cancel-done", id: pendingId });
       // The failed row (already shown by `createOnHost`), and its one
       // notification (`noteFailures`).

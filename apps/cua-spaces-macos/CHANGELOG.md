@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.35](https://github.com/trycua/cua/compare/cua-spaces-v0.46.34...cua-spaces-v0.46.35) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-cluster, cua-spaces-app-core:** keep job results, GPU requests, limits and approvals correct ([#11216](https://github.com/trycua/cua/issues/11216)) ([640057b](https://github.com/trycua/cua/commit/640057be6f44440a3e8027813a797f3acff74713))
+
 ## [0.46.34](https://github.com/trycua/cua/compare/cua-spaces-v0.46.33...cua-spaces-v0.46.34) (2026-12-29)
 
 

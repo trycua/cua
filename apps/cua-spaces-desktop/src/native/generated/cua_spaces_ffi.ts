@@ -68893,7 +68893,10 @@ const uniffiTypeKeyvaultClientObjectFactory: UniffiObjectFactory<KeyvaultClientL
 const FfiConverterTypeKeyvaultClient = new FfiConverterObject(uniffiTypeKeyvaultClientObjectFactory);
 
 /**
- * Receives decoded audio. Must return quickly.
+ * Receives decoded audio. Must return quickly. The end of a track
+ * (`audio_track_state` with `state: "ended"`) and of the session (`closed`)
+ * reach [`DecodedFrameSink::on_event`], on the same thread and after the
+ * last [`PcmSink::on_pcm`] of that track.
  */
 export interface PcmSink {
 
@@ -68905,7 +68908,10 @@ export interface PcmSink {
 
 
 /**
- * Receives decoded audio. Must return quickly.
+ * Receives decoded audio. Must return quickly. The end of a track
+ * (`audio_track_state` with `state: "ended"`) and of the session (`closed`)
+ * reach [`DecodedFrameSink::on_event`], on the same thread and after the
+ * last [`PcmSink::on_pcm`] of that track.
  */
 export class PcmSinkImpl extends UniffiAbstractObject implements PcmSink {
 

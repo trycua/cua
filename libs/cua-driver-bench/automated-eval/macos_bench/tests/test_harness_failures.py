@@ -29,6 +29,7 @@ import bench_v2 as v2  # noqa: E402
 import claude_driver  # noqa: E402
 import codex_native  # noqa: E402
 import controls_matrix  # noqa: E402
+import desktop_runtime  # noqa: E402
 import fixture  # noqa: E402
 import hyprland_session as HS  # noqa: E402
 import pi_arms  # noqa: E402
@@ -415,6 +416,20 @@ class LeftoverChildTest(TempDirTest):
         with mock.patch.object(XS, "X", SimpleNamespace(active_class=lambda: "")):
             XS.guard_loop(guard, proc, time.monotonic(), 15, True, set())
         self.assertTrue(wait_until(lambda: not alive(child), 2))
+
+    def test_group_stoppers_refuse_invalid_and_self_pgids(self) -> None:
+        self_pgid = os.getpgrp()
+        with mock.patch.object(os, "killpg") as killpg:
+            for pid in (-1, 0, 1, self_pgid):
+                with self.subTest(fn="stop_group", pid=pid):
+                    killpg.reset_mock()
+                    desktop_runtime.stop_group(pid)
+                    killpg.assert_not_called()
+            for pid in (None, -1, 0, 1, self_pgid):
+                with self.subTest(fn="kill_group", pid=pid):
+                    killpg.reset_mock()
+                    HS.kill_group(mock.Mock(pid=pid))
+                    killpg.assert_not_called()
 
 
 SERVER = r"""

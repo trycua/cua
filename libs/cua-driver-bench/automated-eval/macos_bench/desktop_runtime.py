@@ -286,6 +286,8 @@ def deferred_cancel():
 
 
 def stop_group(pid: int) -> None:
+    if pid <= 1 or pid == os.getpgrp():
+        return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pid, sig)

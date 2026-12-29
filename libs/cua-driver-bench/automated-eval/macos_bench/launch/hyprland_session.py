@@ -85,6 +85,8 @@ def render_brief(task: str, seed: int, condition: str) -> str:
 def kill_group(proc: subprocess.Popen) -> None:
     """End a process and everything left in the group it leads, also when the process itself is already gone:
     a tool server that outlives the agent could still act on the desktop. `proc` was started in its own group."""
+    if proc.pid is None or proc.pid <= 1 or proc.pid == os.getpgrp():
+        return
 
     def gone() -> bool:
         ended = proc.poll() is not None  # reaps the leader, which would keep the group alive

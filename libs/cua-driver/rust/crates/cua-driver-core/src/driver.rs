@@ -685,8 +685,9 @@ impl<O: Os> Session<O> {
         let name = command.name.as_str();
         let target = &command.target;
         let window = command.window();
+        let turn = window.and_then(|w| self.os.window_turn(w));
         let mut lanes = InputAdmission::default();
-        if let Some(lane) = Lane::for_text_input(name, target.pid, window) {
+        if let Some(lane) = Lane::for_text_input(name, target.pid, turn) {
             lanes.admit(lane).await?
         }
         if is_physical_desktop_action(name) {
@@ -707,7 +708,6 @@ impl<O: Os> Session<O> {
                 || command
                     .window_input()
                     .is_some_and(|input| self.os.independent_window_input(input));
-            let turn = window.and_then(|w| self.os.window_turn(w));
             if lanes.desktop.is_none() {
                 let off_desktop = !requires_desktop_coordination(name, target, independent)
                     && match turn {
@@ -1345,6 +1345,23 @@ resources:
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn text_claims_the_whole_process_without_window_turns() {
+        type Linux = crate::engine::observe::window::tests::Fake<'l'>;
+        let driver = Arc::new(Driver::new(Linux::default(), Default::default()));
+        let session = driver.session(Default::default());
+        let typing = |window: u64| {
+            let args = json!({"pid": 8_675_432, "window_id": window, "text": "hello"});
+            decoded(&session.os, Operation::TypeText, args)
+        };
+        let _first = session.lanes(&typing(1)).await.unwrap();
+        let mut second = std::pin::pin!(async { session.lanes(&typing(2)).await.map(drop) });
+        assert!(matches!(
+            futures_util::poll!(second.as_mut()),
+            std::task::Poll::Ready(Err(_))
+        ));
     }
 
     #[tokio::test]

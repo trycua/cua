@@ -26,9 +26,10 @@ pub(crate) enum Lane {
 }
 
 impl Lane {
-    /// The pid lane a call needs: `type_text` to one window of a process (or
-    /// the whole process when no window is named). Desktop-scoped text input
-    /// has no stable process identity and takes only the desktop.
+    /// The pid lane a call needs: `type_text` to one window of a process, or
+    /// to the whole process without a window or on an OS with no window lanes.
+    /// Desktop-scoped text input has no stable process identity and takes only
+    /// the desktop.
     pub(crate) fn for_text_input(
         tool_name: &str,
         pid: Option<i64>,

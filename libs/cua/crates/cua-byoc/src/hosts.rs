@@ -793,7 +793,11 @@ impl Hosts {
         let Ok(conn) = self.connection(&r.provider) else {
             return false;
         };
-        match api.describe(&conn.at(r), r).await {
+        // Linked to another account by now: nobody here can say.
+        let Ok(there) = conn.reach(r) else {
+            return false;
+        };
+        match api.describe(&there, r).await {
             // Not listed: lost, unless it was only just created (its
             // cloud may not list it yet). A cloud that ended it says
             // "terminated" for a while, which counts at once.
@@ -941,6 +945,19 @@ impl Hosts {
             let name = if req.name.is_empty() {
                 self.next_name(&req.provider)?
             } else {
+                // One name, one host: a removal by name deletes every machine
+                // that has it.
+                if self
+                    .records()?
+                    .iter()
+                    .any(|r| r.extra.get("host") == Some(&req.name))
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "host {} already exists: pick another name, or remove it first \
+                         (`cua cloud hosts rm {}`)",
+                        req.name, req.name
+                    )));
+                }
                 req.name.clone()
             };
             match relay.mint_pairing_code(&name, CODE_TTL_SECS).await {
@@ -997,19 +1014,22 @@ impl Hosts {
             ("kvm".to_string(), t.kvm.to_string()),
             ("quota_pool".to_string(), t.quota_pool.clone()),
         ]);
-        let pending = Resource {
+        let mut pending = Resource {
             provider: req.provider.clone(),
             resource_type: "instance".into(),
             name: resource_name.clone(),
             region: region.clone(),
+            project: conn.project.clone(),
             sandbox: format!("host:{name}"),
             created,
             expires,
             tags: tags.clone(),
             state: "pending".into(),
-            extra: extra.clone(),
+            extra,
             ..Default::default()
         };
+        conn.stamp(&mut pending);
+        let extra = pending.extra.clone();
         // Recorded before the cloud call: a create that dies half way is
         // still found (`cua cloud sweep`); the name is taken from here on.
         if let Err(e) = self.store.record(pending.clone()) {
@@ -1073,6 +1093,7 @@ impl Hosts {
         let mut host = None;
         let mut records = Vec::with_capacity(made.len());
         for mut r in made {
+            conn.stamp(&mut r);
             if r.resource_type == "instance" && host.is_none() {
                 r.sandbox = pending.sandbox.clone();
                 let mut e = extra.clone();
@@ -1246,7 +1267,7 @@ impl Hosts {
         let owner = self.store.owner_id().map_err(Self::io)?;
         for r in recs {
             let api = self.api(&r.provider)?.clone();
-            let conn = self.connection(&r.provider)?.at(&r);
+            let conn = self.connection(&r.provider)?.reach(&r)?;
             // A pending record may still have a machine (its create died, or
             // could not write the id): the cloud knows it by name.
             let machine = if r.pending() {

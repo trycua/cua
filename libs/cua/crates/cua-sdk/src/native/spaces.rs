@@ -4682,7 +4682,8 @@ fn daemon_applied(
 }
 
 /// Deletes the Space a daemon made without `what` (never a reused one) and
-/// says the daemon is too old to enforce it.
+/// says the daemon is too old to enforce it. A Space it could not delete is
+/// still there with outbound network: the error says so, and why.
 async fn refuse_daemon_create(
     d: &DaemonClient,
     r: &dpb::CreateSpaceResponse,
@@ -4700,14 +4701,21 @@ async fn refuse_daemon_create(
                 .cancel_create_space(dpb::CancelCreateSpaceRequest { space: id.clone() })
                 .await;
         }
-        let _ = d
+        let r = d
             .spaces()
             .delete_space(dpb::DeleteSpaceRequest {
                 space: id.clone(),
                 keep_children: false,
             })
             .await;
-        format!(", so the Space it made ({id}) was deleted")
+        match r {
+            Err(e) if e.code() != tonic::Code::NotFound => format!(
+                ", and the Space it made ({id}) could not be deleted ({}): it may still be \
+                 running with outbound network, so delete it",
+                e.message()
+            ),
+            _ => format!(", so the Space it made ({id}) was deleted"),
+        }
     };
     let version = d
         .info()

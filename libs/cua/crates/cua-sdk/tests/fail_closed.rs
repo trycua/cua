@@ -43,6 +43,8 @@ struct Old {
     creates: Mutex<Vec<dpb::CreateSpaceRequest>>,
     sandbox_creates: Mutex<Vec<dpb::CreateSandboxRequest>>,
     deleted: Mutex<Vec<String>>,
+    /// What `DeleteSpace` answers instead of deleting.
+    delete_fails: Mutex<Option<tonic::Status>>,
     sandboxes_deleted: Mutex<Vec<String>>,
     tools_called: Mutex<Vec<String>>,
 }
@@ -144,6 +146,9 @@ where
                 })
             }
             "/cua.daemon.v1.SpaceService/DeleteSpace" => {
+                if let Some(s) = old.delete_fails.lock().unwrap().clone() {
+                    return Box::pin(async move { Ok(s.into_http()) });
+                }
                 serve(req, move |r: dpb::DeleteSpaceRequest| {
                     old.deleted.lock().unwrap().push(r.space);
                     dpb::DeleteSpaceResponse {
@@ -290,6 +295,38 @@ async fn egress_through_an_old_daemon_is_refused_and_deleted() {
         panic!("{e:?}")
     };
     assert!(m.contains("too old"), "{m}");
+}
+
+/// A Space that could not be deleted is open and still running: the error
+/// must not say it was deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_space_that_could_not_be_deleted_is_not_called_deleted() {
+    let (old, cua) = old_daemon().await;
+    let refused = |name: &'static str| {
+        let cua = cua.clone();
+        async move {
+            let e = cua
+                .spaces()
+                .create(SpaceCreateOptions {
+                    network: Some("none".into()),
+                    ..space(name)
+                })
+                .await
+                .expect_err("an open Space must not come back");
+            too_old(&e, "network none");
+            e.to_string()
+        }
+    };
+    *old.delete_fails.lock().unwrap() = Some(tonic::Status::internal("the disk is busy"));
+    let m = refused("stuck").await;
+    assert!(!m.contains("was deleted"), "{m}");
+    assert!(m.contains("local:stuck"), "{m}");
+    assert!(m.contains("could not be deleted"), "{m}");
+    assert!(m.contains("the disk is busy"), "{m}");
+    // One that is gone already is deleted.
+    *old.delete_fails.lock().unwrap() = Some(tonic::Status::not_found("no such Space"));
+    let m = refused("gone").await;
+    assert!(m.contains("(local:gone) was deleted"), "{m}");
 }
 
 /// What no daemon could keep is refused before any daemon is asked.

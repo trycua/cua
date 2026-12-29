@@ -660,18 +660,17 @@ impl Aws {
             req = req.filters(f);
         }
         let out = req
+            .into_paginator()
+            .items()
             .send()
+            .collect::<std::result::Result<Vec<_>, _>>()
             .await
             .map_err(|e| aws_err("find the Cua security group", e))?;
-        Ok(out
-            .security_groups()
-            .iter()
-            .find(|g| {
-                let t = tags_of(g.tags());
-                model::is_ours(&t, owner)
-                    && (t.get(tag::GROUP).map(String::as_str) == Some(POOL_GROUP)) == pool
-            })
-            .cloned())
+        Ok(out.into_iter().find(|g| {
+            let t = tags_of(g.tags());
+            model::is_ours(&t, owner)
+                && (t.get(tag::GROUP).map(String::as_str) == Some(POOL_GROUP)) == pool
+        }))
     }
 
     /// Finds or creates this home's group: outbound only, or (with
@@ -886,6 +885,19 @@ impl Aws {
                 .flat_map(|x| x.instances())
                 .next()
                 .cloned()),
+            // EC2 shows a new instance a few seconds late and an ended one for
+            // about an hour: right after a create this is not "gone", which
+            // would forget a machine that is starting.
+            Err(e)
+                if e.code() == Some("InvalidInstanceID.NotFound")
+                    && model::now().saturating_sub(r.created) < NOT_VISIBLE_YET_SECS =>
+            {
+                Err(cloud_err(
+                    "aws",
+                    "describe the instance",
+                    format!("EC2 does not show {} yet; try again in a few minutes", r.id),
+                ))
+            }
             Err(e) if e.code() == Some("InvalidInstanceID.NotFound") => Ok(None),
             Err(e) => Err(aws_err("describe the instance", e)),
         }
@@ -917,6 +929,9 @@ impl Aws {
         }
     }
 }
+
+/// How long after its create an instance EC2 does not find may only be late.
+const NOT_VISIBLE_YET_SECS: u64 = 180;
 
 /// Whether a RunInstances error is about the zone it landed in (no
 /// capacity there, or the type is not offered there), so another zone may
@@ -1730,14 +1745,17 @@ impl CloudApi for Aws {
             req = req.filters(f);
         }
         let listed = req
+            .into_paginator()
+            .items()
             .send()
+            .collect::<std::result::Result<Vec<_>, _>>()
             .await
             .map_err(|e| aws_err("list Cua instances", e))?;
         // Our machines placed before Cua had its own VPC live in the
         // account's default one; they are marked so the sweep can say so
         // (each leaves on its next replacement).
         let default_vpc = self.default_vpc(&c.ec2).await;
-        for i in listed.reservations().iter().flat_map(|x| x.instances()) {
+        for i in listed.iter().flat_map(|x| x.instances()) {
             let tags = tags_of(i.tags());
             if !model::is_ours(&tags, owner) {
                 continue;
@@ -1768,10 +1786,13 @@ impl CloudApi for Aws {
             req = req.filters(f);
         }
         let groups = req
+            .into_paginator()
+            .items()
             .send()
+            .collect::<std::result::Result<Vec<_>, _>>()
             .await
             .map_err(|e| aws_err("list Cua security groups", e))?;
-        for g in groups.security_groups() {
+        for g in &groups {
             let tags = tags_of(g.tags());
             if !model::is_ours(&tags, owner) {
                 continue;

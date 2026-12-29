@@ -236,6 +236,25 @@ async fn a_batch_is_all_or_none() {
     assert!(w.store.resources().unwrap().is_empty());
 }
 
+/// Removing a host by name deletes every machine of that name, so a second
+/// one of the same name is refused.
+#[tokio::test]
+async fn a_host_name_is_used_once() {
+    let w = world().await;
+    let mut named = req("fake.small");
+    named.name = "builder".into();
+    w.hosts.add(&named, &HostOptions::default()).await.unwrap();
+    let e = w
+        .hosts
+        .add(&named, &HostOptions::default())
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("already exists"), "{e}");
+    assert_eq!(w.fake.account.lock().unwrap().resources.len(), 1);
+    w.hosts.remove("builder").await.unwrap();
+    w.hosts.add(&named, &HostOptions::default()).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_spaces_supplier_adds_no_hosts() {
     let dir = tempfile::tempdir().unwrap();

@@ -398,7 +398,7 @@ public struct CloudCostRow: Sendable, Hashable {
         key = d["key"]?.stringValue ?? ""
         usd = d["usd"]?.doubleValue ?? 0
         hours = d["hours"]?.doubleValue ?? 0
-        machines = Int(d["machines"]?.doubleValue ?? 0)
+        machines = d["machines"]?.intValue ?? 0
     }
 }
 

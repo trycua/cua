@@ -27,6 +27,13 @@ public struct LiveStreamView: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> LiveStreamInputView {
         let view = LiveStreamInputView()
+        bind(view)
+        return view
+    }
+
+    /// Sends the view's input to this session, and reports the view to it.
+    private func bind(_ view: LiveStreamInputView) {
+        view.streamSession = session
         view.onInput = { [weak session] events in
             session?.send(events)
         }
@@ -35,10 +42,17 @@ public struct LiveStreamView: NSViewRepresentable {
         // view-layer fact, and only the view can report it.
         session.presentation.viewDidAttach()
         view.onDetach = { [weak session] in session?.presentation.viewDidDetach() }
-        return view
     }
 
     public func updateNSView(_ view: LiveStreamInputView, context: Context) {
+        // SwiftUI keeps the view when only the session changes (another Space
+        // picked in the same pane). Clicks, keys and pastes must go to the
+        // Space on screen, never to the one that was there before.
+        if view.streamSession !== session {
+            view.endDragInPlace()
+            view.onDetach?()
+            bind(view)
+        }
         view.isInteractive = isInteractive
         view.showsCursorOverlay = showsCursorOverlay
         view.surfaceSize = session.surfaceSize
@@ -76,6 +90,8 @@ public final class LiveStreamInputView: NSView {
     /// Called when SwiftUI tears this view down, so the presentation count
     /// falls back to zero (§18).
     public var onDetach: (() -> Void)?
+    /// The session the callbacks above are bound to (``LiveStreamView``).
+    fileprivate(set) weak var streamSession: LiveStreamSession?
     public var isInteractive = true
     /// Whether to take the keyboard back after a reconnect.
     public let keyboardReturn = KeyboardReturn()
@@ -282,6 +298,19 @@ public final class LiveStreamInputView: NSView {
                   let up = encoder.pointerUp(at: fallback, button: dragButton, modifiers: modifiers) {
             onInput?([up])
         }
+    }
+
+    /// Releases a button still held, where the pointer last was: the view is
+    /// about to show another Space, and the one it leaves would keep the
+    /// button down.
+    fileprivate func endDragInPlace() {
+        guard isDragging else { return }
+        isDragging = false
+        if let point = lastInFramePoint,
+           let up = encoder.pointerUp(at: point, button: dragButton, modifiers: []) {
+            onInput?([up])
+        }
+        lastInFramePoint = nil
     }
 
     public override func scrollWheel(with event: NSEvent) {

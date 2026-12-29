@@ -231,7 +231,11 @@ public struct TeleportManifest: Sendable, Hashable {
                 "approved entries that are not in this manifest: "
                 + unknown.map(\.relativePath).joined(separator: ", "))
         }
-        let sensitive = selected.filter(\.isSensitive)
+        // What is sensitive is the manifest's word, never the caller's copy of
+        // an item: a copy built by hand, or kept from an earlier manifest, can
+        // name the logged-in session without its flag.
+        let paths = Set(selected.map(\.relativePath))
+        let sensitive = items.filter { $0.isSensitive && paths.contains($0.relativePath) }
         guard sensitive.isEmpty || acknowledgingSensitiveItems else {
             throw SpacesError.teleportRefused(
                 "\(sensitive.count) approved entries are sensitive "

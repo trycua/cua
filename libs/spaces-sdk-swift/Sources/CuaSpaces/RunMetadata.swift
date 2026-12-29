@@ -20,19 +20,19 @@ public enum RunMetadata {
     static let openMarker = "<!--cua-spaces-meta:"
     static let closeMarker = "-->"
 
-    /// The prompt as it should be sent.
+    /// The prompt as it should be sent. A prompt that itself ends in a marker
+    /// (pasted from another run, or written by someone else) gets an empty one
+    /// after it, so its text is never read back as this run's metadata.
     public static func encode(prompt: String, metadata: [String: String]) -> String {
-        guard !metadata.isEmpty else { return prompt }
+        guard !metadata.isEmpty || trailingMarker(in: prompt) != nil else { return prompt }
         let pairs = metadata.keys.sorted().map { "\(escape($0))=\(escape(metadata[$0]!))" }
         return prompt + "\n\n" + openMarker + pairs.joined(separator: ";") + closeMarker
     }
 
     /// The metadata carried by a prompt echo (a `summary`), if any.
     public static func decode(from text: String) -> [String: String] {
-        guard let open = text.range(of: openMarker),
-              let close = text.range(of: closeMarker, range: open.upperBound..<text.endIndex)
-        else { return [:] }
-        let body = String(text[open.upperBound..<close.lowerBound])
+        guard let marker = trailingMarker(in: text) else { return [:] }
+        let body = String(text[marker.body])
         var out: [String: String] = [:]
         for pair in body.split(separator: ";") {
             guard let eq = pair.firstIndex(of: "=") else { continue }
@@ -43,12 +43,18 @@ public enum RunMetadata {
 
     /// The text with the marker removed, for anything a person will read.
     public static func strip(_ text: String) -> String {
-        guard let open = text.range(of: openMarker),
-              let close = text.range(of: closeMarker, range: open.upperBound..<text.endIndex)
-        else { return text }
-        var copy = text
-        copy.removeSubrange(open.lowerBound..<close.upperBound)
-        return copy.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let marker = trailingMarker(in: text) else { return text }
+        return text[..<marker.start].trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The marker the SDK wrote: the last one, with nothing after it. Any
+    /// earlier one is part of the prompt, which anybody may have written.
+    private static func trailingMarker(in text: String) -> (start: String.Index, body: Range<String.Index>)? {
+        guard let open = text.range(of: openMarker, options: .backwards),
+              let close = text.range(of: closeMarker, range: open.upperBound..<text.endIndex),
+              text[close.upperBound...].allSatisfy(\.isWhitespace)
+        else { return nil }
+        return (open.lowerBound, open.upperBound..<close.lowerBound)
     }
 
     private static func escape(_ s: String) -> String {

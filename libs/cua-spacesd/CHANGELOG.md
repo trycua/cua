@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.14](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.13...cua-spacesd-v0.27.14) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** keep files, sessions and tokens safe in the daemon and installer ([#11308](https://github.com/trycua/cua/issues/11308)) ([e4b17a8](https://github.com/trycua/cua/commit/e4b17a82b20b3af78311332d5c1750f0f057243e))
+
 ## [0.27.13](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.12...cua-spacesd-v0.27.13) (2026-12-29)
 
 

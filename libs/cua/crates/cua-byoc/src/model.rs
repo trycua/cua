@@ -406,6 +406,40 @@ impl Connection {
         c
     }
 
+    /// Notes on `r` the account it is made in, where the account has an id of
+    /// its own (AWS, Azure). A GCP project is [`Resource::project`]; Modal
+    /// and Hetzner name no account that a token could be checked against.
+    pub fn stamp(&self, r: &mut Resource) {
+        if matches!(self.provider.as_str(), "aws" | "azure") && !self.account.is_empty() {
+            r.extra.insert(ACCOUNT.into(), self.account.clone());
+        }
+    }
+
+    /// Whether this connection is to the account `r` was made in (`true`
+    /// when either is not known). In another account the cloud answers "not
+    /// there" for a machine that still runs and bills.
+    pub fn reaches(&self, r: &Resource) -> bool {
+        r.extra
+            .get(ACCOUNT)
+            .is_none_or(|a| self.account.is_empty() || *a == self.account)
+    }
+
+    /// [`Connection::at`], refused when `r` was made in another account.
+    pub fn reach(&self, r: &Resource) -> crate::api::Result<Connection> {
+        if self.reaches(r) {
+            return Ok(self.at(r));
+        }
+        Err(cua_sandbox_core::Error::Cloud(format!(
+            "{}: {} was made in account {}, and this connection is to {}: connect that account \
+             again first (`cua cloud connect {}`)",
+            self.provider,
+            if r.id.is_empty() { &r.name } else { &r.id },
+            r.extra.get(ACCOUNT).map(String::as_str).unwrap_or_default(),
+            self.account,
+            self.provider
+        )))
+    }
+
     /// Whether `other` asks the same account in the same place: the parts of
     /// a link that say where things are, not its limits, sign-in or date.
     pub fn same_place(&self, other: &Connection) -> bool {
@@ -422,6 +456,9 @@ impl Connection {
         place(self) == place(other)
     }
 }
+
+/// The [`Resource::extra`] key of the account it was made in.
+pub const ACCOUNT: &str = "account";
 
 /// One thing Cua created in a cloud, as this cua home records it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

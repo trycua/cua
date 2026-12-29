@@ -429,6 +429,57 @@ async fn nothing_without_this_owners_labels_is_touched() {
     h.delete(&c, &gone, "owner1").await.unwrap();
 }
 
+/// A success that was cut off is no answer: read as an empty listing, a
+/// sweep or a failed create would forget servers that still run.
+#[tokio::test]
+async fn a_cut_off_listing_is_an_error_not_an_empty_project() {
+    let (h, s, store) = start().await;
+    store.save("tok").unwrap();
+    let conn = conn(&h);
+    h.provision(&conn, &spec("cua-a", "me")).await.unwrap();
+    s.lock().unwrap().cut_off = true;
+    let e = h.list_owned(&conn, "me").await.unwrap_err();
+    assert!(e.to_string().contains("could not be read"), "{e}");
+    s.lock().unwrap().cut_off = false;
+    assert_eq!(h.list_owned(&conn, "me").await.unwrap().len(), 2);
+}
+
+/// A stop or delete Hetzner accepted but never did is a failure: called
+/// done, the server would lose its record and go on being billed.
+#[tokio::test]
+async fn a_stop_or_delete_that_never_happens_fails() {
+    let (h, s, store) = start().await;
+    store.save("tok").unwrap();
+    let conn = conn(&h);
+    let made = h.provision(&conn, &spec("cua-a", "me")).await.unwrap();
+    s.lock().unwrap().stuck = true;
+    let e = h.delete(&conn, &made[0], "me").await.unwrap_err();
+    assert!(e.to_string().contains("still there"), "{e}");
+    let e = h.stop(&conn, &made[0], "me").await.unwrap_err();
+    assert!(e.to_string().contains("still running"), "{e}");
+    s.lock().unwrap().stuck = false;
+    h.stop(&conn, &made[0], "me").await.unwrap();
+    h.delete(&conn, &made[0], "me").await.unwrap();
+    assert!(s.lock().unwrap().servers.is_empty());
+}
+
+/// A sealed link never falls back to this device's own token, which may be
+/// another project's.
+#[tokio::test]
+async fn a_sealed_link_never_uses_the_devices_own_token() {
+    let (h, s, store) = start().await;
+    store.save("tok-of-another-project").unwrap();
+    let sealed = Connection {
+        auth: model::Auth::Sealed {
+            conn_id: "conn_1".into(),
+        },
+        ..conn(&h)
+    };
+    let e = h.list_owned(&sealed, "me").await.unwrap_err();
+    assert!(e.to_string().contains("sealed"), "{e}");
+    assert!(s.lock().unwrap().calls.is_empty(), "Hetzner was not asked");
+}
+
 #[tokio::test]
 async fn rate_limits_are_waited_out() {
     let (h, s, store) = start().await;

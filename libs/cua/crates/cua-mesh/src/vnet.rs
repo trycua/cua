@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
@@ -23,12 +24,17 @@ use tokio::sync::mpsc;
 
 use crate::packet;
 
+/// Resolves when the sockets underneath can take a datagram again.
+pub(crate) type Writable = Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>;
+
 /// Where the engine sends what a socket writes.
 pub(crate) trait Outbound: Send + Sync + 'static {
     /// Encrypts and sends one IP packet to the peer owning `dst`.
     fn send_ip(&self, dst: Ipv6Addr, packet: &[u8]) -> io::Result<()>;
-    /// Ready to send to `dst` (the underlying path's socket is writable).
-    fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    /// A wait for every socket a packet may leave by to be writable. Each
+    /// caller gets its own: all QUIC connections share these sockets, and
+    /// every one that waits must be woken.
+    fn writable(&self) -> Writable;
 }
 
 const QUEUE: usize = 4096;
@@ -195,21 +201,39 @@ impl VSocket {
     }
 }
 
-#[derive(Debug)]
 struct Poller {
     net: Weak<VNet>,
+    /// The wait under way, if the last poll was not ready.
+    waiting: Option<Writable>,
+}
+
+impl fmt::Debug for Poller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Poller").finish_non_exhaustive()
+    }
 }
 
 impl UdpPoller for Poller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        match self.net.upgrade().map(|n| n.outbound()) {
-            Some(Ok(out)) => out.poll_send_ready(cx),
-            Some(Err(e)) => Poll::Ready(Err(e)),
-            None => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "mesh stopped",
-            ))),
+        let this = self.get_mut();
+        let mut waiting = match this.waiting.take() {
+            Some(waiting) => waiting,
+            None => match this.net.upgrade().map(|n| n.outbound()) {
+                Some(Ok(out)) => out.writable(),
+                Some(Err(e)) => return Poll::Ready(Err(e)),
+                None => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "mesh stopped",
+                    )));
+                }
+            },
+        };
+        let ready = waiting.as_mut().poll(cx);
+        if ready.is_pending() {
+            this.waiting = Some(waiting);
         }
+        ready
     }
 }
 
@@ -217,6 +241,7 @@ impl AsyncUdpSocket for VSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(Poller {
             net: self.net.clone(),
+            waiting: None,
         })
     }
 
@@ -298,8 +323,8 @@ mod tests {
             self.0.deliver(packet);
             Ok(())
         }
-        fn poll_send_ready(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+        fn writable(&self) -> Writable {
+            Box::pin(std::future::ready(Ok(())))
         }
     }
 

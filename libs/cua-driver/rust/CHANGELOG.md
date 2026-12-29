@@ -1,5 +1,56 @@
 # Changelog
 
+## [0.88.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.87.0...cua-driver-rs-v0.88.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628))
+
+### Features
+
+* **cua-driver:** add session pointer holds, native crops and Chrome snapshots ([#10931](https://github.com/trycua/cua/issues/10931)) ([86e3173](https://github.com/trycua/cua/commit/86e317382b552350f8fb035cb63a5ba7cd05243e))
+* **cua-driver:** expose keyboard focus on Linux elements ([#10683](https://github.com/trycua/cua/issues/10683)) ([3f7069e](https://github.com/trycua/cua/commit/3f7069eb35678b84d386dc155a5f7a24c8a664a4))
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628)) ([116adc6](https://github.com/trycua/cua/commit/116adc68e7d2311299e45740f2650f03cc4b0697))
+* **cua-driver:** support multi-point path in drag ([#10854](https://github.com/trycua/cua/issues/10854)) ([f4becf5](https://github.com/trycua/cua/commit/f4becf57ef3da4e7e14f00c725b5f2327affb57a))
+
+
+### Bug Fixes
+
+* **cua-driver:** accept null app ids in the Sway window tree ([#11028](https://github.com/trycua/cua/issues/11028)) ([31bf559](https://github.com/trycua/cua/commit/31bf55953a75471beb9175a533bcef24f44c140d))
+* **cua-driver:** allow full-display Dock backing in shared_display and emit skipped ShotAttempt ([#10924](https://github.com/trycua/cua/issues/10924)) ([4e9493e](https://github.com/trycua/cua/commit/4e9493efd62d5fdaa073f6a6548a748284ed114b))
+* **cua-driver:** avoid double-counting _GTK_FRAME_EXTENTS on Linux X11 ([#10837](https://github.com/trycua/cua/issues/10837)) ([ab0c938](https://github.com/trycua/cua/commit/ab0c938645cb75cc96bcbf2d172c425406d30643))
+* **cua-driver:** bound macOS click fallback and harden parent/display caches ([#10657](https://github.com/trycua/cua/issues/10657)) ([fa39f56](https://github.com/trycua/cua/commit/fa39f56e47ff882fba7e513d3cae40eb1fd20a9b)), closes [#10383](https://github.com/trycua/cua/issues/10383)
+* **cua-driver:** bound post-capture describe_window lookup to deadline ([#10988](https://github.com/trycua/cua/issues/10988)) ([3f449e6](https://github.com/trycua/cua/commit/3f449e6a47f73448d3aa531acd8113e9099b5038))
+* **cua-driver:** cache macOS visibleFrame, bound shared_display IPCs, and preserve capture attempts on timeout ([#10993](https://github.com/trycua/cua/issues/10993)) ([6cfca96](https://github.com/trycua/cua/commit/6cfca969deeae370d9266238a374c1919bde7f4f))
+* **cua-driver:** coalesce superset macOS captures, wait on busy gate, and order auxiliary windows last ([#10738](https://github.com/trycua/cua/issues/10738)) ([176d7fc](https://github.com/trycua/cua/commit/176d7fccbfdca56011de5d5b6c777e4c10f40311))
+* **cua-driver:** correct scaled LibreOffice bounds on Wayland ([#10676](https://github.com/trycua/cua/issues/10676)) ([3e27d29](https://github.com/trycua/cua/commit/3e27d291011a7e514096166349991d7b2e475efe))
+* **cua-driver:** deliver background X11 releases exactly once when stop ends a call ([#10767](https://github.com/trycua/cua/issues/10767)) ([802420c](https://github.com/trycua/cua/commit/802420cd26e748e07f103eecc35bcff690458a7f))
+* **cua-driver:** drain Windows foreground input before detaching queue ([#10839](https://github.com/trycua/cua/issues/10839)) ([9769af8](https://github.com/trycua/cua/commit/9769af85ac5495bcfe1ff722cdb5ff7fa5eaf82e)), closes [#10691](https://github.com/trycua/cua/issues/10691)
+* **cua-driver:** gate macOS overlay restack IPC on completion and observer epochs ([#10641](https://github.com/trycua/cua/issues/10641)) ([5bf9ddc](https://github.com/trycua/cua/commit/5bf9ddc3527bb0e9dd314f06d8780d173191c89b)), closes [#10383](https://github.com/trycua/cua/issues/10383)
+* **cua-driver:** hear a Qt window's ping answer before X11 keyboard input ([#10667](https://github.com/trycua/cua/issues/10667)) ([d1de197](https://github.com/trycua/cua/commit/d1de197915831c1453cfebb7eb81d98144349b91))
+* **cua-driver:** keep X11 background pixel clicks from grabbing focus ([#10982](https://github.com/trycua/cua/issues/10982)) ([a807260](https://github.com/trycua/cua/commit/a8072606060c8a5c7fe6fde8b3b36723b560afe9))
+* **cua-driver:** move keyboard focus after foreground Windows set_value ([#10838](https://github.com/trycua/cua/issues/10838)) ([f931c3d](https://github.com/trycua/cua/commit/f931c3dfe3afb87067234333b0b16bcf1e39fa59))
+* **cua-driver:** pass --legacy-mcp in socket scripts and update docs ([#10776](https://github.com/trycua/cua/issues/10776)) ([c44575e](https://github.com/trycua/cua/commit/c44575e3ee6b9e23cab0d7af44d8aae946d80ad7)), closes [#10593](https://github.com/trycua/cua/issues/10593) [#10771](https://github.com/trycua/cua/issues/10771)
+* **cua-driver:** refuse Windows foreground clicks on covered windows ([#10842](https://github.com/trycua/cua/issues/10842)) ([e724e62](https://github.com/trycua/cua/commit/e724e626e7aa0a8dd2b3a98023293cc931d32eb8)), closes [#10704](https://github.com/trycua/cua/issues/10704)
+* **cua-driver:** release runtime resources on SDK shutdown ([#10865](https://github.com/trycua/cua/issues/10865)) ([e29dc6e](https://github.com/trycua/cua/commit/e29dc6e893d544ece2f35a0a6c813842454bd0f0))
+* **cua-driver:** restore macOS release gate fixture and focus contracts ([#11027](https://github.com/trycua/cua/issues/11027)) ([1e7fbe8](https://github.com/trycua/cua/commit/1e7fbe80f379384618fea27e4816dfbe5439c15b))
+* **cua-driver:** return Umbriel window captures at logical size ([#11033](https://github.com/trycua/cua/issues/11033)) ([2dfc97b](https://github.com/trycua/cua/commit/2dfc97b9c46faabb3a07453f9cc805ea47f7d98b))
+* **cua-driver:** skip confirmed window-sharing indicator pills in shared_display ([#10953](https://github.com/trycua/cua/issues/10953)) ([9bab722](https://github.com/trycua/cua/commit/9bab7222951eb23fab0d0dd1ead57b53b310a958))
+* **cua-driver:** skip defunct AT-SPI nodes before batching properties ([#10833](https://github.com/trycua/cua/issues/10833)) ([0d39271](https://github.com/trycua/cua/commit/0d3927113b2210045071d85f0e106e4ae8fc2fc6))
+
+
+### Performance Improvements
+
+* **cua-driver:** bound macOS press_key popup check and stop focus-cache poisoning ([#10671](https://github.com/trycua/cua/issues/10671)) ([9efbf20](https://github.com/trycua/cua/commit/9efbf2085bb6603666289b7da2744aef727ac469)), closes [#10383](https://github.com/trycua/cua/issues/10383)
+* **cua-driver:** cut fixed input waits and share gesture pacing across macOS, Linux and Windows ([#10745](https://github.com/trycua/cua/issues/10745)) ([16d5513](https://github.com/trycua/cua/commit/16d5513a0a882a3dc84cff9b03cd0378b034916d))
+* **cua-driver:** replace Linux, Windows, and core polling with event-driven waits ([#10618](https://github.com/trycua/cua/issues/10618)) ([dbfbef2](https://github.com/trycua/cua/commit/dbfbef28a24c248b478630a97605de2a2225a7ec))
+* **cua-driver:** replace remaining blind sleeps with event-driven waits ([#10607](https://github.com/trycua/cua/issues/10607)) ([eec56bf](https://github.com/trycua/cua/commit/eec56bfdd1f2fab3be06c3c83efd629838c51620))
+* **cua-driver:** restore macOS window caches and cut WindowServer IPC ([#10784](https://github.com/trycua/cua/issues/10784)) ([64a6976](https://github.com/trycua/cua/commit/64a69769033f9bc00b5cc4430c47a005848d88af))
+* **cua-driver:** retry macOS AXObserver, bound screen-lock TTL, and restore display cache ([#10836](https://github.com/trycua/cua/issues/10836)) ([c09f40f](https://github.com/trycua/cua/commit/c09f40f5433077b9c2d59a2f20c94eed6cc11ed4))
+* **cua-driver:** reuse observer-fenced macOS on-screen snapshot and filter out_owner ([#10692](https://github.com/trycua/cua/issues/10692)) ([2a57c1d](https://github.com/trycua/cua/commit/2a57c1d40b2d9eacd326c00d62f21fd0588a5975))
+* **cua-driver:** warm SCK probe with full window list and accept staged macOS display frames ([#10881](https://github.com/trycua/cua/issues/10881)) ([2bf50b6](https://github.com/trycua/cua/commit/2bf50b6897f922670e99a24410206661474a773e))
+
 ## [0.87.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.86.0...cua-driver-rs-v0.87.0) (2026-12-27)
 
 

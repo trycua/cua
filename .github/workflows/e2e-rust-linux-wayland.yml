@@ -65,6 +65,7 @@ jobs:
         name: Validate source SHA
         shell: bash
         env:
+          INPUT_LANE: ${{ inputs.lane }}
           REQUESTED_SHA: ${{ inputs.ref }}
           DISPATCH_SHA: ${{ github.sha }}
         run: |
@@ -74,10 +75,10 @@ jobs:
             exit 2
           fi
           echo "sha=${sha,,}" >> "$GITHUB_OUTPUT"
-          case "${{ inputs.lane }}" in
+          case "$INPUT_LANE" in
             all) echo 'lanes=["shared","native","capture"]' >> "$GITHUB_OUTPUT" ;;
-            shared|native|capture) printf 'lanes=["%s"]\n' "${{ inputs.lane }}" >> "$GITHUB_OUTPUT" ;;
-            *) echo "unsupported lane: ${{ inputs.lane }}" >&2; exit 2 ;;
+            shared|native|capture) printf 'lanes=["%s"]\n' "$INPUT_LANE" >> "$GITHUB_OUTPUT" ;;
+            *) echo "unsupported lane: ${INPUT_LANE}" >&2; exit 2 ;;
           esac
 
   wayland:
@@ -146,12 +147,13 @@ jobs:
       - name: Run complete native Wayland matrix
         shell: bash
         env:
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
           CUA_AT_SPI_BUS_LAUNCHER: /usr/libexec/at-spi-bus-launcher
         run: |
-          if [[ "${{ inputs.environment }}" == "cua-compositor" ]]; then
+          if [[ "$INPUT_ENVIRONMENT" == "cua-compositor" ]]; then
             nix develop .#cua-driver-inject-e2e \
               -c scripts/ci/linux/run-rust-e2e-inject.sh
-          elif [[ "${{ inputs.environment }}" == "niri" ]]; then
+          elif [[ "$INPUT_ENVIRONMENT" == "niri" ]]; then
             nix develop .#cua-driver-niri-e2e \
               -c scripts/ci/linux/run-rust-e2e-wayland.sh
           else
@@ -186,12 +188,13 @@ jobs:
       - name: Publish typed matrix summary
         shell: bash
         env:
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
           GH_TOKEN: ${{ github.token }}
         run: |
           output=matrix-summary.md
           artifacts_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")
           {
-            echo "# CUA Rust Linux Wayland E2E: ${{ inputs.environment }}"
+            echo "# CUA Rust Linux Wayland E2E: ${INPUT_ENVIRONMENT}"
             echo
             echo "Shared, native, and capture lanes run independently on clean runners."
           } > "$output"
@@ -222,7 +225,7 @@ jobs:
             echo "| --- | ---: | --- |"
           } >> "$output"
           for lane in shared native capture; do
-            artifact="rust-linux-wayland-${{ inputs.environment }}-$lane"
+            artifact="rust-linux-wayland-${INPUT_ENVIRONMENT}-$lane"
             recording_dir="artifacts/$artifact/recordings"
             video_count=0
             [[ -d "$recording_dir" ]] && video_count=$(find "$recording_dir" -type f -name recording.mp4 | wc -l | tr -d ' ')

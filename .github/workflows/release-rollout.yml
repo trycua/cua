@@ -69,14 +69,18 @@ jobs:
         run: python3 .github/scripts/tests/test_release_rollout.py
       - name: Record who and why
         env:
+          INPUT_STAGE: ${{ inputs.stage }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
           REASON: ${{ inputs.reason }}
         run: |
           {
-            echo "## Rollout: ${{ inputs.stage }} on ${{ inputs.channel }}, ${{ inputs.platform }}"
+            echo "## Rollout: ${INPUT_STAGE} on ${INPUT_CHANNEL}, ${INPUT_PLATFORM}"
             echo
             echo "- actor: \`$GITHUB_ACTOR\`"
             echo "- run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            echo "- dry run: ${{ inputs.dry_run }}"
+            echo "- dry run: ${INPUT_DRY_RUN}"
             echo "- reason: $REASON"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
@@ -94,10 +98,14 @@ jobs:
           command -v xmllint >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils; }
           xmllint --version
       - name: Edit the feeds
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_STAGE: ${{ inputs.stage }}
         run: |
           set -euo pipefail
           python3 .github/scripts/release_rollout.py --feed-dir feed --out-dir out \
-            --channel "${{ inputs.channel }}" --platform "${{ inputs.platform }}" --stage "${{ inputs.stage }}" \
+            --channel "$INPUT_CHANNEL" --platform "$INPUT_PLATFORM" --stage "$INPUT_STAGE" \
             | tee report.md >> "$GITHUB_STEP_SUMMARY"
           [ "${PIPESTATUS[0]}" = 0 ]
           shopt -s nullglob

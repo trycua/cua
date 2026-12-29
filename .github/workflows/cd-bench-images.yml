@@ -197,7 +197,9 @@ jobs:
             --steps prepare,build,gate --var python=.venv/bin/python $ASSUME
       - name: Log in to ghcr.io
         if: inputs.push
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GHCR_TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: cua images release (push this arch's children)
         if: inputs.push
         run: |
@@ -246,9 +248,11 @@ jobs:
             (cd libs/cua && cargo build --release -p cua-cli --features byoc) && install -m 0755 libs/cua/target/release/cua "$RUNNER_TEMP/cua"
           fi
       - name: cua images release (publish the indexes as immutable pins)
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
-          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "$GHCR_TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           "$RUNNER_TEMP/cua" images release "libs/images/bench/$BENCH" --stamp "$STAMP" --work release \
             --publish --steps publish --scope index
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -391,9 +395,11 @@ jobs:
             (cd libs/cua && cargo build --release -p cua-cli --features byoc) && install -m 0755 libs/cua/target/release/cua "$RUNNER_TEMP/cua"
           fi
       - name: cua images release (promote <ver> and <ver>-disk; doctor evidence required)
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "$GHCR_TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           # Committed native evidence first (an arch whose VM lane needs a
           # KVM runner), this run's verify evidence on top.
           mkdir -p release/evidence/verify

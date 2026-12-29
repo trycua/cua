@@ -53,14 +53,16 @@ jobs:
     steps:
       - name: Set package directory and type
         id: package
+        env:
+          INPUT_SERVICE: ${{ inputs.service }}
         run: |
-          case "${{ inputs.service }}" in
+          case "$INPUT_SERVICE" in
             "docker/lumier")
               echo "directory=libs/lumier" >> $GITHUB_OUTPUT
               echo "type=docker" >> $GITHUB_OUTPUT
               ;;
             *)
-              echo "Unknown service: ${{ inputs.service }}"
+              echo "Unknown service: ${INPUT_SERVICE}"
               exit 1
               ;;
           esac
@@ -78,7 +80,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install bump2version
-        run: pip install bump2version
+        run: pip install bump2version==1.0.1
 
       - name: Configure Git
         run: |
@@ -86,12 +88,15 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Reject an existing release tag
+        env:
+          INPUT_BUMP_TYPE: ${{ inputs.bump_type }}
         run: |
           reject_existing_tag() {
             local dir=$1
             local config_file=${2:-.bumpversion.cfg}
             cd "$dir"
-            NEW_VERSION=$(bump2version --config-file "$config_file" --dry-run --list ${{ inputs.bump_type }} 2>/dev/null | grep -m1 '^new_version=' | sed 's/new_version=//')
+            NEW_VERSION=$(bump2version --config-file "$config_file" --dry-run --list "$INPUT_BUMP_TYPE" 2>/dev/null | grep -m1 '^new_version=' | sed 's/new_version=//')
+            [ -n "$NEW_VERSION" ] || { echo "::error::bump2version gave no new version for $config_file"; exit 1; }
             TAG_NAME=$(grep -m1 '^tag_name' "$config_file" | sed 's/tag_name *= *//' | sed "s|{new_version}|$NEW_VERSION|")
             if git show-ref --verify --quiet "refs/tags/$TAG_NAME" || \
               git ls-remote --exit-code --tags origin "refs/tags/$TAG_NAME" >/dev/null 2>&1; then
@@ -105,13 +110,15 @@ jobs:
           reject_existing_tag "${{ steps.package.outputs.directory }}" "${BUMPVERSION_CONFIG:-.bumpversion.cfg}"
 
       - name: Run bump2version
+        env:
+          INPUT_BUMP_TYPE: ${{ inputs.bump_type }}
         run: |
           cd ${{ steps.package.outputs.directory }}
           CONFIG_FLAG=""
           if [ -n "${{ steps.package.outputs.bumpversion_config }}" ]; then
             CONFIG_FLAG="--config-file ${{ steps.package.outputs.bumpversion_config }}"
           fi
-          bump2version $CONFIG_FLAG ${{ inputs.bump_type }}
+          bump2version $CONFIG_FLAG "$INPUT_BUMP_TYPE"
 
       - name: Collect created tag
         id: collect_tags
@@ -135,8 +142,10 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           TARGET_BRANCH: ${{ inputs.target_branch || 'main' }}
         run: |
-          # Configure git to use the app token
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          # Push as the release App. The helper comes from this workflow's own
+          # commit: an older target branch may not have it.
+          git show "$GITHUB_WORKFLOW_SHA:.github/actions/push-generated/git-app-auth.sh" > "$RUNNER_TEMP/git-app-auth.sh"
+          . "$RUNNER_TEMP/git-app-auth.sh"
 
           # Verify the token works
           echo "Verifying GitHub App token..."

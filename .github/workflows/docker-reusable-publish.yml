@@ -99,7 +99,6 @@ jobs:
       - name: Build & push digest (main)
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'trycua/cua'
         id: build-main
-        continue-on-error: true
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: ./${{ inputs.context_dir }}
@@ -127,7 +126,6 @@ jobs:
       - name: Build & push digest (semver)
         if: startsWith(github.ref, format('refs/tags/{0}', inputs.tag_prefix)) && github.repository == 'trycua/cua'
         id: build-semver
-        continue-on-error: true
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: ./${{ inputs.context_dir }}
@@ -169,8 +167,9 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - build-and-push
-    # Skip on PRs and off trycua/cua; run on push/tag even if some builds failed.
-    if: github.event_name != 'pull_request' && github.repository == 'trycua/cua' && (success() || failure())
+    # Skip on PRs and off trycua/cua. Every platform must build: a manifest made
+    # from the ones that did would drop a platform from the published tags.
+    if: github.event_name != 'pull_request' && github.repository == 'trycua/cua'
 
     steps:
       - name: Set up Docker Buildx
@@ -226,8 +225,11 @@ jobs:
           done
 
       - name: Create & push multi-arch manifest
+        env:
+          INPUT_DOCKER_HUB_ORG: ${{ inputs.docker_hub_org }}
+          INPUT_IMAGE_NAME: ${{ inputs.image_name }}
         run: |
-          IMAGE="${{ inputs.docker_hub_org }}/${{ inputs.image_name }}"
+          IMAGE="${INPUT_DOCKER_HUB_ORG}/${INPUT_IMAGE_NAME}"
 
           DIGEST_ARGS=""
           for f in $(find /tmp/digests -type f -name "*.txt"); do
@@ -245,8 +247,11 @@ jobs:
           done
 
       - name: Inspect pushed manifests
+        env:
+          INPUT_DOCKER_HUB_ORG: ${{ inputs.docker_hub_org }}
+          INPUT_IMAGE_NAME: ${{ inputs.image_name }}
         run: |
-          IMAGE="${{ inputs.docker_hub_org }}/${{ inputs.image_name }}"
+          IMAGE="${INPUT_DOCKER_HUB_ORG}/${INPUT_IMAGE_NAME}"
           echo "Inspecting manifests:"
 
           echo "${DOCKER_METADATA_OUTPUT_JSON}" | jq -r '.tags[]' | while read FULL_TAG; do

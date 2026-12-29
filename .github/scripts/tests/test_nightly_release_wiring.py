@@ -95,7 +95,7 @@ def test_lume_nightly_reuses_notarized_builder_and_never_becomes_latest():
             "- name: Stage nightly artifact version"
         )
     ]
-    assert set_version.index('inputs.channel }}" == "nightly"') < set_version.index(
+    assert set_version.index('"$INPUT_CHANNEL" == "nightly"') < set_version.index(
         "SOURCE_VERSION=$(tr -d"
     )
 

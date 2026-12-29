@@ -199,10 +199,11 @@ jobs:
 
     steps:
       - name: Check test results
+        env:
+          LANES: ${{ toJSON(needs) }}
         run: |
-          if [ "${{ needs.test.result }}" == "failure" ] || [ "${{ needs.cua-sandbox.result }}" == "failure" ]; then
-            echo "❌ Some tests failed. Please check the logs above."
-            exit 1
-          else
-            echo "✅ All tests passed!"
-          fi
+          # A cancelled or timed-out lane is not a pass, and neither is a failed
+          # `quick`, which skips the tests.
+          bad=$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key)=\(.value.result)"' <<< "$LANES")
+          if [[ -n "$bad" ]]; then echo "::error::lanes not green: $bad"; exit 1; fi
+          echo "All applicable tests passed."

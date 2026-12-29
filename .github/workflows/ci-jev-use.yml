@@ -13,11 +13,8 @@ on:
       - "libs/cua-driver/tests/fixtures/build/linux.sh"
       - "libs/cua-driver/docs/jev-use-validation.md"
       - "docs/content/docs/cua-driver/guides/visual-regions.mdx"
-      - "docs/content/docs/how-to-guides/driver/meta.json"
       - "skills/jev-use/**"
       - ".github/workflows/ci-jev-use.yml"
-      - ".github/workflows/authorized-live-jev-use.yml"
-      - ".github/workflows/authorized-live-jev-use-demo.yml"
       - "scripts/ci/windows/run-jev-use-elevated-autostart.ps1"
   merge_group:
   push:
@@ -33,11 +30,8 @@ on:
       - "libs/cua-driver/tests/fixtures/build/linux.sh"
       - "libs/cua-driver/docs/jev-use-validation.md"
       - "docs/content/docs/cua-driver/guides/visual-regions.mdx"
-      - "docs/content/docs/how-to-guides/driver/meta.json"
       - "skills/jev-use/**"
       - ".github/workflows/ci-jev-use.yml"
-      - ".github/workflows/authorized-live-jev-use.yml"
-      - ".github/workflows/authorized-live-jev-use-demo.yml"
       - "scripts/ci/windows/run-jev-use-elevated-autostart.ps1"
   # Perception and jev-use are frozen (no new work). Pull requests and main run
   # the quick, unit and Linux mock E2E jobs; the macOS, Windows and native

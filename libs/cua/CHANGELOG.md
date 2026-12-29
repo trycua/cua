@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.36.11](https://github.com/trycua/cua/compare/cua-sdk-v0.36.10...cua-sdk-v0.36.11) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-daemon-core:** leave no port open, share live or permission behind for a deleted Space ([#11157](https://github.com/trycua/cua/issues/11157)) ([32ed318](https://github.com/trycua/cua/commit/32ed3180888bcb21bcf68b1e6af72f38503e9a5d))
+* **cua-daemon,cua-teleport:** confine child Space images and budgets, keep private browser data out ([#11113](https://github.com/trycua/cua/issues/11113)) ([c904222](https://github.com/trycua/cua/commit/c904222b809dec8944e866646728cc3233b49dff))
+* **cua-mesh,cua-viewer,cua-media-transport:** bound what peers can make a node hold, send and retry ([#11086](https://github.com/trycua/cua/issues/11086)) ([7f91b5c](https://github.com/trycua/cua/commit/7f91b5c32d94942f27c2d77187b55bbe5f8c3fbd))
+* **cua-sdk:** stop workspace data loss and harden the TypeScript and Swift SDKs ([#11112](https://github.com/trycua/cua/issues/11112)) ([2e3ebd4](https://github.com/trycua/cua/commit/2e3ebd41264de23d70ff566a0cb3dde9517be710))
+* **cua-spaces,cua-spaces-ext,cua-spaces-cli:** keep prompts, pauses, builds and deliveries to what was asked ([#11141](https://github.com/trycua/cua/issues/11141)) ([c585340](https://github.com/trycua/cua/commit/c5853404b14aa01dec6829f61458e1cc4636f7c1))
+* **cua:** harden keyvault, auth, host setup and repo cache recovery ([#11111](https://github.com/trycua/cua/issues/11111)) ([9f08d55](https://github.com/trycua/cua/commit/9f08d55e488483454d24c6b3ee0ceca96196b039))
+* **cua:** harden site grouping, usage unlinking, cloud links and chaos tooling ([#11115](https://github.com/trycua/cua/issues/11115)) ([b6b5bb0](https://github.com/trycua/cua/commit/b6b5bb0b9f2ddf39677c0c7c99b7de4accf3eb78))
+* **cua:** keep process input, audio tracks and cloud host installs reliable ([#11075](https://github.com/trycua/cua/issues/11075)) ([18b1918](https://github.com/trycua/cua/commit/18b1918071e5a1218581783f93d4bdc375c55f34))
+* **vmm:** harden the lume, qemu, container and microvm backends ([#11140](https://github.com/trycua/cua/issues/11140)) ([c21572c](https://github.com/trycua/cua/commit/c21572c643f80f4c2cb1d903ca10bc7ecffe91e2))
+
 ## [0.36.10](https://github.com/trycua/cua/compare/cua-sdk-v0.36.9...cua-sdk-v0.36.10) (2026-12-29)
 
 

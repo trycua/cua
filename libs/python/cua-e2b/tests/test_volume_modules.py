@@ -337,6 +337,15 @@ async def test_make_dir_options_and_idempotence(vol):
     assert root.path == "/" and root.type is VolumeFileType.DIRECTORY
 
 
+async def test_make_dir_below_a_file_is_refused(vol, backend):
+    await vol.write_file("/f", "x")
+    before = dict(backend.volume.files)
+    for path in ("/f/inner", "/f/deep/er"):
+        with pytest.raises(VolumeException, match="/f is a file, not a directory"):
+            await vol.make_dir(path, force=True)
+    assert backend.volume.files == before
+
+
 async def test_make_dir_over_a_file_is_refused(vol):
     await vol.write_file("/f", "x")
     with pytest.raises(VolumeException, match="already exists and is a file"):

@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Literal, Optional, Tuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
+from e2b.exceptions import GitUpstreamException
+
 GitResetMode = Literal["soft", "mixed", "hard", "merge", "keep"]
 
 _STATUS = {
@@ -548,6 +550,28 @@ class Git:
         ]
         return await self._git(args, path, envs, user, cwd, timeout, request_timeout)
 
+    async def _push_url(self, path, remote, *rest) -> str:
+        """Where git pushes to for `remote`: its `pushurl`, or else its `url`."""
+        if not await self.remote_get(path, remote, *rest):
+            raise ValueError(f"remote {remote!r} not found")
+        r = await self._git(["remote", "get-url", "--push", remote], path, *rest)
+        return r.stdout.strip()
+
+    async def _tracked(self, path, remote, *rest) -> Tuple[str, str]:
+        """The remote and the ref there that `git pull [remote]` merges."""
+        r = await self._git(["branch", "--show-current"], path, *rest)
+        branch = r.stdout.strip()
+        if not branch:
+            raise GitUpstreamException("no branch is checked out: pass `branch` to pull")
+        name = await self.get_config(f"branch.{branch}.remote", "local", path, *rest)
+        ref = await self.get_config(f"branch.{branch}.merge", "local", path, *rest)
+        if not name or not ref or remote not in (None, name):
+            where = f" on remote {remote!r}" if remote else ""
+            raise GitUpstreamException(
+                f"branch {branch!r} has no upstream{where}: pass `branch` to pull"
+            )
+        return name, ref
+
     async def _with_remote_auth(
         self, op, path, remote, username, password, envs, user, cwd, timeout, request_timeout, extra
     ):
@@ -556,7 +580,11 @@ class Git:
             return await self._git(
                 [op, remote, *extra], path, envs, user, cwd, timeout, request_timeout
             )
-        url = await self.remote_get(path, remote, envs, user, cwd, timeout, request_timeout)
+        rest = (envs, user, cwd, timeout, request_timeout)
+        if op == "push":
+            url = await self._push_url(path, remote, *rest)
+        else:
+            url = await self.remote_get(path, remote, *rest)
         if not url:
             raise ValueError(f"remote {remote!r} not found")
         clean, _, _ = _split_credentials(url)
@@ -594,10 +622,7 @@ class Git:
             if not (username or password):
                 return await self._git(["push", "-u", name, branch], path, *rest)
             # By the name of the remote: git tracks no branch of a bare URL.
-            if not await self.remote_get(path, name, *rest):
-                raise ValueError(f"remote {name!r} not found")
-            r = await self._git(["remote", "get-url", "--push", name], path, *rest)
-            url = r.stdout.strip()
+            url = await self._push_url(path, name, *rest)
             clean, _, _ = _split_credentials(url)
             return await self._git_with_auth(
                 ["push", "-u", name, branch],
@@ -639,6 +664,12 @@ class Git:
         extra = [*([branch] if branch else [])]
         if not remote and not branch and not (username or password):
             return await self._git(["pull"], path, envs, user, cwd, timeout, request_timeout)
+        if not branch and (username or password):
+            # Pulled by its URL, a remote gives its default branch if none is named.
+            remote, ref = await self._tracked(
+                path, remote, envs, user, cwd, timeout, request_timeout
+            )
+            extra = [ref]
         return await self._with_remote_auth(
             "pull",
             path,

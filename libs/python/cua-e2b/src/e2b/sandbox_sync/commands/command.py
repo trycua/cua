@@ -11,7 +11,7 @@ from e2b.sandbox.commands.main import ProcessInfo
 from e2b.sandbox_async.commands.command import Commands as AsyncCommands
 from e2b.sandbox_async.commands.command import _bounded, _timeout_ms, guest_user
 from e2b.sandbox_async.commands.command_handle import AsyncCommandHandle
-from e2b.sandbox_sync._loop import Loop, proxy
+from e2b.sandbox_sync._loop import Loop, proxy, send_chunks
 from e2b.sandbox_sync.commands.command_handle import CommandHandle
 
 Username = str
@@ -133,13 +133,7 @@ class Commands:
                 "chunk; wrap it in a list, e.g. `stream_input(pid, [data])`."
             )
 
-        async def send():
-            handle = self._c.stream_input(pid, timeout=timeout)
-            for chunk in data:
-                await handle.send(chunk)
-            await handle.close()
-
-        Loop.run(send())
+        send_chunks(lambda: self._c.stream_input(pid, timeout=timeout), data)
 
 
 def _make(proc, cb) -> AsyncCommandHandle:

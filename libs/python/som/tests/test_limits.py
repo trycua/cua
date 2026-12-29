@@ -113,6 +113,55 @@ def test_the_ocr_helper_works_in_a_worker_thread(reader: type[FakeReader], monke
     assert boxes == [(10, 5, 20, 10)]
 
 
+@pytest.fixture
+def helper(reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch):
+    import importlib
+    import sys
+
+    monkeypatch.delitem(sys.modules, "som.util.utils", raising=False)
+    utils = importlib.import_module("som.util.utils")  # loads a reader
+    monkeypatch.setattr(utils.plt, "imshow", lambda *_args: None)
+    return utils
+
+
+@pytest.mark.parametrize("display", [True, False])
+def test_the_ocr_helper_returns_the_requested_box_format(helper, display: bool) -> None:
+    for box_format, box in (("xywh", (10, 5, 20, 10)), ("xyxy", (10, 5, 30, 15))):
+        (_, boxes), _ = helper.check_ocr_box(
+            IMAGE, display_img=display, output_bb_format=box_format
+        )
+        assert boxes == [box]
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "L", "LA", "P", "1"])
+def test_the_ocr_helper_reads_the_colours_of_every_image_mode(
+    helper, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    seen = []
+    monkeypatch.setattr(
+        helper.reader, "readtext", lambda image, **_kwargs: seen.append(image) or RESULTS
+    )
+    image = Image.new("RGB", (70, 30), (255, 255, 255)).convert(mode)
+    (texts, _), _ = helper.check_ocr_box(image)
+    assert texts == ["Save"]
+    assert seen[0].shape == (30, 70, 3) and seen[0].min() == 255
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "L", "LA", "P", "1"])
+def test_every_image_mode_is_processed(
+    reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    parser = detect.OmniParser()
+    icon = {"bbox": [0.6, 0.6, 0.9, 0.9], "confidence": 0.9}
+    seen = []
+    monkeypatch.setattr(
+        parser.detector, "detect_icons", lambda image, **_kwargs: seen.append(image.mode) or [icon]
+    )
+    annotated, elements = parser.process_image(IMAGE.convert(mode))
+    assert annotated.mode == "RGB" and seen == ["RGB"]
+    assert len(elements) == 2
+
+
 def test_a_decompression_bomb_is_not_decoded(
     reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

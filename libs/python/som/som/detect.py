@@ -155,6 +155,8 @@ class OmniParser:
         """
         try:
             logger.info("Starting UI element detection...")
+            # The boxes are drawn in RGB colours, which other modes cannot take.
+            image = image.convert("RGB")
 
             # Detect icons
             icon_detections = self.detector.detect_icons(

@@ -15,7 +15,13 @@ import threading
 import types
 
 import pytest
-from e2b import AsyncSandbox, CommandExitException, Sandbox, SandboxException
+from e2b import (
+    AsyncSandbox,
+    CommandExitException,
+    GitUpstreamException,
+    Sandbox,
+    SandboxException,
+)
 from e2b._backend import ProcEvent, set_backend
 from e2b.sandbox_sync._loop import Loop
 from fake_backend import FakeBackend, FakeMachine, FakeProcess, NotFound
@@ -243,6 +249,50 @@ def test_a_push_with_a_password_goes_to_the_push_url_only(guest, remote):
     do(git.create_branch(str(repo), "topic"))
     do(git.push(str(repo), branch="topic", username=USER, password=PASSWORD))
     assert (remote.path / "refs" / "heads" / "topic").exists()
+
+
+def git_out(repo, *args) -> str:
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+@pytest.mark.parametrize("options", [{}, {"branch": "topic", "set_upstream": False}])
+def test_every_push_with_a_password_goes_to_the_push_url(guest, remote, options):
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.clone(remote.url, str(repo), username=USER, password=PASSWORD))
+    git_out(repo, "config", "remote.origin.url", "http://127.0.0.1:9/fetch.git")
+    git_out(repo, "config", "remote.origin.pushurl", remote.url)
+    do(git.create_branch(str(repo), "topic"))
+    do(git.push(str(repo), username=USER, password=PASSWORD, **options))
+    assert (remote.path / "refs" / "heads" / "topic").exists()
+    check_nothing_leaked(guest, repo)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_pull_with_a_password_merges_the_upstream_of_the_branch(guest, remote, stored):
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.clone(remote.url, str(repo), username=USER, password=PASSWORD))
+    do(git.create_branch(str(repo), "topic"))
+    do(git.push(str(repo), branch="topic", username=USER, password=PASSWORD))
+    # Both branches move on at the remote; only the change of topic may arrive.
+    for branch in ("main", "topic"):
+        tree = git_out(remote.path, "rev-parse", f"{branch}^{{tree}}")
+        who = ["-c", "user.name=T", "-c", "user.email=t@example.com"]
+        new = git_out(remote.path, *who, "commit-tree", tree, "-p", branch, "-m", f"on-{branch}")
+        git_out(remote.path, "update-ref", f"refs/heads/{branch}", new)
+    if stored:  # credentials that no longer work: the given ones are used
+        git_out(repo, "config", "remote.origin.url", remote.url.replace("://", "://old:gone@"))
+    do(git.pull(str(repo), username=USER, password=PASSWORD))
+    assert git_out(repo, "log", "--format=%s").split() == ["on-topic", "one"]
+    check_nothing_leaked(guest, repo)
+
+
+def test_a_pull_with_a_password_needs_an_upstream(guest, remote):
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.clone(remote.url, str(repo), username=USER, password=PASSWORD))
+    do(git.create_branch(str(repo), "topic"))
+    with pytest.raises(GitUpstreamException, match="topic"):
+        do(git.pull(str(repo), username=USER, password=PASSWORD))
 
 
 def test_status_reports_file_names_as_they_are(guest):

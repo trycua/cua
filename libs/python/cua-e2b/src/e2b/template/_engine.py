@@ -513,15 +513,19 @@ def _archive_placements(
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
         members = tar.getmembers()
         names = {m.name.rstrip("/") for m in members if m.isdir()}
-        tops = [m for m in members if posixpath.dirname(m.name.rstrip("/")) not in names]
+        # The member "." is the context itself, and every other one is below it.
+        tops = [m for m in members if m.name.rstrip("/") == "."] or [
+            m for m in members if posixpath.dirname(m.name.rstrip("/")) not in names
+        ]
         as_dir = dest.endswith("/") or len(tops) > 1 or any(m.isdir() for m in tops)
         root = dest.rstrip("/") or "/"
         out = []
         for top in tops:
             top_name = top.name.rstrip("/")
-            under = [m for m in members if m.name == top.name or m.name.startswith(top_name + "/")]
+            below = "" if top_name == "." else top_name + "/"
+            under = [m for m in members if m is top or m.name.startswith(below)]
             for m in under:
-                rel = m.name[len(top_name) :].lstrip("/")
+                rel = "" if m is top else m.name[len(below) :]
                 if top.isdir():
                     target = root if not rel else posixpath.join(root, rel)
                 elif as_dir:

@@ -352,6 +352,14 @@ class AsyncVolume(ClientFactory):
             return
         raise _not_found(path)
 
+    async def _refuse_below_file(self, p: str) -> None:
+        """Nothing can sit below a file."""
+        parts = p.split("/")
+        for i in range(1, len(parts)):
+            above = await self._row("/".join(parts[:i]))
+            if above is not None and not above.folder:
+                raise VolumeException(f"Path /{'/'.join(parts[:i])} is a file, not a directory")
+
     # ── directories and files ──────────────────────────────────────────────
 
     async def _instance_list(
@@ -415,6 +423,7 @@ class AsyncVolume(ClientFactory):
             raise VolumeException(f"Path {path} already exists and is a file")
         if row is None:
             await self._require_parent(path, force)
+            await self._refuse_below_file(p)
             s = await _client()
             await s.volume_write(self._key(f"{p}/{DIR_MARKER}"), b"", None, False, None)
             await self._record(p, uid, gid, mode, ctime_ms=_now_ms(), mtime_ms=_now_ms())
@@ -536,12 +545,7 @@ class AsyncVolume(ClientFactory):
         await self._require_parent(path, force)
         if await self._is_dir(p):
             raise VolumeException(f"Path {path} is a directory")
-        # A file cannot sit below another file.
-        parts = p.split("/")
-        for i in range(1, len(parts)):
-            above = await self._row("/".join(parts[:i]))
-            if above is not None and not above.folder:
-                raise VolumeException(f"Path /{'/'.join(parts[:i])} is a file, not a directory")
+        await self._refuse_below_file(p)
         s = await _client()
         obj = await s.volume_write(self._key(p), raw, None, False, None)
         await self._record(p, uid, gid, mode)

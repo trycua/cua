@@ -85,6 +85,18 @@ describe('ExportTrajectoryModal', () => {
   });
 });
 
+describe('exporting more than ten runs', () => {
+  it('keeps them in order', async () => {
+    const runs = Array.from({ length: 12 }, (_, index) => ({ index, userPromptPreview: 'p' }));
+    await render(<ExportTrajectoryModal isOpen onClose={() => {}} sessionId={1} />);
+    await answer(pending[0], json({ success: true, chatTitle: 'Chat', runs }));
+    await click('Export ZIP');
+    expect(JSON.parse(pending[1].init!.body as string).runIndices).toEqual(
+      runs.map((run) => run.index)
+    );
+  });
+});
+
 describe('ReplayTrajectoryModal', () => {
   const messages = [
     { type: 'message', role: 'user', content: 'go' },
@@ -208,6 +220,36 @@ describe('TrajectoryViewer', () => {
     );
     await settle();
     expect(container.textContent).toContain('one');
+  });
+
+  it('shows actions and models of the wrong shape instead of crashing', async () => {
+    const output = [
+      { type: 'computer_call', action: { type: 'hotkey' } },
+      { type: 'computer_call', action: { type: 'hotkey', keys: 'ctrl' } },
+      { type: 'computer_call', action: { type: 'type', text: { a: 1 } } },
+    ];
+    const response = JSON.stringify({ model: { name: 'x' }, response: { output } });
+    await render(
+      <TrajectoryViewer files={[file('run/turn_001/turn_001_agent_response.json', response)]} />
+    );
+    await settle();
+    expect(container.textContent).toContain('Press ctrl');
+    expect(container.textContent).toContain('Type "{"a":1}"');
+  });
+
+  it('does not let a turn name change the prototype of every object', async () => {
+    await render(
+      <TrajectoryViewer
+        mp4Url="https://x.example.com/v.mp4"
+        jsonUrl="https://x.example.com/v.json"
+      />
+    );
+    const agent_responses = [{ turn_name: '__proto__', content: '{}' }];
+    await answer(pending[0], new Response('video'));
+    await answer(pending[1], json({ agent_responses }));
+    const polluted = 'agentResponse' in {};
+    delete (Object.prototype as { agentResponse?: unknown }).agentResponse;
+    expect(polluted).toBe(false);
   });
 
   it('stops downloading an archive when it closes', async () => {

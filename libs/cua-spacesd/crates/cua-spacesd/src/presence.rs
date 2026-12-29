@@ -25,6 +25,14 @@ const CURSOR_COLORS: &[&str] = &[
     "#ff5f5f", "#4fc3f7", "#ffd54f", "#81c784", "#ba68c8", "#ff8a65", "#26c6da", "#f06292",
 ];
 
+/// `#rrggbb`: the only colour a client may choose, because every other client
+/// draws with it (some put it into markup).
+fn is_hex_color(color: &str) -> bool {
+    color
+        .strip_prefix('#')
+        .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// One launchable app configured for the daemon's app menu. The path never
 /// crosses the wire; clients only see `app_id` and `name`.
 #[derive(Debug, Clone, Deserialize)]
@@ -182,10 +190,13 @@ impl PresenceHub {
     ) -> Option<Vec<ServerMessage>> {
         match message {
             ClientMessage::Join { name, color } => {
-                let color = color.clone().unwrap_or_else(|| {
-                    let index = self.next_color.fetch_add(1, Ordering::Relaxed);
-                    CURSOR_COLORS[index % CURSOR_COLORS.len()].to_owned()
-                });
+                let color = color
+                    .clone()
+                    .filter(|c| is_hex_color(c))
+                    .unwrap_or_else(|| {
+                        let index = self.next_color.fetch_add(1, Ordering::Relaxed);
+                        CURSOR_COLORS[index % CURSOR_COLORS.len()].to_owned()
+                    });
                 let user = PresenceUser {
                     user_id: format!("user-{connection_id}"),
                     name: name.clone(),
@@ -450,5 +461,27 @@ mod tests {
         assert!(drain(&mut receiver) < 1_000);
         hub.broadcast_all(cursor());
         assert_eq!(drain(&mut receiver), 1);
+    }
+
+    /// What one client sends as its colour is drawn by all the others.
+    #[tokio::test]
+    async fn a_colour_that_is_not_one_is_replaced() {
+        let hub = crate::test_support::daemon(None).presence.clone();
+        let _receiver = hub.register(1);
+        let joined = |color: &str| {
+            let join = ClientMessage::Join {
+                name: "Ada".into(),
+                color: Some(color.into()),
+            };
+            match hub.handle(1, &join).unwrap().remove(0) {
+                ServerMessage::Joined { user, .. } => user.color,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(joined("#3Cb44b"), "#3Cb44b");
+        for color in ["red", "", "#12345", "#1234567", "#12345g", "#fff\"><b>"] {
+            let got = joined(color);
+            assert!(CURSOR_COLORS.contains(&got.as_str()), "{color:?}: {got:?}");
+        }
     }
 }

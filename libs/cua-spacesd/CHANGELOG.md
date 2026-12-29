@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.27.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.7...cua-spacesd-v0.27.8) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-relay:** close gaps in team access, account deletion and device approval ([#11059](https://github.com/trycua/cua/issues/11059)) ([48362bd](https://github.com/trycua/cua/commit/48362bde847cbda60e2dec28379a1ad0ff0344e7))
+* **cua-spacesd:** keep shared files, held input and doctor cleanup safe ([#11065](https://github.com/trycua/cua/issues/11065)) ([42eea96](https://github.com/trycua/cua/commit/42eea96cfaa08e95b9cfe5dec32c65cbb6685e36))
+* **cua-spacesd:** save teleported logins in Firefox profiles with two keys ([#11064](https://github.com/trycua/cua/issues/11064)) ([7965dbc](https://github.com/trycua/cua/commit/7965dbc6a38017851ab5cc7d3a8825206322adb1))
+
 ## [0.27.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.6...cua-spacesd-v0.27.7) (2026-12-29)
 
 

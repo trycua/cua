@@ -76,8 +76,13 @@ export function drawsOwnCursor(s: { joined: boolean; live: boolean; width: numbe
   return s.joined && s.live && s.width > 0 && s.height > 0 && s.inside;
 }
 
+/** Drawn for a participant whose colour is not `#rrggbb`. */
+const FALLBACK_COLOR = "#9e9e9e";
+
 /** One cursor element: the shared art in `color`, plus an optional name pill. */
-export function renderCursor(el: HTMLElement, shape: string, color: string, name: string | null): void {
+export function renderCursor(el: HTMLElement, shape: string, wanted: string, name: string | null): void {
+  // Another participant chose it, and it goes into markup below.
+  const color = /^#[0-9a-f]{6}$/i.test(wanted) ? wanted : FALLBACK_COLOR;
   const key = `${shape}|${color}|${name ?? ""}`;
   if (el.dataset.key === key) return;
   el.dataset.key = key;

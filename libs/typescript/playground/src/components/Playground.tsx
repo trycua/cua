@@ -139,28 +139,9 @@ function PlaygroundContentInternal({
     } catch (error) {
       console.error('Failed to create chat:', error);
       dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
+      return false;
     }
-  };
-
-  // Create a new chat without a message
-  const handleCreateChat = async () => {
-    const newChat: Chat = {
-      id: crypto.randomUUID(),
-      name: 'New Chat',
-      messages: [],
-      model: defaultModel,
-      created: new Date(),
-      updated: new Date(),
-    };
-
-    try {
-      const savedChat = await adapters.persistence.saveChat(newChat);
-      dispatch({ type: 'ADD_CHAT', payload: savedChat });
-      dispatch({ type: 'SET_ACTIVE_CHAT_ID', payload: savedChat.id });
-    } catch (error) {
-      console.error('Failed to create chat:', error);
-      dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
-    }
+    return true;
   };
 
   // Show loading state
@@ -191,7 +172,7 @@ function PlaygroundContentInternal({
       {/* Sidebar slot - for custom sidebar or default */}
       {sidebar ?? (
         <aside className="flex w-64 flex-col border-r bg-white dark:bg-neutral-900">
-          <ChatList onCreateChat={handleCreateChat} />
+          <ChatList />
           {showComputerList && (
             <>
               <div className="border-t" />

@@ -21,7 +21,7 @@ export function DeferredChatsLoader({ chatsPromise }: DeferredChatsLoaderProps) 
 
     chatsPromise
       .then((chats) => {
-        dispatch({ type: 'SET_CHATS', payload: chats });
+        dispatch({ type: 'MERGE_CHATS', payload: chats });
       })
       .catch((error) => {
         console.error('Failed to load chats:', error);

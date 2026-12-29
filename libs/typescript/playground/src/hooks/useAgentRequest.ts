@@ -398,7 +398,7 @@ export function useAgentRequest() {
 
   // Start a run for the current chat. Returns null, with an error shown, if it is not ready.
   const startRun = useCallback((): AgentRun | null => {
-    const { id: chatId, model, computer } = chatStateRef.current;
+    const { id: chatId, model, computer, messages } = chatStateRef.current;
 
     if (!model || !computer) {
       const missing = model ? 'sandbox' : 'model';
@@ -407,7 +407,7 @@ export function useAgentRequest() {
       return null;
     }
 
-    if (agentRuns.unloadedChats.has(chatId)) {
+    if (agentRuns.isUnloaded({ id: chatId, messages })) {
       showError(
         chatId,
         'The saved messages in this chat have not loaded, so nothing was sent. Open the chat again to load them.'

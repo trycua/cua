@@ -34,7 +34,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 use crate::error::{Result, VmmError};
-use crate::exec::{ExecOutput, ExecRequest, GuestExec};
+use crate::exec::{ExecOutput, ExecRequest, GuestExec, MAX_COLLECTED_OUTPUT, output_too_large};
 use crate::host;
 use crate::runtime::Runtime;
 use crate::stack::boxed;
@@ -3471,23 +3471,46 @@ impl GuestExec for DockerExec {
                 mut input,
             } = started
             {
-                if let Some(data) = &req.stdin {
-                    input.write_all(data).await?;
-                    input.shutdown().await?;
-                }
-                drop(input);
-                while let Some(msg) = output.next().await {
-                    match msg.map_err(engine_err)? {
-                        bollard::container::LogOutput::StdOut { message } => {
-                            out.stdout.extend_from_slice(&message)
+                let feed = async move {
+                    if let Some(data) = &req.stdin {
+                        input.write_all(data).await?;
+                        input.shutdown().await?;
+                    }
+                    std::io::Result::Ok(())
+                };
+                let collect = async {
+                    while let Some(msg) = output.next().await {
+                        use bollard::container::LogOutput;
+                        let (to_stderr, message) = match msg.map_err(engine_err)? {
+                            LogOutput::StdOut { message } | LogOutput::Console { message } => {
+                                (false, message)
+                            }
+                            LogOutput::StdErr { message } => (true, message),
+                            LogOutput::StdIn { .. } => continue,
+                        };
+                        if message.len()
+                            > MAX_COLLECTED_OUTPUT - out.stdout.len() - out.stderr.len()
+                        {
+                            return Err(output_too_large(MAX_COLLECTED_OUTPUT));
                         }
-                        bollard::container::LogOutput::StdErr { message } => {
-                            out.stderr.extend_from_slice(&message)
+                        if to_stderr {
+                            out.stderr.extend_from_slice(&message);
+                        } else {
+                            out.stdout.extend_from_slice(&message);
                         }
-                        bollard::container::LogOutput::Console { message } => {
-                            out.stdout.extend_from_slice(&message)
-                        }
-                        _ => {}
+                    }
+                    Ok(())
+                };
+                // Both at once: a command that writes before it has read all
+                // of its input would wait for the host, and the host for it.
+                // Output that ended means nobody reads the input any more.
+                tokio::pin!(feed, collect);
+                tokio::select! {
+                    biased;
+                    done = &mut collect => done?,
+                    fed = &mut feed => {
+                        fed?;
+                        collect.await?;
                     }
                 }
             }
@@ -5285,6 +5308,111 @@ mod tests {
         let spec = StartSpec::new("box", ImageSource::Existing);
         let body = create_body("box", "img", &spec, HashMap::new(), "runc".into());
         assert!(labels_owned("box", &body.labels.unwrap(), &home_tag()));
+    }
+
+    /// An engine with one container whose every command is `run`, given the
+    /// attached stream.
+    #[cfg(unix)]
+    fn engine_that_runs<F>(
+        dir: &std::path::Path,
+        run: impl Fn(tokio::net::UnixStream) -> F + Send + 'static,
+    ) -> DockerExec
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sock = dir.join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(c.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0usize);
+                c.read_exact(&mut vec![0u8; len]).await.unwrap();
+                let target = head.split(' ').nth(1).unwrap();
+                if target.ends_with("/start") {
+                    c.write_all(
+                        b"HTTP/1.1 101 UPGRADED\r\nContent-Type: \
+                          application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\n\
+                          Upgrade: tcp\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    tokio::spawn(run(c));
+                    continue;
+                }
+                let body = if target.ends_with("/json") {
+                    r#"{"ID":"e1","Running":false,"ExitCode":0}"#
+                } else {
+                    r#"{"Id":"e1"}"#
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                c.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let uri = format!("unix://{}", sock.display());
+        DockerExec {
+            docker: Docker::connect_with_socket(&uri, 60, bollard::API_DEFAULT_VERSION).unwrap(),
+            container: "box".into(),
+        }
+    }
+
+    /// `len` bytes of stdout as the engine frames them.
+    #[cfg(unix)]
+    fn stdout_frame(len: usize) -> Vec<u8> {
+        let mut f = vec![1, 0, 0, 0];
+        f.extend((len as u32).to_be_bytes());
+        f.resize(8 + len, b'x');
+        f
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collected_exec_output_is_capped() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        const CHUNK: usize = 1 << 20;
+        let exec = engine_that_runs(dir.path(), |mut c| async move {
+            for _ in 0..MAX_COLLECTED_OUTPUT / CHUNK + 2 {
+                if c.write_all(&stdout_frame(CHUNK)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        match exec.exec(ExecRequest::sh("yes")).await {
+            Ok(out) => panic!("kept {} bytes", out.stdout.len()),
+            Err(e) => assert!(e.to_string().contains("output too large"), "{e}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_writes_before_it_reads_its_input_does_not_hang() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        const LEN: usize = 8 << 20;
+        let exec = engine_that_runs(dir.path(), |mut c| async move {
+            c.write_all(&stdout_frame(LEN)).await.unwrap();
+            let mut input = vec![0u8; LEN];
+            c.read_exact(&mut input).await.unwrap();
+        });
+        let mut req = ExecRequest::sh("cat big; cat >/dev/null");
+        req.stdin = Some(vec![b'i'; LEN]);
+        let out = tokio::time::timeout(Duration::from_secs(30), exec.exec(req))
+            .await
+            .expect("the command and the host wait for each other")
+            .unwrap();
+        assert_eq!((out.exit_code, out.stdout.len()), (0, LEN));
     }
 
     /// Containers of [`fake_engine`]: id, name, labels, state.

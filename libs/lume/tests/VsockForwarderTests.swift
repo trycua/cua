@@ -261,7 +261,7 @@ struct VsockForwarderTests {
         #expect(!dir.savedStateHasVsock(), "no state, no marker that counts")
         FileManager.default.createFile(atPath: dir.statePath.path, contents: Data())
         #expect(dir.savedStateHasVsock())
-        dir.discardSavedState()
+        try dir.discardSavedState()
         #expect(!dir.savedStateHasVsock())
         #expect(!dir.stateVsockPath.exists())
     }

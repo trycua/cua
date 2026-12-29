@@ -62,7 +62,9 @@ class Tracing:
         # Serialize JSON as string; leave images as PIL for HF to ingest
         row = {
             "event_name": str(event_name),
-            "data_json": json.dumps(payload, ensure_ascii=False),
+            # ASCII escapes: Arrow cannot store half a surrogate pair, which model
+            # output can contain, and one such string would lose the whole trace.
+            "data_json": json.dumps(payload),
             "data_images": list(data_images or []),
             "trajectory_id": str(self._trajectory_id),
             "timestamp": datetime.utcnow().isoformat(timespec="milliseconds") + "Z",

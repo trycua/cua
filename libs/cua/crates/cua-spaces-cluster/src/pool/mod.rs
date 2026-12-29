@@ -399,7 +399,16 @@ impl PoolAgent {
         (status, body)
     }
 
-    async fn request_pool(&self, method: &str, params: Value, caller: &Caller) -> (u16, Value) {
+    async fn request_pool(&self, method: &str, mut params: Value, caller: &Caller) -> (u16, Value) {
+        // Named here, not by whoever coordinates: one asked again after a
+        // lost answer finds the run it already has.
+        if method == "submit"
+            && let Some(p) = params.as_object_mut()
+            && p.get("run")
+                .is_none_or(|r| r.is_null() || r.as_str().is_some_and(|r| r.trim().is_empty()))
+        {
+            p.insert("run".into(), requests::new_run_id().into());
+        }
         let caller = caller.clone();
         let deadline = Instant::now() + Duration::from_secs(60);
         let keys_deadline = Instant::now() + self.cfg.keys_grace;

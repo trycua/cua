@@ -39,7 +39,7 @@
 //! # Launch contract (the driver's environment)
 //!
 //! `CUA_SESSION`, `CUA_SESSION_EPOCH`, `CUA_SESSION_ATTEMPT`,
-//! `CUA_SESSION_RESUME` (`1` from the second epoch on), `CUA_SESSION_SPACE`
+//! `CUA_SESSION_RESUME` (`1` from the second drive on), `CUA_SESSION_SPACE`
 //! (the durable Space's name or empty), `CUA_SESSION_STATE_DIR` (the
 //! session's `state_dir` or empty); with a Space also
 //! `CUA_SESSION_SPACE_ADDR` (how to reach it, `direct:host:port`),
@@ -504,6 +504,36 @@ fn load(c: &Connection, name: &str) -> Result<Option<Row>, String> {
         .transpose()
 }
 
+/// The run of `name`'s driver jobs.
+fn driver_run(name: &str) -> String {
+    format!("session-{name}")
+}
+
+/// The key of `name`'s driver jobs, up to their epoch.
+fn driver_key(name: &str) -> String {
+    format!("session:{name}:")
+}
+
+/// The highest epoch a session called `name` ever started a driver at
+/// (0: none).
+fn last_epoch(c: &Connection, name: &str) -> Result<u64, String> {
+    let prefix = driver_key(name);
+    let mut st = c
+        .prepare("SELECT key FROM jobs WHERE run=?1")
+        .map_err(|e| e.to_string())?;
+    let keys = st
+        .query_map([driver_run(name)], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut last = 0;
+    for key in keys {
+        let key = key.map_err(|e| e.to_string())?;
+        if let Some(epoch) = key.strip_prefix(&prefix).and_then(|e| e.parse().ok()) {
+            last = last.max(epoch);
+        }
+    }
+    Ok(last)
+}
+
 fn list(c: &Connection, live_only: bool) -> Result<Vec<Row>, String> {
     let q = if live_only {
         "SELECT row FROM sessions WHERE state IN ('pending','running','backoff') ORDER BY name"
@@ -694,10 +724,20 @@ impl Coordinator {
             }
             return Ok(self.session_view(&r).await);
         }
+        // A deleted session of this name used up its epochs: their driver
+        // jobs are still recorded (submitting one again returns the ended
+        // job), and what it drove refuses them.
+        let n = clean.clone();
+        let epoch = self
+            .store
+            .call(move |c| last_epoch(c, &n))
+            .await
+            .map_err(CoordError::Store)?;
         let now = now_ms();
         let row = Row {
             name: clean.clone(),
             spec,
+            epoch,
             state: sstate::PENDING.into(),
             max_attempts: if max_attempts == 0 {
                 self.cfg.default_max_attempts.max(1)
@@ -1172,8 +1212,8 @@ impl Coordinator {
         r: Row,
         lease: Option<super::durable::DurableConnection>,
     ) -> Result<Row, CoordError> {
-        let run = format!("session-{}", r.name);
-        let key = format!("session:{}:{}", r.name, r.epoch);
+        let run = driver_run(&r.name);
+        let key = format!("{}{}", driver_key(&r.name), r.epoch);
         let spec = driver_job(&r, &run, lease.as_ref())?;
         // The journal is in the data folder of the machine that ran the last
         // drive: start there again when that machine has room.
@@ -1277,7 +1317,7 @@ fn driver_job(
         ("CUA_SESSION", r.name.clone()),
         ("CUA_SESSION_EPOCH", r.epoch.to_string()),
         ("CUA_SESSION_ATTEMPT", r.attempts.to_string()),
-        ("CUA_SESSION_RESUME", u8::from(r.epoch > 1).to_string()),
+        ("CUA_SESSION_RESUME", u8::from(r.attempts > 1).to_string()),
         ("CUA_SESSION_SPACE", s.space.clone()),
         ("CUA_SESSION_STATE_DIR", s.state_dir.clone()),
         ("CUA_SESSION_HEARTBEAT_SECS", s.heartbeat_secs().to_string()),

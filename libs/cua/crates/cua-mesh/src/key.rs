@@ -181,17 +181,34 @@ impl NodeIdentity {
 
     /// Loads `path`, creating (and saving, `0600`) a fresh identity on
     /// first use. An identity that is there but cannot be read is an error,
-    /// never replaced: the node's key is what its peers approved.
+    /// never replaced: the node's key is what its peers approved. Processes
+    /// that first use `path` at the same time all get the one identity that
+    /// is saved there.
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        let at = |e: &dyn fmt::Display| Error::Io(format!("{}: {e}", path.display()));
+        if let Some(id) = Self::load(path)? {
+            return Ok(id);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| at(path, &e))?;
+        }
+        let mut lock = path.as_os_str().to_owned();
+        lock.push(".lock");
+        let _held = lock_file(Path::new(&lock)).map_err(|e| at(path, &e))?;
+        // Another process may have made it meanwhile.
+        if let Some(id) = Self::load(path)? {
+            return Ok(id);
+        }
+        let id = Self::generate()?;
+        id.save(path)?;
+        Ok(id)
+    }
+
+    /// The identity saved at `path`, if there is one.
+    fn load(path: &Path) -> Result<Option<Self>> {
         match std::fs::read_to_string(path) {
-            Ok(raw) => Self::from_json(&raw).map_err(|e| at(&e)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let id = Self::generate()?;
-                id.save(path)?;
-                Ok(id)
-            }
-            Err(e) => Err(at(&e)),
+            Ok(raw) => Self::from_json(&raw).map(Some).map_err(|e| at(path, &e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(at(path, &e)),
         }
     }
 
@@ -206,7 +223,7 @@ impl NodeIdentity {
             cert_key: b64(&self.cert_key_der),
         };
         let json = serde_json::to_vec_pretty(&stored).map_err(|e| Error::Io(e.to_string()))?;
-        write_private(path, &json).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
+        write_private(path, &json).map_err(|e| at(path, &e))
     }
 
     pub(crate) fn from_json(raw: &str) -> Result<Self> {
@@ -273,6 +290,25 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         })
 }
 
+fn at(path: &Path, e: &dyn fmt::Display) -> Error {
+    Error::Io(format!("{}: {e}", path.display()))
+}
+
+/// Holds the lock file `path` (made when missing) against other processes and
+/// other holders here. Released on drop.
+pub(crate) fn lock_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path)?;
+    f.lock()?;
+    Ok(f)
+}
+
 /// `N` bytes from the OS RNG. Keys and nonces come from here, never from a
 /// userspace PRNG (`rand::random`): its state is copied by a memory snapshot
 /// into every clone of a running machine.
@@ -328,6 +364,34 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    /// Each start would otherwise go on with a key of its own, and all but
+    /// the last one saved would be gone at the next start, with the peers'
+    /// approval of it.
+    #[test]
+    fn first_starts_at_the_same_time_share_one_identity() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mesh/identity.json");
+            let start = std::sync::Barrier::new(8);
+            let got: Vec<PublicKey> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            NodeIdentity::load_or_create(&path).unwrap().public()
+                        })
+                    })
+                    .collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let saved = NodeIdentity::load_or_create(&path).unwrap().public();
+            assert!(
+                got.iter().all(|k| *k == saved),
+                "{got:?} but saved {saved:?}"
+            );
         }
     }
 

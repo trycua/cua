@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -84,8 +85,9 @@ def load_episode(trace_dir: str | Path) -> Optional[Episode]:
     """Load a single task trace directory into an Episode.
 
     Returns ``None`` if the trace is missing the ``evaluate`` event (i.e. the
-    task did not finish cleanly).
+    task did not finish cleanly) or its result holds no finite reward.
     """
+    from cua_bench.runner.episode import reward_of
     from datasets import load_from_disk
 
     ds = load_from_disk(str(trace_dir))
@@ -98,12 +100,13 @@ def load_episode(trace_dir: str | Path) -> Optional[Episode]:
     if "evaluate" not in by_event:
         return None
 
-    raw_result = json.loads(by_event["evaluate"][0]["data_json"]).get("result", 0.0)
-    # result may be a list (e.g. [0.0]) or a scalar
-    if isinstance(raw_result, list):
-        terminal_reward = float(raw_result[0]) if raw_result else 0.0
-    else:
-        terminal_reward = float(raw_result)
+    # A grader without a finite result says nothing about the model, so the episode has
+    # no reward: counting it as 0 (or NaN) would skew the whole group's advantages.
+    raw_result = json.loads(by_event["evaluate"][0]["data_json"]).get("result")
+    terminal_reward = reward_of(raw_result)
+    if terminal_reward is None or not math.isfinite(terminal_reward):
+        print(f"[traces] Warning: no reward in {trace_dir}: {raw_result!r}")
+        return None
 
     # Task description comes from the reset event.
     task_description = ""

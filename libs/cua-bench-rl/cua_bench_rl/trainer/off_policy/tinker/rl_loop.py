@@ -48,6 +48,8 @@ class TrainingConfig:
     # --- GRPO rollout ---
     # Number of rollouts per task per epoch (must be >= 2 for GRPO).
     num_rollouts: int = 2
+    # Seconds one rollout of the whole dataset may take before it is stopped.
+    rollout_timeout: int = 86400
 
     # --- GRPO hyperparameters ---
     grpo: GRPOConfig = field(default_factory=GRPOConfig)
@@ -73,7 +75,6 @@ def run(config: TrainingConfig) -> None:
     All Tinker imports are deferred so the module can be imported in
     environments where ``tinker`` is not installed.
     """
-    import tinker.types as tt
     from tinker import ServiceClient
     from transformers import AutoTokenizer
 
@@ -96,7 +97,11 @@ def run(config: TrainingConfig) -> None:
     service_client = ServiceClient(api_key=api_key)
 
     # --- Resume or fresh start ---
-    resume_info = checkpoints.get_last_checkpoint(config.log_path)
+    # An explicit checkpoint wins over the last one this log path recorded.
+    if config.resume_from:
+        resume_info = checkpoints.get_checkpoint(config.log_path, config.resume_from)
+    else:
+        resume_info = checkpoints.get_last_checkpoint(config.log_path)
 
     if resume_info:
         print(
@@ -124,9 +129,6 @@ def run(config: TrainingConfig) -> None:
     renderer = renderers.get_renderer(
         renderer_name, tokenizer=tokenizer, image_processor=image_processor
     )
-
-    # --- Sampling params for reference logprobs ---
-    sampling_params = tt.SamplingParams(max_tokens=1)
 
     print(f"[loop] Training for {config.epochs} epochs (starting from {start_epoch})")
 
@@ -164,7 +166,9 @@ def run(config: TrainingConfig) -> None:
                 model=config.model,
                 max_steps=config.max_steps_per_episode,
                 num_rollouts=config.num_rollouts,
-                extra_env=config.rollout_env or None,
+                timeout=config.rollout_timeout,
+                # The agents read their inference server from OPENAI_ENDPOINT.
+                extra_env={"OPENAI_ENDPOINT": config.vllm_base_url, **config.rollout_env},
             )
             run_ids = [r[0] for r in rollout_results]
             run_dirs = [r[1] for r in rollout_results]
@@ -213,7 +217,6 @@ def run(config: TrainingConfig) -> None:
             renderer=renderer,
             episodes=episodes,
             sampling_client=sampling_client,
-            sampling_params=sampling_params,
             tokenizer=tokenizer,
             gamma=config.grpo.gamma,
             max_images=config.grpo.max_images,
@@ -282,6 +285,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Number of rollouts per task per epoch (>= 2 for GRPO)",
     )
     p.add_argument(
+        "--rollout-timeout",
+        type=int,
+        default=86400,
+        help="Seconds one rollout of the whole dataset may take before it is stopped",
+    )
+    p.add_argument(
         "--offline-run-ids",
         nargs="*",
         default=[],
@@ -317,6 +326,7 @@ if __name__ == "__main__":
         save_every=args.save_every,
         log_path=args.log_path,
         num_rollouts=args.num_rollouts,
+        rollout_timeout=args.rollout_timeout,
         offline_run_ids=args.offline_run_ids,
         resume_from=args.resume_from,
         grpo=GRPOConfig(

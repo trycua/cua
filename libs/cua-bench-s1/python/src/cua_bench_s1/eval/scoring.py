@@ -48,14 +48,20 @@ def validate_distribution(task: CuaTask, probs: dict[str, float]) -> tuple[bool,
     separate categorical decision, not one distribution over the whole page).
     Anything else is invalid; invalid counts as fully wrong in `score_task`,
     never as a runner error to skip."""
+    if not isinstance(probs, dict):
+        return False, f"not a dict of probabilities: {type(probs).__name__}"
     by_element = _elements_and_actions(task)
     expected_keys = {option_key(eid, a) for eid, actions in by_element.items() for a in actions}
     got_keys = set(probs.keys())
     if got_keys != expected_keys:
         missing = expected_keys - got_keys
         extra = got_keys - expected_keys
-        return False, f"option-key mismatch: missing={sorted(missing)[:5]} extra={sorted(extra)[:5]}"
-    if not all(math.isfinite(v) for v in probs.values()):
+        return False, f"option-key mismatch: missing={sorted(missing)[:5]} extra={sorted(extra, key=str)[:5]}"
+    try:
+        finite = all(math.isfinite(v) for v in probs.values())
+    except (TypeError, ValueError, OverflowError) as exc:
+        return False, f"not a number: {exc}"
+    if not finite:
         return False, "non-finite probability"
     if any(v < -1e-9 for v in probs.values()):
         return False, "negative probability"

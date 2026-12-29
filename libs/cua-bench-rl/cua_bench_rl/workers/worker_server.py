@@ -29,7 +29,7 @@ import numbers
 import os
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -64,6 +64,8 @@ MAX_ENVS = 2
 
 # Default timeout for inactive environments (seconds)
 DEFAULT_TIMEOUT = 300
+# A request that runs this long is considered hung, and no longer keeps its env alive
+HUNG_REQUEST_TIMEOUT = 3600
 
 
 @dataclass
@@ -77,6 +79,7 @@ class EnvState:
     timeout: int
     last_accessed: float
     instruction: str = ""
+    in_use: int = 0  # Requests running on the env: it is not idle meanwhile
 
 
 # Global state
@@ -243,7 +246,7 @@ def _release_env(env_id_or_all: int | str, expired_at: Optional[float] = None) -
             if env_id in active_envs:
                 if expired_at is not None:
                     state = env_map.get(env_id)
-                    if state is None or expired_at - state.last_accessed <= state.timeout:
+                    if state is None or not _is_expired(state, expired_at):
                         return
                 if env_id in env_map:
                     state = env_map.pop(env_id)
@@ -292,8 +295,14 @@ async def _close_env_async(env: Any) -> None:
         pass
 
 
-def _get_env(env_id: int) -> EnvState:
-    """Get an environment by ID."""
+def _is_expired(state: EnvState, now: float) -> bool:
+    limit = max(state.timeout, HUNG_REQUEST_TIMEOUT) if state.in_use else state.timeout
+    return now - state.last_accessed > limit
+
+
+@contextmanager
+def _use_env(env_id: int):
+    """Yield an environment by ID, and keep the timeout checker off it meanwhile."""
     with env_lock:
         if env_id not in env_map:
             raise HTTPException(
@@ -301,8 +310,14 @@ def _get_env(env_id: int) -> EnvState:
                 detail=f"Environment {env_id} not found",
             )
         state = env_map[env_id]
+        state.in_use += 1
         state.last_accessed = time.time()
-        return state
+    try:
+        yield state
+    finally:
+        with env_lock:
+            state.in_use -= 1
+            state.last_accessed = time.time()
 
 
 def deserialize_action(action_dict: Dict[str, Any]) -> Action:
@@ -389,8 +404,7 @@ def _timeout_checker():
             expired = [
                 env_id
                 for env_id in active_envs
-                if env_id in env_map
-                and current_time - env_map[env_id].last_accessed > env_map[env_id].timeout
+                if env_id in env_map and _is_expired(env_map[env_id], current_time)
             ]
         for env_id in expired:
             _release_env(env_id, expired_at=current_time)
@@ -488,8 +502,11 @@ async def step(request: StepRequest):
     fails, ``reward`` is None and ``grader_error`` says why: a broken grader says
     nothing about the model, so it must not look like a reward of 0.
     """
-    state = _get_env(request.env_id)
+    with _use_env(request.env_id) as state:
+        return await _step_env(request, state)
 
+
+async def _step_env(request: StepRequest, state: EnvState) -> StepResponse:
     try:
         # Deserialize action
         action = deserialize_action(request.action)
@@ -531,8 +548,11 @@ async def step(request: StepRequest):
 @app.get("/screenshot", response_model=ScreenshotResponse)
 async def get_screenshot(env_id: int):
     """Get the current screenshot from an environment."""
-    state = _get_env(env_id)
+    with _use_env(env_id) as state:
+        return await _screenshot_env(env_id, state)
 
+
+async def _screenshot_env(env_id: int, state: EnvState) -> ScreenshotResponse:
     try:
         if state.env.session is None:
             raise HTTPException(status_code=500, detail="No active session")

@@ -414,14 +414,14 @@ class LinuxCdbTask:
             )
         except subprocess.TimeoutExpired:
             pass
-        if not result.is_file():
+        data = v2.read_result(result)
+        if data is None:
             return {
                 "passed": False,
                 "score": None,
                 "error": "evaluator wrote no result",
                 "harness_error": "evaluator_no_result",
             }
-        data = json.loads(result.read_text("utf-8"))
         checks_raw = (data.get("detail") or {}).get("checks") or data.get("checks") or {}
         checks = {
             n: bool(c.get("passed")) if isinstance(c, dict) else bool(c)
@@ -539,17 +539,6 @@ def guard_loop(
     except subprocess.TimeoutExpired:
         hs.kill_group(agent)
     return violations, front, timed_out
-
-
-def read_stream(path: Path) -> list[dict]:
-    events = []
-    if path.exists():
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                events.append(json.loads(raw))
-            except json.JSONDecodeError:
-                pass
-    return events
 
 
 def run(args: argparse.Namespace, command: list[str]) -> dict:
@@ -718,28 +707,14 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
                 cdb.snapshot_workspace(out / "workspace-final.zip")
             except OSError:
                 pass
-            if evaluation.get("harness_error"):
-                row["harness_error"] = f"evaluate: {evaluation['harness_error']}"
         else:
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(BENCH / "probes" / args.task / "evaluate.py"),
-                    "--seed",
-                    str(seed),
-                    "--state",
-                    str(state),
-                    "--events",
-                    str(events),
-                    "--result",
-                    str(result),
-                ],
-                capture_output=True,
-                timeout=60,
+            evaluation = v2.evaluate_probe(
+                BENCH / "probes" / args.task, seed, state, events, result
             )
-            evaluation = json.loads(result.read_text(encoding="utf-8")) if result.exists() else {}
+        if evaluation.get("harness_error"):
+            row["harness_error"] = f"evaluate: {evaluation['harness_error']}"
         soft: list = []
-        hard, mentions = G.scan_events(read_stream(out / "agent-transcript.jsonl"))
+        hard, mentions = G.scan_events(v2.read_jsonl(out / "agent-transcript.jsonl"))
         soft += mentions
         violations += [{"t_s": None, "kind": "tool_input", "detail": x} for x in hard]
         disturbance = summarize_sentinel.summarize(str(log))

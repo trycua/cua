@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from cua_bench_s1.datagen.androidcontrol import parse_forest
 from cua_bench_s1.datagen.gui360 import convert_episode
 from cua_bench_s1.datagen.vizdoom_gym import _pick_target
 
@@ -101,3 +102,45 @@ def test_gui360_never_reads_outside_the_images_root(dataset):
 def test_gui360_never_writes_outside_the_output_directory(dataset):
     assert _convert(dataset, execution_id="x/../../escaped") == []
     assert not list(dataset.glob("nested/escaped*"))
+
+
+def _varint(value: int) -> bytes:
+    value &= (1 << 64) - 1
+    out = bytearray()
+    while value > 0x7F:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    return bytes(out + bytes([value]))
+
+
+def _field(number: int, value: int | bytes) -> bytes:
+    if isinstance(value, int):
+        return _varint(number << 3) + _varint(value)
+    return _varint(number << 3 | 2) + _varint(len(value)) + value
+
+
+def _forest(*nodes: bytes) -> bytes:
+    tree = b"".join(_field(1, node) for node in nodes)
+    return _field(1, _field(11, tree))
+
+
+def _node(unique_id: int, *bounds: int) -> bytes:
+    rect = b"".join(_field(i, edge) for i, edge in enumerate(bounds, 1))
+    return _field(1, unique_id) + _field(2, rect) + _field(7, b"a label") + _field(23, 1)
+
+
+def test_android_bounds_left_of_the_screen_are_negative():
+    (node,) = parse_forest(_forest(_node(1, -20, -5, 100, 50)))
+    assert (node.left, node.top, node.right, node.bottom) == (-20, -5, 100, 50)
+    assert (node.w, node.h) == (120, 55)
+
+
+def test_android_forest_cut_anywhere_keeps_only_complete_nodes():
+    whole = _forest(_node(1, 1, 2, 3, 4), _node(2, 5, 6, 7, 8))
+    nodes = parse_forest(whole)
+    assert [node.unique_id for node in nodes] == [1, 2]
+    for length in range(len(whole)):
+        kept = parse_forest(whole[:length])
+        assert kept == nodes[: len(kept)]
+        assert len(kept) < 2
+    assert parse_forest(whole[:-1]) == nodes[:1]

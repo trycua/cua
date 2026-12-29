@@ -141,6 +141,43 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(guard.stop.is_set())
         self.assertEqual(guard.violations[0]["detail"], "front:Terminal")
 
+    def test_failing_check_does_not_hide_the_others(self) -> None:
+        guard, stream = self.make([])
+
+        def fails(*_args):
+            raise OSError("tool missing")
+
+        guard.frontmost = guard.pgrep = guard.terminal_ttys = fails
+        stream.write_text(
+            "1\t[1]\n1\t"
+            + json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "name": "mcp__cua__type_text",
+                                "input": {"text": "osascript -e 1"},
+                            }
+                        ]
+                    },
+                }
+            )
+            + "\n"
+        )
+        guard.interval = 0.01
+        guard.start()
+        self.assertTrue(guard.stop.wait(5))
+        guard.finish()
+        summary = guard.summary([], [])
+        self.assertTrue(summary["violation"])
+        self.assertFalse(summary["terminal_watched"])
+        self.assertEqual(
+            set(summary["check_errors"]),
+            {"sample_front", "sample_processes", "sample_terminal", "scan_event"},
+        )
+
     def test_open_linux_terminal_is_not_a_violation(self) -> None:
         guard, _ = self.make([None], procs={"xterm"})
         guard.sample()

@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -328,6 +329,46 @@ def terminal_tty_inputs(exclude_pid: int | None = None) -> dict[str, float]:
     return out
 
 
+def read_jsonl(path: Path) -> list[Any]:
+    """The JSON lines of a file, without torn or foreign lines; [] when there is no file."""
+    if not path.exists():
+        return []
+    values = []
+    # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which JSON strings may hold.
+    for raw in path.read_text(encoding="utf-8", errors="replace").split("\n"):
+        try:
+            values.append(json.loads(raw))
+        except json.JSONDecodeError:
+            continue
+    return values
+
+
+def read_result(path: Path) -> dict[str, Any] | None:
+    """The result an evaluator wrote, or None when it wrote none or was stopped in the middle."""
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def evaluate_probe(
+    probe: Path, seed: int, state: Path, events: Path, result: Path
+) -> dict[str, Any]:
+    """Run a BenchLab task's evaluator. A result with `harness_error` set means that the harness, not the
+    agent, failed; the result of an earlier trial in the same directory is never read."""
+    result.unlink(missing_ok=True)
+    try:
+        subprocess.run(
+            [sys.executable, str(probe / "evaluate.py"), "--seed", str(seed), "--state", str(state),
+             "--events", str(events), "--result", str(result)],
+            capture_output=True, timeout=60,
+        )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        pass
+    return read_result(result) or {"passed": False, "harness_error": "evaluator_no_result"}
+
+
 class GuiOnlyGuard(threading.Thread):
     """Samples the frontmost app and the scripting processes every `interval` seconds and reads the
     agent's stream as it grows. The first violation sets `stop` (when enforcing), which ends the trial."""
@@ -358,6 +399,7 @@ class GuiOnlyGuard(threading.Thread):
         self.mentions: set[str] = set()
         self._run_of: dict[str, int] = {}
         self._offset = 0
+        self.errors: dict[str, str] = {}  # the last error of each check that failed
 
     def _violate(self, kind: str, detail: str) -> None:
         if any(v["detail"] == detail for v in self.violations):
@@ -369,6 +411,22 @@ class GuiOnlyGuard(threading.Thread):
             self.stop.set()
 
     def sample(self) -> None:
+        """Run every check: one that fails must not hide what the others see."""
+        for check in (
+            self.sample_front,
+            self.sample_processes,
+            self.sample_terminal,
+            self.read_stream,
+        ):
+            self._guarded(check)
+
+    def _guarded(self, check: Callable[..., None], *args: Any) -> None:
+        try:
+            check(*args)
+        except Exception as error:  # noqa: BLE001 - the guard must never take the trial down
+            self.errors[check.__name__] = f"{type(error).__name__}: {str(error)[:200]}"
+
+    def sample_front(self) -> None:
         bundle = self.frontmost()
         if bundle:
             self.seen.add(bundle)
@@ -381,11 +439,11 @@ class GuiOnlyGuard(threading.Thread):
                     self.transient.add(f"front:{label}")
             else:
                 self._run_of[bid] = 0
+
+    def sample_processes(self) -> None:
         for name in SIDE_DOOR_PROCESSES:
             if self.pgrep(name):
                 self._violate("process", f"process:{name}")
-        self.sample_terminal()
-        self.read_stream()
 
     def sample_terminal(self) -> None:
         """Amendment 19: Terminal runs the runner, so it is always present and rule 1 only sees it in front.
@@ -420,27 +478,25 @@ class GuiOnlyGuard(threading.Thread):
                 event = json.loads(raw)
             except json.JSONDecodeError:
                 continue
-            for name, tool_input in tool_uses(event):
-                hard, soft = scan_tool_use(name, tool_input)
-                self.mentions.update(soft)
-                for item in hard:
-                    self._violate("tool_input", item)
+            # One malformed event must not hide the events after it.
+            self._guarded(self.scan_event, event)
+
+    def scan_event(self, event: dict[str, Any]) -> None:
+        for name, tool_input in tool_uses(event):
+            hard, soft = scan_tool_use(name, tool_input)
+            self.mentions.update(soft)
+            for item in hard:
+                self._violate("tool_input", item)
 
     def run(self) -> None:
         while not self.done.is_set():
-            try:
-                self.sample()
-            except Exception:  # noqa: BLE001 - the guard must never take the trial down
-                pass
+            self.sample()
             self.done.wait(self.interval)
 
     def finish(self) -> None:
         self.done.set()
         self.join(timeout=5)
-        try:
-            self.read_stream()
-        except Exception:  # noqa: BLE001
-            pass
+        self._guarded(self.read_stream)
 
     def summary(self, post_hoc_hard: list[str], post_hoc_soft: list[str]) -> dict[str, Any]:
         for item in post_hoc_hard:
@@ -454,8 +510,10 @@ class GuiOnlyGuard(threading.Thread):
             "transient_front": sorted(self.transient),
             "mentions": sorted(self.mentions | set(post_hoc_soft))[:20],
             "frontmost_seen": sorted(self.seen),
-            "terminal_watched": self.terminal_ttys is not None,
+            "terminal_watched": self.terminal_ttys is not None
+            and "sample_terminal" not in self.errors,
             "terminal_ttys_at_start": None if self._tty_base is None else len(self._tty_base),
+            "check_errors": dict(self.errors),
         }
 
 

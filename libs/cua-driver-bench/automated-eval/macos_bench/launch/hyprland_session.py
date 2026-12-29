@@ -288,21 +288,10 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
         wait_for(lambda: any(ln.get("ev") == "disarmed" for ln in sentinel_lines(log)), 5)
         time.sleep(0.3)
         result = out / "result.json"
-        subprocess.run(
-            [sys.executable, str(BENCH / "probes" / args.task / "evaluate.py"), "--seed", str(seed),
-             "--state", str(state), "--events", str(events), "--result", str(result)],
-            capture_output=True, timeout=60,
-        )  # fmt: skip
-        evaluation = json.loads(result.read_text(encoding="utf-8")) if result.exists() else {}
-        transcript = out / "agent-transcript.jsonl"
-        stream = []
-        if transcript.exists():
-            for raw in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
-                try:
-                    stream.append(json.loads(raw))
-                except json.JSONDecodeError:
-                    pass
-        hard, soft = G.scan_events(stream)
+        evaluation = v2.evaluate_probe(BENCH / "probes" / args.task, seed, state, events, result)
+        if evaluation.get("harness_error"):
+            row["harness_error"] = f"evaluate: {evaluation['harness_error']}"
+        hard, soft = G.scan_events(v2.read_jsonl(out / "agent-transcript.jsonl"))
         violations += [{"t_s": None, "kind": "tool_input", "detail": h} for h in hard]
         disturbance = summarize_sentinel.summarize(str(log))
         armed = next((ln for ln in sentinel_lines(log) if ln.get("ev") == "armed"), {})

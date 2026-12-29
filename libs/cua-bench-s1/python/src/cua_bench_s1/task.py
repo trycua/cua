@@ -261,6 +261,7 @@ class ContentDeduper:
 
     def __init__(self) -> None:
         self._by_key: dict[str, str] = {}
+        self.kept_screenshots: set[Path] = set()  # images of accepted tasks
         self.rejected = 0
 
     def accept(self, task: CuaTask, split: str = "") -> bool:

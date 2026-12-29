@@ -1,6 +1,9 @@
 """What the replay buffer keeps: no failed episodes, one copy per screenshot, bounded bytes."""
 
 import multiprocessing as mp
+import sys
+from types import ModuleType
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -195,3 +198,25 @@ def test_worker_process_function_reports_errors():
     worker_id, ret, _ = results.get(timeout=5)
     assert worker_id == 3
     assert "bad config" in ret["worker_error"]
+
+
+def test_image_prompts_keep_all_three_position_axes(monkeypatch):
+    torch = pytest.importorskip("torch")
+    axes = torch.arange(12).reshape(3, 4)
+    verl = ModuleType("verl.models.transformers.qwen2_vl")
+    verl.get_rope_index = lambda *args, **kwargs: axes
+    for name in ("verl", "verl.models", "verl.models.transformers"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, verl.__name__, verl)
+    ids = torch.ones(1, 4, dtype=torch.long)
+    monkeypatch.setattr(
+        dataloader_module, "tokenize_and_postprocess_data", lambda **kwargs: (ids, ids)
+    )
+
+    loader = MultiTurnDataloader.__new__(MultiTurnDataloader)
+    loader._is_multi_modal = True
+    loader._tokenizer = loader._processor = MagicMock()
+    loader._processor.image_processor.return_value = {"image_grid_thw": None}
+    loader._max_prompt_length = 4
+    (row,) = loader._preprocess_batch([(0, {"obs": "look"}, {})], False, use_prev_obs=False)
+    assert torch.equal(row["position_ids"], axes)

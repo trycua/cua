@@ -98,7 +98,9 @@ class PathBridge:
         default = (u.scheme == "https" and self.upstream_port == 443) or (
             u.scheme == "http" and self.upstream_port == 80
         )
-        self.host_header = self.upstream_host if default else f"{self.upstream_host}:{self.upstream_port}"
+        self.host_header = (
+            self.upstream_host if default else f"{self.upstream_host}:{self.upstream_port}"
+        )
         self._ssl = (ssl_context or ssl.create_default_context()) if u.scheme == "https" else None
         self._server: Optional[asyncio.base_events.Server] = None
         self._tasks: set[asyncio.Task] = set()
@@ -113,13 +115,16 @@ class PathBridge:
     async def aclose(self) -> None:
         if self._server is not None:
             self._server.close()
-            with contextlib.suppress(Exception):
-                await self._server.wait_closed()
-            self._server = None
+        # wait_closed() waits for every open connection (Python 3.12+), and a
+        # WebSocket stays open until its task is cancelled: cancel first.
         for t in list(self._tasks):
             t.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._server is not None:
+            with contextlib.suppress(Exception):
+                await self._server.wait_closed()
+            self._server = None
 
     # ── one client connection ─────────────────────────────────────────────
 
@@ -156,7 +161,9 @@ class PathBridge:
                 server_hostname=self.upstream_host if self._ssl else None,
                 limit=MAX_HEAD,
             )
-            up_writer.write(_join_head(f"{method} {self._rewrite_target(target)} {version}", headers))
+            up_writer.write(
+                _join_head(f"{method} {self._rewrite_target(target)} {version}", headers)
+            )
             await up_writer.drain()
             if upgrade:
                 await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
@@ -165,11 +172,11 @@ class PathBridge:
                 # open (keep-alive), so the request pipe is cancelled then.
                 req = asyncio.create_task(_pipe(reader, up_writer))
                 try:
-                    await self._response(up_reader, writer)
+                    await self._response(up_reader, writer, has_body=method != "HEAD")
                 finally:
                     req.cancel()
                     await asyncio.gather(req, return_exceptions=True)
-        except (BridgeError, ConnectionError, OSError, ValueError) as e:
+        except (BridgeError, EOFError, OSError, ValueError) as e:
             with contextlib.suppress(Exception):
                 body = f"bridge error: {e}".encode()
                 writer.write(
@@ -186,7 +193,9 @@ class PathBridge:
             if task is not None:
                 self._tasks.discard(task)
 
-    async def _response(self, up: asyncio.StreamReader, down: asyncio.StreamWriter) -> None:
+    async def _response(
+        self, up: asyncio.StreamReader, down: asyncio.StreamWriter, *, has_body: bool = True
+    ) -> None:
         head = await _read_head(up)
         if head is None:
             return
@@ -194,7 +203,13 @@ class PathBridge:
         headers = _without(headers, "connection", "keep-alive") + [("Connection", "close")]
         ctype = (_get(headers, "content-type") or "").lower()
         length = _get(headers, "content-length")
-        if "json" in ctype and length is not None and length.isdigit() and int(length) <= MAX_REWRITE_BODY:
+        if (
+            has_body
+            and "json" in ctype
+            and length is not None
+            and length.isdigit()
+            and int(length) <= MAX_REWRITE_BODY
+        ):
             body = await up.readexactly(int(length))
             body = self._rewrite_body(body)
             headers = _without(headers, "content-length") + [("Content-Length", str(len(body)))]
@@ -207,9 +222,16 @@ class PathBridge:
 
     def _rewrite_body(self, body: bytes) -> bytes:
         mine = f"127.0.0.1:{self.port}".encode()
-        for scheme_in, scheme_out in ((b"wss://", b"ws://"), (b"ws://", b"ws://"),
-                                      (b"https://", b"http://"), (b"http://", b"http://")):
-            for origin in {self.host_header.encode(), f"{self.upstream_host}:{self.upstream_port}".encode()}:
+        for scheme_in, scheme_out in (
+            (b"wss://", b"ws://"),
+            (b"ws://", b"ws://"),
+            (b"https://", b"http://"),
+            (b"http://", b"http://"),
+        ):
+            for origin in {
+                self.host_header.encode(),
+                f"{self.upstream_host}:{self.upstream_port}".encode(),
+            }:
                 body = body.replace(scheme_in + origin + self.prefix.encode(), scheme_out + mine)
                 body = body.replace(scheme_in + origin, scheme_out + mine)
         return body

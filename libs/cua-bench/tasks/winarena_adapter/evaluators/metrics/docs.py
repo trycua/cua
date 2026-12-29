@@ -316,12 +316,9 @@ def compare_font_names(docx_file, rules: List[Dict[str, Any]]):
 
     expected_font = rules["font_name"]
 
-    for paragraph in doc.paragraphs:
-        for run in paragraph.runs:
-            font_name = run.font.name
-            if font_name != expected_font:
-                return 0
-    return 1
+    fonts = [run.font.name for paragraph in doc.paragraphs for run in paragraph.runs]
+    # A document without text has no text in the expected font.
+    return 1 if fonts and all(font == expected_font for font in fonts) else 0
 
 
 def compare_subscript_contains(docx_file1, docx_file2):
@@ -499,11 +496,13 @@ def evaluate_strike_through_last_paragraph(file_path1, file_path2):
         logger.error(f"Error: {e}")
         return 0
 
-    # Get the last paragraph
-    last_paragraph = document.paragraphs[-1]
+    # Get the last paragraph (not the empty ones after it, which have no runs to check)
+    paragraphs = [p for p in document.paragraphs if p.text.strip()]
+    if not paragraphs:
+        return 0
 
     # Check if any run in the last paragraph has strike-through formatting
-    for run in last_paragraph.runs:
+    for run in paragraphs[-1].runs:
         if not run.font.strike:
             return 0  # At least one word does not have strike-through formatting
 

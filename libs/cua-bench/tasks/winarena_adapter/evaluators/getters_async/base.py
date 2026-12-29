@@ -16,6 +16,7 @@ A missing file on the VM reads as None. Any other failure raises: a getter
 must not turn an error into a value that would be graded.
 """
 
+import base64
 from typing import Any, Dict, Optional
 
 
@@ -38,8 +39,13 @@ def parse_bool(result: Dict[str, Any]) -> bool:
     return answer == "true"
 
 
+def ps_quote(text: str) -> str:
+    """``text`` as a PowerShell string literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
 async def run_powershell(session, script: str) -> Dict[str, Any]:
-    """Run a PowerShell command and return the result.
+    """Run a PowerShell script (any quotes, any number of lines) on the VM.
 
     Args:
         session: cua-bench DesktopSession
@@ -48,34 +54,11 @@ async def run_powershell(session, script: str) -> Dict[str, Any]:
     Returns:
         Dict with 'stdout', 'stderr', 'exit_code'
     """
-    # Escape quotes in script
-    escaped = script.replace('"', '\\"')
-    cmd = f'powershell -Command "{escaped}"'
-
-    result = await session.run_command(cmd)
-
-    return {
-        "stdout": result.stdout if hasattr(result, "stdout") else str(result),
-        "stderr": result.stderr if hasattr(result, "stderr") else "",
-        "exit_code": result.exit_code if hasattr(result, "exit_code") else 0,
-    }
-
-
-async def run_python(session, code: str) -> Dict[str, Any]:
-    """Run Python code on the VM and return the result.
-
-    Args:
-        session: cua-bench DesktopSession
-        code: Python code to execute
-
-    Returns:
-        Dict with 'stdout', 'stderr', 'exit_code'
-    """
-    # Escape quotes and newlines
-    escaped = code.replace('"', '\\"').replace("\n", "; ")
-    cmd = f'python -c "{escaped}"'
-
-    result = await session.run_command(cmd)
+    # Encoded: cmd.exe, which runs the command, would end a script at its first
+    # newline and expand its quotes. Progress records would end up in stderr.
+    script = f"$ProgressPreference = 'SilentlyContinue'\n{script}"
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    result = await session.run_command(f"powershell -NoProfile -EncodedCommand {encoded}")
 
     return {
         "stdout": result.stdout if hasattr(result, "stdout") else str(result),
@@ -96,7 +79,7 @@ async def get_registry_value(session, key_path: str, value_name: str) -> Optiona
         The value as a string, or None if not found
     """
     result = await run_powershell(
-        session, f"Get-ItemPropertyValue -Path '{key_path}' -Name '{value_name}'"
+        session, f"Get-ItemPropertyValue -Path {ps_quote(key_path)} -Name {ps_quote(value_name)}"
     )
 
     if result["exit_code"] == 0 and result["stdout"]:
@@ -118,7 +101,7 @@ async def get_registry_binary(session, key_path: str, value_name: str) -> Option
     # Get binary value as comma-separated bytes
     result = await run_powershell(
         session,
-        f"(Get-ItemProperty -Path '{key_path}' -Name '{value_name}').{value_name} -join ','",
+        f"(Get-ItemPropertyValue -Path {ps_quote(key_path)} -Name {ps_quote(value_name)}) -join ','",
     )
 
     if result["exit_code"] == 0 and result["stdout"]:

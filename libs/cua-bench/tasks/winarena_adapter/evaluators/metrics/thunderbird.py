@@ -160,8 +160,8 @@ def check_thunderbird_folder(
         with open(path, "r") as inf:
             data = inf.read().strip()
             messages = []
-            for mail in data.split("FROM - "):
-                if mail.strip():
+            for mail in re.split(r"^From - ", data, flags=re.IGNORECASE | re.MULTILINE):
+                if not mail.strip():
                     continue
                 if kwargs.get("remove_deleted", True) and re.search(
                     r"X-Mozilla-Status: 000[89]", mail

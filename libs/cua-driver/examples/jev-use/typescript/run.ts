@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { appendFile, writeFile } from 'node:fs/promises';
 import process from 'node:process';
 import { randomUUID } from 'node:crypto';
@@ -17,7 +18,7 @@ import {
   type Outcome,
   type VisualObservation,
 } from './core.js';
-import { driverEnvironment } from './driver_env.js';
+import { DRIVER_ARGS, driverEnvironment } from './driver_env.js';
 import {
   planGuardedCompletion,
   resolveGuardedCompletion,
@@ -145,9 +146,10 @@ export class Driver {
       const escalation = data?.escalation as Record<string, unknown> | undefined;
       // A present canonical target wins; never turn an invalid/session target
       // into a legacy foreground hint.
-      const target = escalation && Object.prototype.hasOwnProperty.call(escalation, 'target')
-        ? escalation.target
-        : escalation?.recommended;
+      const target =
+        escalation && Object.prototype.hasOwnProperty.call(escalation, 'target')
+          ? escalation.target
+          : escalation?.recommended;
       const recommended = typeof target === 'string' && target ? target : undefined;
       const message = failed
         ? `${name} failed: ${JSON.stringify(result.content)}`
@@ -157,6 +159,53 @@ export class Driver {
     if (!data) throw new Error(`${name} returned no structured result`);
     return data;
   }
+}
+
+const FIXTURE_CONTROLS = readFileSync(new URL('../fixture_controls.js', import.meta.url), 'utf8');
+
+async function observeFixture(
+  driver: Driver,
+  target_id: string,
+  tab_id: string,
+  url: string
+): Promise<BrowserSnapshot> {
+  const target = { target_id, tab_id };
+  const cdp = async (method: string, params: Record<string, unknown>) => {
+    const reply = await driver.call('browser_cdp', { ...target, method, params });
+    return reply.result as Record<string, any>;
+  };
+  await cdp('Runtime.releaseObjectGroup', { objectGroup: 'jev-fixture' });
+  const page = await cdp('Runtime.evaluate', {
+    expression: 'location.href === ' + JSON.stringify(url) + ' && (\n' + FIXTURE_CONTROLS + '\n)',
+    objectGroup: 'jev-fixture',
+  });
+  const objectId = page.result.objectId;
+  if (!objectId) throw new Error('the tab is no longer on the requested fixture');
+  const props = await cdp('Runtime.getProperties', { objectId, ownProperties: true });
+  const values = new Map<string, Record<string, unknown>>(
+    props.result.map((item: { name: string; value?: unknown }) => [item.name, item.value ?? {}])
+  );
+  const controls: NonNullable<BrowserSnapshot['controls']> = [];
+  for (const [key, item] of values) {
+    if (item.subtype !== 'node' || typeof item.objectId !== 'string') continue;
+    if (key === 'field') {
+      const value = values.get('value')?.value;
+      controls.push({
+        role: 'textbox',
+        name: 'verification value',
+        objectId: item.objectId,
+        value: typeof value === 'string' ? value : null,
+      });
+    } else if (key.startsWith('submit')) {
+      controls.push({ role: 'button', name: 'Submit', objectId: item.objectId });
+    }
+  }
+  return {
+    ...target,
+    controls,
+    page: { title: values.get('title')?.value, url },
+    outline: String(values.get('text')?.value ?? ''),
+  };
 }
 
 export function supportsCaptureBoundClick(
@@ -413,7 +462,7 @@ async function run(args: Arguments): Promise<Outcome> {
   const task: Task = new FixtureFormTask(token, args.fixtureUrl, args.maxSteps);
   const transport = new StdioClientTransport({
     command: process.env.CUA_DRIVER_BIN ?? 'cua-driver',
-    args: ['mcp'],
+    args: [...DRIVER_ARGS],
     env: driverEnvironment(),
   });
   const client = new Client({ name: 'cua-driver-jev-use-example', version: '0.1.0' });
@@ -443,10 +492,11 @@ async function run(args: Arguments): Promise<Outcome> {
     });
     const targetId = String(bound.target_id);
     const tabId = selectTabId(bound.tabs as Record<string, any>[]);
-    await driver.call('browser_navigate', {
+    await driver.call('browser_cdp', {
       target_id: targetId,
       tab_id: tabId,
-      url: args.fixtureUrl,
+      method: 'Page.navigate',
+      params: { url: args.fixtureUrl },
     });
 
     for (let step = 1; step <= task.maxSteps; step += 1) {
@@ -458,11 +508,7 @@ async function run(args: Arguments): Promise<Outcome> {
 
       const decisionStarted = performance.now();
       const semanticStarted = performance.now();
-      const snapshot = (await driver.call('get_browser_state', {
-        target_id: targetId,
-        tab_id: tabId,
-        snapshot_format: 'semantic_v2',
-      })) as BrowserSnapshot;
+      const snapshot = await observeFixture(driver, targetId, tabId, args.fixtureUrl);
       const semanticObserveMs = performance.now() - semanticStarted;
       const {
         candidates,

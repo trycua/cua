@@ -7,9 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createDemoAdapter } from "../adapters/demo";
 import { NOT_ON_RELAY } from "../adapters/demo/links";
-import { createWebkitAdapter } from "../adapters/webkit";
 import { BridgeProvider, UnsupportedOperationError, linkEnds, needsRelaySetup, type DataAdapter } from "..";
-import type { HostWindow } from "../detect";
 import { SharedLinks } from "@/components/links/shared-links";
 import { noCore } from "./testCore";
 
@@ -39,14 +37,6 @@ describe("links.*", () => {
     expect((await a.call("links.stop", { id: "all" })).stopped).toEqual([p.id]);
     expect((await a.call("links.list", {})).links).toEqual([]);
     await expect(a.call("links.stop", { id: "share-nope" })).rejects.toMatchObject({ code: "not_found" });
-  });
-
-  it("the SwiftUI and Electron hosts answer with the same methods", async () => {
-    const postMessage = vi.fn(async (req: { id: string; method: string }) => ({ id: req.id, ok: true, result: { links: [] } }));
-    const win = { webkit: { messageHandlers: { cua: { postMessage } } }, addEventListener: () => {}, removeEventListener: () => {} } as unknown as HostWindow;
-    const a = createWebkitAdapter(win);
-    expect(await a.call("links.list", {})).toEqual({ links: [] });
-    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ method: "links.list" }));
   });
 
   it("words", () => {

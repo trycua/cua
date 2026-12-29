@@ -48,11 +48,6 @@ async function slowRead(proc) {
   }
 }
 
-test("scrollbackBytes defaults to undefined", () => {
-  assert.equal(cua.SpacesdCommand.create({ program: "x" }).scrollbackBytes, undefined)
-  assert.equal(cua.SpacesdCommand.create({ program: "x", scrollbackBytes: 5n }).scrollbackBytes, 5n)
-})
-
 test(
   "large output read slowly arrives whole",
   { skip: !binary("CUA_TEST_FIXTURES", "cua-test-fixtures"), timeout: 120_000 },

@@ -120,7 +120,7 @@ impl Windows {
         action: WindowAction,
     ) -> Result<WindowInfo, Status> {
         let reference = reference.ok_or_else(|| invalid("window is required"))?;
-        let window = self.0.window(&reference)?;
+        let window = self.0.window(&reference).await?;
         let state = self.0.clone();
         let target = window.clone();
         tokio::task::spawn_blocking(move || state.backend.window_action(&target, action))
@@ -176,21 +176,10 @@ impl WindowsService for Windows {
             .filter(|duration| !duration.is_zero())
             .unwrap_or(Duration::from_secs(30));
         let (sender, receiver) = tokio::sync::mpsc::channel(64);
-        let state = self.0.clone();
+        let windows = Windows(self.0.clone());
+        let first = windows.list(filter.clone()).await?;
         tokio::spawn(async move {
-            let read = |state: Arc<DesktopState>| async move {
-                tokio::task::spawn_blocking(move || state.backend.windows())
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default()
-            };
             let mut known: HashMap<String, WindowInfo> = HashMap::new();
-            let first: Vec<WindowRecord> = read(state.clone())
-                .await
-                .into_iter()
-                .filter(|w| matches(&filter, w))
-                .collect();
             let snapshot: Vec<WindowInfo> = first.iter().map(window_info).collect();
             for info in &snapshot {
                 known.insert(
@@ -218,12 +207,18 @@ impl WindowsService for Windows {
                 if sender.is_closed() {
                     return;
                 }
-                let current: HashMap<String, WindowInfo> = read(state.clone())
-                    .await
-                    .into_iter()
-                    .filter(|w| matches(&filter, w))
-                    .map(|w| (w.handle.0.clone(), window_info(&w)))
-                    .collect();
+                // A failed read says nothing about the windows: they are
+                // still there as far as the client knows.
+                let current = match windows.list(filter.clone()).await {
+                    Ok(current) => current
+                        .iter()
+                        .map(|w| (w.handle.0.clone(), window_info(w)))
+                        .collect(),
+                    Err(error) => {
+                        tracing::debug!(%error, "could not read the windows to watch");
+                        known.clone()
+                    }
+                };
                 let mut events = Vec::new();
                 for (id, info) in &current {
                     match known.get(id) {
@@ -270,7 +265,7 @@ impl WindowsService for Windows {
             .into_inner()
             .window
             .ok_or_else(|| invalid("window is required"))?;
-        let window = self.0.window(&reference)?;
+        let window = self.0.window(&reference).await?;
         Ok(Response::new(GetWindowResponse {
             window: Some(window_info(&window)),
         }))
@@ -296,7 +291,7 @@ impl WindowsService for Windows {
         let reference = request
             .window
             .ok_or_else(|| invalid("window is required"))?;
-        let window = self.0.window(&reference)?;
+        let window = self.0.window(&reference).await?;
         let position = request.position.map(|point| (point.x, point.y));
         let size = match (request.width, request.height) {
             (None, None) => None,
@@ -305,8 +300,13 @@ impl WindowsService for Windows {
                 height.unwrap_or(window.bounds.3),
             )),
         };
-        if size.is_some_and(|(width, height)| width <= 0.0 || height <= 0.0) {
+        if size.is_some_and(|(width, height)| {
+            !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+        }) {
             return Err(invalid("width and height must be positive"));
+        }
+        if position.is_some_and(|(x, y)| !x.is_finite() || !y.is_finite()) {
+            return Err(invalid("the position must be finite"));
         }
         let state = self.0.clone();
         let target = window.clone();
@@ -365,7 +365,7 @@ impl WindowsService for Windows {
         let reference = request
             .window
             .ok_or_else(|| invalid("window is required"))?;
-        let window = self.0.window(&reference)?;
+        let window = self.0.window(&reference).await?;
         let state = self.0.clone();
         let target = window.clone();
         let force = request.force;

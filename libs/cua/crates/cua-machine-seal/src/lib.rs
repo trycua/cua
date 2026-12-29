@@ -19,7 +19,13 @@
 //! delivery's identity and freshness as associated data: the machine
 //! (Space) id, a purpose string (so a Keyvault delivery cannot be replayed
 //! as a teleport one or vice versa) and a timestamp. [`ReplayGuard`] rejects
-//! a re-sent envelope and a stale one.
+//! a re-sent envelope and a stale one. A key exchange that a low-order point
+//! would force to a known secret is refused ([`Error::WeakKey`]).
+//!
+//! The answer to a delivery can be sealed too ([`seal_for_reply`],
+//! [`open_for_reply`]): a [`ReplyKey`] comes from the same key exchange under
+//! its own HKDF salt and info, so only the sender of that one envelope can
+//! open the answer and only the machine it was sealed to can have made it.
 //!
 //! This is the sealing primitive and the machine keypair / pinning
 //! plumbing; wiring it into a specific delivery path (Keyvault site-login,
@@ -39,6 +45,8 @@ use hkdf::Hkdf;
 use rand_core::{OsRng, TryRngCore as _};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
+/// Wiping secrets from memory, for the callers of [`open`].
+pub use zeroize;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Envelope format version.
@@ -52,8 +60,7 @@ pub const MAX_AGE_SECS: u64 = 300;
 /// not a target size). Both `cua_teleport::upload_bundle` and the guest's
 /// unseal read the whole payload into memory to seal or open it (this is a
 /// single-shot AEAD, not a streaming one), so a bundle over this bound is
-/// sent unsealed (with the usual relay: consent gate) rather than sealed
-/// a piece at a time; wire a streaming construction instead of raising
+/// refused on a `relay:` Space, never sent unsealed; wire a streaming construction instead of raising
 /// this further if that stops being rare.
 pub const MAX_PLAINTEXT_LEN: usize = 64 * 1024 * 1024;
 
@@ -75,6 +82,19 @@ pub enum Error {
     /// The same (space, purpose, nonce) was already opened.
     #[error("envelope already delivered (replay)")]
     Replay,
+    /// The replay guard holds as many live envelopes as it may, so whether
+    /// this one was already opened could not be remembered.
+    #[error("too many sealed envelopes in a short time; try again in a few minutes")]
+    ReplayGuardFull,
+    /// A public key of low order: the shared secret would be the same known
+    /// value for everyone.
+    #[error("the X25519 public key is of low order and protects nothing")]
+    WeakKey,
+    /// Another key or guest id than the one pinned.
+    #[error(
+        "{0} is already pinned to a different key or guest; unpin it first if this is an intentional re-key"
+    )]
+    PinMismatch(String),
     /// The plaintext or a field exceeded a bound.
     #[error("{0}")]
     TooLarge(&'static str),
@@ -86,11 +106,25 @@ pub enum Error {
     Storage(String),
 }
 
-/// A machine's long-term X25519 public key, pinned by the sender.
+/// A machine's long-term X25519 public key, pinned by the sender. Never one
+/// of low order: every way to make one checks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct MachinePublicKey(pub [u8; 32]);
+pub struct MachinePublicKey([u8; 32]);
 
 impl MachinePublicKey {
+    /// The key a machine reported.
+    pub fn from_bytes(key: [u8; 32]) -> Result<Self, Error> {
+        // A clamped scalar is a multiple of the cofactor, so it takes exactly
+        // the low-order points (in any encoding) to the identity.
+        agree(&StaticSecret::from([1; 32]), &key)?;
+        Ok(Self(key))
+    }
+
+    /// The 32 bytes of the key.
+    pub fn to_bytes(self) -> [u8; 32] {
+        self.0
+    }
+
     /// Base64url (no padding), for display and config.
     pub fn to_base64url(self) -> String {
         b64().encode(self.0)
@@ -104,8 +138,41 @@ impl MachinePublicKey {
         let arr: [u8; 32] = raw
             .try_into()
             .map_err(|_| Error::Malformed("public key must be 32 bytes"))?;
-        Ok(Self(arr))
+        Self::from_bytes(arr)
     }
+}
+
+/// The Diffie-Hellman secret with `peer`, refusing a low-order one.
+fn agree(secret: &StaticSecret, peer: &[u8; 32]) -> Result<x25519_dalek::SharedSecret, Error> {
+    let shared = secret.diffie_hellman(&PublicKey::from(*peer));
+    if !shared.was_contributory() {
+        return Err(Error::WeakKey);
+    }
+    Ok(shared)
+}
+
+/// Who a guest is, for the `space_id` of an envelope sealed to it: a digest
+/// of its key and of `os_identity`, what its operating system calls this
+/// installation (`/etc/machine-id`, a platform UUID; empty when it has none).
+/// A guest works this out from its own state and never from an envelope, so a
+/// copy of the key on another machine does not open what was sealed to the
+/// first one. The OS identity itself is not revealed.
+pub fn guest_id(key: MachinePublicKey, os_identity: &str) -> String {
+    use sha2::Digest as _;
+    let mut hasher = Sha256::new();
+    hasher.update(b"cua-machine-seal/guest-id/v1\0");
+    hasher.update(key.0);
+    hasher.update(os_identity.as_bytes());
+    b64().encode(hasher.finalize())
+}
+
+/// Whether `id` is shaped like a [`guest_id`]. One arrives over the network
+/// and is stored in the pin file.
+pub fn is_guest_id(id: &str) -> bool {
+    id.len() == 43
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn b64() -> base64_lite::Base64Url {
@@ -211,6 +278,7 @@ impl MachineKeypair {
     /// ([`Self::generate_mixed`] over `extra`), saved 0600. The old key no
     /// longer opens anything sealed to this machine afterwards.
     pub fn regenerate(path: &Path, extra: &[u8]) -> Result<Self, Error> {
+        let _lock = lock_beside(path)?;
         let keypair = Self::generate_mixed(extra);
         keypair.save(path)?;
         Ok(keypair)
@@ -222,68 +290,78 @@ impl MachineKeypair {
     }
 
     /// Loads the keypair at `path`, generating and saving one (0600) on
-    /// first use, so a restart keeps the same key senders have pinned.
+    /// first use, so a restart keeps the same key senders have pinned. Of
+    /// several first uses at once, one makes the key and the others load it.
     pub fn load_or_create(path: &Path) -> Result<Self, Error> {
-        match std::fs::read(path) {
-            Ok(raw) => {
-                let arr: [u8; 32] = raw
-                    .try_into()
-                    .map_err(|_| Error::Storage(format!("{}: not 32 bytes", path.display())))?;
-                let secret = StaticSecret::from(arr);
-                let public = MachinePublicKey(PublicKey::from(&secret).to_bytes());
-                Ok(Self { secret, public })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let keypair = Self::generate();
-                keypair.save(path)?;
-                Ok(keypair)
-            }
-            Err(e) => Err(Error::Storage(format!("{}: {e}", path.display()))),
+        if let Some(keypair) = Self::load(path)? {
+            return Ok(keypair);
         }
+        let _lock = lock_beside(path)?;
+        if let Some(keypair) = Self::load(path)? {
+            return Ok(keypair);
+        }
+        let keypair = Self::generate();
+        keypair.save(path)?;
+        Ok(keypair)
+    }
+
+    /// The keypair at `path`; `None` when there is no such file. A symlink or
+    /// anything but a regular file is refused, and a key other users could
+    /// read is made private again.
+    fn load(path: &Path) -> Result<Option<Self>, Error> {
+        use std::io::Read as _;
+        let Some(file) = open_regular(path)? else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = file.metadata().map_err(|e| storage(path, e))?.permissions();
+            if mode.mode() & 0o077 != 0 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| storage(path, e))?;
+            }
+        }
+        // Room for one byte too many, and never reallocated: no copy of the
+        // key is left behind.
+        let mut raw = Zeroizing::new(Vec::with_capacity(64));
+        file.take(33)
+            .read_to_end(&mut raw)
+            .map_err(|e| storage(path, e))?;
+        let bytes: Zeroizing<[u8; 32]> = Zeroizing::new(
+            raw.as_slice()
+                .try_into()
+                .map_err(|_| storage(path, "not 32 bytes"))?,
+        );
+        let secret = StaticSecret::from(*bytes);
+        let public = MachinePublicKey(PublicKey::from(&secret).to_bytes());
+        Ok(Some(Self { secret, public }))
     }
 
     fn save(&self, path: &Path) -> Result<(), Error> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::Storage(format!("{}: {e}", parent.display())))?;
-        }
         write_private(path, self.secret.as_bytes())
-            .map_err(|e| Error::Storage(format!("{}: {e}", path.display())))
     }
 }
 
-/// Writes `bytes` to `path` atomically (temp file + rename) at mode 0600.
-/// Refuses (loudly) a write under the user's real `~/.cua` from a test
-/// process that forgot to isolate `CUA_HOME`.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    cua_home::guard_write(path)?;
-    let tmp = path.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    #[cfg(unix)]
-    {
-        use std::fs::OpenOptions;
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, bytes)?;
-    }
-    std::fs::rename(&tmp, path)
+/// Writes `bytes` to `path` atomically at mode 0600, making its directory
+/// ([`cua_home::write_private`]). Refuses (loudly) a write under the user's
+/// real `~/.cua` from a test process that forgot to isolate `CUA_HOME`.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    cua_home::guard_write(path)
+        .and_then(|()| cua_home::write_private(path, bytes))
+        .map_err(|e| storage(path, e))
+}
+
+fn storage(path: &Path, why: impl std::fmt::Display) -> Error {
+    Error::Storage(format!("{}: {why}", path.display()))
+}
+
+/// What a sender pinned for a machine: its key and, where the delivery is
+/// bound to one, its [`guest_id`] (else empty).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pin {
+    key: MachinePublicKey,
+    guest_id: String,
 }
 
 /// A sender's TOFU pin store: `machine id -> public key`. Mirrors
@@ -294,7 +372,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// does not itself provide -- see `unpin`).
 pub struct PinStore {
     path: Option<std::path::PathBuf>,
-    pins: std::sync::Mutex<HashMap<String, [u8; 32]>>,
+    pins: std::sync::Mutex<HashMap<String, Pin>>,
 }
 
 impl PinStore {
@@ -306,30 +384,42 @@ impl PinStore {
         }
     }
 
-    /// Loads (or starts) the store persisted at `path`.
+    /// Loads (or starts) the store persisted at `path`. Only a file that
+    /// does not exist is an empty store: a symlink, anything but a regular
+    /// file, and a file with no pin in it are refused.
     pub fn open(path: std::path::PathBuf) -> Result<Self, Error> {
-        let pins = match std::fs::read(&path) {
-            Ok(raw) => parse_pins(&raw)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(e) => return Err(Error::Storage(format!("{}: {e}", path.display()))),
-        };
+        let pins = load_pins(&path)?;
         Ok(Self {
             path: Some(path),
             pins: std::sync::Mutex::new(pins),
         })
     }
 
-    fn persist(&self, pins: &HashMap<String, [u8; 32]>) -> Result<(), Error> {
+    /// Applies `change` to the pins and saves them when it returns `true`.
+    /// For a persisted store this runs under a lock file and on what the
+    /// file holds then, so senders pinning at the same time (other processes
+    /// included) keep each other's pins. A failed save changes nothing.
+    fn update(
+        &self,
+        change: impl FnOnce(&mut HashMap<String, Pin>) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        let mut pins = self.pins.lock().expect("pins");
         let Some(path) = &self.path else {
+            change(&mut pins)?;
             return Ok(());
         };
-        let mut lines: Vec<String> = pins
-            .iter()
-            .map(|(id, key)| format!("{id} {}", b64().encode(key)))
-            .collect();
-        lines.sort();
-        write_private(path, lines.join("\n").as_bytes())
-            .map_err(|e| Error::Storage(format!("{}: {e}", path.display())))
+        let _lock = lock_beside(path)?;
+        let saved = load_pins(path)?;
+        if saved.is_empty() && !pins.is_empty() {
+            return Err(storage(path, "it was removed while in use"));
+        }
+        *pins = saved;
+        let mut next = pins.clone();
+        if change(&mut next)? {
+            save_pins(path, &next)?;
+            *pins = next;
+        }
+        Ok(())
     }
 
     /// The pinned key for `machine_id`, if any.
@@ -338,33 +428,58 @@ impl PinStore {
             .lock()
             .expect("pins")
             .get(machine_id)
-            .copied()
-            .map(MachinePublicKey)
+            .map(|pin| pin.key)
     }
 
     /// Pins `key` for `machine_id`: trust-on-first-use. A different key for
-    /// an id already pinned is refused (`Err`, the existing pin unchanged);
-    /// the same key again is a harmless no-op.
+    /// an id already pinned is refused ([`Error::PinMismatch`], the existing
+    /// pin unchanged); the same key again is a harmless no-op.
     pub fn pin(&self, machine_id: &str, key: MachinePublicKey) -> Result<(), Error> {
-        let mut pins = self.pins.lock().expect("pins");
-        match pins.get(machine_id) {
-            Some(existing) if *existing == key.0 => return Ok(()),
-            Some(_) => {
-                return Err(Error::Storage(format!(
-                    "{machine_id} is already pinned to a different key; unpin it first if this is an intentional re-key"
-                )));
-            }
-            None => {}
+        self.pin_new(machine_id, key, "")
+    }
+
+    /// [`Self::pin`], with the [`guest_id`] that holds the key: another guest
+    /// with the same key is refused too.
+    pub fn pin_guest(
+        &self,
+        machine_id: &str,
+        key: MachinePublicKey,
+        guest_id: &str,
+    ) -> Result<(), Error> {
+        if !is_guest_id(guest_id) {
+            return Err(Error::Malformed("not a guest id"));
         }
-        pins.insert(machine_id.to_owned(), key.0);
-        self.persist(&pins)
+        self.pin_new(machine_id, key, guest_id)
+    }
+
+    fn pin_new(
+        &self,
+        machine_id: &str,
+        key: MachinePublicKey,
+        guest_id: &str,
+    ) -> Result<(), Error> {
+        // The file has one pin a line, its fields separated by a space.
+        if machine_id.is_empty() || machine_id.contains(char::is_whitespace) {
+            return Err(Error::Malformed("not a machine id"));
+        }
+        let pin = Pin {
+            key,
+            guest_id: guest_id.to_owned(),
+        };
+        // A pin that was not saved is not one: a retry must not pass on it.
+        self.update(|pins| match pins.get(machine_id) {
+            Some(existing) if *existing == pin => Ok(false),
+            Some(_) => Err(Error::PinMismatch(machine_id.to_owned())),
+            None => {
+                pins.insert(machine_id.to_owned(), pin);
+                Ok(true)
+            }
+        })
     }
 
     /// Removes a pin (an intentional re-key, or a machine that is gone).
     pub fn unpin(&self, machine_id: &str) -> Result<(), Error> {
-        let mut pins = self.pins.lock().expect("pins");
-        pins.remove(machine_id);
-        self.persist(&pins)
+        self.update(|pins| Ok(pins.remove(machine_id).is_some()))
     }
 
     /// Whether `machine_id` has a pinned key.
@@ -373,7 +488,102 @@ impl PinStore {
     }
 }
 
-fn parse_pins(raw: &[u8]) -> Result<HashMap<String, [u8; 32]>, Error> {
+/// An exclusive advisory lock on the key or pin store at `path`, held across
+/// a read-modify-write. It is a file of its own beside the store, which each
+/// save replaces, and is never removed: a waiter could then hold a lock on a
+/// file nobody else sees.
+fn lock_beside(path: &Path) -> Result<std::fs::File, Error> {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".lock");
+    let lock = path.with_file_name(name);
+    let open = || {
+        cua_home::guard_write(&lock)?;
+        if let Some(dir) = lock.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = cua_home::open_no_follow(&lock, &mut opts)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("it is not a regular file"));
+        }
+        file.lock()?;
+        Ok(file)
+    };
+    open().map_err(|e: std::io::Error| storage(&lock, e))
+}
+
+/// Opens the regular file at `path` for reading; `None` when there is no such
+/// file. The checks are on the opened file, so it cannot be swapped between
+/// check and read.
+fn open_regular(path: &Path) -> Result<Option<std::fs::File>, Error> {
+    let file = match cua_home::open_no_follow(path, std::fs::OpenOptions::new().read(true)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            // Only to say why: the open already refused it.
+            let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+            return Err(if link {
+                storage(path, "it is a symlink")
+            } else {
+                storage(path, e)
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|e| storage(path, e))?;
+    if meta.is_symlink() {
+        return Err(storage(path, "it is a symlink"));
+    }
+    if !meta.is_file() {
+        return Err(storage(path, "it is not a regular file"));
+    }
+    Ok(Some(file))
+}
+
+/// Reads the pins at `path`; none when there is no such file.
+fn load_pins(path: &Path) -> Result<HashMap<String, Pin>, Error> {
+    use std::io::Read as _;
+    let Some(mut file) = open_regular(path)? else {
+        return Ok(HashMap::new());
+    };
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|e| storage(path, e))?;
+    let pins = parse_pins(&raw).map_err(|e| match e {
+        Error::WeakKey => e,
+        e => storage(path, e),
+    })?;
+    // A store is only ever saved with a pin in it: this one lost them.
+    if pins.is_empty() {
+        return Err(storage(path, "it is empty"));
+    }
+    Ok(pins)
+}
+
+/// Replaces the pins at `path`; with none left the file goes, as an empty
+/// one is refused by [`load_pins`].
+fn save_pins(path: &Path, pins: &HashMap<String, Pin>) -> Result<(), Error> {
+    if pins.is_empty() {
+        return cua_home::guard_write(path)
+            .and_then(|()| std::fs::remove_file(path))
+            .map_err(|e| storage(path, e));
+    }
+    let mut lines: Vec<String> = pins
+        .iter()
+        .map(|(id, pin)| {
+            let line = format!("{id} {} {}", pin.key.to_base64url(), pin.guest_id);
+            line.trim_end().to_owned()
+        })
+        .collect();
+    lines.sort();
+    write_private(path, lines.join("\n").as_bytes())
+}
+
+fn parse_pins(raw: &[u8]) -> Result<HashMap<String, Pin>, Error> {
     let text =
         std::str::from_utf8(raw).map_err(|_| Error::Storage("pin file is not UTF-8".into()))?;
     let mut pins = HashMap::new();
@@ -382,11 +592,24 @@ fn parse_pins(raw: &[u8]) -> Result<HashMap<String, [u8; 32]>, Error> {
         if line.is_empty() {
             continue;
         }
-        let (id, key) = line
-            .split_once(' ')
-            .ok_or_else(|| Error::Storage("malformed pin line".into()))?;
-        let key = MachinePublicKey::from_base64url(key)?;
-        pins.insert(id.to_owned(), key.0);
+        let mut fields = line.split_whitespace();
+        let (Some(id), Some(key), guest_id, None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(Error::Storage("malformed pin line".into()));
+        };
+        let pin = Pin {
+            key: MachinePublicKey::from_base64url(key)?,
+            guest_id: guest_id.unwrap_or_default().to_owned(),
+        };
+        if pins
+            .insert(id.to_owned(), pin.clone())
+            .is_some_and(|p| p != pin)
+        {
+            return Err(Error::Storage(format!(
+                "{id} has two different keys or guests"
+            )));
+        }
     }
     Ok(pins)
 }
@@ -426,18 +649,84 @@ fn aad(space_id: &str, purpose: &str, created_at: u64, sender_pub: &[u8; 32]) ->
     out
 }
 
+/// HKDF salt of the key an envelope is sealed with.
+const REQUEST_SALT: &[u8] = b"cua-machine-seal/v1";
+/// HKDF salt of the key its answer is sealed with.
+const REPLY_SALT: &[u8] = b"cua-machine-seal/v1/reply";
+
 fn derive_key(
     shared: &x25519_dalek::SharedSecret,
-    sender_pub: &[u8; 32],
-    recipient_pub: &[u8; 32],
+    salt: &[u8],
+    info: &[&[u8]],
 ) -> Zeroizing<[u8; 32]> {
-    let hk = Hkdf::<Sha256>::new(Some(b"cua-machine-seal/v1"), shared.as_bytes());
+    let hk = Hkdf::<Sha256>::new(Some(salt), shared.as_bytes());
     let mut okm = Zeroizing::new([0u8; 32]);
-    let mut info = Vec::with_capacity(64);
-    info.extend_from_slice(sender_pub);
-    info.extend_from_slice(recipient_pub);
-    hk.expand(&info, okm.as_mut()).expect("32-byte okm");
+    hk.expand_multi_info(info, okm.as_mut())
+        .expect("32-byte okm");
     okm
+}
+
+fn cipher(key: &[u8; 32]) -> XChaCha20Poly1305 {
+    XChaCha20Poly1305::new(&Key::from(*key))
+}
+
+/// The key one answer is sealed with: both ends of a delivery have it, and
+/// nobody else. Used up by its one use.
+pub struct ReplyKey {
+    key: Zeroizing<[u8; 32]>,
+    /// The delivery being answered.
+    aad: Vec<u8>,
+}
+
+impl ReplyKey {
+    fn new(
+        shared: &x25519_dalek::SharedSecret,
+        recipient_pub: &[u8; 32],
+        sender_pub: &[u8; 32],
+        nonce: &[u8; 24],
+        request_aad: &[u8],
+    ) -> Self {
+        Self {
+            key: derive_key(shared, REPLY_SALT, &[sender_pub, recipient_pub, nonce]),
+            aad: [b"reply".as_slice(), request_aad, nonce].concat(),
+        }
+    }
+
+    /// Seals the answer: a random nonce, then the ciphertext.
+    pub fn seal(self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        if plaintext.len() > MAX_PLAINTEXT_LEN {
+            return Err(Error::TooLarge("plaintext"));
+        }
+        let mut nonce = [0u8; 24];
+        OsRng.try_fill_bytes(&mut nonce).expect("OS RNG");
+        let payload = Payload {
+            msg: plaintext,
+            aad: &self.aad,
+        };
+        let sealed = cipher(&self.key)
+            .encrypt(&XNonce::from(nonce), payload)
+            .map_err(|_| Error::Tampered)?;
+        Ok([nonce.as_slice(), &sealed].concat())
+    }
+
+    /// Opens the answer to the envelope this key came with.
+    pub fn open(self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let (nonce, ciphertext) = sealed
+            .split_first_chunk::<24>()
+            .ok_or(Error::Malformed("truncated"))?;
+        // The plaintext and its 16-byte tag.
+        if ciphertext.len() > MAX_PLAINTEXT_LEN + 16 {
+            return Err(Error::TooLarge("ciphertext"));
+        }
+        let payload = Payload {
+            msg: ciphertext,
+            aad: &self.aad,
+        };
+        cipher(&self.key)
+            .decrypt(&XNonce::from(*nonce), payload)
+            .map(Zeroizing::new)
+            .map_err(|_| Error::Tampered)
+    }
 }
 
 /// Seals `plaintext` to `recipient`, bound to `space_id` and `purpose`
@@ -450,6 +739,16 @@ pub fn seal(
     purpose: &str,
     plaintext: &[u8],
 ) -> Result<SealedEnvelope, Error> {
+    seal_for_reply(recipient, space_id, purpose, plaintext).map(|(envelope, _)| envelope)
+}
+
+/// [`seal`], with the key that opens the answer.
+pub fn seal_for_reply(
+    recipient: MachinePublicKey,
+    space_id: &str,
+    purpose: &str,
+    plaintext: &[u8],
+) -> Result<(SealedEnvelope, ReplyKey), Error> {
     if plaintext.len() > MAX_PLAINTEXT_LEN {
         return Err(Error::TooLarge("plaintext"));
     }
@@ -461,37 +760,39 @@ pub fn seal(
     let ephemeral = StaticSecret::from(eph_bytes);
     eph_bytes.zeroize();
     let sender_pub = PublicKey::from(&ephemeral).to_bytes();
-    let recipient_pub = PublicKey::from(recipient.0);
-    let shared = ephemeral.diffie_hellman(&recipient_pub);
-    let key = derive_key(&shared, &sender_pub, &recipient.0);
+    let shared = agree(&ephemeral, &recipient.0)?;
+    let key = derive_key(&shared, REQUEST_SALT, &[&sender_pub, &recipient.0]);
 
-    let mut nonce_bytes = [0u8; 24];
-    OsRng.try_fill_bytes(&mut nonce_bytes).expect("OS RNG");
+    let mut nonce = [0u8; 24];
+    OsRng.try_fill_bytes(&mut nonce).expect("OS RNG");
     let created_at = now_secs();
-    let cipher = XChaCha20Poly1305::new(&Key::try_from(key.as_ref()).expect("32-byte key"));
     let ad = aad(space_id, purpose, created_at, &sender_pub);
-    let ciphertext = cipher
+    let ciphertext = cipher(&key)
         .encrypt(
-            &XNonce::try_from(nonce_bytes.as_slice()).expect("24-byte nonce"),
+            &XNonce::from(nonce),
             Payload {
                 msg: plaintext,
                 aad: &ad,
             },
         )
         .map_err(|_| Error::Tampered)?;
-    Ok(SealedEnvelope {
+    let reply = ReplyKey::new(&shared, &recipient.0, &sender_pub, &nonce, &ad);
+    let envelope = SealedEnvelope {
         sender_pub,
-        nonce: nonce_bytes,
+        nonce,
         space_id: space_id.to_owned(),
         purpose: purpose.to_owned(),
         created_at,
         ciphertext,
-    })
+    };
+    Ok((envelope, reply))
 }
 
 /// Opens `envelope` with `recipient`'s secret key, checking it is for
 /// `expected_space_id` / `expected_purpose` and not stale
 /// ([`MAX_AGE_SECS`]) or a replay ([`ReplayGuard`]) before decrypting.
+/// `expected_space_id` must be something the caller knows by itself: passing
+/// the envelope's own back checks nothing.
 pub fn open(
     recipient: &MachineKeypair,
     expected_space_id: &str,
@@ -499,39 +800,69 @@ pub fn open(
     replay: &ReplayGuard,
     envelope: &SealedEnvelope,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
+    open_for_reply(
+        recipient,
+        expected_space_id,
+        expected_purpose,
+        replay,
+        envelope,
+    )
+    .map(|(plaintext, _)| plaintext)
+}
+
+/// [`open`], with the key to seal the answer with.
+pub fn open_for_reply(
+    recipient: &MachineKeypair,
+    expected_space_id: &str,
+    expected_purpose: &str,
+    replay: &ReplayGuard,
+    envelope: &SealedEnvelope,
+) -> Result<(Zeroizing<Vec<u8>>, ReplyKey), Error> {
     if envelope.space_id != expected_space_id {
         return Err(Error::WrongContext("space_id"));
     }
     if envelope.purpose != expected_purpose {
         return Err(Error::WrongContext("purpose"));
     }
-    let now = now_secs();
-    if now.abs_diff(envelope.created_at) > MAX_AGE_SECS {
+    if now_secs().abs_diff(envelope.created_at) > MAX_AGE_SECS {
         return Err(Error::Stale);
     }
-    if !replay.check_and_record(&envelope.space_id, &envelope.purpose, &envelope.nonce) {
-        return Err(Error::Replay);
-    }
-    let sender_pub = PublicKey::from(envelope.sender_pub);
-    let shared = recipient.secret.diffie_hellman(&sender_pub);
-    let key = derive_key(&shared, &envelope.sender_pub, &recipient.public.0);
-    let cipher = XChaCha20Poly1305::new(&Key::try_from(key.as_ref()).expect("32-byte key"));
     let ad = aad(
         &envelope.space_id,
         &envelope.purpose,
         envelope.created_at,
         &envelope.sender_pub,
     );
-    let plaintext = cipher
+    let id = replay_id(&ad, &envelope.nonce);
+    if replay.contains(&id) {
+        return Err(Error::Replay);
+    }
+    let shared = agree(&recipient.secret, &envelope.sender_pub)?;
+    let key = derive_key(
+        &shared,
+        REQUEST_SALT,
+        &[&envelope.sender_pub, &recipient.public.0],
+    );
+    let plaintext = cipher(&key)
         .decrypt(
-            &XNonce::try_from(envelope.nonce.as_slice()).expect("24-byte nonce"),
+            &XNonce::from(envelope.nonce),
             Payload {
                 msg: &envelope.ciphertext,
                 aad: &ad,
             },
         )
+        .map(Zeroizing::new)
         .map_err(|_| Error::Tampered)?;
-    Ok(Zeroizing::new(plaintext))
+    // Only now: a forged envelope must not use up a real one's place.
+    replay.record(id, envelope.created_at)?;
+    let reply = ReplyKey::new(
+        &shared,
+        &recipient.public.0,
+        &envelope.sender_pub,
+        &envelope.nonce,
+        &ad,
+    );
+    Ok((plaintext, reply))
 }
 
 /// Fixed 8-byte prefix on every [`SealedEnvelope::to_bytes`] wire form, so a
@@ -548,10 +879,17 @@ pub mod purpose {
     /// `TeleportService.ImportSession` (`cua_teleport::send::upload_bundle`
     /// and its unseal in `cua-spacesd-server`).
     pub const TELEPORT_BUNDLE: &str = "teleport.bundle";
-    /// A Keyvault site-login password delivered through the driver
-    /// (reserved; not wired yet).
+    /// A Keyvault site login: the driver call that types the password,
+    /// delivered through `DriverService.CallSealedTool`
+    /// (`cua_spaces_ext::daemon::site_login` and its unseal in
+    /// `cua-spacesd-server`).
     pub const KEYVAULT_SITE_LOGIN: &str = "keyvault.site_login";
 }
+
+/// The capability of a guest that opens [`purpose::KEYVAULT_SITE_LOGIN`]
+/// envelopes. A guest can report a sealed-delivery key without it (images
+/// from before `DriverService.CallSealedTool`), so a sender checks both.
+pub const SEALED_CALL_FEATURE: &str = "driver.sealed_call";
 
 /// Whether `bytes` starts with [`MAGIC`]: a cheap check before attempting
 /// [`SealedEnvelope::from_bytes`].
@@ -684,16 +1022,32 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Rejects a re-sent envelope: keyed by (space_id, purpose, nonce), pruned
-/// by [`MAX_AGE_SECS`] (an envelope older than that is already refused by
-/// [`open`], so nothing legitimate needs a longer memory than that).
+/// Rejects a re-sent envelope. Only envelopes that opened are remembered,
+/// each until its `created_at` is too old for [`open`] to accept it anyway,
+/// and at most [`MAX_REPLAY_ENTRIES`] of them: past that nothing more opens
+/// until the oldest expire.
 pub struct ReplayGuard {
-    seen: std::sync::Mutex<HashMap<ReplayKey, u64>>,
+    capacity: usize,
+    /// Each envelope's [`replay_id`] and the last second it can still open.
+    seen: std::sync::Mutex<HashMap<[u8; 32], u64>>,
+    /// The latest such second of any envelope that was dropped from `seen`
+    /// (written with `seen` locked). One that could open no longer than that
+    /// may be one of them, whatever the clock says now.
+    forgotten: std::sync::atomic::AtomicU64,
 }
 
-/// (space_id, purpose, nonce): what makes a delivery unique for replay
-/// purposes.
-type ReplayKey = (String, String, [u8; 24]);
+/// Most envelopes a [`ReplayGuard`] remembers at once.
+pub const MAX_REPLAY_ENTRIES: usize = 4096;
+
+/// What makes an envelope unique: everything it authenticates, the sender's
+/// one-time key included, and its nonce.
+fn replay_id(aad: &[u8], nonce: &[u8; 24]) -> [u8; 32] {
+    use sha2::Digest as _;
+    let mut hasher = Sha256::new();
+    hasher.update(nonce);
+    hasher.update(aad);
+    hasher.finalize().into()
+}
 
 impl Default for ReplayGuard {
     fn default() -> Self {
@@ -704,51 +1058,55 @@ impl Default for ReplayGuard {
 impl ReplayGuard {
     /// An empty guard.
     pub fn new() -> Self {
+        Self::with_capacity(MAX_REPLAY_ENTRIES)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
         Self {
+            capacity,
             seen: std::sync::Mutex::default(),
+            forgotten: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    /// `true` and records it the first time (space, purpose, nonce) is
-    /// seen; `false` (a replay) every time after, until it ages out.
-    fn check_and_record(&self, space_id: &str, purpose: &str, nonce: &[u8; 24]) -> bool {
+    /// Whether this envelope was opened before. Remembers nothing.
+    fn contains(&self, id: &[u8; 32]) -> bool {
+        self.seen.lock().expect("replay guard").contains_key(id)
+    }
+
+    /// Remembers an envelope that opened. An error when it already had (two
+    /// copies opened at once), when it may be one already forgotten (the
+    /// clock was set back, or it expired while it was being opened) or when
+    /// there is no room to.
+    fn record(&self, id: [u8; 32], created_at: u64) -> Result<(), Error> {
+        use std::sync::atomic::Ordering::Relaxed;
         let now = now_secs();
+        let until = created_at.saturating_add(MAX_AGE_SECS);
         let mut seen = self.seen.lock().expect("replay guard");
-        seen.retain(|_, at| now.saturating_sub(*at) <= MAX_AGE_SECS);
-        let key = (space_id.to_owned(), purpose.to_owned(), *nonce);
-        if seen.contains_key(&key) {
-            return false;
+        seen.retain(|_, until| {
+            let live = now <= *until;
+            if !live {
+                self.forgotten.fetch_max(*until, Relaxed);
+            }
+            live
+        });
+        if seen.contains_key(&id) {
+            return Err(Error::Replay);
         }
-        seen.insert(key, now);
-        true
+        if until <= self.forgotten.load(Relaxed) {
+            return Err(Error::Stale);
+        }
+        if seen.len() >= self.capacity {
+            return Err(Error::ReplayGuardFull);
+        }
+        seen.insert(id, until);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn round_trip() {
-        let machine = MachineKeypair::generate();
-        let replay = ReplayGuard::new();
-        let envelope = seal(
-            machine.public(),
-            "space-1",
-            "keyvault.site_login",
-            b"s3cret",
-        )
-        .unwrap();
-        let opened = open(
-            &machine,
-            "space-1",
-            "keyvault.site_login",
-            &replay,
-            &envelope,
-        )
-        .unwrap();
-        assert_eq!(&opened[..], b"s3cret");
-    }
 
     #[test]
     fn tampering_fails() {
@@ -895,16 +1253,14 @@ mod tests {
         OsRng.try_fill_bytes(&mut eph_bytes).unwrap();
         let ephemeral = StaticSecret::from(eph_bytes);
         let sender_pub = PublicKey::from(&ephemeral).to_bytes();
-        let recipient_pub = PublicKey::from(recipient.0);
-        let shared = ephemeral.diffie_hellman(&recipient_pub);
-        let key = derive_key(&shared, &sender_pub, &recipient.0);
+        let shared = agree(&ephemeral, &recipient.0).unwrap();
+        let key = derive_key(&shared, REQUEST_SALT, &[&sender_pub, &recipient.0]);
         let mut nonce_bytes = [0u8; 24];
         OsRng.try_fill_bytes(&mut nonce_bytes).unwrap();
-        let cipher = XChaCha20Poly1305::new(&Key::try_from(key.as_ref()).expect("32-byte key"));
         let ad = aad(space_id, purpose, created_at, &sender_pub);
-        let ciphertext = cipher
+        let ciphertext = cipher(&key)
             .encrypt(
-                &XNonce::try_from(nonce_bytes.as_slice()).expect("24-byte nonce"),
+                &XNonce::from(nonce_bytes),
                 Payload {
                     msg: plaintext,
                     aad: &ad,
@@ -1039,6 +1395,168 @@ mod tests {
         assert_eq!(reopened.get("space-1"), Some(a.public()));
         reopened.unpin("space-1").unwrap();
         assert!(!reopened.is_pinned("space-1"));
+        // With its last pin gone the store is a new one again.
+        let empty = PinStore::open(dir.path().join("pins")).unwrap();
+        assert!(!empty.is_pinned("space-1"));
+        empty.pin("space-1", other.public()).unwrap();
+    }
+
+    const KEY: MachinePublicKey = MachinePublicKey([7; 32]);
+    const OTHER: MachinePublicKey = MachinePublicKey([9; 32]);
+
+    #[test]
+    fn a_store_without_pins_or_with_conflicting_ones_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins");
+        let (a, b) = (KEY.to_base64url(), OTHER.to_base64url());
+        let conflict = format!("m1 {a}\nm2 {b}\nm1 {b}");
+        let (one, two) = (guest_id(KEY, "a"), guest_id(KEY, "b"));
+        let guests = format!("m1 {a} {one}\nm1 {a} {two}");
+        for (raw, why) in [
+            ("", "it is empty"),
+            ("\n", "it is empty"),
+            ("   ", "it is empty"),
+            (" \n\t\r\n", "it is empty"),
+            (conflict.as_str(), "m1 has two different keys"),
+            (guests.as_str(), "m1 has two different keys or guests"),
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let Err(e) = PinStore::open(path.clone()) else {
+                panic!("{raw:?} opened");
+            };
+            assert!(e.to_string().contains(why), "{raw:?}: {e}");
+            assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+        }
+        // The same pin twice says one thing.
+        std::fs::write(&path, format!("m1 {a}\nm1 {a}\n")).unwrap();
+        assert_eq!(PinStore::open(path).unwrap().get("m1"), Some(KEY));
+    }
+
+    /// Two stores opened before either saved, as two sending processes do.
+    #[test]
+    fn stores_open_at_the_same_time_keep_each_others_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        // First use: the directory is not there yet either.
+        let path = dir.path().join("new/home/pins");
+        let first = PinStore::open(path.clone()).unwrap();
+        let second = PinStore::open(path.clone()).unwrap();
+        first.pin("m1", KEY).unwrap();
+        second.pin("m2", OTHER).unwrap();
+        let third = PinStore::open(path.clone()).unwrap();
+        assert_eq!(third.get("m1"), Some(KEY));
+        assert_eq!(third.get("m2"), Some(OTHER));
+        // A pin another store saved counts, though this one never read it.
+        assert!(first.pin("m2", KEY).is_err());
+        assert_eq!(first.get("m2"), Some(OTHER));
+        // A store that went away is not started over.
+        std::fs::remove_file(&path).unwrap();
+        let e = first.pin("m3", KEY).unwrap_err().to_string();
+        assert!(e.contains("removed while in use"), "{e}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn pins_saved_from_many_threads_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new/pins");
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|s| {
+            for i in 0..16u8 {
+                let (path, start) = (&path, &start);
+                s.spawn(move || {
+                    let pins = PinStore::open(path.clone()).unwrap();
+                    start.wait();
+                    pins.pin(&format!("m{i}"), MachinePublicKey([i + 2; 32]))
+                        .unwrap();
+                });
+            }
+        });
+        let pins = PinStore::open(path.clone()).unwrap();
+        for i in 0..16u8 {
+            assert_eq!(
+                pins.get(&format!("m{i}")),
+                Some(MachinePublicKey([i + 2; 32]))
+            );
+        }
+        #[cfg(unix)]
+        for file in [path.clone(), dir.path().join("new/pins.lock")] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_lock_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins");
+        let target = dir.path().join("elsewhere");
+        std::os::unix::fs::symlink(&target, dir.path().join("pins.lock")).unwrap();
+        let pins = PinStore::open(path.clone()).unwrap();
+        assert!(pins.pin("m1", KEY).is_err());
+        assert!(!target.exists() && !path.exists());
+        assert_eq!(pins.get("m1"), None);
+    }
+
+    /// Senders pin the key a guest reports, so two first uses at once must
+    /// not end up with a key each.
+    #[test]
+    fn concurrent_first_uses_get_the_key_that_was_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..20 {
+            let path = dir.path().join(format!("{round}/machine-seal.key"));
+            let start = std::sync::Barrier::new(16);
+            let keys: Vec<_> = std::thread::scope(|s| {
+                let uses: Vec<_> = (0..16)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            MachineKeypair::load_or_create(&path).unwrap().public()
+                        })
+                    })
+                    .collect();
+                uses.into_iter().map(|u| u.join().unwrap()).collect()
+            });
+            let saved = MachineKeypair::load_or_create(&path).unwrap().public();
+            assert!(keys.iter().all(|k| *k == saved), "round {round}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_others_can_read_is_made_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-seal.key");
+        let key = MachineKeypair::load_or_create(&path).unwrap().public();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(MachineKeypair::load_or_create(&path).unwrap().public(), key);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_key_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join("theirs");
+        std::fs::write(&theirs, [7; 32]).unwrap();
+        let path = dir.path().join("machine-seal.key");
+        std::os::unix::fs::symlink(&theirs, &path).unwrap();
+        let e = MachineKeypair::load_or_create(&path).err().unwrap();
+        assert!(e.to_string().contains("symlink"), "{e}");
+    }
+
+    #[test]
+    fn a_key_file_of_another_length_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-seal.key");
+        for len in [0, 31, 33, 4096] {
+            std::fs::write(&path, vec![7; len]).unwrap();
+            assert!(MachineKeypair::load_or_create(&path).is_err(), "{len}");
+            assert_eq!(std::fs::read(&path).unwrap().len(), len);
+        }
     }
 
     #[test]
@@ -1070,5 +1588,258 @@ mod tests {
             MachinePublicKey::from_base64url(&s).unwrap(),
             machine.public()
         );
+    }
+
+    /// The points of order 1, 2, 4 and 8 on Curve25519 and its twist, in
+    /// every encoding of 255 bits.
+    fn low_order_points() -> Vec<[u8; 32]> {
+        let filled = |first: u8, rest: u8, last: u8| {
+            let mut p = [rest; 32];
+            p[0] = first;
+            p[31] = last;
+            p
+        };
+        let mut points = vec![
+            [0; 32],
+            filled(1, 0, 0),
+            [
+                0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+                0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+                0x5f, 0x49, 0xb8, 0x00,
+            ],
+            [
+                0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+                0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+                0xd0, 0x9f, 0x11, 0x57,
+            ],
+            // p - 1, p and p + 1.
+            filled(0xec, 0xff, 0x7f),
+            filled(0xed, 0xff, 0x7f),
+            filled(0xee, 0xff, 0x7f),
+        ];
+        // X25519 ignores the top bit.
+        for mut p in points.clone() {
+            p[31] |= 0x80;
+            points.push(p);
+        }
+        points
+    }
+
+    #[test]
+    fn a_low_order_key_is_never_made_pinned_or_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins");
+        for point in low_order_points() {
+            assert_eq!(MachinePublicKey::from_bytes(point), Err(Error::WeakKey));
+            let text = b64().encode(point);
+            assert_eq!(
+                MachinePublicKey::from_base64url(&text),
+                Err(Error::WeakKey),
+                "{text}"
+            );
+            std::fs::write(&path, format!("space-1 {text}")).unwrap();
+            assert_eq!(PinStore::open(path.clone()).err(), Some(Error::WeakKey));
+        }
+        let good = MachineKeypair::generate().public();
+        assert_eq!(MachinePublicKey::from_bytes(good.to_bytes()), Ok(good));
+    }
+
+    #[test]
+    fn neither_end_accepts_a_low_order_point() {
+        let machine = MachineKeypair::generate();
+        for point in low_order_points() {
+            // Not a key the API can make: `seal` checks for itself.
+            assert_eq!(
+                seal(MachinePublicKey(point), "space-1", "p", b"x").err(),
+                Some(Error::WeakKey)
+            );
+            // Anyone can work out the secret such a sender key leads to, so
+            // the tag of this envelope is right.
+            let shared = StaticSecret::from([7; 32]).diffie_hellman(&PublicKey::from(point));
+            let key = derive_key(&shared, REQUEST_SALT, &[&point, &machine.public().0]);
+            let created_at = now_secs();
+            let payload = Payload {
+                msg: b"forged",
+                aad: &aad("space-1", "p", created_at, &point),
+            };
+            let envelope = SealedEnvelope {
+                sender_pub: point,
+                nonce: [1; 24],
+                space_id: "space-1".into(),
+                purpose: "p".into(),
+                created_at,
+                ciphertext: cipher(&key)
+                    .encrypt(&XNonce::from([1; 24]), payload)
+                    .unwrap(),
+            };
+            assert_eq!(
+                open(&machine, "space-1", "p", &ReplayGuard::new(), &envelope),
+                Err(Error::WeakKey)
+            );
+        }
+    }
+
+    #[test]
+    fn a_forged_envelope_does_not_use_up_a_real_ones_place() {
+        let machine = MachineKeypair::generate();
+        let replay = ReplayGuard::new();
+        let real = seal(machine.public(), "space-1", "p", b"real").unwrap();
+        // The same nonce and fields with another body; and the same nonce,
+        // properly sealed by someone else.
+        let mut forged = real.clone();
+        forged.ciphertext[0] ^= 1;
+        assert_eq!(
+            open(&machine, "space-1", "p", &replay, &forged),
+            Err(Error::Tampered)
+        );
+        assert!(replay.seen.lock().unwrap().is_empty());
+        replay
+            .record(
+                replay_id(&aad("space-1", "p", real.created_at, &[9; 32]), &real.nonce),
+                real.created_at,
+            )
+            .unwrap();
+        assert!(open(&machine, "space-1", "p", &replay, &real).is_ok());
+        assert_eq!(
+            open(&machine, "space-1", "p", &replay, &real),
+            Err(Error::Replay)
+        );
+    }
+
+    #[test]
+    fn a_full_replay_guard_refuses_until_entries_expire() {
+        let machine = MachineKeypair::generate();
+        let replay = ReplayGuard::with_capacity(2);
+        let fresh = || seal(machine.public(), "space-1", "p", b"x").unwrap();
+        let (a, b, c) = (fresh(), fresh(), fresh());
+        for envelope in [&a, &b] {
+            assert!(open(&machine, "space-1", "p", &replay, envelope).is_ok());
+        }
+        assert_eq!(
+            open(&machine, "space-1", "p", &replay, &c),
+            Err(Error::ReplayGuardFull)
+        );
+        assert_eq!(replay.seen.lock().unwrap().len(), 2);
+        // What it holds is still refused as a replay, and nothing was
+        // dropped to make room.
+        for envelope in [&a, &b] {
+            assert_eq!(
+                open(&machine, "space-1", "p", &replay, envelope),
+                Err(Error::Replay)
+            );
+        }
+        for until in replay.seen.lock().unwrap().values_mut() {
+            *until = now_secs() - 1;
+        }
+        assert!(open(&machine, "space-1", "p", &replay, &c).is_ok());
+        assert_eq!(replay.seen.lock().unwrap().len(), 1);
+    }
+
+    /// A sender whose clock is ahead makes envelopes that open for longer
+    /// than [`MAX_AGE_SECS`] from now; they are remembered as long.
+    #[test]
+    fn an_envelope_is_remembered_for_as_long_as_it_opens() {
+        let machine = MachineKeypair::generate();
+        let replay = ReplayGuard::new();
+        let ahead = now_secs() + MAX_AGE_SECS - 10;
+        let envelope = seal_at(machine.public(), "space-1", "p", b"x", ahead);
+        assert!(open(&machine, "space-1", "p", &replay, &envelope).is_ok());
+        let seen = replay.seen.lock().unwrap();
+        assert_eq!(
+            seen.values().copied().collect::<Vec<_>>(),
+            [ahead + MAX_AGE_SECS]
+        );
+    }
+
+    /// The clock went on and was set back (a resumed or resynced VM), or the
+    /// envelope expired between its age check and its being remembered.
+    #[test]
+    fn a_forgotten_envelope_is_never_taken_for_a_new_one() {
+        let replay = ReplayGuard::new();
+        let now = now_secs();
+        let old = now - MAX_AGE_SECS - 5;
+        assert_eq!(replay.record([1; 32], old), Ok(()));
+        // Drops the first, which is past its time.
+        assert_eq!(replay.record([2; 32], now), Ok(()));
+        assert_eq!(replay.record([1; 32], old), Err(Error::Stale));
+        // A new envelope is not held up by it.
+        assert_eq!(replay.record([3; 32], now - 60), Ok(()));
+    }
+
+    #[test]
+    fn an_answer_over_the_size_limit_is_refused_before_decrypting() {
+        let machine = MachineKeypair::generate();
+        let (_, key) = seal_for_reply(machine.public(), "space-1", "p", b"x").unwrap();
+        let huge = vec![0; 24 + MAX_PLAINTEXT_LEN + 17];
+        assert_eq!(key.open(&huge), Err(Error::TooLarge("ciphertext")));
+    }
+
+    #[test]
+    fn only_the_two_ends_can_seal_and_open_an_answer() {
+        let machine = MachineKeypair::generate();
+        let exchange = || {
+            let (envelope, theirs) =
+                seal_for_reply(machine.public(), "space-1", "p", b"call").unwrap();
+            let (call, ours) =
+                open_for_reply(&machine, "space-1", "p", &ReplayGuard::new(), &envelope).unwrap();
+            assert_eq!(&call[..], b"call");
+            (envelope, theirs, ours)
+        };
+        let (_, theirs, ours) = exchange();
+        let wire = ours.seal(b"hunter2 was refused").unwrap();
+        assert!(!contains_subslice(&wire, b"hunter2"));
+        assert_eq!(&theirs.open(&wire).unwrap()[..], b"hunter2 was refused");
+
+        // Altered, cut short, or the answer to another envelope.
+        let (_, theirs, ours) = exchange();
+        let mut altered = ours.seal(b"ok").unwrap();
+        *altered.last_mut().unwrap() ^= 1;
+        assert_eq!(theirs.open(&altered), Err(Error::Tampered));
+        let (_, theirs, _) = exchange();
+        assert_eq!(theirs.open(&[0; 23]), Err(Error::Malformed("truncated")));
+        let (_, theirs, _) = exchange();
+        assert_eq!(theirs.open(&wire), Err(Error::Tampered));
+
+        // The envelope sent back as its own answer.
+        let (envelope, theirs, _) = exchange();
+        let echoed = [envelope.nonce.as_slice(), &envelope.ciphertext].concat();
+        assert_eq!(theirs.open(&echoed), Err(Error::Tampered));
+    }
+
+    #[test]
+    fn a_guest_with_a_copied_key_is_another_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-seal.key");
+        let original = MachineKeypair::load_or_create(&path).unwrap();
+        let clone = MachineKeypair::load_or_create(&path).unwrap();
+        assert_eq!(original.public(), clone.public());
+        let a = guest_id(original.public(), "machine-a");
+        let b = guest_id(clone.public(), "machine-b");
+        assert_ne!(a, b);
+        assert!(is_guest_id(&a) && is_guest_id(&b));
+        assert!(!a.contains("machine-a"));
+        let envelope = seal(original.public(), &a, "p", b"x").unwrap();
+        assert_eq!(
+            open(&clone, &b, "p", &ReplayGuard::new(), &envelope),
+            Err(Error::WrongContext("space_id"))
+        );
+        assert!(open(&original, &a, "p", &ReplayGuard::new(), &envelope).is_ok());
+
+        // The pin tells the two apart as well, and holds after a restart.
+        let pins = dir.path().join("pins");
+        let store = PinStore::open(pins.clone()).unwrap();
+        store.pin_guest("relay:one", original.public(), &a).unwrap();
+        let store = PinStore::open(pins).unwrap();
+        store.pin_guest("relay:one", original.public(), &a).unwrap();
+        assert_eq!(
+            store.pin_guest("relay:one", clone.public(), &b),
+            Err(Error::PinMismatch("relay:one".into()))
+        );
+        // Nothing reported by a guest can write a line of its own.
+        for bad in ["", "x", &format!("{}\nrelay:two", &a[..33])] {
+            assert!(store.pin_guest("relay:two", clone.public(), bad).is_err());
+        }
+        assert!(store.pin("relay: two", clone.public()).is_err());
+        assert!(!store.is_pinned("relay:two"));
     }
 }

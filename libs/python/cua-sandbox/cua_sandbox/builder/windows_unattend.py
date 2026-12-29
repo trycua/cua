@@ -9,9 +9,12 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
+from cua_sandbox._atomic import atomic_file, sha256_file
+from cua_sandbox._download import STALL_TIMEOUT, save_response
 from cua_sandbox._paths import cua_home
 
 logger = logging.getLogger(__name__)
@@ -19,77 +22,65 @@ logger = logging.getLogger(__name__)
 
 # ── Download helpers ────────────────────────────────────────────────────────
 
+#: Path on Microsoft's download server and SHA-256 of each evaluation ISO
+#: (English, x64). The Evaluation Center links move to new builds, so the build
+#: is named here; update both parts together.
+WINDOWS_ISOS = {
+    "11": (
+        "dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26200.6584.250915-1905.25h2_ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso",
+        "a61adeab895ef5a4db436e0a7011c92a2ff17bb0357f58b13bbc4062e535e7b9",
+    ),
+    "10": (
+        "dbazure/988969d5-f34g-4e03-ac9d-1f9786c66750/19045.2006.220908-0225.22h2_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso",
+        "ef7312733a9f5d7d51cfa04ac497671995674ca5e1058d5164d6028f0938d668",
+    ),
+    "server-2025": (
+        "dbazure/998969d5-f34g-4e03-ac9d-1f9786c66749/26100.32230.260111-0550.lt_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso",
+        "7b052573ba7894c9924e3e87ba732ccd354d18cb75a883efa9b900ea125bfd51",
+    ),
+    "server-2022": (
+        "sg/download/888969d5-f34g-4e03-ac9d-1f9786c66749/SERVER_EVAL_x64FRE_en-us.iso",
+        "3e4fa6d8507b554856fc9ca6079cc402df11a8b79344871669f0251535255325",
+    ),
+    "server-2019": (
+        "dbazure/988969d5-f34g-4e03-ac9d-1f9786c66749/17763.3650.221105-1748.rs5_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso",
+        "6dae072e7f78f4ccab74a45341de0d6e2d45c39be25f1f5920a2ab4f51d7bcbb",
+    ),
+}
 
-def download_file(url: str, dest: Path, description: str = "") -> Path:
-    """Download a file with progress, skipping if it already exists."""
+
+def _retrieve(url: str, path: str) -> None:
+    """Download ``url`` to ``path``; a stalled or shortened download raises."""
+    with urllib.request.urlopen(url, timeout=STALL_TIMEOUT) as response:
+        save_response(response, Path(path))
+
+
+def download_file(url: str, dest: Path, description: str = "", *, sha256: str) -> Path:
+    """Download a file, skipping if ``dest`` already has the content ``sha256``.
+
+    ``dest`` only appears, or is replaced, once the download is complete and
+    matches ``sha256``.
+    """
     if dest.exists():
-        logger.info(f"Already downloaded: {dest}")
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
+        if not dest.is_file():
+            raise RuntimeError(f"Expected a file at {dest}")
+        if (got := sha256_file(dest)) == sha256:
+            logger.info(f"Already downloaded: {dest}")
+            return dest
+        logger.warning(
+            f"Cached {description or dest.name} at {dest} does not match sha256 "
+            f"(expected {sha256}, got {got}); re-downloading"
+        )
     logger.info(f"Downloading {description or url} → {dest}")
-    import urllib.request
-
-    urllib.request.urlretrieve(url, str(dest))
+    with atomic_file(dest) as partial:
+        _retrieve(url, str(partial))
+        if (got := sha256_file(partial)) != sha256:
+            raise RuntimeError(
+                f"{description or url} does not match the pinned release "
+                f"(expected {sha256}, got {got})"
+            )
     logger.info(f"Downloaded {dest.stat().st_size / 1024 / 1024:.0f} MB")
     return dest
-
-
-def _resolve_server_eval_url(
-    server_version: str, culture: str = "en-us", country: str = "US"
-) -> str:
-    """Resolve Windows Server evaluation ISO download URL from Microsoft's eval center.
-
-    Derived from quickemu (MIT) and Mido (MIT); see THIRD_PARTY_NOTICES.md.
-
-    Args:
-        server_version: e.g. "windows-server-2022", "windows-server-2025"
-        culture: Language culture code, e.g. "en-us"
-        country: Country code, e.g. "US"
-
-    Returns:
-        Direct download URL for the ISO.
-    """
-    import re
-    import urllib.request
-
-    eval_url = f"https://www.microsoft.com/en-us/evalcenter/download-{server_version}"
-    logger.info(f"Parsing Microsoft Eval Center: {eval_url}")
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.5",
-    }
-    req = urllib.request.Request(eval_url, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        html = resp.read().decode("utf-8", errors="replace")
-
-    # Extract go.microsoft.com/fwlink links with the matching culture
-    pattern = rf"https://go\.microsoft\.com/fwlink/p/\?LinkID=\d+&clcid=0x[0-9a-f]+&culture={re.escape(culture)}&country={re.escape(country)}"
-    links = re.findall(pattern, html)
-
-    if not links:
-        # Fallback: try any English link
-        pattern_fallback = r"https://go\.microsoft\.com/fwlink/p/\?LinkID=\d+&clcid=0x[0-9a-f]+&culture=en-us&country=US"
-        links = re.findall(pattern_fallback, html)
-
-    if not links:
-        raise RuntimeError(
-            f"Could not find download link on {eval_url}. "
-            f"Microsoft may have changed the page layout."
-        )
-
-    # First link is typically the x64 ISO
-    download_link = links[0]
-    logger.info(f"Resolved download link: {download_link}")
-
-    # Follow redirect to get the actual ISO URL
-    req2 = urllib.request.Request(download_link, method="HEAD", headers=headers)
-    with urllib.request.urlopen(req2, timeout=30) as resp2:
-        final_url = resp2.url
-
-    logger.info(f"Final ISO URL: {final_url}")
-    return final_url
 
 
 def download_windows_iso(
@@ -97,56 +88,31 @@ def download_windows_iso(
     dest: Optional[Path] = None,
     iso_path: Optional[str] = None,
 ) -> Path:
-    """Get a Windows ISO. If iso_path is given, use it directly."""
+    """Get a Windows ISO. If iso_path is given, use it directly; otherwise
+    download the pinned one of ``WINDOWS_ISOS``."""
     if iso_path:
         p = Path(iso_path)
         if not p.exists():
             raise FileNotFoundError(f"Windows ISO not found: {iso_path}")
         return p
 
-    dest_dir = dest or cua_home() / "cua-sandbox" / "iso"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    iso_file = dest_dir / f"windows-{version}.iso"
-
-    if iso_file.exists():
-        logger.info(f"Using cached ISO: {iso_file}")
-        return iso_file
-
-    if version == "11":
-        url = "https://go.microsoft.com/fwlink/?linkid=2334167&clcid=0x409"
-    elif version == "10":
-        url = "https://go.microsoft.com/fwlink/?LinkId=691209"
-    elif version in ("server-2022", "2022"):
-        version = "server-2022"
-        iso_file = dest_dir / f"windows-{version}.iso"
-        if iso_file.exists():
-            logger.info(f"Using cached ISO: {iso_file}")
-            return iso_file
-        url = _resolve_server_eval_url("windows-server-2022")
-    elif version in ("server-2025", "2025"):
-        version = "server-2025"
-        iso_file = dest_dir / f"windows-{version}.iso"
-        if iso_file.exists():
-            logger.info(f"Using cached ISO: {iso_file}")
-            return iso_file
-        url = _resolve_server_eval_url("windows-server-2025")
-    elif version in ("server-2019", "2019"):
-        version = "server-2019"
-        iso_file = dest_dir / f"windows-{version}.iso"
-        if iso_file.exists():
-            logger.info(f"Using cached ISO: {iso_file}")
-            return iso_file
-        url = _resolve_server_eval_url("windows-server-2019")
-    else:
+    if version in ("2019", "2022", "2025"):
+        version = f"server-{version}"
+    if version not in WINDOWS_ISOS:
         raise ValueError(
             f"Cannot auto-download Windows {version}. "
-            f"Supported: 10, 11, server-2022, server-2025, server-2019. "
+            f"Supported: {', '.join(WINDOWS_ISOS)}. "
             f"Or provide --iso-path to use your own ISO."
         )
+    path, sha256 = WINDOWS_ISOS[version]
+    dest_dir = dest or cua_home() / "cua-sandbox" / "iso"
 
-    logger.info(f"Downloading Windows {version} Enterprise Evaluation ISO...")
-    logger.info("This is ~6GB and may take a while.")
-    return download_file(url, iso_file, f"Windows {version} ISO")
+    return download_file(
+        f"https://software-static.download.prss.microsoft.com/{path}",
+        dest_dir / f"windows-{version}.iso",
+        f"Windows {version} evaluation ISO (5 to 8 GB)",
+        sha256=sha256,
+    )
 
 
 # ── Autounattend.xml generation ─────────────────────────────────────────────
@@ -509,5 +475,6 @@ def _create_data_iso(src_dir: Path, dest_iso: Path, label: str = "OEMDRV") -> No
             joliet_path=f"/{f.name}",
         )
 
-    iso.write(str(dest_iso))
-    iso.close()
+    with atomic_file(dest_iso) as partial:
+        iso.write(str(partial))
+        iso.close()

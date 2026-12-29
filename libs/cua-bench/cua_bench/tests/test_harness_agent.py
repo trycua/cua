@@ -8,7 +8,7 @@ import types
 from dataclasses import dataclass, field
 
 import pytest
-from cua_bench.agents import FailureMode, get_agent
+from cua_bench.agents import FailureMode
 from cua_bench.agents.harness_agent import (
     HarnessAgent,
     failure_mode,
@@ -131,11 +131,6 @@ def fake_cua(monkeypatch):
         if k.startswith("CUA_BENCH_HARNESS") or k.startswith("CUA_BENCH_SPACESD"):
             monkeypatch.delenv(k)
     return mod
-
-
-def test_registered_as_harness():
-    assert get_agent("harness") is HarnessAgent
-    assert HarnessAgent.name() == "harness"
 
 
 async def test_runs_the_task_in_the_sessions_sandbox(tmp_path):

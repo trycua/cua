@@ -40,7 +40,7 @@ jobs:
       # same-repo pull request gets the actions: write token declared above.
       # A fork pull request gets a read-only token, so its delete step is
       # skipped and the daily sweep removes its caches instead.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
           sparse-checkout: .github/scripts/cache_hygiene.py

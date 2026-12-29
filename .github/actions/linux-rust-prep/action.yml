@@ -14,6 +14,9 @@ inputs:
   install-deps:
     description: "Install the Linux build dependencies."
     default: "true"
+  runtime-packages:
+    description: "On test runners, reuse the build cache but install only these runtime packages."
+    default: ""
   free-more:
     description: >-
       Also remove the JVMs, cloud CLIs, browsers and extra tool caches (about
@@ -56,10 +59,11 @@ runs:
             xargs -0 -P 8 -n 1 sudo rm -rf
         ) >/dev/null 2>&1 &
         disown
-    - name: Install Linux build dependencies
+    - name: Install Linux dependencies
       if: runner.os == 'Linux' && inputs.install-deps == 'true'
       uses: ./.github/actions/apt-install
       with:
+        install-only: ${{ inputs.runtime-packages }}
         packages: >-
           build-essential cmake clang pkg-config
           libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev libxi-dev

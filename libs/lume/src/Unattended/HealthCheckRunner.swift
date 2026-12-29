@@ -1,7 +1,34 @@
 import Foundation
 
+/// A post-setup command that did not succeed. Names the command by position only:
+/// its text and output may contain secrets.
+struct PostSetupCommandError: Error, LocalizedError, Equatable {
+    let index: Int
+    let count: Int
+    let reason: String
+
+    var errorDescription: String? {
+        "Post-setup command \(index)/\(count) failed: \(reason)"
+    }
+}
+
 /// Runs health checks to verify unattended setup success
-struct HealthCheckRunner {
+struct HealthCheckRunner: Sendable {
+    typealias Log = @Sendable (_ message: String, _ metadata: Logger.Metadata) -> Void
+
+    private let sshExecutor: FallbackSSHExecutor
+    private let commandDelayNanoseconds: UInt64
+    private let logCommand: Log
+
+    init(
+        sshExecutor: FallbackSSHExecutor = FallbackSSHExecutor(),
+        commandDelayNanoseconds: UInt64 = 500_000_000,
+        logCommand: @escaping Log = { Logger.info($0, metadata: $1) }
+    ) {
+        self.sshExecutor = sshExecutor
+        self.commandDelayNanoseconds = commandDelayNanoseconds
+        self.logCommand = logCommand
+    }
 
     /// Run a health check against a VM
     /// - Parameters:
@@ -26,6 +53,10 @@ struct HealthCheckRunner {
         let retries = check.retries ?? 3
         let retryDelay = check.retryDelay ?? 5
 
+        guard retries > 0 else {
+            return false
+        }
+
         Logger.info("Running SSH health check", metadata: [
             "host": vmIP,
             "user": user,
@@ -37,16 +68,14 @@ struct HealthCheckRunner {
             Logger.info("SSH health check attempt", metadata: ["attempt": "\(attempt)/\(retries)"])
 
             do {
-                let sshClient = SSHClient(
+                let result = try await sshExecutor.execute(
                     host: vmIP,
                     port: 22,
                     user: user,
-                    password: password
-                )
-
-                let result = try await sshClient.execute(
+                    password: password,
                     command: "echo health_check_ok",
-                    timeout: TimeInterval(timeout)
+                    timeout: TimeInterval(timeout),
+                    fallbackOnTimeout: true
                 )
 
                 if result.exitCode == 0 && result.output.contains("health_check_ok") {
@@ -70,7 +99,7 @@ struct HealthCheckRunner {
             }
 
             // Wait before retry (unless this is the last attempt)
-            if attempt < retries {
+            if attempt < retries && retryDelay > 0 {
                 Logger.info("Waiting before retry", metadata: ["delay": "\(retryDelay)s"])
                 try await Task.sleep(nanoseconds: UInt64(retryDelay) * 1_000_000_000)
             }
@@ -83,63 +112,87 @@ struct HealthCheckRunner {
         return false
     }
 
+    /// How to run `command` so that each `sudo` in it gets the password.
+    ///
+    /// The login shell reads the command from its input, because arguments show
+    /// up in the process list. `printf` is part of the shell, so the password is
+    /// in no process's arguments. The braces make the shell read everything
+    /// before it runs anything, and keep the rest of the input from the command.
+    static func remoteCommand(_ command: String, password: String) -> (String, Data?) {
+        guard command.contains("sudo ") else { return (command, nil) }
+        let withPassword = command.replacingOccurrences(
+            of: "sudo ", with: "printf '%s\\n' \(SSH.shellEscape(password)) | sudo -S ")
+        return ("exec \"$SHELL\" -s", Data("{\n\(withPassword)\n} </dev/null\n".utf8))
+    }
+
     /// Run post-setup commands via SSH
     /// These are more reliable than typing commands via VNC
+    ///
+    /// Stops at the first command that fails and throws `PostSetupCommandError`.
     func runPostSshCommands(commands: [String], vmIP: String, user: String, password: String) async throws {
-        Logger.info("Running post-SSH commands", metadata: [
+        logCommand("Running post-SSH commands", [
             "host": vmIP,
             "user": user,
             "commandCount": "\(commands.count)"
         ])
 
-        let sshClient = SSHClient(
-            host: vmIP,
-            port: 22,
-            user: user,
-            password: password
-        )
-
         for (index, command) in commands.enumerated() {
-            Logger.info("Executing SSH command", metadata: [
-                "index": "\(index + 1)/\(commands.count)",
-                "command": command.prefix(50).description
-            ])
+            let position = "\(index + 1)/\(commands.count)"
+            logCommand("Executing post-SSH command", ["index": position])
 
-            // Handle sudo commands by replacing sudo with password-piped sudo -S
-            let escapedPassword = password.replacingOccurrences(of: "'", with: "'\\''")
-            let actualCommand: String
-            if command.contains("sudo ") {
-                actualCommand = command.replacingOccurrences(
-                    of: "sudo ",
-                    with: "echo '\(escapedPassword)' | sudo -S "
+            let (remoteCommand, input) = Self.remoteCommand(command, password: password)
+
+            let result: SSHResult
+            do {
+                result = try await sshExecutor.execute(
+                    host: vmIP,
+                    port: 22,
+                    user: user,
+                    password: password,
+                    command: remoteCommand,
+                    standardInput: input,
+                    timeout: 60
                 )
-            } else {
-                actualCommand = command
+            } catch let error as CancellationError {
+                throw error
+            } catch {
+                let reason = Self.safeReason(for: error)
+                logCommand("Post-SSH command failed", ["index": position, "reason": reason])
+                throw PostSetupCommandError(index: index + 1, count: commands.count, reason: reason)
             }
 
-            do {
-                let result = try await sshClient.execute(command: actualCommand, timeout: 60)
-
-                if result.exitCode != 0 {
-                    Logger.info("SSH command returned non-zero exit code", metadata: [
-                        "command": command.prefix(50).description,
-                        "exitCode": "\(result.exitCode)",
-                        "output": result.output.prefix(200).description
-                    ])
-                    // Continue with other commands even if one fails
-                }
-            } catch {
-                Logger.info("SSH command failed", metadata: [
-                    "command": command.prefix(50).description,
-                    "error": error.localizedDescription
-                ])
-                // Continue with other commands even if one fails
+            logCommand("Post-SSH command finished", [
+                "index": position,
+                "exitCode": "\(result.exitCode)"
+            ])
+            guard result.exitCode == 0 else {
+                throw PostSetupCommandError(
+                    index: index + 1, count: commands.count, reason: "exit code \(result.exitCode)")
             }
 
             // Small delay between commands
-            try await Task.sleep(nanoseconds: 500_000_000) // 0.5s
+            if index + 1 < commands.count && commandDelayNanoseconds > 0 {
+                try await Task.sleep(nanoseconds: commandDelayNanoseconds)
+            }
         }
 
-        Logger.info("Post-SSH commands completed")
+        logCommand("Post-SSH commands completed", [:])
+    }
+
+    /// Describes an SSH failure without the free text some errors carry, which
+    /// can repeat the command or its output.
+    private static func safeReason(for error: Error) -> String {
+        switch error as? SSHError {
+        case .commandFailed(let exitCode, _):
+            return "exit code \(exitCode)"
+        case .connectionFailed:
+            return "SSH connection failed"
+        case .timeout:
+            return "timed out"
+        case .authenticationFailed:
+            return "SSH authentication failed"
+        default:
+            return "SSH error (\(type(of: error)))"
+        }
     }
 }

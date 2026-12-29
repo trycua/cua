@@ -18,16 +18,22 @@ If they already said them in the prompt, repeat them back and wait for a yes.
    cua cloud test aws --region us-west-2
    ```
 
-2. Connect it with the region, then set the budget. Cua stores only the profile,
+2. Connect it with the region. Cua stores only the profile,
    region, project or environment names. Use `--profile` for a named AWS profile,
    `--project` for Google Cloud and `--environment` for Modal.
 
    ```bash test="cli-shape" id="agent-cloud-connect"
    cua cloud connect aws --region us-west-2
+   ```
+
+3. Ask your user to set the budget in their own terminal. Only a person can change
+   it; in your shell the command only shows it.
+
+   ```bash test="cli-shape" id="agent-cloud-budget"
    cua cloud budget --monthly 200
    ```
 
-3. Hetzner has no sign-in. Ask your user to put the project's Read & Write API
+4. Hetzner has no sign-in. Ask your user to put the project's Read & Write API
    token in `HCLOUD_TOKEN` in their own terminal and run the connect command there.
 
    ```bash test="cli-shape" id="agent-cloud-hetzner"

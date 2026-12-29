@@ -68,16 +68,18 @@ export function unavailableOverview(): KeyvaultOverview {
   };
 }
 
-/** The Keyvault page of the Linux AppImage. The Keyvault trusts Cua Spaces
- * by where it is installed (the .deb's place), and an AppImage runs from a
- * temporary mount, so neither it nor the cua it ships is ever trusted: say
- * that and what to do, not "a development build". */
+/** The Keyvault page of the Linux AppImage when peer verification failed.
+ * A FUSE-mounted official AppImage verifies its bundled `cua` via its stamped
+ * SHA-256 bundle pin; extracted runs (`--appimage-extract-and-run`), modified
+ * copies, or a mismatched `.deb` daemon still fail closed, so say what is
+ * required rather than "a development build". */
 export function appImagePage(page: KvPage, availability: string): KvPage {
   if (availability !== "impostor" && availability !== "not_first_party") return page;
   return {
     ...page,
-    unavailableTitle: "The AppImage can't use the Keyvault",
-    message: "The Keyvault only trusts Cua Spaces installed from its .deb package. Install the .deb to use the Keyvault.",
+    unavailableTitle: "Keyvault couldn't verify this AppImage's daemon",
+    message:
+      "The Keyvault only trusts the daemon bundled with a read-only FUSE-mounted AppImage (not an extracted copy or another build), or Cua Spaces installed from its .deb package. Reopen the AppImage or install the .deb.",
   };
 }
 
@@ -95,7 +97,7 @@ export class KeyvaultModel {
   dismissed: string[] = [];
   /** The Access row to bring forward (a Space's "Signed in" badge). */
   focusKey: string | null = null;
-  /** This is the Linux AppImage (`$APPIMAGE`): its page says it can't use the Keyvault ({@link appImagePage}). */
+  /** This is the Linux AppImage (`$APPIMAGE`): its page explains failed peer verification ({@link appImagePage}). */
   appImage = false;
   /** Told the sharing label after every refresh (and after a dismissal). */
   onSharing: ((label: string | null) => void) | null = null;

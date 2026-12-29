@@ -68,7 +68,7 @@ Both installers send three anonymous events about their own run (`cua_installer_
 
 One plain line per step ("Installing the command-line tools to ...", "Installing the Cua Spaces app to ..."), then what was installed and what to do next: open Cua Spaces, or sign in and run `cua agents setup` to connect your AI agents. `--verbose` adds `cua-install:` lines with the platform, the manifest, each download and the signature checks.
 
-Every download is checked against its sha256 from the release manifest, and the summary says "(downloads checked)". Signatures are checked as well when `minisign` or `cosign` is installed; without one, a note shows only with `--verbose`, and `--require-signature` turns it into an error.
+Every download is checked against its sha256 from the release manifest, and signatures are checked as well when the computer can (see [Signatures](#signatures)). The summary says which: "(signatures verified)", or in `install.sh` "(checksums verified, signatures not checked)", or on a Mac without `cosign` "(checksums and Apple signatures verified)". `install.ps1` says "(downloads checked)".
 
 Questions read from the terminal, never from the script on stdin, so they work under `curl | sh`. With no terminal to ask on, the usual choices apply and the installer says so once. End of input (Ctrl-D, a closed terminal) is never an answer: the install questions take their default, and the PATH question leaves your profile alone.
 
@@ -76,8 +76,8 @@ Questions read from the terminal, never from the script on stdin, so they work u
 
 | | CLI | App |
 |---|---|---|
-| macOS | `~/.local/bin/cua` (`/usr/local/bin` as root) | `/Applications` if writable, else `~/Applications` (from the .dmg; the SwiftUI app, macOS 26 or later, skipped on older macOS) |
-| Linux | same as macOS | The Electron app: on Debian/Ubuntu (x64, arm64) the .deb via apt-get when run as root or with passwordless sudo; otherwise the AppImage at `~/.local/bin/cua-spaces` plus a desktop entry |
+| macOS | `~/.local/bin/cua-spaces` (with a `cua` symlink unless `cua 1.0+` or a newer `cua` is installed; `/usr/local/bin` as root) | `/Applications` if writable, else `~/Applications` (from the .dmg; the SwiftUI app, macOS 26 or later, skipped on older macOS) |
+| Linux | same as macOS | The Electron app: on Debian/Ubuntu (x64, arm64) the .deb via apt-get when run as root or with passwordless sudo; otherwise the AppImage at `~/.local/bin/cua-spaces-app` (migrating an existing AppImage from `~/.local/bin/cua-spaces`) plus a desktop entry |
 | Windows | `%LOCALAPPDATA%\Programs\cua\bin\cua.exe` | The Electron app's NSIS `setup.exe` for the machine's architecture (sha256 and cosign checked, plus a mandatory Authenticode signature check for signer Cua AI, Inc.), run silently (`/S /MODE=`); a silent MSI (`CUA_SPACES_MODE=`) only if a release has one |
 
 cua-driver lands where its own installer puts it: `~/.local/bin/cua-driver` (or `DIR/bin` with `--prefix`), `%LOCALAPPDATA%\Programs\Cua\cua-driver\bin` on Windows.
@@ -86,7 +86,7 @@ On Linux and macOS, when the bin dir is not on PATH, install.sh in a terminal as
 
 `--pair` (`-Pair`) on a computer that already has Cua reuses what is there: a `cua` that knows `host setup --pair` (on PATH, in `~/.local/bin`, or inside the Cua Spaces app) and, on macOS and Linux, the installed app. It then downloads nothing and does not read the release manifest. `--prefix`, `--version` and `CUA_INSTALL_REINSTALL=1` install anyway; an older `cua` without `--pair` is replaced as before.
 
-MDM on macOS: `apps/cua-spaces/scripts/build-pkg.sh` builds a `.pkg` (signed with `--sign`, install mode baked with `--mode`) that installs the app and links `/usr/local/bin/cua` to the CLI bundled inside it. The macOS app is the SwiftUI app (`apps/cua-spaces-macos`, `scripts/build-release.sh`), which carries the CLI as `Contents/MacOS/cua`; the Linux and Windows Electron app (`apps/cua-spaces-desktop`) bundles it itself, and the Tauri bundles (disabled) carry it as a sidecar (`apps/cua-spaces/scripts/prepare-cli-sidecar.sh` + `src-tauri/tauri.sidecar.conf.json`).
+MDM on macOS: `apps/cua-spaces/scripts/build-pkg.sh` builds a `.pkg` (signed with `--sign`, install mode baked with `--mode`) that installs the app and links `/usr/local/bin/cua-spaces` to the CLI bundled inside it (without creating `/usr/local/bin/cua`, and removing a stale `/usr/local/bin/cua -> Cua Spaces.app` symlink when `cua 1.0+` is elsewhere on PATH). The macOS app is the SwiftUI app (`apps/cua-spaces-macos`, `scripts/build-release.sh`), which carries the CLI as `Contents/MacOS/cua`; the Linux and Windows Electron app (`apps/cua-spaces-desktop`) bundles it itself, and the Tauri bundles (disabled) carry it as a sidecar (`apps/cua-spaces/scripts/prepare-cli-sidecar.sh` + `src-tauri/tauri.sidecar.conf.json`).
 
 ## Uninstall
 
@@ -147,7 +147,21 @@ The copies of `install.sh` / `install.ps1` on a repository's `cua-install-latest
 
 `<platform>` is `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64` or `windows-arm64`. Each entry carries `url`, `sha256` and, when present next to the file, `minisig` and `cosign_bundle` URLs. Every artifact sits on one line so install.sh can read it without jq.
 
-Downloads always check sha256. Signatures are checked when the entry lists one and `minisign` (with `CUA_INSTALL_MINISIGN_PUBKEY` or the key baked into the script) or `cosign` is installed. If neither is installed the installer prints one info line (sha256 was checked) and goes on; `--require-signature` turns that into an error.
+## Signatures
+
+Downloads always check sha256. Every release is also signed with cosign (keyless, by the release workflow at its tag). Releases publish no minisign signatures and there is no built-in minisign key; `CUA_INSTALL_MINISIGN_PUBKEY` is for a mirror that signs its own copies.
+
+`install.sh` decides like this:
+
+| On the computer | What happens |
+|---|---|
+| `cosign` installed | The signature must verify. A manifest that lists none is refused. |
+| `CUA_INSTALL_MINISIGN_PUBKEY` set | A signature must verify, with `minisign` or `cosign`. A missing signature or tool is refused. |
+| Neither | The sha256 is checked and the summary says signatures were not. `--require-signature` makes that an error. |
+
+`install.ps1` checks a listed signature when a tool is installed, but does not yet refuse a manifest that lists none unless `-RequireSignature` is given.
+
+The macOS app is always checked, with no way to turn it off. `install.sh` copies it into a private directory next to its destination and requires a valid `codesign --verify --deep --strict`, Cua's Apple team (`YCK386LBJ7`) under a Developer ID certificate, and Gatekeeper's approval (`spctl`). Only then does it replace the app already there. The macOS command-line tools (`cua`, and `cua-vz` and `cua-netgw` when the archive has them) are always checked too: the same Apple team and Developer ID certificate, before anything from the archive runs or replaces a file. On Windows, `install.ps1` requires a valid Authenticode signature from Cua AI, Inc. on the app's setup.exe.
 
 ## Tests
 

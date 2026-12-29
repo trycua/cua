@@ -230,11 +230,26 @@ export function runEventFromSdk(j: Json): RunEvent {
   };
 }
 
+/** Projects `SentItem` (`{ source, dest }`) or legacy string entries to guest destination paths. */
+function sentDests(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item === "string") {
+      out.push(item);
+    } else if (item && typeof item === "object") {
+      const dest = str((item as Json).dest);
+      if (dest !== null) out.push(dest);
+    }
+  }
+  return out;
+}
+
 export function runReportFromSdk(j: Json): RunReport {
   return {
     appId: String(j.app_id),
     installed: list(j.installed),
-    sent: list(j.sent),
+    sent: sentDests(j.sent),
     imported: list(j.imported),
     skipped: list(j.skipped),
     launched: Boolean(j.launched),
@@ -319,9 +334,7 @@ export function tauriTeleportOps(
       ),
     "teleport.run": async ({ spaceId, plan, consent, runId }) => {
       const onEvent = tauriChannel(internals, (m) => emit({ type: "teleport.progress", runId, event: runEventFromSdk(m) }));
-      return runReportFromSdk(
-        await invoke<Json>("teleport_run", { spaceId, plan: JSON.parse(plan.json), consent: consentToSdk(consent), onEvent }),
-      );
+      return runReportFromSdk(await invoke<Json>("teleport_run", { spaceId, plan: JSON.parse(plan.json), consent: consentToSdk(consent), onEvent }));
     },
     "teleport.streamWindow": async ({ spaceId, spaceName, windowId, appName, title }) => {
       await invoke("stream_remote_windows", { spaceId, spaceName, windowId, appName, title, replica: false });

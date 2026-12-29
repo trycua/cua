@@ -96,4 +96,49 @@ fn marker_follows_the_stored_session_without_reading_the_vault() {
     Store::from_env().save(&creds("t3")).unwrap();
     std::fs::remove_file(file_home.path().join(cua_auth::SESSION_MARKER)).unwrap();
     assert!(may_have_session());
+
+    // Windows DPAPI store: marker is written, direct blob existence also
+    // answers `may_have_session()`, and default `Store::Keyring` reads the
+    // DPAPI session directly without touching Windows Credential Manager.
+    #[cfg(target_os = "windows")]
+    {
+        let dpapi_home = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var("CUA_HOME", dpapi_home.path());
+            std::env::set_var("CUA_CREDENTIAL_STORE", "dpapi");
+        }
+        let dpapi_store = Store::from_env();
+        assert_eq!(dpapi_store.kind(), "dpapi");
+        assert!(!may_have_session());
+
+        dpapi_store.save(&creds("cua-dpapi-secret-token")).unwrap();
+        assert_eq!(read_session_marker().unwrap().store, "dpapi");
+        assert!(may_have_session());
+
+        // Switching back to the default Windows store (no CUA_CREDENTIAL_STORE)
+        // sees the session and reads it straight from DPAPI without needing
+        // Credential Manager.
+        unsafe {
+            std::env::remove_var("CUA_CREDENTIAL_STORE");
+        }
+        let default_store = Store::from_env();
+        assert_eq!(default_store.kind(), "keychain");
+        assert!(may_have_session());
+        assert!(
+            default_store.describe().contains("Windows DPAPI fallback"),
+            "{}",
+            default_store.describe()
+        );
+        assert_eq!(
+            default_store.load().unwrap().unwrap().access_token,
+            "cua-dpapi-secret-token"
+        );
+
+        // Even without session.json, the DPAPI file itself signals a session.
+        std::fs::remove_file(dpapi_home.path().join(cua_auth::SESSION_MARKER)).unwrap();
+        assert!(may_have_session());
+
+        // Clean up through the DPAPI store so the test never calls CredDeleteW.
+        assert!(dpapi_store.clear().unwrap());
+    }
 }

@@ -6,6 +6,7 @@ screen size via `adb shell wm size`.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -16,6 +17,9 @@ if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
 
 from cua_sandbox.transport.base import Transport
+
+#: Seconds starting the adb server may take.
+_START_SERVER_TIMEOUT = 30
 
 
 class ADBTransport(Transport):
@@ -39,7 +43,20 @@ class ADBTransport(Transport):
     async def connect(self) -> None:
         self._adb = self._find_adb()
         env = self._env()
-        subprocess.run([self._adb, "start-server"], capture_output=True, env=env)
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [self._adb, "start-server"],
+            capture_output=True,
+            env=env,
+            timeout=_START_SERVER_TIMEOUT,
+        )
+        if result.returncode != 0:
+            err = (
+                result.stderr.decode(errors="replace").strip()
+                if isinstance(result.stderr, bytes)
+                else str(result.stderr or "").strip()
+            )
+            raise RuntimeError(f"adb start-server failed (exit {result.returncode}): {err}")
 
     async def disconnect(self) -> None:
         pass
@@ -61,13 +78,7 @@ class ADBTransport(Transport):
 
     async def _adb_cmd_async(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
         """Run _adb_cmd in a thread executor so the event loop stays responsive."""
-        import asyncio
-        import functools
-
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None, functools.partial(self._adb_cmd, *args, timeout=timeout)
-        )
+        return await asyncio.to_thread(self._adb_cmd, *args, timeout=timeout)
 
     async def send(self, action: str, **params: Any) -> Any:
         if action in ("shell", "execute", "run_command"):
@@ -80,7 +91,7 @@ class ADBTransport(Transport):
                 "returncode": result.returncode,
             }
         if action == "multitouch_gesture":
-            return self._multitouch_gesture(**params)
+            return await asyncio.to_thread(self._multitouch_gesture, **params)
         raise ValueError(f"Unknown action: {action}")
 
     def _multitouch_gesture(
@@ -166,6 +177,7 @@ class ADBTransport(Transport):
         result = self._adb_cmd("shell", " && ".join(cmds), timeout=60)
         return {
             "stdout": result.stdout.decode(errors="replace"),
+            "stderr": result.stderr.decode(errors="replace"),
             "returncode": result.returncode,
         }
 

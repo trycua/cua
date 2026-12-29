@@ -149,6 +149,12 @@ pub enum Error {
     Cancelled(String),
 }
 
+impl From<crate::routines::RoutineStoreError> for Error {
+    fn from(e: crate::routines::RoutineStoreError) -> Self {
+        Error::Io(std::io::Error::other(e))
+    }
+}
+
 fn build_message(step: &u32, command: &str, exit_code: &Option<i32>, output: &str) -> String {
     let mut m = if command.is_empty() {
         "build failed".to_string()
@@ -174,7 +180,9 @@ fn limitation_suffix(limitation: &str) -> String {
 }
 
 fn spacesd_missing(space: &str, reason: &str) -> String {
-    if cua_spaces_contract::presence::says_listed_offline(reason) {
+    if cua_spaces_contract::presence::says_listed_offline(reason)
+        || says_spacesd_unreachable(reason)
+    {
         format!("{space}: {reason}")
     } else {
         format!(
@@ -182,6 +190,18 @@ fn spacesd_missing(space: &str, reason: &str) -> String {
              image that runs it, for example ghcr.io/trycua/linux:24.04"
         )
     }
+}
+
+/// Whether `reason` explains that cua-spacesd could not be reached or has not
+/// answered yet, rather than a Space whose image runs no cua-spacesd.
+pub(crate) fn says_spacesd_unreachable(reason: &str) -> bool {
+    let l = reason.to_ascii_lowercase();
+    l.starts_with("cua-spacesd is not reachable")
+        || (l.starts_with("cua-spacesd at ") && l.contains(" is not reachable"))
+        || l.contains("cua-spacesd is not answering yet")
+        || l.contains("local network access is not available")
+        || l.contains("network route to the guest is not available")
+        || crate::space::unreachable_reason_label(reason).is_some()
 }
 
 impl Error {
@@ -396,6 +416,38 @@ mod tests {
                     .any(|k| k.kind == tag),
                 "error kind {tag} is not in cua_spaces_contract::ERROR_KINDS"
             );
+        }
+    }
+
+    #[test]
+    fn spacesd_missing_preserves_unreachable_and_waking_causes() {
+        for reason in [
+            "cua-spacesd is not reachable: Local Network access is not available",
+            "cua-spacesd at http://127.0.0.1:3211/ is not reachable: connection refused",
+            "its cua-spacesd is not answering yet (the Space is still starting)",
+            "grpc: transport error (No route to host (os error 65))",
+            "grpc: transport error (Network is unreachable)",
+            "grpc: transport error (unreachable network)",
+            "grpc: transport error (os error 10065)",
+            "grpc: transport error (os error 10051)",
+        ] {
+            let msg = Error::SpacesdNotAvailable {
+                space: "local:vm".into(),
+                reason: reason.into(),
+            }
+            .to_string();
+            assert_eq!(msg, format!("local:vm: {reason}"));
+            assert!(!msg.contains("has no cua-spacesd"), "{msg}");
+        }
+
+        for reason in ["502 Bad Gateway", "grpc: transport error (os error 650)"] {
+            let absent = Error::SpacesdNotAvailable {
+                space: "relay:box".into(),
+                reason: reason.into(),
+            }
+            .to_string();
+            assert!(absent.contains("has no cua-spacesd"), "{absent}");
+            assert!(absent.contains(reason), "{absent}");
         }
     }
 }

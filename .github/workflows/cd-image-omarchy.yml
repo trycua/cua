@@ -65,6 +65,15 @@ on:
         type: choice
         options: [edge]
         default: edge
+      spacesd_source:
+        description: "cua-spacesd source for the omarchy image"
+        type: choice
+        options: [local, release, none]
+        default: local
+      spacesd_version:
+        description: "Release version when spacesd_source=release"
+        type: string
+        default: latest
   # cd-images-spacesd-release.yml on every cua-spacesd release. A called
   # workflow sees the caller's event (workflow_run), so meta treats it like
   # a dispatch.
@@ -76,6 +85,12 @@ on:
       series:
         type: string
         default: edge
+      spacesd_source:
+        type: string
+        default: local
+      spacesd_version:
+        type: string
+        default: latest
 
 concurrency:
   group: cd-image-omarchy-${{ github.ref }}
@@ -102,9 +117,14 @@ jobs:
       stamp: ${{ steps.meta.outputs.stamp }}
       series: ${{ steps.meta.outputs.series }}
       publish: ${{ steps.meta.outputs.publish }}
+      spacesd_source: ${{ steps.meta.outputs.spacesd_source }}
+      spacesd_version: ${{ steps.meta.outputs.spacesd_version }}
     steps:
       - id: meta
         env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SOURCE: ${{ inputs.spacesd_source }}
+          INPUT_VERSION: ${{ inputs.spacesd_version }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -128,15 +148,45 @@ jobs:
             echo "::notice::$GITHUB_REPOSITORY is not trycua/cua: build and gate only, no registry push"
             publish=false
           fi
+          source="${INPUT_SOURCE:-local}"
+          case "$source" in
+            local|release|none) ;;
+            *) echo "::error::unknown spacesd_source: $source (want local, release or none)"; exit 1 ;;
+          esac
+          if [ "$publish" = true ] && [ "$source" = none ]; then
+            echo "::error::spacesd_source=none cannot be published"; exit 1
+          fi
+          version="${INPUT_VERSION:-latest}"
+          version="${version#cua-spacesd-v}"; version="${version#v}"
+          if [ "$source" = release ]; then
+            if [ "$version" = latest ]; then
+              version="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq '[.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("cua-spacesd-v")))][0].tag_name // ""')"
+              version="${version#cua-spacesd-v}"
+              [ -n "$version" ] || { echo "::error::no published cua-spacesd-v* release"; exit 1; }
+            fi
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $version"; exit 1; }
+            state="$(gh release view "cua-spacesd-v$version" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease -q '.isDraft or .isPrerelease')"
+            [ "$state" = false ] || { echo "::error::cua-spacesd-v$version is not a published release"; exit 1; }
+            assets="$(gh release view "cua-spacesd-v$version" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            for asset in cua-spacesd-linux-x86_64.tar.gz cua-spacesd-linux-x86_64.tar.gz.sha256; do
+              grep -qx "$asset" <<<"$assets" \
+                || { echo "::error::cua-spacesd-v$version has no $asset"; exit 1; }
+            done
+          fi
           {
             # A new tag per run: per-arch build outputs never overwrite anything.
             echo "tag=ci-${SHA:0:8}-${RUN_ID}-${RUN_ATTEMPT}"
             echo "stamp=$(date -u +%Y%m%d)-${SHA:0:7}"
             echo "series=${INPUT_SERIES:-edge}"
             echo "publish=$publish"
+            echo "spacesd_source=$source"
+            echo "spacesd_version=$version"
           } | tee -a "$GITHUB_OUTPUT"
 
   spacesd:
+    needs: meta
+    if: needs.meta.outputs.spacesd_source == 'local'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -158,10 +208,13 @@ jobs:
         with:
           packages: >-
             protobuf-compiler libprotobuf-dev
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
+          shared-key: libs-cua-image-cli
       - name: Build the cua CLI
         working-directory: libs/cua
         run: cargo build --release --locked -p cua-cli --features byoc
@@ -180,6 +233,8 @@ jobs:
   #   cua images release libs/images/omarchy --stamp STAMP [--publish --promote]
   release:
     needs: [meta, spacesd, cli]
+    # spacesd is skipped unless source=local; run anyway, but not after a failure.
+    if: ${{ !cancelled() && needs.meta.result == 'success' && needs.cli.result == 'success' && needs.spacesd.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
@@ -190,9 +245,12 @@ jobs:
       STAMP: ${{ needs.meta.outputs.stamp }}
       SERIES: ${{ needs.meta.outputs.series }}
       PUBLISH: ${{ needs.meta.outputs.publish }}
+      SPACESD_SOURCE: ${{ needs.meta.outputs.spacesd_source }}
+      SPACESD_VERSION: ${{ needs.meta.outputs.spacesd_version }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: env.SPACESD_SOURCE == 'local'
         with:
           name: cua-spacesd-linux-amd64
           path: libs/images/linux/dist/amd64
@@ -233,8 +291,16 @@ jobs:
           echo "PKGCACHE_BEFORE=$(find "$RUNNER_TEMP/omarchy-pkgcache" -maxdepth 1 -name '*.pkg.tar.*' | wc -l)" >>"$GITHUB_ENV"
       - name: cua images release (build, gates, stage)
         run: |
+          # prepare only builds cua-spacesd from source: skip it unless the
+          # image takes that build (the Dockerfile still bind-mounts linux/dist/).
+          steps=prepare,build,gate,stage
+          if [ "$SPACESD_SOURCE" != local ]; then
+            steps=build,gate,stage
+            mkdir -p libs/images/linux/dist
+          fi
           cua images release "$IMAGE_DIR" --stamp "$STAMP" --var "tag=$TAG" --work release \
-            --steps prepare,build,gate,stage
+            --steps "$steps" \
+            --var "spacesd_source=$SPACESD_SOURCE" --var "spacesd_version=$SPACESD_VERSION"
       # Saved even when a later gate fails: the downloads are the slow part.
       - name: Collect the package cache
         id: collect
@@ -274,8 +340,12 @@ jobs:
       - name: cua images release (push, attest, publish, verify, promote)
         if: env.PUBLISH == 'true'
         run: |
+          # Narrow to push..promote so --resume does not run prepare/spacesd
+          # when spacesd_source != local, and keep the vars matching build.
           cua images release "$IMAGE_DIR" --stamp "$STAMP" --var "tag=$TAG" --work release \
-            --resume --publish --promote --var record_ledger=true
+            --resume --publish --promote --steps push,publish,verify,promote \
+            --var "spacesd_source=$SPACESD_SOURCE" --var "spacesd_version=$SPACESD_VERSION" \
+            --var record_ledger=true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

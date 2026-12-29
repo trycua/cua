@@ -82,13 +82,6 @@ private func waitUntil(
   }
 }
 
-/// Path of the VirtioFS file that publishes VNC credentials to the guest.
-private func vncEnvURL(forVMNamed name: String) -> URL {
-  FileManager.default.temporaryDirectory
-    .appendingPathComponent("lume-config-\(name)")
-    .appendingPathComponent("vnc.env")
-}
-
 // MARK: - CLI surface
 
 @Test("run defaults to an enabled VNC server")
@@ -96,15 +89,6 @@ func vncPolicyDefaultsToEnabled() throws {
   let command = try Run.parse(["test-vm"])
   #expect(command.vnc == .enabled)
   try command.validate()
-}
-
-@Test("--vnc accepts both policies and rejects anything else")
-func vncPolicyParsing() throws {
-  #expect(try Run.parse(["test-vm", "--vnc", "enabled"]).vnc == .enabled)
-  #expect(try Run.parse(["test-vm", "--vnc", "disabled"]).vnc == .disabled)
-  #expect(throws: Error.self) {
-    _ = try Run.parse(["test-vm", "--vnc", "off"])
-  }
 }
 
 @Test("--vnc disabled is accepted with the non-VNC display modes")
@@ -221,14 +205,17 @@ func noVNCSessionRoundTrip() throws {
 func disabledRunNeverStartsVNC() async throws {
   let (root, context) = try makeVMTestDirectory()
   defer { try? FileManager.default.removeItem(at: root) }
-  let envURL = vncEnvURL(forVMNamed: context.name)
+  var shared: [SharedDirectory]?
 
   let service = MockVMVirtualizationService()
   let vnc = MockVNCService(vmDirectory: context.dir)
   let presenter = RecordingPresenter()
   let vm = MockVM(
     vmDirContext: context,
-    virtualizationServiceFactory: { _ in service },
+    virtualizationServiceFactory: {
+      shared = $0.sharedDirectories
+      return service
+    },
     vncServiceFactory: { _ in vnc },
     displayPresenterFactory: { _, _ in presenter }
   )
@@ -243,7 +230,8 @@ func disabledRunNeverStartsVNC() async throws {
   #expect(vm.getVNCUrl() == nil)
   let displayContext = try #require(presenter.lastContext)
   #expect(displayContext.vncURL == nil)
-  #expect(!FileManager.default.fileExists(atPath: envURL.path))
+  // No directory that could hand credentials to the guest.
+  #expect(shared?.isEmpty == true)
 
   let session = try context.dir.loadSession()
   #expect(!session.isVNCEnabled)
@@ -256,7 +244,6 @@ func disabledRunNeverStartsVNC() async throws {
 
   #expect(vnc.startCallCount == 0)
   #expect(!context.dir.sessionsPath.exists())
-  #expect(!FileManager.default.fileExists(atPath: envURL.path))
 }
 
 @MainActor
@@ -319,6 +306,34 @@ func disabledRunClearsMarkerOnStartFailure() async throws {
   #expect(service.stopCallCount == 1)
   #expect(vnc.startCallCount == 0)
   #expect(!context.dir.sessionsPath.exists())
+}
+
+@MainActor
+@Test("a run asks for a loopback VNC server unless told otherwise", arguments: [nil, VNCListen.all])
+func runForwardsVNCListen(requested: VNCListen?) async throws {
+  let (root, context) = try makeVMTestDirectory()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let service = MockVMVirtualizationService()
+  let vnc = MockVNCService(vmDirectory: context.dir)
+  let presenter = RecordingPresenter()
+  presenter.showError = VNCPolicyTestError.presenterFailed
+  let vm = MockVM(
+    vmDirContext: context,
+    virtualizationServiceFactory: { _ in service },
+    vncServiceFactory: { _ in vnc },
+    displayPresenterFactory: { _, _ in presenter }
+  )
+
+  await #expect(throws: VNCPolicyTestError.self) {
+    if let requested {
+      try await vm.run(
+        displayMode: .none, sharedDirectories: [], mount: nil, vncListen: requested)
+    } else {
+      try await vm.run(displayMode: .none, sharedDirectories: [], mount: nil)
+    }
+  }
+  #expect(vnc.requestedListen == requested ?? .loopback)
 }
 
 @MainActor

@@ -493,7 +493,7 @@ struct Row {
 fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
     // Chrome holds `Cookies` open; read a private copy so a running browser's
     // lock never blocks the import and the original is untouched.
-    let tmp = tempfile_copy(db)?;
+    let tmp = crate::plain_copy::PrivateCopy::of("Cookies", db)?;
     let result = (|| -> rusqlite::Result<Vec<Row>> {
         let conn = rusqlite::Connection::open_with_flags(
             tmp.path(),
@@ -568,56 +568,6 @@ fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
         rows.collect()
     })();
     result.map_err(|e| TeleportError::Provider(format!("reading Cookies failed: {e}")))
-}
-
-/// A private copy of `path` that is deleted on drop.
-struct TempCopy(PathBuf);
-
-impl TempCopy {
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempCopy {
-    fn drop(&mut self) {
-        // The private directory holds the copy and its journal sidecars.
-        if let Some(dir) = self.0.parent() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
-/// Copies `src` and its `-wal`, `-shm` and `-journal` sidecars to a private
-/// directory. Chrome may be running: a WAL-mode database keeps recent commits
-/// only in `-wal`, and a rollback-journal database mid-write has a hot
-/// `-journal`; copying the main file alone would miss or tear them. SQLite
-/// replays/rolls back the sidecars on open, so the copy reads as a consistent
-/// snapshot while the original is never opened, locked or modified.
-fn tempfile_copy(src: &Path) -> Result<TempCopy, TeleportError> {
-    let dir = std::env::temp_dir().join(format!("cua-cookies-{:016x}", rand::random::<u64>()));
-    std::fs::create_dir(&dir)
-        .map_err(|e| TeleportError::Provider(format!("temp dir for Cookies: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let dst = dir.join("Cookies");
-    // Sidecars first: a checkpoint between the two copies then only makes the
-    // main file newer than the log, which replays idempotently.
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut from = src.as_os_str().to_owned();
-        from.push(suffix);
-        let from = PathBuf::from(from);
-        if from.is_file() {
-            let _ = crate::plain_copy::copy_data_only(&from, &dir.join(format!("Cookies{suffix}")));
-        }
-    }
-    crate::plain_copy::copy_named("Cookies", src, &dst).inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&dir);
-    })?;
-    Ok(TempCopy(dst))
 }
 
 /// A macOS privacy refusal in `e` said in plain words (what to turn on and
@@ -819,7 +769,7 @@ mod tests {
         for attr in ["com.apple.quarantine", "user.cua-test"] {
             assert_eq!(set_xattr(&src, attr, b"0081;00000000;Chrome;"), 0, "{attr}");
         }
-        let copy = tempfile_copy(&src).unwrap();
+        let copy = crate::plain_copy::PrivateCopy::of("Cookies", &src).unwrap();
         assert_eq!(
             std::fs::read(copy.path()).unwrap(),
             std::fs::read(&src).unwrap()

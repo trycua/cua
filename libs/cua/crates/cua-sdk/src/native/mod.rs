@@ -15,6 +15,7 @@ mod config;
 mod cua;
 #[cfg(feature = "spaces")]
 mod elastic;
+mod env_access;
 #[cfg(feature = "host")]
 mod host;
 mod image;
@@ -90,6 +91,18 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// A timestamp another process sent, as RFC 3339 (UTC, whole seconds).
+/// `None` past the year 9999: RFC 3339 cannot write it, and formatting it
+/// anyway panics.
+pub(crate) fn rfc3339(seconds: i64) -> Option<String> {
+    const YEAR_10000: u64 = 253_402_300_800;
+    let seconds = seconds.max(0) as u64;
+    (seconds < YEAR_10000).then(|| {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        humantime::format_rfc3339_seconds(at).to_string()
+    })
+}
+
 /// Runs `fut` on the SDK runtime and awaits it from any executor.
 pub(crate) async fn run<T, F>(fut: F) -> crate::Result<T>
 where
@@ -106,6 +119,12 @@ where
 /// says "not found: …" already, so a cua-spaces message that ends with "not
 /// found" ("{what} not found") loses that ending instead of saying it twice.
 pub(crate) fn not_found_message(message: String) -> String {
+    // A message that already starts with "not found: " (a Volume path error)
+    // would print it twice.
+    let message = match message.strip_prefix("not found: ") {
+        Some(rest) if !rest.trim().is_empty() => rest.to_string(),
+        _ => message,
+    };
     match message.strip_suffix(" not found") {
         Some(what) if !what.trim().is_empty() => what.to_string(),
         _ => message,
@@ -271,6 +290,10 @@ mod not_found_tests {
         // A message that is only the word stays as it is.
         assert_eq!(not_found_message(" not found".into()), " not found");
         assert_eq!(not_found_message("local:box".into()), "local:box");
+        assert_eq!(
+            not_found_message("not found: public/ws/main.py".into()),
+            "public/ws/main.py"
+        );
     }
 }
 

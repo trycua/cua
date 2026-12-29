@@ -12,8 +12,9 @@
 #
 # Prerequisites on the host:
 #   - lume, with the VM created and running
-#   - the signed daemon bundles (the guest has no Rust toolchain):
-#       CuaDriverLocal.app  (libs/cua-driver)
+#   - the daemon bundles, signed with Cua's Apple Developer ID (the guest has
+#     no Rust toolchain):
+#       CuaDriverLocal.app  (libs/cua-driver, bundle id com.trycua.driver.local)
 #       Cua Spacesd.app  (libs/cua-spacesd/scripts/build-macos-app.sh,
 #                            bundle id com.trycua.cua-env-driver)
 #     in $BUNDLE_DIR (default /Applications).
@@ -25,6 +26,8 @@ set -uo pipefail
 
 VM="${1:-cua-golden}"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_verify.sh
+. "$SRC/_verify.sh"
 # Signed .app bundles for the daemons, including "Cua Spacesd.app"
 # (see install-agent-stack.sh).
 BUNDLE_DIR="${BUNDLE_DIR:-/Applications}"
@@ -35,8 +38,15 @@ REMOTE_SRC="/Users/lume/golden-src"
 say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 fail() { printf '\033[1;31m!! %s\033[0m\n' "$*" >&2; exit 1; }
 
+# curl for the Lume API with its token, kept out of the process arguments.
+lume_curl() {
+  local token="${LUME_API_TOKEN:-}"
+  [ -n "$token" ] || token="$(cat "${LUME_HOME:-$HOME/.lume}/server.token" 2>/dev/null || cat "$HOME/.lume/server.token" 2>/dev/null || true)"
+  curl -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$@"
+}
+
 ip_of() {
-  curl -s -m 8 "http://127.0.0.1:7777/lume/vms/$VM" \
+  lume_curl -s -m 8 "http://127.0.0.1:7777/lume/vms/$VM" \
     | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin).get("ipAddress") or "")' 2>/dev/null
 }
 
@@ -53,9 +63,11 @@ sshpass -p lume scp -q -r -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev
 # The daemons must be their SIGNED .app bundles, because macOS grants screen
 # recording and accessibility to a bundle identity and the golden's TCC seeds
 # target those identities.
-for app in "CuaDriverLocal.app" "Cua Spacesd.app"; do
+for entry in "CuaDriverLocal.app|$CUA_DRIVER_BUNDLE_ID" "Cua Spacesd.app|$CUA_SPACESD_BUNDLE_ID"; do
+  app="${entry%|*}"
   src="$BUNDLE_DIR/$app"
   [ -d "$src" ] || fail "missing $src — point BUNDLE_DIR at the built .app bundles"
+  verify_cua_app "$src" "${entry#*|}" || fail "$src is not a Cua Developer ID build"
   sshpass -p lume scp -q -r -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     "$src" "lume@$IP:/Users/lume/.cua/stage/" || fail "failed to copy $app"
 done
@@ -163,7 +175,7 @@ say "Removing build sources from the image"
 # verify-golden.sh + its manifest go with the sanitizer: both are publish gates
 # that must outlive the staged sources, and the manifest is the image's own
 # record of what it is supposed to contain.
-lume ssh "$VM" "install -m 755 $REMOTE_SRC/sanitize-golden.sh $REMOTE_SRC/verify-golden.sh ~/.cua/ && install -m 644 $REMOTE_SRC/golden-required.txt ~/.cua/ && rm -rf $REMOTE_SRC ~/.cua/stage && rm -f /tmp/cua-build-*.log /tmp/cua-build-*.rc" >/dev/null 2>&1
+lume ssh "$VM" "install -m 755 $REMOTE_SRC/sanitize-golden.sh $REMOTE_SRC/verify-golden.sh ~/.cua/ && install -m 644 $REMOTE_SRC/golden-required.txt $REMOTE_SRC/_verify.sh ~/.cua/ && rm -rf $REMOTE_SRC ~/.cua/stage && rm -f /tmp/cua-build-*.log /tmp/cua-build-*.rc" >/dev/null 2>&1
 
 # MUST be last: strips identity, and fails the build if any remains.
 step "Sanitize (identity + scaffolding)" "~/.cua/sanitize-golden.sh"
@@ -174,7 +186,7 @@ step "Sanitize (identity + scaffolding)" "~/.cua/sanitize-golden.sh"
 step "Verify golden contents" "~/.cua/verify-golden.sh ~/.cua/golden-required.txt"
 
 say "Freezing"
-curl -s -X POST "http://127.0.0.1:7777/lume/vms/$VM/stop" -m 60 >/dev/null 2>&1
+lume_curl -s -X POST "http://127.0.0.1:7777/lume/vms/$VM/stop" -m 60 >/dev/null 2>&1
 for _ in $(seq 1 10); do
   sleep 6
   [ -z "$(ip_of)" ] && break
@@ -187,7 +199,7 @@ done
 if [ -n "$(ip_of)" ]; then
   fail "$VM did not stop. A foreground \`lume run $VM\` still owns it — kill that
 process, then finish by hand:
-  curl -s -X POST http://127.0.0.1:7777/lume/vms/$VM/stop
+  curl -s -X POST -H \"Authorization: Bearer \$(cat ~/.lume/server.token)\" http://127.0.0.1:7777/lume/vms/$VM/stop
   lume set $VM --cpu 8"
 fi
 

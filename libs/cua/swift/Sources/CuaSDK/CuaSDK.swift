@@ -39183,6 +39183,15 @@ public struct SpaceCreateOptions: Equatable, Hashable {
      */
     public var forkable: Bool?
     /**
+     * Whether a local container Space keeps its files when it stops: `keep`
+     * (the default; they are there after `start`, except `/tmp`, which gVisor
+     * keeps in memory) or `discard` (it starts warm and can take memory
+     * checkpoints, and its root filesystem is gone after a stop). Other kinds
+     * keep their disk, and a Space on a cloud or another computer ignores it.
+     * Anything else is an `InvalidArgument`.
+     */
+    public var files: String?
+    /**
      * Build an image first (cached when unchanged), then fork the result.
      * `image` must be unset.
      */
@@ -39349,6 +39358,14 @@ public struct SpaceCreateOptions: Equatable, Hashable {
          * one.
          */forkable: Bool? = nil,
         /**
+         * Whether a local container Space keeps its files when it stops: `keep`
+         * (the default; they are there after `start`, except `/tmp`, which gVisor
+         * keeps in memory) or `discard` (it starts warm and can take memory
+         * checkpoints, and its root filesystem is gone after a stop). Other kinds
+         * keep their disk, and a Space on a cloud or another computer ignores it.
+         * Anything else is an `InvalidArgument`.
+         */files: String? = nil,
+        /**
          * Build an image first (cached when unchanged), then fork the result.
          * `image` must be unset.
          */build: BuildOptions? = nil,
@@ -39425,6 +39442,7 @@ public struct SpaceCreateOptions: Equatable, Hashable {
         self.profile = profile
         self.headless = headless
         self.forkable = forkable
+        self.files = files
         self.build = build
         self.volumes = volumes
         self.network = network
@@ -39475,6 +39493,7 @@ public struct FfiConverterTypeSpaceCreateOptions: FfiConverterRustBuffer {
                 profile: FfiConverterOptionString.read(from: &buf),
                 headless: FfiConverterOptionBool.read(from: &buf),
                 forkable: FfiConverterOptionBool.read(from: &buf),
+                files: FfiConverterOptionString.read(from: &buf),
                 build: FfiConverterOptionTypeBuildOptions.read(from: &buf),
                 volumes: FfiConverterSequenceTypeVolumeMount.read(from: &buf),
                 network: FfiConverterOptionString.read(from: &buf),
@@ -39511,6 +39530,7 @@ public struct FfiConverterTypeSpaceCreateOptions: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.profile, into: &buf)
         FfiConverterOptionBool.write(value.headless, into: &buf)
         FfiConverterOptionBool.write(value.forkable, into: &buf)
+        FfiConverterOptionString.write(value.files, into: &buf)
         FfiConverterOptionTypeBuildOptions.write(value.build, into: &buf)
         FfiConverterSequenceTypeVolumeMount.write(value.volumes, into: &buf)
         FfiConverterOptionString.write(value.network, into: &buf)

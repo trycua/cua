@@ -1,6 +1,6 @@
 # Cua Spaces for iPhone, iPad and Android
 
-React Native (Expo) client for Cua Spaces: your Spaces grouped by computer, each Space as a chat with its agents, approvals with Deny and Allow, and the live desktop one tap away. Design and the reasons for the choices: [`docs/DESIGN.md`](docs/DESIGN.md). Accounts, keys and release setup: [`docs/SETUP.md`](docs/SETUP.md). Licensed FSL-1.1-MIT like the other Cua Spaces apps.
+React Native (Expo) client for Cua Spaces: your Spaces grouped by computer, each Space as a chat with its agents, approvals with Deny and Allow, and the live desktop one tap away. Accounts, keys and release setup: [`docs/SETUP.md`](docs/SETUP.md). Licensed FSL-1.1-MIT like the other Cua Spaces apps.
 
 ## What is real and what is not available yet
 

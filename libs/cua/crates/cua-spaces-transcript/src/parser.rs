@@ -1748,8 +1748,8 @@ fn status_for(result_lines: &[String]) -> ToolCallStatus {
 
 fn dominant_background(frame: &RenderedFrame, row: usize) -> Option<TerminalColor> {
     let mut counts: Vec<(TerminalColor, usize)> = Vec::new();
-    for column in 0..frame.screen.columns {
-        if let Some(background) = frame.screen.get(row, column).attributes.background {
+    for attributes in frame.screen.attributes_for_row(row) {
+        if let Some(background) = attributes.background {
             match counts.iter_mut().find(|(colour, _)| *colour == background) {
                 Some((_, count)) => *count += 1,
                 None => counts.push((background, 1)),

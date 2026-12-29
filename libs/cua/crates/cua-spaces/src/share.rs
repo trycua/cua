@@ -157,6 +157,11 @@ struct Attached {
     /// The account (its id) that listed it, for an automatic one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     account: String,
+    /// The Space it was attached for ([`crate::instance`]): another one
+    /// under the same name gets a machine of its own. Empty in a record
+    /// from before instance ids, which may be of an earlier Space.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    instance: String,
 }
 
 mod publish;
@@ -496,13 +501,11 @@ impl Spaces {
                 .get(&info.id)
                 .map(|a| a.machine.clone())
                 .or_else(|| {
-                    cua_host::provided::load_provided(
-                        &cua_host::Host::new(self.home_dir()).paths().dir,
-                    )
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|p| p.local_space == info.id)
-                    .map(|p| p.relay_machine)
+                    self.provided_now()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|p| p.local_space == info.id)
+                        .map(|p| p.relay_machine)
                 }),
         };
         let Some(machine) = machine else {
@@ -594,11 +597,20 @@ impl Spaces {
             }
         }
         s.require(RELAY_ATTACH_FEATURE)?;
-        let all = self.attached();
-        let machine = match all.get(&canonical) {
-            Some(a) => a.machine.clone(),
-            None => format!("space-{:016x}", rand::random::<u64>()),
-        };
+        let instance = self.instance_id(&id)?;
+        let known = self.attached().remove(&canonical);
+        let mut attached = known.clone().unwrap_or_default();
+        if attached.machine.is_empty() || attached.instance != instance {
+            // Left by an earlier Space of this name, or by one nothing tells
+            // apart from it: that machine goes, with whoever it was shared
+            // with. Listed automatically or by hand carries over.
+            if known.is_some() {
+                let _ = self.release_attached(&canonical).await;
+            }
+            attached.machine = format!("space-{:016x}", rand::random::<u64>());
+            attached.instance = instance;
+        }
+        let machine = attached.machine.clone();
         let host_id = self.own_host_id();
         if wait
             && let Ok(m) = client.machine(&token, &machine).await
@@ -641,7 +653,8 @@ impl Spaces {
                 cua_host::Error::InvalidArgument(m) => Error::invalid(m),
                 other => Error::Relay(other),
             })?;
-        s.spacesd()?
+        if let Err(e) = s
+            .spacesd()?
             .system()
             .attach_relay(cua_proto::env::v1::AttachRelayRequest {
                 relay_url: relay.url.clone(),
@@ -652,11 +665,16 @@ impl Spaces {
                 owner_email: reg.machine.owner.email.clone().unwrap_or_default(),
             })
             .await
-            .map_err(|e| Error::Env(cua_spacesd_client::Error::from(e)))?;
-        // Re-read under the lock: Spaces attach side by side, and a Space
-        // listed before keeps what was recorded about it.
+        {
+            let err = cua_spacesd_client::Error::from(e);
+            if matches!(err, cua_spacesd_client::Error::Transport(_)) {
+                self.forget_stale_connection(&canonical).await;
+            }
+            return Err(Error::Env(err));
+        }
+        // Re-read under the lock: Spaces attach side by side.
         self.update_attached(|all| {
-            all.entry(canonical.clone()).or_default().machine = machine.clone();
+            all.insert(canonical.clone(), attached);
         })?;
         self.audit_share("attach", &canonical, &format!("machine={machine}"));
         // The driver dials out on its own: wait (bounded) until the relay
@@ -845,8 +863,9 @@ impl Spaces {
             .unwrap_or_else(|| canonical.to_string())
     }
 
-    /// The consent prompt, run off the async runtime.
-    async fn confirm_share(&self, reason: String) -> Result<()> {
+    /// Asks the user to confirm `reason` ([`ShareConsent`]), off the async
+    /// runtime. Anything but a yes, nobody to ask included, is an error.
+    pub async fn confirm_share(&self, reason: String) -> Result<()> {
         let consent = self
             .inner
             .share_consent

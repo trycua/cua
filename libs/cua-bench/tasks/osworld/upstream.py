@@ -25,6 +25,7 @@ import hashlib
 import importlib
 import importlib.abc
 import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -44,6 +45,10 @@ ROOT_ENV = "CUA_BENCH_OSWORLD_ROOT"
 
 #: Always shimmed, installed or not (host safety, see the module docstring).
 ALWAYS_SHIM = frozenset({"pyautogui", "pyscreeze", "pymsgbox", "pytweening", "mouseinfo"})
+# Upstream imports these legacy names; ``cua-bench[osworld]`` ships the
+# maintained replacement instead, which has the same API for what OSWorld uses
+# (``PyPDF2.PdfReader``). While desktop_env imports, the old name resolves to it.
+MODULE_ALIASES = {"PyPDF2": "pypdf"}
 
 
 class OSWorldDependencyError(ImportError):
@@ -126,7 +131,8 @@ class _MissingMeta(type):
     def __call__(cls, *a: Any, **k: Any) -> Any:
         raise OSWorldDependencyError(
             f"{cls._cb_name} is unavailable: the OSWorld evaluator needs the "
-            f"{cls._cb_module!r} package (pip install \"cua-bench[osworld]\" or {cls._cb_module})"
+            f"{cls._cb_module!r} package (pip install \"cua-bench[osworld]\" or "
+            f"{MODULE_ALIASES.get(cls._cb_module, cls._cb_module)})"
         )
 
 
@@ -187,11 +193,29 @@ def _imported_by_desktop_env() -> bool:
     return False
 
 
+def _alias_modules() -> dict[str, Any]:
+    """Bind each legacy module name to its replacement when only the
+    replacement is installed. Returns the names bound, to undo afterwards."""
+    bound: dict[str, Any] = {}
+    for old, new in MODULE_ALIASES.items():
+        if old in sys.modules:
+            continue
+        try:
+            if importlib.util.find_spec(old) is not None:
+                continue
+            bound[old] = importlib.import_module(new)
+        except (ImportError, ValueError):
+            continue
+        sys.modules[old] = bound[old]
+    return bound
+
+
 @contextlib.contextmanager
 def _shims() -> Iterator[_ShimFinder]:
     front = _ShimFinder(ALWAYS_SHIM, missing_ok=False)
     back = _ShimFinder(frozenset(), missing_ok=True)
     saved = {n: sys.modules.pop(n) for n in list(sys.modules) if n.split(".")[0] in ALWAYS_SHIM}
+    aliased = _alias_modules()
     sys.meta_path.insert(0, front)
     sys.meta_path.append(back)
     try:
@@ -204,6 +228,9 @@ def _shims() -> Iterator[_ShimFinder]:
             if getattr(sys.modules[n], "__cua_bench_shim__", False):
                 del sys.modules[n]
         sys.modules.update(saved)
+        for old, mod in aliased.items():
+            if sys.modules.get(old) is mod:
+                del sys.modules[old]
 
 
 _LOADED: dict[str, Any] = {}

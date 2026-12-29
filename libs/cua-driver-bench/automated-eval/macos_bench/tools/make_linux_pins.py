@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 import claude_arms as ca  # noqa: E402
+import desktop_runtime as desktop  # noqa: E402
 
 CHECKED_IN = HERE.parent / "pins.json"
 
@@ -35,7 +36,14 @@ def in_checkout(path: Path) -> bool:
     )
 
 
-def build_pins(binary: Path, skills: Path, report: dict, version: str) -> dict:
+def build_pins(
+    binary: Path,
+    skills: Path,
+    report: dict,
+    version: str,
+    *,
+    browser: dict | None = None,
+) -> dict:
     build = report.get("build") or {}
     digest = ca.sha256_file(binary)
     if not report.get("ok"):
@@ -49,7 +57,7 @@ def build_pins(binary: Path, skills: Path, report: dict, version: str) -> dict:
     if not (skills / "SKILL.md").is_file():
         raise SystemExit("skills directory has no SKILL.md")
     tree = ca.sha256_tree(skills)
-    return {
+    pins = {
         "platform": "linux",
         "cua_driver_version": version,
         "cua_driver_version_string": f"cua-driver {version}",
@@ -67,6 +75,9 @@ def build_pins(binary: Path, skills: Path, report: dict, version: str) -> dict:
         },
         "cdb_pack": json.loads(CHECKED_IN.read_text("utf-8"))["cdb_pack"],
     }
+    if browser is not None:
+        pins["browser"] = browser
+    return pins
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -75,6 +86,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cua-skills", type=Path, required=True)
     parser.add_argument("--doctor-json", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--browser-bin",
+        type=Path,
+        default=None,
+        help="Chromium-family browser executable to record (default: CDB_BROWSER_BIN or PATH lookup)",
+    )
     args = parser.parse_args(argv)
     out = args.out.resolve()
     if in_checkout(out):
@@ -86,7 +103,16 @@ def main(argv: list[str] | None = None) -> int:
         [str(args.cua_bin), "--version"], capture_output=True, text=True, timeout=10, check=True
     ).stdout.strip()
     version = version.removeprefix("cua-driver").strip()
-    pins = build_pins(args.cua_bin, args.cua_skills, report, version)
+    if args.browser_bin is not None:
+        browser = desktop.linux_browser_facts(str(args.browser_bin), allow_env=False)
+        if browser is None:
+            raise SystemExit(f"--browser-bin not found or not executable: {args.browser_bin}")
+    else:
+        try:
+            browser = desktop.linux_browser_facts(strict_override=True)
+        except FileNotFoundError as error:
+            raise SystemExit(str(error)) from None
+    pins = build_pins(args.cua_bin, args.cua_skills, report, version, browser=browser)
     text = json.dumps(pins, indent=2) + "\n"
     if out.exists():
         # A resumed session reruns this with the same driver: identical pins are already in place.

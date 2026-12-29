@@ -1,38 +1,33 @@
 {
   "help_lines": [
-    "cross-platform computer-use automation driver",
-    "Usage: cua-driver [SUBCOMMAND] [OPTIONS]",
-    "Subcommands: mcp, list-tools, describe, call, serve, stop, revoke, status, config, telemetry, recording, update, check-update, doctor, diagnose, permissions, autostart, skills, manifest"
+    "Cross-platform computer-use automation driver",
+    "Usage: cua-driver [COMMAND]"
   ],
-  "manifest": {
-    "schema_version": "1",
-    "binary_version_format": "semver",
-    "mcp_args": ["mcp"],
-    "subcommands": {
-      "mcp": [
-        ["--socket", "string"],
-        ["--grant", "repeatable-string"],
-        ["--embedded", "flag"],
-        ["--host-bundle-id", "string"]
-      ],
-      "serve": [
-        ["--socket", "string"],
-        ["--permission-mode", "string"],
-        ["--grant", "repeatable-string"],
-        ["--dangerously-bypass-approvals", "flag"],
-        ["--capability-manifest", "string"],
-        ["--approve-capability-manifest", "flag"],
-        ["--no-permissions-gate", "flag"],
-        ["--embedded", "flag"],
-        ["--host-bundle-id", "string"]
-      ],
-      "call": [
-        ["tool", "positional-string"],
-        ["json-args", "positional-json"],
-        ["--screenshot-out-file", "string"],
-        ["--socket", "string"]
-      ],
-      "manifest": [["--pretty", "flag"]]
-    }
-  }
+  "invocations": [
+    ["serve", "--socket", "driver.sock", "--pid-file", "driver.pid", "--permission-mode", "bounded", "--capability-manifest", "manifest.yaml", "--approve-capability-manifest", "--grant", "existing-profile", "--no-permissions-gate", "--no-automation-prompts", "--no-overlay"],
+    ["serve", "--socket", "driver.sock", "--embedded", "--host-bundle-id", "com.example.host", "--parent-liveness-stdio", "--dangerously-bypass-approvals"],
+    ["mcp"],
+    ["mcp", "--direct"],
+    ["mcp", "--legacy-mcp", "--socket", "driver.sock", "--grant", "existing-profile", "--embedded", "--host-bundle-id", "com.example.host"],
+    ["mcp", "--socket", "driver.sock", "--allow-foreground", "--image-format", "jpeg", "--image-quality", "75"],
+    ["call", "list_apps", "{}", "--screenshot-out-file", "shot.png", "--socket", "driver.sock"],
+    ["stop", "--socket", "driver.sock", "--expected-pid", "1234"],
+    ["status", "--socket", "driver.sock", "--pid-file", "driver.pid"],
+    ["sessions", "list", "--socket", "driver.sock", "--json"],
+    ["revoke", "--all", "--socket", "driver.sock"],
+    ["permissions", "status", "--socket", "driver.sock", "--json"],
+    ["permissions", "grant"],
+    ["doctor", "--json"],
+    ["autostart", "enable"],
+    ["autostart", "disable"],
+    ["autostart", "status"],
+    ["autostart", "kick"],
+    ["kwin-capture", "on"],
+    ["perception", "install"],
+    ["perception", "status", "--json"],
+    ["telemetry", "disable"],
+    ["telemetry", "install-event"],
+    ["dump-docs", "--type", "cli", "--pretty"],
+    ["version"]
+  ]
 }

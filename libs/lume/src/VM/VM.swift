@@ -30,11 +30,6 @@ struct VMDirContext {
     func setDisk(_ size: UInt64) throws {
         try dir.setDisk(size)
     }
-
-    func finalize(to name: String) throws {
-        let vmDir = try home.getVMDirectory(name)
-        try FileManager.default.moveItem(at: dir.dir.url, to: vmDir.dir.url)
-    }
 }
 
 // MARK: - Base VM Class
@@ -74,10 +69,17 @@ class VM {
         (VMVirtualizationServiceContext) throws -> VMVirtualizationService
     private let vncServiceFactory: (VMDirectory) -> VNCService
     private let displayPresenterFactory: @MainActor (DisplayMode, VNCService) -> VMDisplayPresenter
-    /// Resolves the config-file run-lock owner during cross-process `stop`.
+    /// Resolves the run-lock owner during cross-process `stop`.
     // Lifecycle commands may run while the host is under VM boot I/O. Give
     // their one-shot lock lookup more time than list/get's latency-bound probe.
     private let runLockProbe: RunLockProbe = LsofRunLockProbe(timeout: 10)
+    /// The shared resize guard of the run in progress. A rename swaps it for
+    /// the guard of the new name.
+    private var activeRunGuard: FileHandle?
+    /// The directory that hands this run's VNC config to the guest.
+    private var runConfigDirectory: URL?
+    /// Called once `run` holds the VM's run lock, so nothing else runs the VM.
+    var runDidAcquireLock: (@MainActor () -> Void)?
 
     /// Default number of seconds a graceful `stop` waits for the owning process
     /// to exit before escalating to a forced power-off.
@@ -120,6 +122,9 @@ class VM {
     /// Whether this process is running the guest: true from the moment `run`
     /// starts until the guest stops or the run fails.
     var isRunActive: Bool { !sessionCleanedUp }
+
+    /// Whether the guest itself runs, not only the run that starts it.
+    var isGuestRunning: Bool { isRunActive && virtualizationService?.state == .running }
 
     /// The network mode of the run in progress (the run's override, or the
     /// VM's configured mode), while it runs.
@@ -203,7 +208,8 @@ class VM {
             macAddress: macAddress,
             savedState: vmDirContext.dir.hasSavedState(),
             vsock: vsockSession.map { _ in true },
-            forwards: vsockSession.flatMap { $0.agent ? $0.forwards : nil }
+            forwards: vsockSession.flatMap { $0.agent ? $0.forwards : nil },
+            createdAt: vmDirContext.dir.creationTimestamp()
         )
     }
 
@@ -224,13 +230,16 @@ class VM {
 
     func run(
         displayMode: DisplayMode = .vnc, sharedDirectories: [SharedDirectory], mount: Path?,
-        vncPort: Int = 0, vncPassword: String? = nil, recoveryMode: Bool = false,
+        vncPort: Int = 0, vncPassword: String? = nil, vncListen: VNCListen = .loopback,
+        recoveryMode: Bool = false,
         usbMassStoragePaths: [Path]? = nil, additionalDiskPaths: [Path]? = nil,
         networkMode: NetworkMode? = nil, clipboard: Bool = false,
         vncPolicy: VNCPolicy = .enabled, forwards: [UInt16] = [],
         hostDevices: HostDeviceOptions = .all,
-        guestTimePort: UInt32? = nil
+        guestTimePort: UInt32? = nil,
+        vsockUnixForwards: [VsockUnixForward] = []
     ) async throws {
+        try VsockUnixForward.validate(vsockUnixForwards, guestTimePort: guestTimePort)
         // Defense in depth: the CLI and the controller reject these combinations
         // first, but no caller may reach a VNC-dependent path with VNC disabled.
         try hostDevices.validate(clipboardSync: clipboard)
@@ -238,17 +247,19 @@ class VM {
             policy: vncPolicy,
             displayMode: displayMode,
             vncPort: vncPort,
-            vncPassword: vncPassword
+            vncPassword: vncPassword,
+            vncListen: vncListen
         ) {
             throw VMError.vncDisabledConflict(option)
         }
 
         guard let resizeGuard = try vmDirContext.dir.tryAcquireResizeGuard(exclusive: false) else {
-            throw DiskResizeError.resizeInProgress(vmDirContext.name)
+            throw vmDirContext.dir.contentionError()
         }
+        var ownsRun = false
         defer {
-            flock(resizeGuard.fileDescriptor, LOCK_UN)
-            try? resizeGuard.close()
+            LockFile.release(ownsRun ? activeRunGuard ?? resizeGuard : resizeGuard)
+            if ownsRun { activeRunGuard = nil }
         }
         Logger.info(
             "VM.run method called",
@@ -278,32 +289,22 @@ class VM {
             throw DiskResizeError.resizeInProgress(vmDirContext.name)
         }
 
-        // Try to acquire lock on config file
-        Logger.info(
-            "Attempting to acquire lock on config file",
-            metadata: [
-                "path": vmDirContext.dir.configPath.path,
-                "name": vmDirContext.name,
-            ])
-        let fileHandle = try FileHandle(forWritingTo: vmDirContext.dir.configPath.url)
-
-        if flock(fileHandle.fileDescriptor, LOCK_EX | LOCK_NB) != 0 {
-            try? fileHandle.close()
+        guard let runLock = try vmDirContext.dir.tryAcquireRunLock() else {
             Logger.error(
                 "VM already running (failed to acquire lock)", metadata: ["name": vmDirContext.name]
             )
 
             throw VMError.alreadyRunning(vmDirContext.name)
         }
-        Logger.info("Successfully acquired lock", metadata: ["name": vmDirContext.name])
-        defer {
-            flock(fileHandle.fileDescriptor, LOCK_UN)
-            try? fileHandle.close()
-        }
+        Logger.info("Successfully acquired the run lock", metadata: ["name": vmDirContext.name])
+        defer { runLock.release() }
         guard let owner = RunOwner.current() else { throw VMError.unsafeOwner(vmDirContext.name) }
         try owner.save(vmDirContext.dir.runOwnerURL)
         defer { owner.remove(vmDirContext.dir.runOwnerURL) }
+        ownsRun = true
+        activeRunGuard = resizeGuard
         sessionCleanedUp = false
+        runDidAcquireLock?()
         activeVNCPolicy = vncPolicy
         activeNoVNCSession = nil
         activeSharedDirectories = sharedDirectories
@@ -325,21 +326,12 @@ class VM {
             // the VNC port/password at boot.  The directory is created empty now
             // and populated after the VNC server starts (VirtioFS exposes live
             // host directory contents, so the guest will see the file once written).
-            let lumeConfigDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("lume-config-\(vmDirContext.name)")
-            // Remove stale vnc.env from a previous run so the guest doesn't
-            // read outdated port/password before the new file is written. A
-            // VNC-disabled run does the same removal so nothing left by an
-            // earlier VNC-enabled run of this VM can leak into the guest.
-            try? FileManager.default.removeItem(
-                at: lumeConfigDir.appendingPathComponent("vnc.env"))
             var allSharedDirectories = sharedDirectories
             if vncPolicy.isEnabled {
-                try? FileManager.default.createDirectory(
-                    at: lumeConfigDir, withIntermediateDirectories: true)
+                let directory = try RunConfigDirectory.create()
+                runConfigDirectory = directory
                 allSharedDirectories.append(
-                    SharedDirectory(
-                        hostPath: lumeConfigDir.path, tag: "lume-config", readOnly: true))
+                    SharedDirectory(hostPath: directory.path, tag: "lume-config", readOnly: true))
             }
 
             Logger.info(
@@ -363,6 +355,7 @@ class VM {
             activeSocketDevice = Self.usesSocketDevice(
                 forwards: forwards,
                 guestTimePort: guestTimePort,
+                vsockUnixForwards: vsockUnixForwards,
                 hasSavedState: !recoveryMode && vmDirContext.dir.hasSavedState(),
                 savedStateHasVsock: vmDirContext.dir.savedStateHasVsock())
             config.socketDevice = activeSocketDevice
@@ -376,6 +369,15 @@ class VM {
                 } else {
                     Logger.info(
                         "The saved state has no virtio socket device; resuming without the guest time service",
+                        metadata: ["name": vmDirContext.name])
+                }
+            }
+            if !vsockUnixForwards.isEmpty {
+                if activeSocketDevice {
+                    config.vsockUnixForwards = vsockUnixForwards
+                } else {
+                    Logger.info(
+                        "The saved state has no virtio socket device; resuming without the --vsock-unix forwards",
                         metadata: ["name": vmDirContext.name])
                 }
             }
@@ -427,7 +429,8 @@ class VM {
                         "port": "\(vncPort)",
                     ])
                 let url = try await setupSession(
-                    port: vncPort, password: vncPassword, sharedDirectories: sharedDirectories)
+                    port: vncPort, password: vncPassword, listen: vncListen,
+                    sharedDirectories: sharedDirectories)
                 vncInfo = url
 
                 // URL format: vnc://:password@host:port — URLComponents needs http:// to parse correctly.
@@ -437,14 +440,17 @@ class VM {
                     vncPortValue = port
                     vncPasswordValue = components.password ?? ""
                     let envContent = "VNC_PORT=\(port)\nVNC_PASSWORD=\(vncPasswordValue!)\n"
-                    try? envContent.write(
-                        to: lumeConfigDir.appendingPathComponent("vnc.env"),
-                        atomically: true, encoding: .utf8)
-                    Logger.info("Wrote VNC config to shared directory", metadata: [
-                        "port": "\(port)", "path": lumeConfigDir.path])
+                    if let runConfigDirectory {
+                        Self.shareVNCConfig(envContent, in: runConfigDirectory)
+                        Logger.info("Wrote VNC config to shared directory", metadata: [
+                            "port": "\(port)", "path": runConfigDirectory.path])
+                    }
                 }
                 Logger.info(
-                    "VNC setup successful", metadata: ["name": vmDirContext.name, "vncInfo": url])
+                    "VNC setup successful",
+                    metadata: [
+                        "name": vmDirContext.name, "port": vncPortValue.map(String.init) ?? "-",
+                    ])
             } else {
                 vncInfo = nil
                 // No listener, no credentials, no vnc.env. The session marker
@@ -854,6 +860,7 @@ class VM {
             if service.state == .running || service.state == .paused {
                 try? await service.stop()
             }
+            service.stopVsockServices()
             let fresh = try virtualizationServiceFactory(config)
             virtualizationService = fresh
             try await fresh.start()
@@ -941,6 +948,7 @@ class VM {
         vsockForwarder?.stop()
         vsockForwarder = nil
         vmDirContext.dir.clearVsockSession()
+        virtualizationService?.stopVsockServices()
         if !activeVNCPolicy.isEnabled {
             // No VNC service owns this run's marker, so drop it here. Doing it
             // unconditionally also covers a failed start that never booted.
@@ -948,6 +956,19 @@ class VM {
             activeNoVNCSession = nil
         }
         virtualizationService = nil
+        if let runConfigDirectory {
+            try? FileManager.default.removeItem(at: runConfigDirectory)
+        }
+        runConfigDirectory = nil
+    }
+
+    /// Waits (bounded) until a run whose guest stopped has returned and
+    /// released its locks, so the VM can be changed, copied or run again.
+    func waitForRunToEnd(timeout: TimeInterval = 10) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while activeRunGuard != nil && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
     }
 
     @MainActor
@@ -958,7 +979,7 @@ class VM {
     /// Stops the VM.
     ///
     /// When this process owns the running VM, the framework stops it directly.
-    /// Otherwise `stop` resolves the process holding the config-file run lock
+    /// Otherwise `stop` resolves the process holding the run lock
     /// (typically a detached `lume run`) and signals it: by default it requests
     /// a graceful shutdown and waits up to `timeout` seconds before escalating to
     /// a forced power-off. `force` skips the graceful phase and powers the VM off
@@ -996,19 +1017,18 @@ class VM {
                         "name": vmDirContext.name,
                         "error": error.localizedDescription,
                     ])
-                // Fall through to process termination
+                // The run lives in this process, so there is no other process
+                // to signal. Unless the guest is gone anyway, it still runs.
+                guard service.state == .stopped || service.state == .error else { throw error }
+                await cleanupSession()
+                return
             }
         }
 
         Logger.info(
-            "Resolving process holding the config-file run lock",
-            metadata: [
-                "path": vmDirContext.dir.configPath.path,
-                "name": vmDirContext.name,
-            ])
+            "Resolving process holding the run lock", metadata: ["name": vmDirContext.name])
         let owner = RunOwner.load(vmDirContext.dir.runOwnerURL)
-        if RunOwner.lockHeld(vmDirContext.dir.configPath.url) == false,
-            owner?.matches != true {
+        if vmDirContext.dir.heldRunLock() == nil, owner?.matches != true {
             throw VMError.notRunning(vmDirContext.name)
         }
         guard let owner, verifiedOwner(owner) else {
@@ -1017,7 +1037,7 @@ class VM {
         let pid = owner.pid
 
         Logger.info(
-            "Found process \(pid) holding lock on config file",
+            "Found process \(pid) holding the run lock",
             metadata: ["name": vmDirContext.name])
 
         // A `lume serve` may host other VMs too: a signal would end the server
@@ -1065,6 +1085,28 @@ class VM {
         try await forcePowerOff(owner: owner, graceful: true)
     }
 
+    /// The `POST /lume/vms/:name/stop` that asks a `lume serve` on `port` to
+    /// stop a VM, carrying the server's API `token`.
+    nonisolated static func serverStopRequest(
+        name: String, storage: String?, port: UInt16, force: Bool, timeout: TimeInterval,
+        token: String?
+    ) throws -> URLRequest {
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        guard let url = URL(string: "http://127.0.0.1:\(port)/lume/vms/\(encoded)/stop") else {
+            throw VMError.internalError("Invalid lume serve URL for port \(port)")
+        }
+        var body: [String: Any] = ["force": force, "timeout": timeout]
+        if let storage { body["storage"] = storage }
+        var request = URLRequest(url: url, timeoutInterval: max(timeout, 0) + 30)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
     /// Stops this VM through the `lume serve` (process `pid`, API on `port`)
     /// that runs it, leaving the server and its other VMs running.
     @MainActor
@@ -1074,18 +1116,9 @@ class VM {
         Logger.info(
             "VM runs in lume serve; asking the server to stop it",
             metadata: ["name": vmDirContext.name, "pid": "\(pid)", "port": "\(port)"])
-        let name =
-            vmDirContext.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
-            ?? vmDirContext.name
-        guard let url = URL(string: "http://127.0.0.1:\(port)/lume/vms/\(name)/stop") else {
-            throw VMError.internalError("Invalid lume serve URL for port \(port)")
-        }
-        var body: [String: Any] = ["force": force, "timeout": timeout]
-        if let storage = vmDirContext.storage { body["storage"] = storage }
-        var request = URLRequest(url: url, timeoutInterval: max(timeout, 0) + 30)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let request = try Self.serverStopRequest(
+            name: vmDirContext.name, storage: vmDirContext.storage, port: port, force: force,
+            timeout: timeout, token: ServerToken.forClient())
         let data: Data
         let response: URLResponse
         do {
@@ -1124,7 +1157,7 @@ class VM {
     @MainActor
     private func forcePowerOff(owner: RunOwner, graceful: Bool) async throws {
         if graceful && (!owner.matches || RunOwner.load(vmDirContext.dir.runOwnerURL) == nil
-            || RunOwner.lockHeld(vmDirContext.dir.configPath.url) == false) {
+            || vmDirContext.dir.heldRunLock() == nil) {
             finalizeCrossProcessStop()
             return
         }
@@ -1155,18 +1188,35 @@ class VM {
     private func finalizeCrossProcessStop() {
         virtualizationService = nil
         vncService.stop()
+        // A process that was killed could not remove its own.
+        RunConfigDirectory.removeStale()
     }
 
     private func verifiedOwner(_ owner: RunOwner) -> Bool {
-        owner.verified(record: vmDirContext.dir.runOwnerURL,
-            config: vmDirContext.dir.configPath.url, probe: runLockProbe)
+        guard let lock = vmDirContext.dir.heldRunLock() else { return false }
+        return owner.verified(
+            record: vmDirContext.dir.runOwnerURL, lock: lock.url, probe: runLockProbe)
     }
 
     // MARK: - Resource Management
 
+    /// Applies `change` to the VM's configuration on disk. Every settings
+    /// change goes through here: it has exclusive use of the VM, so it is
+    /// refused from the moment a run begins, whether or not the guest answers
+    /// on the network yet, and never overwrites another process's change.
+    func updateConfig(_ change: (inout VMConfig) throws -> Void) throws {
+        let dir = vmDirContext.dir
+        try dir.withExclusiveUse(running: VMError.alreadyRunning(name)) {
+            // A VM that is being set up has no configuration file yet.
+            var config = dir.configPath.exists() ? try dir.loadConfig() : vmDirContext.config
+            try change(&config)
+            try dir.saveConfig(config)
+            vmDirContext.config = config
+        }
+    }
+
     func updateVMConfig(vmConfig: VMConfig) throws {
-        vmDirContext.config = vmConfig
-        try vmDirContext.saveConfig()
+        try updateConfig { $0 = vmConfig }
     }
 
     private func getDiskSize() throws -> DiskSize {
@@ -1185,31 +1235,21 @@ class VM {
     }
 
     func setCpuCount(_ newCpuCount: Int) throws {
-        guard !isRunning else {
-            throw VMError.alreadyRunning(vmDirContext.name)
-        }
-        vmDirContext.config.setCpuCount(newCpuCount)
-        try vmDirContext.saveConfig()
+        try updateConfig { $0.setCpuCount(newCpuCount) }
     }
 
     func setMemorySize(_ newMemorySize: UInt64) throws {
-        guard !isRunning else {
-            throw VMError.alreadyRunning(vmDirContext.name)
-        }
-        vmDirContext.config.setMemorySize(newMemorySize)
-        try vmDirContext.saveConfig()
+        try updateConfig { $0.setMemorySize(newMemorySize) }
     }
 
     /// Grow-only truncate of the raw image plus a config update. Used for
     /// initial provisioning and for the Linux plain-grow path. macOS user
     /// resizes go through `resizeDiskSafely` instead.
     func setDiskSize(_ newDiskSize: UInt64) throws {
-        guard !isRunning else {
-            throw VMError.alreadyRunning(vmDirContext.name)
+        try updateConfig {
+            try vmDirContext.setDisk(newDiskSize)  // throws on shrink / IO failure
+            $0.setDiskSize(newDiskSize)
         }
-        try vmDirContext.setDisk(newDiskSize)  // throws on shrink / IO failure
-        vmDirContext.config.setDiskSize(newDiskSize)
-        try vmDirContext.saveConfig()
     }
 
     /// User-initiated disk resize entry point. For macOS guests this runs the
@@ -1217,7 +1257,7 @@ class VM {
     /// grow the APFS container). For other guests it grows the image only;
     /// in-guest `growpart`/`resize2fs` is still required.
     func resizeDiskSafely(to newSize: UInt64, options: DiskResizeOptions) throws {
-        guard !isRunning else {
+        guard vmDirContext.dir.heldRunLock() == nil else {
             throw DiskResizeError.vmRunning(vmDirContext.name)
         }
         if vmDirContext.config.os.lowercased() == "macos" {
@@ -1235,36 +1275,16 @@ class VM {
         }
     }
 
-    func setDisplay(_ newDisplay: String) throws {
-        guard !isRunning else {
-            throw VMError.alreadyRunning(vmDirContext.name)
-        }
-        guard let display: VMDisplayResolution = VMDisplayResolution(string: newDisplay) else {
-            throw VMError.invalidDisplayResolution(newDisplay)
-        }
-        vmDirContext.config.setDisplay(display)
-        try vmDirContext.saveConfig()
-    }
-
-    func setHardwareModel(_ newHardwareModel: Data) throws {
-        guard !isRunning else {
-            throw VMError.alreadyRunning(vmDirContext.name)
-        }
-        vmDirContext.config.setHardwareModel(newHardwareModel)
-        try vmDirContext.saveConfig()
-    }
-
-    func setMachineIdentifier(_ newMachineIdentifier: Data) throws {
-        guard !isRunning else {
-            throw VMError.alreadyRunning(vmDirContext.name)
-        }
-        vmDirContext.config.setMachineIdentifier(newMachineIdentifier)
-        try vmDirContext.saveConfig()
-    }
-
     /// Points this VM at its directory's new place after a rename (the
-    /// directory was moved; a running guest keeps its open files).
-    func relocate(to dir: VMDirectory) {
+    /// directory was moved; a running guest keeps its open files). The run
+    /// takes over `guardHandle`, the shared resize guard of the new name.
+    func relocate(to dir: VMDirectory, guardHandle: FileHandle) {
+        if let previous = activeRunGuard {
+            activeRunGuard = guardHandle
+            LockFile.release(previous)
+        } else {
+            LockFile.release(guardHandle)
+        }
         var moved = VMDirContext(
             dir: dir, config: vmDirContext.config, home: vmDirContext.home,
             storage: vmDirContext.storage)
@@ -1278,31 +1298,36 @@ class VM {
     /// address and (macOS) machine identifier, dropping that state: used
     /// when another running VM already has the state's MAC address (two
     /// clones of one saved state), so this one boots as a machine of its
-    /// own instead of colliding on the network. The usual `isRunning` check
-    /// is skipped on purpose: it looks the MAC address up, and that address
-    /// is the other VM's.
+    /// own instead of colliding on the network.
     func dropSavedStateForNewIdentity() throws {
-        vmDirContext.dir.discardSavedState()
-        vmDirContext.config.setMacAddress(VZMACAddress.randomLocallyAdministered().string)
-        if getOSType().caseInsensitiveCompare("macOS") == .orderedSame {
-            vmDirContext.config.setMachineIdentifier(
-                DarwinVirtualizationService.generateMachineIdentifier())
+        try updateConfig {
+            vmDirContext.dir.discardSavedState()
+            $0.setMacAddress(VZMACAddress.randomLocallyAdministered().string)
+            if getOSType().caseInsensitiveCompare("macOS") == .orderedSame {
+                $0.setMachineIdentifier(DarwinVirtualizationService.generateMachineIdentifier())
+            }
         }
-        try vmDirContext.saveConfig()
     }
 
     func setMacAddress(_ newMacAddress: String) throws {
-        guard !isRunning else {
-            throw VMError.alreadyRunning(vmDirContext.name)
-        }
-        vmDirContext.config.setMacAddress(newMacAddress)
-        try vmDirContext.saveConfig()
+        try updateConfig { $0.setMacAddress(newMacAddress) }
     }
 
     // MARK: - VNC Management
 
     func getVNCUrl() -> String? {
         return vncService.url
+    }
+
+    /// Best effort: the guest can also receive the config over SSH.
+    private static func shareVNCConfig(_ content: String, in directory: URL) {
+        do {
+            try PrivateFile.write(Data(content.utf8), to: directory.appendingPathComponent("vnc.env"))
+        } catch {
+            Logger.warning(
+                "Could not write the VNC config to the shared directory",
+                metadata: ["path": directory.path, "error": error.localizedDescription])
+        }
     }
 
     /// Best-effort write of VNC config into the VM via SSH.
@@ -1313,8 +1338,10 @@ class VM {
     nonisolated static func writeVNCConfigViaSSH(
         vmName: String, storage: String?, port: Int, password: String
     ) async {
-        let envContent = "VNC_PORT=\(port)\nVNC_PASSWORD=\(password)"
-        let command = "echo '\(envContent)' > ~/.vnc.env"
+        // The password goes over stdin: ssh's arguments are readable by every
+        // local user, and the remote command by every guest user.
+        let envContent = Data("VNC_PORT=\(port)\nVNC_PASSWORD=\(password)\n".utf8)
+        let command = "umask 077; cat > ~/.vnc.env && chmod 600 ~/.vnc.env"
 
         for _ in 1...6 {
             do {
@@ -1330,7 +1357,8 @@ class VM {
                 }
 
                 let client = SystemSSHClient(host: ip, port: 22, user: "lume", password: "lume")
-                let result = try client.execute(command: command, timeout: 10)
+                let result = try client.execute(
+                    command: command, standardInput: envContent, timeout: 10)
                 if result.exitCode == 0 {
                     Logger.info("Wrote VNC config to VM via SSH", metadata: [
                         "name": vmName, "port": "\(port)"])
@@ -1346,7 +1374,9 @@ class VM {
     }
 
     /// Sets up the VNC service and returns the VNC URL
-    private func startVNCService(port: Int = 0, password: String? = nil) async throws -> String {
+    private func startVNCService(
+        port: Int = 0, password: String? = nil, listen: VNCListen = .loopback
+    ) async throws -> String {
         guard let service = virtualizationService else {
             throw VMError.internalError("Virtualization service not initialized")
         }
@@ -1354,6 +1384,7 @@ class VM {
         try await vncService.start(
             port: port,
             password: password,
+            listen: listen,
             virtualMachine: service.displayVirtualMachine
         )
 
@@ -1386,7 +1417,7 @@ class VM {
     ///
     /// There is no URL or port to record, so the marker carries this process's
     /// PID and start time. `get`/`list` in another process treat the VM as
-    /// running only after proving that PID still holds the config-file run lock.
+    /// running only after proving that PID still holds the run lock.
     private func saveNoVNCSessionData(sharedDirectories: [SharedDirectory]) {
         let session = VNCSession.vncDisabled(
             pid: activeNoVNCSession?.pid ?? getpid(),
@@ -1411,10 +1442,11 @@ class VM {
 
     /// Main session setup method that handles VNC and persists session data
     private func setupSession(
-        port: Int = 0, password: String? = nil, sharedDirectories: [SharedDirectory] = []
+        port: Int = 0, password: String? = nil, listen: VNCListen = .loopback,
+        sharedDirectories: [SharedDirectory] = []
     ) async throws -> String {
         // Start the VNC service and get the URL
-        let url = try await startVNCService(port: port, password: password)
+        let url = try await startVNCService(port: port, password: password, listen: listen)
 
         // Save the session data
         saveSessionData(url: url, sharedDirectories: sharedDirectories)
@@ -1490,14 +1522,15 @@ class VM {
 
     /// Whether the VM gets a virtio socket device. A resume follows the saved
     /// state, which restores only into the devices it was saved with, whatever
-    /// this run asks for; a cold boot gets one for `forwards` or a guest time
-    /// service.
+    /// this run asks for; a cold boot gets one for `forwards`, a guest time
+    /// service or a `--vsock-unix` mapping.
     nonisolated static func usesSocketDevice(
         forwards: [UInt16], guestTimePort: UInt32? = nil,
+        vsockUnixForwards: [VsockUnixForward] = [],
         hasSavedState: Bool, savedStateHasVsock: Bool
     ) -> Bool {
         if hasSavedState { return savedStateHasVsock }
-        return !forwards.isEmpty || guestTimePort != nil
+        return !forwards.isEmpty || guestTimePort != nil || !vsockUnixForwards.isEmpty
     }
 
     /// Publishes `forwards` on host loopback ports through the guest agent
@@ -1555,6 +1588,9 @@ class VM {
 
         // Use provided networkMode, falling back to config value
         let effectiveNetworkMode = networkMode ?? vmDirContext.config.networkMode
+        // A stored gateway came from an image or an edited config, not from
+        // the user's choice for this run.
+        if networkMode == nil { try effectiveNetworkMode.checkStorable() }
 
         return VMVirtualizationServiceContext(
             cpuCount: cpuCount,
@@ -1630,127 +1666,8 @@ class VM {
     // MARK: - Finalization
 
     /// Post-installation step to move the VM directory to the home directory
-    func finalize(to name: String, home: Home, storage: String? = nil) throws {
-        let vmDir = try home.getVMDirectory(name, storage: storage)
-        try FileManager.default.moveItem(at: vmDirContext.dir.dir.url, to: vmDir.dir.url)
-    }
-
-    // Method to run VM with additional USB mass storage devices
-    func runWithUSBStorage(
-        noDisplay: Bool, sharedDirectories: [SharedDirectory], mount: Path?, vncPort: Int = 0,
-        recoveryMode: Bool = false, usbImagePaths: [Path]
-    ) async throws {
-        guard vmDirContext.initialized else {
-            throw VMError.notInitialized(vmDirContext.name)
-        }
-
-        guard let cpuCount = vmDirContext.config.cpuCount,
-            let memorySize = vmDirContext.config.memorySize
-        else {
-            throw VMError.notInitialized(vmDirContext.name)
-        }
-
-        // Try to acquire lock on config file
-        let fileHandle = try FileHandle(forWritingTo: vmDirContext.dir.configPath.url)
-        guard flock(fileHandle.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
-            try? fileHandle.close()
-            throw VMError.alreadyRunning(vmDirContext.name)
-        }
-
-        defer {
-            flock(fileHandle.fileDescriptor, LOCK_UN)
-            try? fileHandle.close()
-        }
-        guard let owner = RunOwner.current() else { throw VMError.unsafeOwner(vmDirContext.name) }
-        try owner.save(vmDirContext.dir.runOwnerURL)
-        defer { owner.remove(vmDirContext.dir.runOwnerURL) }
-
-        Logger.info(
-            "Running VM with USB storage devices",
-            metadata: [
-                "cpuCount": "\(cpuCount)",
-                "memorySize": "\(memorySize)",
-                "diskSize": "\(vmDirContext.config.diskSize ?? 0)",
-                "usbImageCount": "\(usbImagePaths.count)",
-                "recoveryMode": "\(recoveryMode)",
-            ])
-
-        // Create and configure the VM
-        do {
-            // Create lume-config shared directory for VNC discovery
-            let lumeConfigDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("lume-config-\(vmDirContext.name)")
-            try? FileManager.default.createDirectory(at: lumeConfigDir, withIntermediateDirectories: true)
-            try? FileManager.default.removeItem(
-                at: lumeConfigDir.appendingPathComponent("vnc.env"))
-            let lumeConfigSharedDir = SharedDirectory(
-                hostPath: lumeConfigDir.path, tag: "lume-config", readOnly: true)
-            var allSharedDirectories = sharedDirectories
-            allSharedDirectories.append(lumeConfigSharedDir)
-
-            let config = try createVMVirtualizationServiceContext(
-                cpuCount: cpuCount,
-                memorySize: memorySize,
-                display: vmDirContext.config.display.string,
-                sharedDirectories: allSharedDirectories,
-                mount: mount,
-                recoveryMode: recoveryMode,
-                usbMassStoragePaths: usbImagePaths
-            )
-            virtualizationService = try virtualizationServiceFactory(config)
-
-            let vncInfo = try await setupSession(
-                port: vncPort, sharedDirectories: sharedDirectories)
-            Logger.info("VNC info", metadata: ["vncInfo": vncInfo])
-
-            // Write VNC config to shared directory for guest discovery
-            var vncPortValue: Int?
-            var vncPasswordValue: String?
-            if let components = URLComponents(string: vncInfo.replacingOccurrences(of: "vnc://", with: "http://")),
-               let port = components.port {
-                vncPortValue = port
-                vncPasswordValue = components.password ?? ""
-                let envContent = "VNC_PORT=\(port)\nVNC_PASSWORD=\(vncPasswordValue!)\n"
-                try? envContent.write(
-                    to: lumeConfigDir.appendingPathComponent("vnc.env"),
-                    atomically: true, encoding: .utf8)
-            }
-
-            // Start the VM
-            guard let service = virtualizationService else {
-                throw VMError.internalError("Virtualization service not initialized")
-            }
-            try await service.start()
-
-            if !noDisplay {
-                await waitForVisibleFramebufferBeforeOpeningClient()
-                Logger.info("Starting VNC session", metadata: ["name": vmDirContext.name])
-                try await vncService.openClient(url: vncInfo)
-            }
-
-            // Write VNC config into VM via SSH (background task)
-            if let port = vncPortValue, let password = vncPasswordValue {
-                let vmName = vmDirContext.name
-                let storage = vmDirContext.storage
-                Task.detached {
-                    await VM.writeVNCConfigViaSSH(
-                        vmName: vmName, storage: storage, port: port, password: password)
-                }
-            }
-
-            while true {
-                try await Task.sleep(nanoseconds: UInt64(1e9))
-            }
-        } catch {
-            Logger.error(
-                "Failed to create/start VM with USB storage",
-                metadata: [
-                    "error": "\(error)",
-                    "errorType": "\(type(of: error))",
-                ])
-            virtualizationService = nil
-            vncService.stop()
-            throw error
-        }
+    /// Moves the finished VM into the directory created for it.
+    func finalize(to created: CreatedVMDirectory) throws {
+        try created.replace(with: vmDirContext.dir.dir.url)
     }
 }

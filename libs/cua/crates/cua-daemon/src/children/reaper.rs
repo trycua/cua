@@ -82,11 +82,12 @@ impl Memory {
             .unwrap_or_default()
     }
 
-    /// Saves it.
+    /// Saves it under an existing `home` directory without recreating a
+    /// deleted `home`.
     pub fn save(&self, home: &Path) -> std::io::Result<()> {
         let p = Self::path(home);
         if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
+            super::ensure_spawn_dir(d)?;
         }
         let tmp = p.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
@@ -262,5 +263,15 @@ mod tests {
             )["local:c"],
             Verdict::End { .. }
         ));
+    }
+
+    #[test]
+    fn save_does_not_recreate_a_deleted_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        let missing_home = env.join("home").join("spaces");
+        let err = Memory::default().save(&missing_home).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!env.exists());
     }
 }

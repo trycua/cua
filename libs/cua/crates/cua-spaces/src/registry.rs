@@ -117,6 +117,14 @@ pub struct SpaceMeta {
     /// attach, once.
     #[serde(default, skip_serializing_if = "is_false")]
     pub volume_legacy: bool,
+    /// Which Space this is, for what must never pass to another one (its
+    /// Keyvault grants, rules and deliveries): 128 random bits, never made
+    /// from its name or address ([`crate::Spaces::instance_id`]). Dropped
+    /// with the record, so a Space added again at the same address has
+    /// another. Empty for a local Space (its sandbox's own record holds it)
+    /// and for one that was not asked for yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_id: String,
     /// Whether the Space gets a Volume folder ([`VolumeSetting`]).
     #[serde(default, skip_serializing_if = "VolumeSetting::is_own")]
     pub volume: VolumeSetting,
@@ -243,6 +251,16 @@ impl RelaySetting {
     }
 }
 
+/// Whether a create keeps its Space off the account: its `relay` option, or
+/// the label that says the same.
+pub(crate) fn asks_relay_off(create: &crate::SpaceCreate) -> bool {
+    create.relay == Some(false)
+        || create
+            .labels
+            .get(RELAY_LABEL)
+            .is_some_and(|v| RelaySetting::parse(v).is_ok_and(|s| !s.is_on()))
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -357,6 +375,51 @@ impl std::fmt::Debug for Credential {
     }
 }
 
+/// What [`Registry::saved_network`] found about a Space, kept by the hotspot
+/// that asks: a Space may have no rules of its own (the default applies),
+/// but rules that were there and are gone are not the default.
+#[cfg(feature = "spaces-hotspot")]
+#[derive(Debug, Default)]
+pub(crate) struct SavedSeen {
+    /// `space-meta.json` exists.
+    file: bool,
+    /// The Space has a [`SpaceMeta`].
+    record: bool,
+    /// The record has network rules. A change replaces them, never drops
+    /// them; a record made again after its loss has none.
+    rules: bool,
+    /// [`SpaceMeta::uid`]: another one is another Space of that name.
+    uid: String,
+    /// The Space is in `spaces.json`.
+    listed: bool,
+}
+
+/// What [`SavedSeen`] had and a later read has not.
+#[cfg(feature = "spaces-hotspot")]
+enum Lost {
+    File,
+    Record,
+    Space,
+}
+
+#[cfg(feature = "spaces-hotspot")]
+impl SavedSeen {
+    fn lost(&self, now: &SavedSeen) -> Option<Lost> {
+        if self.file && !now.file {
+            Some(Lost::File)
+        } else if self.listed && !now.listed {
+            Some(Lost::Space)
+        } else if (self.record && !now.record)
+            || (self.rules && !now.rules)
+            || (!self.uid.is_empty() && self.uid != now.uid)
+        {
+            Some(Lost::Record)
+        } else {
+            None
+        }
+    }
+}
+
 /// The registry on disk.
 #[derive(Debug)]
 pub struct Registry {
@@ -425,12 +488,71 @@ impl Registry {
     /// What is kept about every Space ([`SpaceMeta`]), by canonical id.
     pub fn all_meta(&self) -> BTreeMap<String, SpaceMeta> {
         let _g = self.lock.lock().expect("registry lock");
-        self.read_meta()
+        self.read_meta().unwrap_or_default()
+    }
+
+    /// The network settings saved for one Space (any accepted spelling of
+    /// its id), or why there are none to trust: they can't be read, `seen`
+    /// had more of them ([`SavedSeen`]), or a Space of this computer, whose
+    /// create and start both save them, has none. `seen` then holds this
+    /// read too.
+    #[cfg(feature = "spaces-hotspot")]
+    pub(crate) fn saved_network(
+        &self,
+        id: &str,
+        seen: &Mutex<SavedSeen>,
+    ) -> Result<crate::network::NetworkSettings> {
+        let id = crate::id::canonical_id(id);
+        // Held across the read, so an older read never follows a newer one.
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let (all, spaces) = {
+            let _g = self.lock.lock().expect("registry lock");
+            // In this order: `remove` drops the record before the entry.
+            (self.read_meta_file()?, self.read_spaces()?)
+        };
+        let file = all.is_some();
+        let meta = all.and_then(|mut all| all.remove(&id));
+        let now = SavedSeen {
+            file,
+            record: meta.is_some(),
+            rules: meta
+                .as_ref()
+                .is_some_and(|m| m.network.is_some() || !m.egress.is_empty()),
+            uid: meta.as_ref().map(|m| m.uid.clone()).unwrap_or_default(),
+            listed: spaces.iter().any(|s| s.id == id),
+        };
+        let path = self.meta_path();
+        let path = path.display();
+        if let Some(lost) = seen.lost(&now) {
+            return Err(Error::invalid(match lost {
+                Lost::File => format!("{path} is missing"),
+                Lost::Record => format!("{path} no longer has the rules of {id}"),
+                Lost::Space => format!("{id} was removed"),
+            }));
+        }
+        if id.starts_with("local:") && meta.as_ref().is_none_or(|m| m.network.is_none()) {
+            return Err(Error::invalid(format!(
+                "{path} has no network rules for {id}; stop and start it to save them"
+            )));
+        }
+        // Only a registered Space of this kind can be connected to.
+        if id.starts_with("direct:") && !now.listed {
+            return Err(Error::invalid(format!("{id} was removed")));
+        }
+        *seen = now;
+        Ok(crate::network::settings_of(meta.as_ref()))
     }
 
     /// What is kept about one Space (any accepted spelling of its id).
     pub fn meta(&self, id: &str) -> Option<SpaceMeta> {
         self.all_meta().remove(&crate::id::canonical_id(id))
+    }
+
+    /// [`Self::meta`], or why the records can't be read: for a decision that
+    /// must not take an unreadable file for a Space with no record.
+    pub fn try_meta(&self, id: &str) -> Result<Option<SpaceMeta>> {
+        let _g = self.lock.lock().expect("registry lock");
+        Ok(self.read_meta()?.remove(&crate::id::canonical_id(id)))
     }
 
     /// Changes what is kept about a Space (atomic; an empty record is
@@ -440,7 +562,7 @@ impl Registry {
         let id = crate::id::canonical_id(id);
         let _g = self.lock.lock().expect("registry lock");
         let _file = self.exclusive()?;
-        let mut all = self.read_meta();
+        let mut all = self.read_meta()?;
         let mut m = all.remove(&id).unwrap_or_default();
         change(&mut m);
         if m != SpaceMeta::default() {
@@ -457,7 +579,7 @@ impl Registry {
     ) -> Result<R> {
         let _g = self.lock.lock().expect("registry lock");
         let _file = self.exclusive()?;
-        let mut all = self.read_meta();
+        let mut all = self.read_meta()?;
         let out = change(&mut all);
         all.retain(|_, m| *m != SpaceMeta::default());
         self.write_meta(&all)?;
@@ -484,14 +606,43 @@ impl Registry {
         Ok(uid)
     }
 
+    /// The Space's instance id ([`SpaceMeta::instance_id`]), making one if
+    /// it has none.
+    pub fn ensure_instance_id(&self, id: &str) -> Result<String> {
+        if let Some(m) = self.meta(id)
+            && !m.instance_id.is_empty()
+        {
+            return Ok(m.instance_id);
+        }
+        let mut instance = String::new();
+        self.update_meta(id, |m| {
+            if m.instance_id.is_empty() {
+                m.instance_id = cua_sandbox_core::state::new_instance_id();
+            }
+            instance = m.instance_id.clone();
+        })?;
+        Ok(instance)
+    }
+
+    /// Drops the Space's instance id: what is at its id from now on is
+    /// another Space. Returns the one it had.
+    pub fn end_instance(&self, id: &str) -> Result<Option<String>> {
+        let id = crate::id::canonical_id(id);
+        self.update_all_meta(|all| {
+            all.get_mut(&id)
+                .map(|m| std::mem::take(&mut m.instance_id))
+                .filter(|i| !i.is_empty())
+        })
+    }
+
     /// Gives Space `to` the labels and egress policy of Space `from` (a
-    /// fork starts as its source was; its creation time and lifetime are
-    /// its own). Returns whether `from` had any.
+    /// fork starts as its source was; its creation time, lifetime and
+    /// instance id are its own). Returns whether `from` had any.
     pub fn inherit_meta(&self, from: &str, to: &str) -> Result<bool> {
         let (from, to) = (crate::id::canonical_id(from), crate::id::canonical_id(to));
         let _g = self.lock.lock().expect("registry lock");
         let _file = self.exclusive()?;
-        let mut all = self.read_meta();
+        let mut all = self.read_meta()?;
         let Some(source) = all.get(&from).cloned() else {
             return Ok(false);
         };
@@ -516,11 +667,45 @@ impl Registry {
         Ok(true)
     }
 
-    fn read_meta(&self) -> BTreeMap<String, SpaceMeta> {
-        std::fs::read(self.meta_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// [`Self::inherit_meta`] for a fork that belongs to another account
+    /// than its source: only what limits its network. Its source's labels,
+    /// tree, volume and clipboard settings are that account's.
+    pub fn inherit_limits(&self, from: &str, to: &str) -> Result<bool> {
+        let (from, to) = (crate::id::canonical_id(from), crate::id::canonical_id(to));
+        let _g = self.lock.lock().expect("registry lock");
+        let _file = self.exclusive()?;
+        let mut all = self.read_meta()?;
+        let Some(source) = all.get(&from).cloned() else {
+            return Ok(false);
+        };
+        let kept = all.entry(to).or_default();
+        kept.egress = source.egress;
+        if source.network.is_some() {
+            kept.network = source.network;
+            kept.network_generation = kept.network_generation.max(1);
+        }
+        self.write_meta(&all)?;
+        Ok(true)
+    }
+
+    /// Fails on a file that can't be read, so a change never replaces every
+    /// Space's record (its network rules too) with an empty one.
+    fn read_meta(&self) -> Result<BTreeMap<String, SpaceMeta>> {
+        Ok(self.read_meta_file()?.unwrap_or_default())
+    }
+
+    /// [`Self::read_meta`]; `None` when there is no file.
+    fn read_meta_file(&self) -> Result<Option<BTreeMap<String, SpaceMeta>>> {
+        match std::fs::read(self.meta_path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+                Error::invalid(format!(
+                    "{} is not a list of Space records ({e}); fix or remove it",
+                    self.meta_path().display()
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn write_meta(&self, all: &BTreeMap<String, SpaceMeta>) -> Result<()> {
@@ -684,10 +869,19 @@ impl Registry {
                 // given one, and its folder moved, when the experiment is
                 // on and it is used.)
                 if cua_vmm::network::Mode::from_env() == cua_vmm::network::Mode::Secure {
-                    let mut meta = self.read_meta();
+                    let mut meta = self.read_meta()?;
                     let m = meta.entry(space.id.clone()).or_default();
                     m.uid = new_uid();
                     m.volume_legacy = false;
+                    self.write_meta(&meta)?;
+                }
+                // An address or a machine id is reused: whatever a Space
+                // recorded here before left behind, this one is another. (A
+                // local Space's instance id is in its sandbox's record.)
+                if !space.id.starts_with("local:") {
+                    let mut meta = self.read_meta()?;
+                    meta.entry(space.id.clone()).or_default().instance_id =
+                        cua_sandbox_core::state::new_instance_id();
                     self.write_meta(&meta)?;
                 }
             }
@@ -751,6 +945,7 @@ impl Registry {
         let mut spaces = self.read_spaces()?;
         let before = spaces.len();
         spaces.retain(|s| s.id != id);
+        let mut meta = self.read_meta()?;
         let mut creds = self.read_credentials()?;
         let had_cred = creds.remove(id).is_some();
         if had_cred {
@@ -758,7 +953,6 @@ impl Registry {
         }
         // Its labels go with it (a Space later made under the same name
         // starts clean).
-        let mut meta = self.read_meta();
         if meta.remove(id).is_some() {
             self.write_meta(&meta)?;
         }
@@ -885,6 +1079,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn try_meta_tells_an_unreadable_file_from_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::new(dir.path().join("cua"));
+        assert!(reg.try_meta("local:a").unwrap().is_none());
+        reg.update_meta("local:a", |m| m.depth = 1).unwrap();
+        assert_eq!(reg.try_meta("local:a").unwrap().unwrap().depth, 1);
+        assert!(reg.try_meta("local:b").unwrap().is_none());
+        for raw in ["", "{\"local:a\":", "[]"] {
+            std::fs::write(reg.meta_path(), raw).unwrap();
+            assert!(reg.try_meta("local:a").is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
     fn meta_survives_upserts_and_leaves_with_the_space() {
         let dir = tempfile::tempdir().unwrap();
         let reg = Registry::new(dir.path().join("cua"));
@@ -922,6 +1130,54 @@ mod tests {
             .update_meta("direct:h:2", |m| m.labels.clear())
             .unwrap();
         assert!(again.meta("direct:h:2").is_none());
+    }
+
+    #[test]
+    fn an_instance_id_ends_with_the_record_and_is_never_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path());
+        let id = "direct:10.0.0.7:8765";
+        r.upsert(space(id), Credential::default()).unwrap();
+        let first = r.meta(id).unwrap().instance_id;
+        assert_eq!(first.len(), 32);
+        // Refreshing the record keeps it.
+        r.upsert(space(id), Credential::default()).unwrap();
+        assert_eq!(r.ensure_instance_id(id).unwrap(), first);
+        r.update_meta(id, |m| m.labels = [("a".into(), "b".into())].into())
+            .unwrap();
+        assert!(r.inherit_meta(id, "direct:10.0.0.8:8765").unwrap());
+        let copy = r.meta("direct:10.0.0.8:8765").unwrap();
+        assert!(copy.instance_id.is_empty() && !copy.labels.is_empty());
+        // Added again at the address: another Space, even when something kept
+        // the old one's metadata.
+        let left = r.meta(id).unwrap();
+        r.remove(id).unwrap();
+        assert!(r.meta(id).is_none());
+        r.update_meta(id, |m| *m = left).unwrap();
+        r.upsert(space(id), Credential::default()).unwrap();
+        let second = r.meta(id).unwrap().instance_id;
+        assert_ne!(second, first);
+        // Ended without a new record: the next use gets another.
+        assert_eq!(r.end_instance(id).unwrap(), Some(second.clone()));
+        assert_eq!(r.end_instance(id).unwrap(), None);
+        assert_ne!(r.ensure_instance_id(id).unwrap(), second);
+    }
+
+    #[test]
+    fn every_new_record_that_is_not_local_starts_another_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path());
+        for id in ["direct:10.0.0.7:8765", "relay:machine-one", "cloud:old"] {
+            let left = r.ensure_instance_id(id).unwrap();
+            r.upsert(space(id), Credential::default()).unwrap();
+            let made = r.meta(id).unwrap().instance_id;
+            assert_eq!(made.len(), 32, "{id}");
+            assert_ne!(made, left, "{id}");
+            r.upsert(space(id), Credential::default()).unwrap();
+            assert_eq!(r.meta(id).unwrap().instance_id, made, "{id}");
+        }
+        r.upsert(space("local:dev"), Credential::default()).unwrap();
+        assert!(r.meta("local:dev").is_none_or(|m| m.instance_id.is_empty()));
     }
 
     #[test]

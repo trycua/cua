@@ -8,9 +8,7 @@ from __future__ import annotations
 import builtins
 
 import pytest
-from cua_bench import sandboxes
 from cua_bench.cli.commands import interact
-from cua_bench.targets import EnvSpec, Target
 
 from .test_cli_golden import HELLO, cli_env, run_cb  # noqa: F401 - fixture
 
@@ -108,12 +106,3 @@ async def test_probe_is_bounded(monkeypatch):
     # Port 1 on loopback: nothing listens, the connect is refused at once.
     problem = await interact._probe_display("http://127.0.0.1:1/viewer/")
     assert problem and "Connect" in problem
-
-
-def test_no_display_service_is_published():
-    assert not hasattr(sandboxes, "VIEWER_SERVICE")
-    spec = EnvSpec(provider="native")
-    windows = EnvSpec(provider="native", os_type="windows", kind="vm")
-    for env_spec, on in ((spec, "local"), (spec, "cloud"), (windows, "local")):
-        kwargs = sandboxes.ephemeral_kwargs(env_spec, Target(on=on))
-        assert "services" not in kwargs

@@ -1,27 +1,72 @@
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib import request
 from urllib.error import HTTPError, URLError
 
-import psutil
+from . import _session
+from ._session import Session
 
-# Map child PID -> listening port
-_pid_to_port: Dict[int, int] = {}
+# Windows this process launched or has already looked up, by child PID
+_sessions: Dict[int, Session] = {}
+
+# Control calls stay on this host: a proxy from the environment must not see the token.
+_opener = request.build_opener(request.ProxyHandler({}))
+
+# How long a window may take to start, in seconds
+_LAUNCH_TIMEOUT = 60.0
 
 
-def _post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+def _read_startup_info(proc: subprocess.Popen) -> Dict[str, Any]:
+    """The line with the pid and port that the child prints once its servers run.
+
+    Its output can start with warnings of the GUI toolkit. ``RuntimeError``,
+    with that output, when the child ends or the time is up before the line.
+    """
+    output: List[str] = []
+    found: Dict[str, Any] = {}
+
+    def read() -> None:
+        for line in iter(proc.stdout.readline, ""):
+            try:
+                info = json.loads(line)
+            except ValueError:
+                info = None
+            if isinstance(info, dict) and "port" in info:
+                found.update(info)
+                return
+            output.append(line)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(_LAUNCH_TIMEOUT)
+    if not found:
+        reason = f"not ready after {_LAUNCH_TIMEOUT:g} s" if reader.is_alive() else "it ended"
+        raise RuntimeError(
+            f"The bench-ui window did not start ({reason}): {''.join(output)[-2000:]}"
+        )
+    return found
+
+
+def _post_json(session: Session, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     data = json.dumps(payload).encode("utf-8")
     req = request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        f"http://127.0.0.1:{session.port}{path}",
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {session.token}",
+        },
+        method="POST",
     )
     try:
-        with request.urlopen(req, timeout=5) as resp:
+        with _opener.open(req, timeout=5) as resp:
             text = resp.read().decode("utf-8")
             return json.loads(text)
     except HTTPError as e:
@@ -34,29 +79,10 @@ def _post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": "url_error", "reason": str(e.reason)}
 
 
-def _detect_port_for_pid(pid: int) -> int:
-    """Detect a listening local TCP port for the given PID using psutil.
-
-    Fails fast if psutil is unavailable or if no suitable port is found.
-    """
-    if psutil is None:
-        raise RuntimeError("psutil is required for PID->port detection. Please install psutil.")
-
-    # Scan system-wide connections and filter by PID
-    for c in psutil.net_connections(kind="tcp"):
-        if getattr(c, "pid", None) != pid:
-            continue
-        laddr = getattr(c, "laddr", None)
-        status = str(getattr(c, "status", ""))
-        if not laddr or not isinstance(laddr, tuple) or len(laddr) < 2:
-            continue
-        lip, lport = laddr[0], int(laddr[1])
-        if status.upper() != "LISTEN":
-            continue
-        if lip in ("127.0.0.1", "::1", "0.0.0.0", "::"):
-            return lport
-
-    raise RuntimeError(f"Could not detect listening port for pid {pid}")
+def _session_for_pid(pid: int) -> Session:
+    if pid not in _sessions:
+        _sessions[pid] = _session.load(pid)
+    return _sessions[pid]
 
 
 def launch_window(
@@ -81,12 +107,16 @@ def launch_window(
 
     Spawns `python -m bench_ui.child` with a JSON config passed via a temp file.
     The child prints a single JSON line: {"pid": <pid>, "port": <port>}.
-    We cache pid->port for subsequent control calls like get_element_rect.
+    The port is that of the control server, which only answers requests with the
+    token from the config. Port and token are recorded for this user, so later
+    control calls like get_element_rect also work from another process.
     """
     if not url and not html and not folder:
         raise ValueError("launch_window requires either a url, html, or folder")
 
+    token = secrets.token_urlsafe(32)
     config = {
+        "token": token,
         "url": url,
         "html": html,
         "folder": folder,
@@ -100,6 +130,10 @@ def launch_window(
         "title_bar_style": title_bar_style,
     }
 
+    # Fail before a window opens if there is no private place for its record.
+    _session.sessions_dir()
+
+    # Created with mode 0600: it holds the token.
     with tempfile.NamedTemporaryFile("w", delete=False, suffix=".json") as f:
         json.dump(config, f)
         cfg_path = f.name
@@ -112,13 +146,17 @@ def launch_window(
             stderr=subprocess.STDOUT,
             text=True,
         )
-        assert proc.stdout is not None
-        # Read first line with startup info
-        line = proc.stdout.readline().strip()
-        info = json.loads(line)
-        pid = int(info["pid"]) if "pid" in info else proc.pid
-        port = int(info["port"])  # required
-        _pid_to_port[pid] = port
+        try:
+            info = _read_startup_info(proc)
+            pid = int(info["pid"]) if "pid" in info else proc.pid
+            session = Session(int(info["port"]), token)
+            _session.save(pid, session)
+        except BaseException:
+            # Nobody learns the pid of this window, so nobody else can close it.
+            proc.kill()
+            proc.wait()
+            raise
+        _sessions[pid] = session
         return pid
     finally:
         try:
@@ -132,13 +170,10 @@ def get_element_rect(pid: int, selector: str, *, space: str = "window"):
 
     Returns a dict like {"x": float, "y": float, "width": float, "height": float} or None if not found.
     """
-    if pid not in _pid_to_port:
-        _pid_to_port[pid] = _detect_port_for_pid(pid)
-    port = _pid_to_port[pid]
-    url = f"http://127.0.0.1:{port}/rect"
+    session = _session_for_pid(pid)
     last: Dict[str, Any] = {}
     for _ in range(30):  # ~3s total
-        resp = _post_json(url, {"selector": selector, "space": space})
+        resp = _post_json(session, "/rect", {"selector": selector, "space": space})
         last = resp or {}
         rect = last.get("rect") if isinstance(last, dict) else None
         err = last.get("error") if isinstance(last, dict) else None
@@ -158,24 +193,17 @@ def get_element_rect(pid: int, selector: str, *, space: str = "window"):
 def execute_javascript(pid: int, javascript: str):
     """Execute arbitrary JavaScript in the window and return its result.
 
-    Retries briefly while the window is still becoming ready.
+    Retries briefly while the window is still becoming ready. Code that has
+    reached the window is never sent again, also not when it failed.
     """
-    if pid not in _pid_to_port:
-        _pid_to_port[pid] = _detect_port_for_pid(pid)
-    port = _pid_to_port[pid]
-    url = f"http://127.0.0.1:{port}/eval"
+    session = _session_for_pid(pid)
     last: Dict[str, Any] = {}
     for _ in range(30):  # ~3s total
-        resp = _post_json(url, {"javascript": javascript})
+        resp = _post_json(session, "/eval", {"javascript": javascript})
         last = resp or {}
-        if isinstance(last, dict):
-            if "result" in last:
-                return last["result"]
-            if last.get("error") in ("window_not_ready", "invalid_json"):
-                time.sleep(0.1)
-                continue
-            if last.get("error"):
-                time.sleep(0.1)
-                continue
+        if "result" in last:
+            return last["result"]
+        if last.get("error") != "window_not_ready":
+            break
         time.sleep(0.1)
     raise RuntimeError(f"Failed to execute JavaScript: {last}")

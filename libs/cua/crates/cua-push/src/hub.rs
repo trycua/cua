@@ -84,7 +84,8 @@ impl PushHub {
         }
     }
 
-    /// Sends `event` to the phones of `account` that want it.
+    /// Sends `event` to the phones of `account` that want it. A caller that
+    /// stops waiting before any phone got it can ask again.
     pub async fn notify(&self, account: &str, event: &PushEvent) -> Delivery {
         if !self.registry.preferences(account).wants(event.kind) {
             return Delivery {
@@ -110,12 +111,21 @@ impl PushHub {
                 ..Default::default()
             };
         }
+        let mut unsent = Unsent {
+            hub: self,
+            account,
+            id: &event.id,
+            sent: false,
+        };
         let payload = event.payload();
         let mut out = Delivery::default();
         let mut not_configured = false;
         for phone in &phones {
             match self.provider.send(phone, &payload).await {
-                Ok(()) => out.sent += 1,
+                Ok(()) => {
+                    out.sent += 1;
+                    unsent.sent = true;
+                }
                 Err(ProviderError::InvalidToken) => {
                     if self
                         .registry
@@ -132,14 +142,27 @@ impl PushHub {
                 }
             }
         }
-        if out.sent == 0 {
-            // Nobody got it: a retry of the same event may try again.
-            self.forget(account, &event.id);
-            if not_configured {
-                out.skipped = Some("not_configured");
-            }
+        if out.sent == 0 && not_configured {
+            out.skipped = Some("not_configured");
         }
         out
+    }
+}
+
+/// Forgets an event on drop when nobody got it, also when the send was
+/// cancelled: a retry of the same event may try again.
+struct Unsent<'a> {
+    hub: &'a PushHub,
+    account: &'a str,
+    id: &'a str,
+    sent: bool,
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.hub.forget(self.account, self.id);
+        }
     }
 }
 
@@ -284,6 +307,44 @@ mod tests {
         let d = h.notify("a", &ev("n1", EventKind::TaskFailed)).await;
         assert_eq!(d.failed, 1);
         assert_ne!(d.skipped, Some("duplicate"));
+    }
+
+    /// Never answers the first send.
+    #[derive(Default)]
+    struct HangsOnce(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl PushProvider for HangsOnce {
+        fn name(&self) -> &'static str {
+            "hangs"
+        }
+        fn serves(&self, _: &crate::registry::Registration) -> bool {
+            true
+        }
+        async fn send(
+            &self,
+            _: &crate::registry::Registration,
+            _: &crate::event::Payload,
+        ) -> Result<(), ProviderError> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_whose_send_was_cancelled_can_be_sent_again() {
+        let h = PushHub::new(Registry::in_memory(), Arc::new(HangsOnce::default()));
+        add(&h, "a", 1);
+        let e = ev("n1", EventKind::ApprovalNeeded);
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(50), h.notify("a", &e)).await;
+        assert!(cancelled.is_err());
+        let again = h.notify("a", &e).await;
+        assert_eq!((again.sent, again.skipped), (1, None));
+        // Once somebody got it, it is a duplicate.
+        assert_eq!(h.notify("a", &e).await.skipped, Some("duplicate"));
     }
 
     #[tokio::test]

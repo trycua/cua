@@ -89,11 +89,26 @@ def text_only_result(result: dict[str, Any]) -> bool:
     return True
 
 
+def driver_command(driver: str) -> list[str]:
+    """Serve the tools the allowlist names.
+
+    Drivers that pack them behind `apps` and `computer` by default serve them
+    with `--legacy-mcp`.
+    """
+    try:
+        usage = subprocess.run(
+            [driver, "mcp", "--help"], capture_output=True, text=True, timeout=30
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        usage = ""
+    return [driver, "mcp", *(["--legacy-mcp"] if "--legacy-mcp" in usage else [])]
+
+
 def main() -> int:
     args = parse_args()
     allowed = {name.strip() for name in args.allow.split(",") if name.strip()}
     child = subprocess.Popen(
-        [args.driver, "mcp"],
+        driver_command(args.driver),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

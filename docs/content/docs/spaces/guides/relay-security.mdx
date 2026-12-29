@@ -48,8 +48,8 @@ computer (`cua host setup` again, or let the app update it).
   upgrades, `/files` transfers) to route and authorize it. **It can read the
   plaintext of anything it proxies while the request is in flight**:
   shell output, file contents, the desktop media stream, keystrokes and
-  clipboard data sent as input, and, unless sealed (below), Keyvault
-  passwords and teleport session bundles.
+  clipboard data sent as input, and, unless sealed (below), teleport session
+  bundles. A Keyvault site-login password is always sealed.
 - **Runs on all your computers** (`cua sb run --on auto`, durable Spaces):
   the relay stores the job log and passes requests between your computers,
   but everything a job is and produces is **sealed on your computers** with
@@ -109,9 +109,6 @@ transit, whichever Cua version you run:
   clients that connect to a computer through a relay URL.
 - **Share links** (`cua share`): a private, team or public link is served
   through the relay to whoever opens it.
-- **A Keyvault site-login password** sent to a `relay:` Space over the HTTPS
-  path. This is refused by default, and needs your acknowledgement for each
-  sign-in (see [Sealed delivery](#sealed-delivery-where-it-stands)).
 
 And for Cua's own apps, CLI and SDK, these use the HTTPS path:
 
@@ -129,7 +126,7 @@ And for Cua's own apps, CLI and SDK, these use the HTTPS path:
 | `/files` transfers | Ciphertext only | Parsed and forwarded: **readable** |
 | Account tokens | Sent to the relay only, to join the mesh; never to the computer | Stripped and replaced with a signed assertion |
 | Env tokens (static relays) | Never sent to the relay (a proof to the computer instead); travel to the computer inside WireGuard | Forwarded unmodified, not stored: **readable in transit** |
-| Keyvault site-login password | Inside WireGuard to the computer | **Gated**: refused over a `relay:` Space by default; sending anyway needs your explicit, per-sign-in acknowledgement (see below) |
+| Keyvault site-login password | **Sealed** to the Space, inside WireGuard | **Sealed** to the Space; a Space that cannot open it is refused (see below) |
 | Teleport session bundle (cookies, Safe Storage keys) | Inside WireGuard to the computer | **Sealed** once the Space's guest key is pinned; **gated** otherwise |
 | Who connects to which computer, when, how much | Visible (it coordinates and may relay) | Visible |
 | Batch runs' job log and requests (`--on auto`) | Stored sealed: commands, environments, outputs and results are ciphertext; job ids, placements and sizes are visible | Same (sealed before it leaves the computer) |
@@ -207,15 +204,34 @@ computers) is in the
 
 ## Sealed delivery: where it stands
 
-We seal teleport secrets end to end to the destination computer's own key, so
-the relay forwards only ciphertext for a sealed delivery. The construction:
+We seal Keyvault site-login passwords and teleport secrets end to end to the
+destination computer's own key, so the relay forwards only ciphertext for a
+sealed delivery. The construction:
 an ephemeral X25519 key per delivery, HKDF-SHA256, XChaCha20Poly1305, bound
 to the Space id, a purpose string and a timestamp, with replay rejection
 (`cua-machine-seal`; no hand-rolled crypto, every primitive is a vetted
 RustCrypto / dalek crate). A guest's spacesd generates its own keypair on
 first start (0600 on disk) and reports the public half through its
 capabilities; the host pins it on first use (trust-on-first-use) and seals
-every subsequent teleport delivery to it.
+every later delivery to it.
+
+**A site-login password is only ever sent sealed**, on every connection:
+relay, mesh, direct and local. The whole call that types it (the username, the
+password and the tab they go to) is one sealed envelope, bound to the guest it
+is for: a copy of that computer that holds the same key does not open it. The
+answer is sealed the same way, because a page's error text can repeat what was
+typed. The Keyvault refuses the sign-in, before it opens anything in the Space,
+when:
+
+- the Space reports no key, or its `cua-spacesd` is from before sealed sign-ins
+  (update it, or create the Space again from a current image);
+- the Space's key, or the computer that holds it, is not the one it had at its
+  first sign-in. This is remembered until you remove the Space, even if the
+  relay stops listing it and lists it again. If you replaced the computer behind
+  it, remove the Space and add it again.
+
+Nothing turns this off: `request_site_login` has no argument for it, and neither
+an agent nor your approval can send the password another way.
 
 <Callout type="warn">
   **Current state, honestly:** teleport's sealing and the gate are both live.
@@ -224,20 +240,15 @@ every subsequent teleport delivery to it.
   prompt also uses for cookies and session data) refuses to send over a
   `relay:` Space from such an image unless you explicitly acknowledge the
   risk for that one delivery. Republishing the guest image is what makes
-  the refusal go away, by making the delivery sealed instead. The
-  **Keyvault site-login password path** (typed directly into a page via
-  `browser_type`) is **gated the same way, but not yet sealed**: a saved
-  password still crosses the relay as a plain request argument when you
-  acknowledge the risk, since there is no practical way yet to seal a single
-  driver-call argument the way a whole bundle upload is sealed. Treat an
-  acknowledged site-login sign-in into a `relay:` Space the same as you
-  would treat typing that password into any other network request that
-  crosses a proxy you do not control, until this page says otherwise.
+  the refusal go away, by making the delivery sealed instead. Sealing
+  keeps a password from being read in transit. It does not make an actively
+  malicious relay safe: on the HTTPS path the relay also passes on the key a
+  Space reports the first time, and can call the Space itself.
 </Callout>
 
-**Local and direct Spaces, and connections over the mesh, are unaffected
-either way**: the relay cannot read them, so there is nothing to seal
-against. The gate and sealing apply to the HTTPS path only.
+**For teleport, local and direct Spaces, and connections over the mesh, are
+unaffected either way**: the relay cannot read them, so there is nothing to
+seal against. Teleport's gate and sealing apply to the HTTPS path only.
 
 ## Other hardening already shipped
 

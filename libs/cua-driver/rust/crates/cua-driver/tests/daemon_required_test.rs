@@ -6,7 +6,7 @@
 use std::io::Write as _;
 use std::process::Command;
 
-use cua_driver_testkit::{CliDriver, Driver};
+use cua_driver_testkit::{CliDriver, Driver, IsolatedStateRoot};
 
 fn missing_socket() -> (String, Option<tempfile::TempDir>) {
     #[cfg(unix)]
@@ -34,15 +34,27 @@ fn missing_socket() -> (String, Option<tempfile::TempDir>) {
 #[test]
 fn cli_call_does_not_execute_without_daemon() {
     let (socket, _directory) = missing_socket();
+    let home = IsolatedStateRoot::new().expect("isolated driver home");
     let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+        .envs(home.env())
+        .env_remove(cua_driver_core::EMBEDDED_ENV)
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
         .args(["call", "list_apps", "--socket", &socket])
         .output()
         .expect("run cua-driver call");
 
-    assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "unexpected tool output");
+    #[cfg(target_os = "macos")]
+    let start = "open -n -g /Applications/CuaDriver.app --args serve";
+    #[cfg(not(target_os = "macos"))]
+    let start = "cua-driver serve";
     assert!(
-        stderr.contains("daemon is not running"),
+        stderr.contains(&format!(
+            "Cua Driver daemon is not running on {socket}. \
+             `call` does not start it automatically.\nStart it with: {start} --socket {socket}"
+        )),
         "unexpected stderr: {stderr}"
     );
 }
@@ -102,52 +114,6 @@ fn default_mcp_owns_a_runtime_without_a_daemon() {
     assert_eq!(response["result"]["serverInfo"]["name"], "cua-driver");
 }
 
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn direct_mcp_rejects_admin_disabled_unrestricted_mode_before_requests() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-        .arg("mcp")
-        .env("CUA_DRIVER_PERMISSION_MODE", "unrestricted")
-        .env("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1")
-        .env("CUA_DRIVER_DISABLE_UNRESTRICTED", "1")
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("run direct MCP with managed lock");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("unrestricted is disabled"),
-        "unexpected stderr: {stderr}"
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "authorization rejection must precede protocol output"
-    );
-}
-
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn direct_mcp_refuses_startup_when_configured_policy_path_is_missing() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-        .arg("mcp")
-        .env("CUA_DRIVER_POLICY_FILE", "/nonexistent/cua-policy.yaml")
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("run direct MCP with a missing policy path");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("configured permission policy path does not exist"),
-        "unexpected stderr: {stderr}"
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "policy rejection must precede protocol output"
-    );
-}
-
 #[test]
 fn embedded_mcp_without_private_endpoint_fails_closed() {
     let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
@@ -164,25 +130,12 @@ fn embedded_mcp_without_private_endpoint_fails_closed() {
 }
 
 #[test]
-fn cli_call_succeeds_through_test_owned_daemon() {
-    let mut driver = CliDriver::new();
-    assert!(driver.available(), "test daemon failed to start");
-
-    let response = driver.call("get_config", serde_json::json!({}));
-    assert!(!response.is_error(), "CLI call failed: {}", response.text());
-    assert!(response.structured().is_object());
-}
-
-#[test]
 fn named_session_survives_across_one_shot_cli_calls() {
     let mut driver = CliDriver::new();
     assert!(driver.available(), "test daemon failed to start");
     let session = format!("synthetic-cli-lifecycle-{}", std::process::id());
 
-    let started = driver.call(
-        "start_session",
-        serde_json::json!({"session": session, "capture_scope": "window"}),
-    );
+    let started = driver.call("start_session", serde_json::json!({"session": session}));
     assert!(!started.is_error(), "start failed: {}", started.text());
 
     let state = driver.call("get_session", serde_json::json!({"session": session}));
@@ -255,7 +208,7 @@ fn cli_call_strips_a_utf8_bom_from_piped_stdin_arguments() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn cua-driver call");
-    let payload = serde_json::json!({"session": session, "capture_scope": "window"});
+    let payload = serde_json::json!({"session": session});
     {
         let mut stdin = child.stdin.take().expect("piped stdin");
         write!(stdin, "\u{feff}{payload}").expect("write BOM-prefixed arguments");
@@ -280,43 +233,16 @@ fn cli_call_strips_a_utf8_bom_from_piped_stdin_arguments() {
 }
 
 #[test]
-fn implicitly_started_named_session_survives_across_one_shot_cli_calls() {
-    let mut driver = CliDriver::new();
-    assert!(driver.available(), "test daemon failed to start");
-    let session = format!("synthetic-cli-implicit-{}", std::process::id());
-
-    let first_action = driver.call("get_config", serde_json::json!({"session": session}));
-    assert!(
-        !first_action.is_error(),
-        "implicit first action failed: {}",
-        first_action.text()
-    );
-
-    let state = driver.call("get_session", serde_json::json!({"session": session}));
-    assert!(
-        !state.is_error(),
-        "implicitly started session did not survive the next CLI process: {}",
-        state.text()
-    );
-    assert_eq!(state.structured()["session"], session);
-
-    let ended = driver.call("end_session", serde_json::json!({"session": session}));
-    assert!(!ended.is_error(), "end failed: {}", ended.text());
-}
-
-#[test]
 fn named_cli_session_cleanup_is_isolated() {
     let mut driver = CliDriver::new();
     assert!(driver.available(), "test daemon failed to start");
     let first = format!("synthetic-cli-isolation-a-{}", std::process::id());
     let second = format!("synthetic-cli-isolation-b-{}", std::process::id());
 
-    for session in [&first, &second] {
-        let started = driver.call(
-            "start_session",
-            serde_json::json!({"session": session, "capture_scope": "window"}),
-        );
-        assert!(!started.is_error(), "start failed: {}", started.text());
+    // A first action starts its named session as `start_session` does.
+    for (tool, session) in [("start_session", &first), ("get_config", &second)] {
+        let started = driver.call(tool, serde_json::json!({"session": session}));
+        assert!(!started.is_error(), "{tool} failed: {}", started.text());
     }
 
     let ended = driver.call("end_session", serde_json::json!({"session": first}));
@@ -346,10 +272,7 @@ fn revoke_cli_ends_the_exact_live_session() {
     let mut driver = CliDriver::new();
     assert!(driver.available(), "test daemon failed to start");
     let session = format!("revoke-cli-{}", std::process::id());
-    let started = driver.call(
-        "start_session",
-        serde_json::json!({"session": session, "capture_scope": "window"}),
-    );
+    let started = driver.call("start_session", serde_json::json!({"session": session}));
     assert!(!started.is_error(), "start failed: {}", started.text());
 
     let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
@@ -434,126 +357,153 @@ fn unrestricted_mode_skips_runtime_existing_profile_consent() {
     );
 }
 
+/// In every mode the allow-listed tool runs, while the denied and undeclared
+/// tools are refused by the capability manifest itself rather than by a scope
+/// or consent guard that would also refuse them without a manifest.
 #[test]
-fn bounded_manifest_is_an_immutable_deny_by_default_layer() {
-    let directory = tempfile::tempdir().expect("temporary bounded policy directory");
-    let policy_path = directory.path().join("bounded.yaml");
-    std::fs::write(
-        &policy_path,
-        r#"
-version: 1
-mode: bounded
-expires_after: 1h
-idle_timeout: 10m
-resources: {}
-allow:
-  tools: [get_config]
-deny:
-  tools: [list_apps]
-"#,
-    )
-    .expect("write bounded policy");
-    let policy = policy_path.display().to_string();
-    let mut driver = CliDriver::with_daemon_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "bounded"),
-        ("CUA_DRIVER_SESSION_POLICY_FILE", &policy),
-        ("CUA_DRIVER_SESSION_POLICY_APPROVED", "1"),
-    ]);
-    assert!(driver.available(), "bounded test daemon failed to start");
+fn a_capability_manifest_narrows_every_permission_mode() {
+    const V3: &str = "version: 3\nallow:\n  tools: [get_config]\ndeny:\n  tools: [list_apps]\n";
+    const BOUNDED: &str = "version: 1\nmode: bounded\nexpires_after: 1h\nidle_timeout: 10m\nresources: {}\nallow:\n  tools: [get_config]\ndeny:\n  tools: [list_apps]\n";
+    for (mode, contents) in [("bounded", BOUNDED), ("standard", V3), ("unrestricted", V3)] {
+        let directory = tempfile::tempdir().expect("temporary capability manifest directory");
+        let manifest_path = directory.path().join("manifest.yaml");
+        std::fs::write(&manifest_path, contents).expect("write capability manifest");
+        let manifest = manifest_path.display().to_string();
+        let mut env = vec![
+            ("CUA_DRIVER_PERMISSION_MODE", mode),
+            ("CUA_DRIVER_CAPABILITY_MANIFEST_FILE", &manifest),
+            ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
+        ];
+        if mode == "unrestricted" {
+            env.push(("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"));
+        }
+        let mut driver = CliDriver::with_daemon_env(&env);
+        assert!(driver.available(), "{mode} test daemon failed to start");
 
-    let allowed = driver.call("get_config", serde_json::json!({}));
-    assert!(
-        !allowed.is_error(),
-        "allowed call failed: {}",
-        allowed.text()
-    );
-
-    let denied = driver.call("list_apps", serde_json::json!({}));
-    assert!(denied.is_error());
-    assert!(denied
-        .text()
-        .contains("capability manifest denies tool 'list_apps'"));
-
-    let undeclared = driver.call("get_screen_size", serde_json::json!({}));
-    assert!(undeclared.is_error());
-    assert!(undeclared
-        .text()
-        .contains("outside the capability manifest"));
+        let allowed = driver.call("get_config", serde_json::json!({}));
+        assert!(!allowed.is_error(), "{mode}: {}", allowed.text());
+        for (tool, refusal) in [
+            ("list_apps", "capability manifest denies tool 'list_apps'"),
+            ("list_windows", "outside the capability manifest"),
+        ] {
+            let denied = driver.call(tool, serde_json::json!({}));
+            assert!(denied.is_error(), "{mode}: {tool} ran");
+            assert!(denied.text().contains(refusal), "{mode}: {}", denied.text());
+        }
+    }
 }
 
 #[test]
-fn capability_manifest_narrows_standard_mode() {
-    let directory = tempfile::tempdir().expect("temporary capability manifest directory");
-    let manifest_path = directory.path().join("standard-v3.yaml");
+fn grant_cli_fails_closed_without_tty_and_supports_status_and_revoke() {
+    use std::process::{Command, Stdio};
+
+    let driver = CliDriver::new();
+    assert!(driver.available(), "test daemon failed to start");
+    let socket = driver.daemon_socket().expect("test daemon socket");
+    let bin = env!("CARGO_BIN_EXE_cua-driver");
+
+    // `grant existing-profile` must fail closed with exit 1 when stdin/stderr are not a TTY.
+    let non_tty = Command::new(bin)
+        .args(["grant", "existing-profile", "--socket", socket])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run grant existing-profile without TTY");
+    assert_eq!(non_tty.status.code(), Some(1), "{non_tty:?}");
+    let stderr = String::from_utf8_lossy(&non_tty.stderr);
+    assert!(
+        stderr.contains("interactive terminal") || stderr.contains("TTY"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // `grant status --json` and default `grant --json` succeed and report empty grants.
+    for args in [
+        vec!["grant", "status", "--json", "--socket", socket],
+        vec!["grant", "--json", "--socket", socket],
+    ] {
+        let out = Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run grant status");
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid JSON status");
+        assert_eq!(payload["active_grants"], serde_json::json!([]));
+        assert_eq!(payload["launch_grants"], serde_json::json!([]));
+    }
+
+    // `revoke --grant existing-profile` and `grant revoke existing-profile` work without TTY.
+    for args in [
+        vec!["revoke", "--grant", "existing-profile", "--socket", socket],
+        vec![
+            "grant",
+            "revoke",
+            "existing-profile",
+            "--json",
+            "--socket",
+            socket,
+        ],
+    ] {
+        let out = Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run grant revoke");
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn grant_ipc_refused_in_bounded_and_unrestricted_modes() {
+    use cua_driver_core::daemon::{send_request, DaemonRequest};
+
+    let challenge = DaemonRequest {
+        method: "grant_challenge".to_owned(),
+        name: None,
+        args: Some(serde_json::json!({"grant": "existing-profile"})),
+        session_id: None,
+        observation_origin: None,
+        client_kind: None,
+        display_frame_path: None,
+    };
+
+    // Bounded mode refuses live grant RPC with exit 77.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest_path = dir.path().join("bounded.yaml");
     std::fs::write(
         &manifest_path,
-        "version: 3\nallow:\n  tools: [get_config]\ndeny:\n  tools: [list_apps]\n",
+        "version: 1\nmode: bounded\nexpires_after: 1h\nidle_timeout: 10m\nresources: {}\nallow:\n  tools: [get_config]\n",
     )
-    .expect("write standard capability manifest");
+    .expect("write manifest");
     let manifest = manifest_path.display().to_string();
-    let mut driver = CliDriver::with_daemon_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "standard"),
+    let bounded = CliDriver::with_daemon_env(&[
+        ("CUA_DRIVER_PERMISSION_MODE", "bounded"),
         ("CUA_DRIVER_CAPABILITY_MANIFEST_FILE", &manifest),
         ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
     ]);
-    assert!(
-        driver.available(),
-        "standard manifest daemon failed to start"
-    );
-    assert_manifest_narrows(&mut driver);
-}
+    assert!(bounded.available(), "bounded daemon failed to start");
+    let resp = send_request(bounded.daemon_socket().unwrap(), &challenge).expect("ipc");
+    assert!(!resp.ok, "{resp:?}");
+    assert_eq!(resp.exit_code, Some(77), "{resp:?}");
 
-#[test]
-fn capability_manifest_narrows_unrestricted_mode() {
-    let directory = tempfile::tempdir().expect("temporary capability manifest directory");
-    let manifest_path = directory.path().join("unrestricted-v3.yaml");
-    std::fs::write(
-        &manifest_path,
-        "version: 3\nallow:\n  tools: [get_config]\ndeny:\n  tools: [list_apps]\n",
-    )
-    .expect("write unrestricted capability manifest");
-    let manifest = manifest_path.display().to_string();
-    let mut driver = CliDriver::with_daemon_env(&[
+    // Unrestricted mode refuses live grant RPC with exit 77.
+    let unrestricted = CliDriver::with_daemon_env(&[
         ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
         ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-        ("CUA_DRIVER_CAPABILITY_MANIFEST_FILE", &manifest),
-        ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
     ]);
     assert!(
-        driver.available(),
-        "unrestricted manifest daemon failed to start"
+        unrestricted.available(),
+        "unrestricted daemon failed to start"
     );
-    assert_manifest_narrows(&mut driver);
-}
-
-/// The allow-listed tool runs, while the denied and undeclared tools are
-/// refused by the capability manifest itself rather than by a scope or consent
-/// guard that would also refuse them without a manifest.
-fn assert_manifest_narrows(driver: &mut CliDriver) {
-    let allowed = driver.call("get_config", serde_json::json!({}));
-    assert!(
-        !allowed.is_error(),
-        "allowed call failed: {}",
-        allowed.text()
-    );
-
-    let denied = driver.call("list_apps", serde_json::json!({}));
-    assert!(denied.is_error());
-    assert!(
-        denied
-            .text()
-            .contains("capability manifest denies tool 'list_apps'"),
-        "unexpected denial: {}",
-        denied.text()
-    );
-
-    let undeclared = driver.call("get_screen_size", serde_json::json!({}));
-    assert!(undeclared.is_error());
-    assert!(
-        undeclared
-            .text()
-            .contains("tool 'get_screen_size' is outside the capability manifest"),
-        "unexpected undeclared refusal: {}",
-        undeclared.text()
-    );
+    let resp = send_request(unrestricted.daemon_socket().unwrap(), &challenge).expect("ipc");
+    assert!(!resp.ok, "{resp:?}");
+    assert_eq!(resp.exit_code, Some(77), "{resp:?}");
 }

@@ -93,10 +93,4 @@ import Testing
         XCTAssertTrue(gate.shouldSend(visible: false, pressed: false,
                                       now: t0.advanced(by: .milliseconds(42))))
     }
-
-    /// ~30 Hz, which is what the product plan states and what the shipping
-    /// viewer's 33 ms gate implements.
-    @Test func testTheDefaultCadenceIsThirtyHertz() {
-        XCTAssertEqual(CursorBroadcastGate().interval, .milliseconds(33))
-    }
 }

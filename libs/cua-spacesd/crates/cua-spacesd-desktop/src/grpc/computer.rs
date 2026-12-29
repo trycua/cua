@@ -5,8 +5,7 @@
 //! cursor position and displays.
 
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use cua_proto::env::v1::{
     computer_service_server::ComputerService, keyboard_request, pointer_request,
@@ -31,6 +30,7 @@ use super::{
     SCREENSHOT_HISTORY,
 };
 
+#[derive(Clone)]
 pub(crate) struct Computer(pub Arc<DesktopState>);
 
 /// A viewer ticket reaches the clipboard only with the clipboard grant.
@@ -48,8 +48,57 @@ fn viewer_clipboard_allowed<T>(
     }
 }
 
-static CLIPBOARD_GENERATION: AtomicU64 = AtomicU64::new(1);
-static CLIPBOARD_HASH: Mutex<Option<u64>> = Mutex::new(None);
+/// Content and generation belong to one desktop backend. The enclosing mutex
+/// also serializes backend reads/writes with their generation updates.
+pub(crate) struct ClipboardState {
+    generation: u64,
+    hash: Option<u64>,
+}
+
+impl Default for ClipboardState {
+    fn default() -> Self {
+        Self {
+            generation: 1,
+            hash: None,
+        }
+    }
+}
+
+fn next_generation(generation: u64) -> u64 {
+    generation.wrapping_add(1).max(1)
+}
+
+fn lock_clipboard(mutex: &Mutex<ClipboardState>) -> MutexGuard<'_, ClipboardState> {
+    mutex.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        g.hash = None;
+        mutex.clear_poison();
+        g
+    })
+}
+
+impl ClipboardState {
+    fn observe(&mut self, hash: u64) -> u64 {
+        if self.hash.is_some_and(|previous| previous != hash) {
+            self.generation = next_generation(self.generation);
+        }
+        self.hash = Some(hash);
+        self.generation
+    }
+
+    fn written(&mut self, hash: u64) -> u64 {
+        self.generation = next_generation(self.generation);
+        self.hash = Some(hash);
+        self.generation
+    }
+}
+
+fn clipboard_hash(data: &ClipboardData) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// Pixels per wheel line for `SCROLL_UNIT_PIXEL`.
 const PIXELS_PER_LINE: f64 = 40.0;
@@ -96,12 +145,17 @@ fn button_name(value: i32) -> String {
     .into()
 }
 
+/// Longest `PointerDrag.path`: the pointer is held for the whole gesture.
+const MAX_DRAG_POINTS: usize = 4096;
+
+// Everything here but `lease` reads the desktop, which may be slow or hung:
+// call it from [`blocking`] only.
 impl Computer {
     fn target_window(&self, target: &InputTarget) -> Result<Option<WindowRecord>, Status> {
         target
             .window
             .as_ref()
-            .map(|window| self.0.window(window))
+            .map(|window| self.0.find_window(window))
             .transpose()
     }
 
@@ -130,6 +184,9 @@ impl Computer {
         window: Option<&WindowRecord>,
         point: &Point,
     ) -> Result<(f64, f64), Status> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(invalid("coordinates must be finite"));
+        }
         match CoordinateSpace::try_from(target.space).unwrap_or(CoordinateSpace::Unspecified) {
             CoordinateSpace::Unspecified | CoordinateSpace::Screen => Ok((point.x, point.y)),
             CoordinateSpace::Window => {
@@ -148,10 +205,14 @@ impl Computer {
                 Ok((bounds.0 + point.x * bounds.2, bounds.1 + point.y * bounds.3))
             }
             CoordinateSpace::Screenshot => {
-                let screenshots = self.0.screenshots.lock().unwrap();
-                let record = screenshots
+                let record = self
+                    .0
+                    .screenshots
+                    .lock()
+                    .unwrap()
                     .iter()
                     .find(|record| record.id == target.screenshot_id)
+                    .cloned()
                     .ok_or_else(|| {
                         status::status(
                             Code::FailedPrecondition,
@@ -190,6 +251,96 @@ impl Computer {
                 Ok((x + point.x * scale_x, y + point.y * scale_y))
             }
         }
+    }
+
+    /// Where a pointer action starts, and the action in screen points.
+    fn resolve_pointer(
+        &self,
+        target: &InputTarget,
+        window: Option<&WindowRecord>,
+        action: pointer_request::Action,
+    ) -> Result<((f64, f64), PointerAction), Status> {
+        let current = self.0.backend.cursor_position().map_err(provider)?;
+        let point_or_current = |point: &Option<Point>| -> Result<(f64, f64), Status> {
+            match point {
+                Some(point) => self.to_screen(target, window, point),
+                None => Ok(current),
+            }
+        };
+        Ok(match action {
+            pointer_request::Action::Click(click) => (
+                point_or_current(&click.position)?,
+                PointerAction::Click {
+                    button: button_name(click.button),
+                    count: click.count.clamp(1, 3),
+                    modifiers: keys::modifier_names(&click.modifiers),
+                },
+            ),
+            pointer_request::Action::Move(movement) => {
+                (point_or_current(&movement.position)?, PointerAction::Move)
+            }
+            pointer_request::Action::Down(down) => (
+                point_or_current(&down.position)?,
+                PointerAction::Down {
+                    button: button_name(down.button),
+                },
+            ),
+            pointer_request::Action::Up(up) => (
+                point_or_current(&up.position)?,
+                PointerAction::Up {
+                    button: button_name(up.button),
+                },
+            ),
+            pointer_request::Action::Drag(drag) => {
+                let from = point_or_current(&drag.from)?;
+                let to = drag.to.as_ref().ok_or_else(|| invalid("drag needs `to`"))?;
+                if drag.path.len() > MAX_DRAG_POINTS {
+                    return Err(status::status(
+                        Code::InvalidArgument,
+                        ErrorReason::LimitExceeded,
+                        format!("a drag path has at most {MAX_DRAG_POINTS} points"),
+                    ));
+                }
+                let mut path = Vec::new();
+                for point in &drag.path {
+                    path.push(self.to_screen(target, window, point)?);
+                }
+                let end = self.to_screen(target, window, to)?;
+                if path.is_empty() {
+                    // Intermediate moves so drag-aware surfaces see a gesture.
+                    for step in 1..10 {
+                        let t = f64::from(step) / 10.0;
+                        path.push((from.0 + (end.0 - from.0) * t, from.1 + (end.1 - from.1) * t));
+                    }
+                }
+                path.push(end);
+                (
+                    from,
+                    PointerAction::Drag {
+                        path,
+                        button: button_name(drag.button),
+                        modifiers: keys::modifier_names(&drag.modifiers),
+                    },
+                )
+            }
+            pointer_request::Action::Scroll(scroll) => {
+                if !scroll.delta_x.is_finite() || !scroll.delta_y.is_finite() {
+                    return Err(invalid("scroll deltas must be finite"));
+                }
+                let divisor =
+                    match ScrollUnit::try_from(scroll.unit).unwrap_or(ScrollUnit::Unspecified) {
+                        ScrollUnit::Pixel => PIXELS_PER_LINE,
+                        _ => 1.0,
+                    };
+                (
+                    point_or_current(&scroll.position)?,
+                    PointerAction::Scroll {
+                        dx: scroll.delta_x / divisor,
+                        dy: scroll.delta_y / divisor,
+                    },
+                )
+            }
+        })
     }
 
     fn lease(
@@ -331,10 +482,11 @@ fn crop(image: &CapturedImage, region: &Rect) -> Result<CapturedImage, Status> {
     }
     let width = x1 - x0;
     let height = y1 - y0;
-    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-    for row in y0..y1 {
-        let start = ((row * image.width + x0) * 4) as usize;
-        bgra.extend_from_slice(&image.bgra[start..start + (width * 4) as usize]);
+    let row_bytes = width as usize * 4;
+    let mut bgra = Vec::with_capacity(row_bytes * height as usize);
+    for row in y0 as usize..y1 as usize {
+        let start = (row * image.width as usize + x0 as usize) * 4;
+        bgra.extend_from_slice(&image.bgra[start..start + row_bytes]);
     }
     Ok(CapturedImage {
         bgra,
@@ -360,32 +512,27 @@ impl ComputerService for Computer {
         // read (the auth layer leaves screenshots to us).
         cua_spacesd_server::auth::record_screenshot(&request, request.get_ref().max_dimension);
         let request = request.into_inner();
-        let state = self.0.clone();
-        let (source, window) = match &request.source {
-            Some(screenshot_request::Source::Window(reference)) => {
-                let window = self.0.window(reference)?;
-                (
-                    ScreenshotSource::Window(window.handle.0.clone()),
-                    Some(window),
-                )
-            }
-            Some(screenshot_request::Source::DisplayId(id)) => {
-                (ScreenshotSource::Display(self.display_bounds(id)?.0), None)
-            }
-            None => (
-                ScreenshotSource::Display(self.display_bounds("primary")?.0),
-                None,
-            ),
-        };
         let format = ImageFormat::try_from(request.format).unwrap_or(ImageFormat::Png);
-        let source_for_capture = source.clone();
-        let (captured, native, encoded, encoded_format) = blocking(move || {
-            let mut captured = match (&source_for_capture, &window) {
-                (_, Some(window)) => state.backend.capture_window(window),
-                (ScreenshotSource::Display(id), None) => state.backend.capture_display(id),
-                _ => unreachable!("window source always resolves a window"),
-            }
-            .map_err(provider)?;
+        let this = self.clone();
+        let (source, captured, native, encoded, encoded_format) = blocking(move || {
+            let backend = &this.0.backend;
+            let (source, captured) = match &request.source {
+                Some(screenshot_request::Source::Window(reference)) => {
+                    let window = this.0.find_window(reference)?;
+                    let captured = backend.capture_window(&window);
+                    (ScreenshotSource::Window(window.handle.0), captured)
+                }
+                other => {
+                    let id = match other {
+                        Some(screenshot_request::Source::DisplayId(id)) => id.as_str(),
+                        _ => "primary",
+                    };
+                    let id = this.display_bounds(id)?.0;
+                    let captured = backend.capture_display(&id);
+                    (ScreenshotSource::Display(id), captured)
+                }
+            };
+            let mut captured = captured.map_err(provider)?;
             if let Some(region) = &request.region {
                 captured = crop(&captured, region)?;
             }
@@ -412,7 +559,7 @@ impl ComputerService for Computer {
                 captured.height = height;
             }
             let (encoded, encoded_format) = encode_image(&captured, format, request.quality)?;
-            Ok((captured, native, encoded, encoded_format))
+            Ok((source, captured, native, encoded, encoded_format))
         })
         .await?;
         let id = random_id("shot");
@@ -460,88 +607,17 @@ impl ComputerService for Computer {
         let principal = caller_principal(&request);
         let request = request.into_inner();
         let target = request.target.unwrap_or_default();
-        let window = self.target_window(&target)?;
         let delivery = delivery_request(target.delivery);
         let action = request
             .action
             .ok_or_else(|| invalid("pointer action is required"))?;
-        let current = {
-            let state = self.0.clone();
-            blocking(move || state.backend.cursor_position().map_err(provider)).await?
-        };
-        let point_or_current = |point: &Option<Point>| -> Result<(f64, f64), Status> {
-            match point {
-                Some(point) => self.to_screen(&target, window.as_ref(), point),
-                None => Ok(current),
-            }
-        };
-        let (point, action) = match action {
-            pointer_request::Action::Click(click) => (
-                point_or_current(&click.position)?,
-                PointerAction::Click {
-                    button: button_name(click.button),
-                    count: click.count.clamp(1, 3),
-                    modifiers: keys::modifier_names(&click.modifiers),
-                },
-            ),
-            pointer_request::Action::Move(movement) => {
-                (point_or_current(&movement.position)?, PointerAction::Move)
-            }
-            pointer_request::Action::Down(down) => (
-                point_or_current(&down.position)?,
-                PointerAction::Down {
-                    button: button_name(down.button),
-                },
-            ),
-            pointer_request::Action::Up(up) => (
-                point_or_current(&up.position)?,
-                PointerAction::Up {
-                    button: button_name(up.button),
-                },
-            ),
-            pointer_request::Action::Drag(drag) => {
-                let from = point_or_current(&drag.from)?;
-                let to = drag.to.as_ref().ok_or_else(|| invalid("drag needs `to`"))?;
-                let mut path = Vec::new();
-                for point in &drag.path {
-                    path.push(self.to_screen(&target, window.as_ref(), point)?);
-                }
-                let end = self.to_screen(&target, window.as_ref(), to)?;
-                if path.is_empty() {
-                    // Intermediate moves so drag-aware surfaces see a gesture.
-                    for step in 1..10 {
-                        let t = f64::from(step) / 10.0;
-                        path.push((from.0 + (end.0 - from.0) * t, from.1 + (end.1 - from.1) * t));
-                    }
-                }
-                path.push(end);
-                (
-                    from,
-                    PointerAction::Drag {
-                        path,
-                        button: button_name(drag.button),
-                        modifiers: keys::modifier_names(&drag.modifiers),
-                    },
-                )
-            }
-            pointer_request::Action::Scroll(scroll) => {
-                if !scroll.delta_x.is_finite() || !scroll.delta_y.is_finite() {
-                    return Err(invalid("scroll deltas must be finite"));
-                }
-                let divisor =
-                    match ScrollUnit::try_from(scroll.unit).unwrap_or(ScrollUnit::Unspecified) {
-                        ScrollUnit::Pixel => PIXELS_PER_LINE,
-                        _ => 1.0,
-                    };
-                (
-                    point_or_current(&scroll.position)?,
-                    PointerAction::Scroll {
-                        dx: scroll.delta_x / divisor,
-                        dy: scroll.delta_y / divisor,
-                    },
-                )
-            }
-        };
+        let this = self.clone();
+        let (window, point, action) = blocking(move || {
+            let window = this.target_window(&target)?;
+            let (point, action) = this.resolve_pointer(&target, window.as_ref(), action)?;
+            Ok((window, point, action))
+        })
+        .await?;
         self.lease(&principal, window.as_ref())?;
         let state = self.0.clone();
         let window_for_call = window.clone();
@@ -564,11 +640,12 @@ impl ComputerService for Computer {
         })
         .await?;
         let end_point = point;
-        self.publish_agent_cursor(&principal, window.as_ref(), end_point);
-        let cursor = {
-            let state = self.0.clone();
-            blocking(move || state.backend.cursor_position().map_err(provider)).await?
-        };
+        let this = self.clone();
+        let cursor = blocking(move || {
+            this.publish_agent_cursor(&principal, window.as_ref(), end_point);
+            this.0.backend.cursor_position().map_err(provider)
+        })
+        .await?;
         Ok(Response::new(PointerResponse {
             report: Some(report(result)),
             cursor_position: Some(Point {
@@ -585,8 +662,11 @@ impl ComputerService for Computer {
         let principal = caller_principal(&request);
         let request = request.into_inner();
         let target = request.target.unwrap_or_default();
-        let window = self.target_window(&target)?;
         let delivery = delivery_request(target.delivery);
+        let window = {
+            let this = self.clone();
+            blocking(move || this.target_window(&target)).await?
+        };
         let unknown_key = || invalid("unknown or unsupported key");
         let action = match request
             .action
@@ -666,21 +746,13 @@ impl ComputerService for Computer {
     ) -> Result<Response<GetClipboardResponse>, Status> {
         viewer_clipboard_allowed(&request)?;
         let state = self.0.clone();
-        let data = blocking(move || state.backend.clipboard_get().map_err(provider)).await?;
-        let hash = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            data.hash(&mut hasher);
-            hasher.finish()
-        };
-        let generation = {
-            let mut last = CLIPBOARD_HASH.lock().unwrap();
-            if last.is_some_and(|previous| previous != hash) {
-                CLIPBOARD_GENERATION.fetch_add(1, Ordering::Relaxed);
-            }
-            *last = Some(hash);
-            CLIPBOARD_GENERATION.load(Ordering::Relaxed)
-        };
+        let (data, generation) = blocking(move || {
+            let mut clipboard = lock_clipboard(&state.clipboard);
+            let data = state.backend.clipboard_get().map_err(provider)?;
+            let generation = clipboard.observe(clipboard_hash(&data));
+            Ok((data, generation))
+        })
+        .await?;
         Ok(Response::new(GetClipboardResponse {
             content: Some(ClipboardContent {
                 text: data.text,
@@ -728,19 +800,17 @@ impl ComputerService for Computer {
             }
         }
         let state = self.0.clone();
-        blocking(move || {
-            state
-                .backend
-                .clipboard_set(ClipboardData {
-                    text: content.text,
-                    files: content.file_paths,
-                    image_png: content.image_png,
-                })
-                .map_err(provider)
+        let data = ClipboardData {
+            text: content.text,
+            files: content.file_paths,
+            image_png: content.image_png,
+        };
+        let generation = blocking(move || {
+            let mut clipboard = lock_clipboard(&state.clipboard);
+            let canonical = state.backend.clipboard_set(data).map_err(provider)?;
+            Ok(clipboard.written(clipboard_hash(&canonical)))
         })
         .await?;
-        let generation = CLIPBOARD_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
-        *CLIPBOARD_HASH.lock().unwrap() = None;
         Ok(Response::new(SetClipboardResponse { generation }))
     }
 
@@ -785,5 +855,24 @@ impl ComputerService for Computer {
         Ok(Response::new(ListDisplaysResponse {
             displays: displays.into_iter().map(proto_display).collect(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_generation_wraps_past_zero() {
+        let mut state = ClipboardState {
+            generation: u64::MAX,
+            hash: Some(1),
+        };
+        assert_eq!(state.observe(2), 1);
+        assert_eq!(state.observe(2), 1);
+
+        state.generation = u64::MAX;
+        assert_eq!(state.written(3), 1);
+        assert_eq!(state.written(3), 2);
     }
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/trycua/cua/.github/releases/cua-perception/catalog-input.schema.json",
-  "title": "Cua extension-manager Ed25519 catalog payload",
+  "title": "Cua Perception Ed25519 catalog payload",
   "type": "object",
   "additionalProperties": false,
   "required": [

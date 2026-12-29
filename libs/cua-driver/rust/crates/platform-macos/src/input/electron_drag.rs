@@ -28,39 +28,15 @@
 //!
 //! Neither path moves the real pointer, raises the window or takes focus.
 
-/// Mouse button for the Electron drag route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ElectronDragButton {
-    Left,
-    Right,
-    Middle,
-}
+use cua_driver_core::{drag_path::DragPath, interactive_input::PointerButton};
 
-impl ElectronDragButton {
-    fn cdp_name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Middle => "middle",
-        }
-    }
-
-    /// CDP `buttons` bitmask while this button is held.
-    fn cdp_mask(self) -> u8 {
-        match self {
-            Self::Left => 1,
-            Self::Right => 2,
-            Self::Middle => 4,
-        }
-    }
-
-    /// Electron `sendInputEvent` modifier that marks this button as held.
-    fn held_modifier(self) -> &'static str {
-        match self {
-            Self::Left => "leftButtonDown",
-            Self::Right => "rightButtonDown",
-            Self::Middle => "middleButtonDown",
-        }
+/// How CDP names `button`, its `buttons` bit while held, and the Electron
+/// `sendInputEvent` modifier that marks it held.
+fn button_names(button: PointerButton) -> (&'static str, u8, &'static str) {
+    match button {
+        PointerButton::Left => ("left", 1, "leftButtonDown"),
+        PointerButton::Right => ("right", 2, "rightButtonDown"),
+        PointerButton::Middle => ("middle", 4, "middleButtonDown"),
     }
 }
 
@@ -69,11 +45,10 @@ impl ElectronDragButton {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElectronDragSpec {
     pub window_id: u32,
-    pub from: (f64, f64),
-    pub to: (f64, f64),
+    pub waypoints: Vec<(f64, f64)>,
     pub steps: usize,
     pub duration_ms: u64,
-    pub button: ElectronDragButton,
+    pub button: PointerButton,
     pub modifiers: Vec<String>,
 }
 
@@ -106,8 +81,15 @@ fn modifier_sets(modifiers: &[String]) -> (u8, Vec<&'static str>) {
 /// `{"ok":true,"route":"cdp"|"send_input_event","drag_intercepted":bool,...}`
 /// or `{"ok":false,"reason":..}`.
 pub fn electron_drag_js(spec: &ElectronDragSpec) -> String {
+    let (button, mask, held) = button_names(spec.button);
     let (cdp_modifiers, names) = modifier_sets(&spec.modifiers);
     let held_keys = serde_json::to_string(&names).unwrap_or_else(|_| "[]".into());
+    let drag_path = DragPath::through(spec.waypoints.clone(), spec.steps.clamp(1, 200));
+    let waypoints: Vec<[f64; 2]> = drag_path.waypoints().iter().map(|&(x, y)| [x, y]).collect();
+    let motion: Vec<[f64; 2]> = drag_path.points().map(|(x, y)| [x, y]).collect();
+    let steps = motion.len().max(1);
+    let waypoints_json = serde_json::to_string(&waypoints).unwrap_or_else(|_| "[]".into());
+    let motion_json = serde_json::to_string(&motion).unwrap_or_else(|_| "[]".into());
     format!(
         r#"(async () => {{
   const req = (typeof require === 'function') ? require : (process.mainModule && process.mainModule.require.bind(process.mainModule));
@@ -121,14 +103,14 @@ pub fn electron_drag_js(spec: &ElectronDragSpec) -> String {
   const b = w.getBounds(), c = w.getContentBounds();
   const ox = c.x - b.x, oy = c.y - b.y;
   const local = (p) => [p[0] - ox, p[1] - oy];
-  const from = local([{fx}, {fy}]), to = local([{tx}, {ty}]);
-  for (const p of [from, to]) {{
+  const waypoints = {waypoints}.map(local);
+  const from = waypoints[0], to = waypoints[waypoints.length - 1];
+  for (const p of waypoints) {{
     if (p[0] < 0 || p[1] < 0 || p[0] >= c.width || p[1] >= c.height) return JSON.stringify({{ ok: false, reason: 'outside_content' }});
   }}
   const steps = {steps}, stepDelay = Math.floor({duration} / steps);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const path = [];
-  for (let i = 1; i <= steps; i++) path.push([from[0] + (to[0] - from[0]) * i / steps, from[1] + (to[1] - from[1]) * i / steps]);
+  const path = {motion}.map(local);
   const dbg = wc.debugger;
   let attached = false;
   try {{ if (!dbg.isAttached()) {{ dbg.attach('1.3'); attached = true; }} }} catch (e) {{}}
@@ -184,16 +166,14 @@ pub fn electron_drag_js(spec: &ElectronDragSpec) -> String {
   return JSON.stringify({{ ok: true, route: 'send_input_event', drag_intercepted: false, html5_drop: false }});
 }})()"#,
         wid = spec.window_id,
-        fx = spec.from.0,
-        fy = spec.from.1,
-        tx = spec.to.0,
-        ty = spec.to.1,
-        steps = spec.steps.clamp(1, 200),
+        waypoints = waypoints_json,
+        motion = motion_json,
+        steps = steps,
         duration = spec.duration_ms.min(MAX_DURATION_MS),
         cdp_mods = cdp_modifiers,
-        button = spec.button.cdp_name(),
-        mask = spec.button.cdp_mask(),
-        held = spec.button.held_modifier(),
+        button = button,
+        mask = mask,
+        held = held,
         held_keys = held_keys,
     )
 }
@@ -253,11 +233,10 @@ mod tests {
     fn spec() -> ElectronDragSpec {
         ElectronDragSpec {
             window_id: 4242,
-            from: (120.0, 140.5),
-            to: (360.0, 150.0),
+            waypoints: vec![(120.0, 140.5), (360.0, 150.0)],
             steps: 20,
             duration_ms: 400,
-            button: ElectronDragButton::Left,
+            button: PointerButton::Left,
             modifiers: vec!["shift".into(), "cmd".into(), "Shift".into()],
         }
     }
@@ -266,20 +245,22 @@ mod tests {
     fn js_targets_the_window_and_holds_the_button_through_the_gesture() {
         let js = electron_drag_js(&spec());
         assert!(js.contains("split(':')[1] === '4242'"));
-        assert!(js.contains("local([120, 140.5])"));
-        assert!(js.contains("local([360, 150])"));
-        // CDP: the press and moves carry the held button, the release does not.
-        assert!(js.contains("buttons: held ? 1 : 0"));
-        assert!(js.contains("mouse('mousePressed', from, true)"));
-        assert!(js.contains("mouse('mouseReleased', to, false)"));
-        // HTML5 drag and drop is intercepted and finished with drag events.
-        assert!(js.contains("Input.setInterceptDrags"));
-        assert!(js.contains("dragEvent('drop', to)"));
-        // Fallback: Electron's own held-button modifier.
-        assert!(js.contains("keys.concat(['leftButtonDown'])"));
+        assert!(js.contains("[[120.0,140.5],[360.0,150.0]]"));
         // Shift + Cmd once each: CDP mask 8 | 4, Electron names.
         assert!(js.contains("modifiers: 12"));
         assert!(js.contains(r#"const keys = ["shift","meta"]"#));
+    }
+
+    #[test]
+    fn js_preserves_multipoint_waypoints_in_order() {
+        let mut s = spec();
+        s.waypoints = vec![(10.0, 20.0), (110.0, 20.0), (110.0, 120.0)];
+        s.steps = 2;
+        let js = electron_drag_js(&s);
+        assert!(
+            js.contains("const waypoints = [[10.0,20.0],[110.0,20.0],[110.0,120.0]].map(local);")
+        );
+        assert!(js.contains("const path = [[110.0,20.0],[110.0,120.0]].map(local);"));
     }
 
     #[test]
@@ -295,12 +276,12 @@ mod tests {
     #[test]
     fn right_and_middle_buttons_use_their_own_masks() {
         let mut s = spec();
-        s.button = ElectronDragButton::Right;
+        s.button = PointerButton::Right;
         let js = electron_drag_js(&s);
         assert!(js.contains("button: 'right'"));
         assert!(js.contains("buttons: held ? 2 : 0"));
         assert!(js.contains("'rightButtonDown'"));
-        s.button = ElectronDragButton::Middle;
+        s.button = PointerButton::Middle;
         let js = electron_drag_js(&s);
         assert!(js.contains("buttons: held ? 4 : 0"));
         assert!(js.contains("'middleButtonDown'"));

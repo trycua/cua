@@ -136,6 +136,17 @@ impl Seed {
     }
 }
 
+/// Host-injected infrastructure switches that are not workload variables:
+/// guests with cloud-init (Linux) still receive them, while a guest without
+/// a provisioning channel (Windows under QEMU) runs without them rather than
+/// failing before boot.
+///
+/// - `CUA_SPACESD_TELEMETRY`: injected on local creates when host telemetry is on.
+/// - `CUA_MESH`: injected on relay-backed host creates
+///   (`cua_spaces::mesh::provided_space_env`, key `cua_mesh::policy::ENV`); a
+///   guest's `cua-spacesd` defaults to `prefer` when it is unset.
+const HOST_INFRA_ENV_VARS: &[&str] = &["CUA_SPACESD_TELEMETRY", "CUA_MESH"];
+
 /// What a VM guest without cloud-init (Windows under QEMU) cannot take:
 /// a command or a workload environment. Checked before anything is
 /// created, so a refused start leaves nothing behind.
@@ -148,11 +159,9 @@ pub fn check_guest_support(spec: &StartSpec) -> Result<()> {
             op: "a sandbox command on a non-Linux VM guest (bake it into the image)",
         });
     }
-    // The host's telemetry switch is infrastructure, not a workload variable:
-    // a guest with no provisioning channel simply runs without it.
     let carries_workload_env = workload_env(&spec.env)
         .keys()
-        .any(|k| k != "CUA_SPACESD_TELEMETRY");
+        .any(|k| !HOST_INFRA_ENV_VARS.contains(&k.as_str()));
     if !linux && carries_workload_env {
         // Only Linux guests run cloud-init, and a Windows guest has no other
         // channel the host could write to (no cloud-init, no SSH, no guest
@@ -1085,10 +1094,43 @@ mod tests {
             matches!(err, VmmError::Unsupported { backend: "vm", op } if op.contains("environment variables")),
             "{err}"
         );
-        // The host's telemetry switch is not workload env: a Windows guest runs without it.
-        win.env.clear();
+        // Host-injected infrastructure switches are not workload env: a Windows
+        // guest runs without them (while still failing when paired with user env).
+        for (k, v) in [
+            ("CUA_SPACESD_TELEMETRY", "1"),
+            ("CUA_MESH", "prefer"),
+            ("CUA_MESH", "require"),
+            ("CUA_MESH", "off"),
+        ] {
+            win.env = token_env("tok");
+            win.env.insert(k.into(), v.into());
+            assert!(seed_for_spec("w1", &win).unwrap().is_none(), "{k}={v}");
+            win.env.insert("FOO".into(), "bar".into());
+            let err = seed_for_spec("w1", &win).unwrap_err();
+            assert!(
+                matches!(err, VmmError::Unsupported { backend: "vm", op } if op.contains("environment variables")),
+                "{k}={v}: {err}"
+            );
+        }
+        // Combined host-injected switches without user env are accepted.
+        win.env = token_env("tok");
         win.env.insert("CUA_SPACESD_TELEMETRY".into(), "1".into());
+        win.env.insert("CUA_MESH".into(), "prefer".into());
         assert!(seed_for_spec("w1", &win).unwrap().is_none());
+        // Linux guests still receive CUA_MESH via cloud-init, and workload_env
+        // keeps it so non-cloud-init transports (such as Lume over SSH) can too.
+        assert_eq!(
+            workload_env(&win.env).get("CUA_MESH").map(String::as_str),
+            Some("prefer")
+        );
+        let linux_seed = seed_for_spec("l1", &spec_with(win.env.clone()))
+            .unwrap()
+            .unwrap();
+        assert!(
+            linux_seed.user_data.contains("      CUA_MESH=\"prefer\"\n"),
+            "{}",
+            linux_seed.user_data
+        );
         // An empty env keeps today's behavior.
         win.env.clear();
         assert!(seed_for_spec("w1", &win).unwrap().is_none());

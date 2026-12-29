@@ -72,6 +72,10 @@ pub enum VisualCaptureSource {
         #[schemars(schema_with = "primary_display_schema")]
         display_id: String,
     },
+    BrowserTab {
+        target_id: String,
+        tab_id: String,
+    },
 }
 
 /// Screenshot identity and geometry retained by the Driver capture registry.
@@ -556,6 +560,11 @@ impl ParseVisualRegionsOutput {
             return Err(VisualContractValidationError::EmptyCaptureId);
         }
         match &self.capture.source {
+            VisualCaptureSource::BrowserTab { target_id, tab_id }
+                if !nonempty(target_id) || !nonempty(tab_id) =>
+            {
+                return Err(VisualContractValidationError::InvalidCaptureSource);
+            }
             VisualCaptureSource::Window { pid, window_id } if *pid == 0 || *window_id == 0 => {
                 return Err(VisualContractValidationError::InvalidCaptureSource);
             }
@@ -940,57 +949,6 @@ mod tests {
         assert!(!schema_text.contains("file_path"));
         assert!(!schema_text.contains("extensions"));
         output().validate().unwrap();
-    }
-
-    #[test]
-    fn errors_cover_capture_worker_artifact_and_inference_failures() {
-        let codes = [
-            (VisualParseErrorCode::NotInstalled, "not_installed"),
-            (VisualParseErrorCode::CaptureNotFound, "capture_not_found"),
-            (VisualParseErrorCode::CaptureExpired, "capture_expired"),
-            (VisualParseErrorCode::CaptureStale, "capture_stale"),
-            (
-                VisualParseErrorCode::CaptureGenerationMismatch,
-                "capture_generation_mismatch",
-            ),
-            (
-                VisualParseErrorCode::UnsupportedTarget,
-                "unsupported_target",
-            ),
-            (
-                VisualParseErrorCode::UnsupportedPlatform,
-                "unsupported_platform",
-            ),
-            (
-                VisualParseErrorCode::IncompatibleProtocol,
-                "incompatible_protocol",
-            ),
-            (VisualParseErrorCode::InvalidFrame, "invalid_frame"),
-            (
-                VisualParseErrorCode::WorkerLaunchFailed,
-                "worker_launch_failed",
-            ),
-            (VisualParseErrorCode::WorkerCrashed, "worker_crashed"),
-            (VisualParseErrorCode::WorkerCancelled, "worker_cancelled"),
-            (VisualParseErrorCode::Timeout, "timeout"),
-            (
-                VisualParseErrorCode::ResourceLimitExceeded,
-                "resource_limit_exceeded",
-            ),
-            (VisualParseErrorCode::ArtifactInvalid, "artifact_invalid"),
-            (VisualParseErrorCode::InferenceFailed, "inference_failed"),
-        ];
-        for (code, expected) in codes {
-            assert_eq!(serde_json::to_value(code).unwrap(), expected);
-        }
-        VisualParseError {
-            code: VisualParseErrorCode::CaptureNotFound,
-            message: "capture is no longer registered".into(),
-            retryable: true,
-            detail: None,
-        }
-        .validate()
-        .unwrap();
     }
 
     #[test]

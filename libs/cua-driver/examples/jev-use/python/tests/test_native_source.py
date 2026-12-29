@@ -32,7 +32,9 @@ FIXTURES = ROOT / "fixtures/native"
 
 
 def window_state(name: str = "initial") -> dict:
-    return json.loads((FIXTURES / f"appkit-window-state-{name}-v1.json").read_text(encoding="utf-8"))
+    return json.loads(
+        (FIXTURES / f"appkit-window-state-{name}-v1.json").read_text(encoding="utf-8")
+    )
 
 
 def observe(payload: dict) -> NativeObservation:
@@ -66,8 +68,14 @@ def synthetic(elements: list[dict], **extra) -> dict:
         "elements_complete": False,
         "window_bounds": {"x": 0, "y": 0, "width": 500, "height": 400},
         "elements": [
-            {"element_index": 0, "role": "AXWindow", "depth": 0, "label": "Main",
-             "element_token": "s0000000a:0", "frame": {"x": 0, "y": 0, "w": 500, "h": 400}},
+            {
+                "element_index": 0,
+                "role": "AXWindow",
+                "depth": 0,
+                "label": "Main",
+                "element_token": "s0000000a:0",
+                "frame": {"x": 0, "y": 0, "w": 500, "h": 400},
+            },
             *elements,
         ],
     }
@@ -77,9 +85,14 @@ def synthetic(elements: list[dict], **extra) -> dict:
 
 class CrossLanguageParityTest(unittest.TestCase):
     def test_shared_id_fixture(self) -> None:
-        fixture = json.loads((FIXTURES / "native-candidate-ids-v1.json").read_text(encoding="utf-8"))
+        fixture = json.loads(
+            (FIXTURES / "native-candidate-ids-v1.json").read_text(encoding="utf-8")
+        )
         for case in fixture["cases"]:
-            ids = [c.id for c in eligible_controls(observe(case["window_state"]), case["platform"]).controls]
+            ids = [
+                c.id
+                for c in eligible_controls(observe(case["window_state"]), case["platform"]).controls
+            ]
             self.assertEqual(ids, case["expected_ids"], case["name"])
         for label, expected in fixture["slugs"].items():
             self.assertEqual(slug(label), expected)
@@ -118,7 +131,9 @@ class ElementRulesTest(unittest.TestCase):
         cases = {
             "unknown_role": element(1, "AXStaticText", "Hello"),
             "disabled": element(1, "AXButton", "Go", enabled=False),
-            "off_screen": element(1, "AXButton", "Go", frame={"x": 900, "y": 900, "w": 10, "h": 10}),
+            "off_screen": element(
+                1, "AXButton", "Go", frame={"x": 900, "y": 900, "w": 10, "h": 10}
+            ),
             "zero size": element(1, "AXButton", "Go", frame={"x": 1, "y": 1, "w": 0, "h": 10}),
             "no frame": {k: v for k, v in element(1, "AXButton", "Go").items() if k != "frame"},
             "unlabeled": element(1, "AXButton", None),
@@ -126,16 +141,24 @@ class ElementRulesTest(unittest.TestCase):
             "label equals value": element(1, "AXTextField", "typed", value="typed"),
             "marked unlabelled": element(1, "AXButton", "Go", unlabelled=True),
             "web content": element(1, "AXButton", "Go", in_web_content=True),
-            "no token": {k: v for k, v in element(1, "AXButton", "Go").items() if k != "element_token"},
+            "no token": {
+                k: v for k, v in element(1, "AXButton", "Go").items() if k != "element_token"
+            },
         }
         for name, item in cases.items():
             with self.subTest(name=name):
-                self.assertEqual(eligible_controls(observe(synthetic([item])), "macos").controls, ())
+                self.assertEqual(
+                    eligible_controls(observe(synthetic([item])), "macos").controls, ()
+                )
         kept = eligible_controls(observe(synthetic([element(1, "AXButton", "Go")])), "macos")
         self.assertEqual([c.id for c in kept.controls], ["ax:button:go"])
 
     def test_platform_tables_apply(self) -> None:
-        items = [element(1, "Edit", "Name"), element(2, "Text", "Static"), element(3, "push button", "OK")]
+        items = [
+            element(1, "Edit", "Name"),
+            element(2, "Text", "Static"),
+            element(3, "push button", "OK"),
+        ]
         windows = eligible_controls(observe(synthetic(items)), "windows")
         linux = eligible_controls(observe(synthetic(items)), "linux")
         # UIA Text is static text; "push button" normalizes to "button" as Driver does.
@@ -148,7 +171,9 @@ class ElementRulesTest(unittest.TestCase):
     def test_secret_labels_are_redacted(self) -> None:
         item = element(1, "AXButton", "Send hunter2 now")
         controls = eligible_controls(
-            observe(synthetic([item])), "macos", redact=lambda value: value.replace("hunter2", "[secret]")
+            observe(synthetic([item])),
+            "macos",
+            redact=lambda value: value.replace("hunter2", "[secret]"),
         )
         self.assertEqual(controls.controls[0].label, "Send [secret] now")
         self.assertNotIn("hunter2", controls.controls[0].id)
@@ -166,7 +191,10 @@ class StableIdTest(unittest.TestCase):
         self.assertEqual(a, b)
         # Across real snapshots too.
         initial = [c.id for c in eligible_controls(observe(window_state()), "macos").controls]
-        after = [c.id for c in eligible_controls(observe(window_state("after-actions")), "macos").controls]
+        after = [
+            c.id
+            for c in eligible_controls(observe(window_state("after-actions")), "macos").controls
+        ]
         self.assertEqual(initial, after)
 
     def test_collisions_get_path_suffixes(self) -> None:
@@ -186,7 +214,9 @@ class StableIdTest(unittest.TestCase):
         self.assertEqual(len(set(twin_ids)), 2)
 
     def test_slug_bounds(self) -> None:
-        self.assertEqual(slug("Click target (left / right / double)"), "click-target-left-right-double")
+        self.assertEqual(
+            slug("Click target (left / right / double)"), "click-target-left-right-double"
+        )
         self.assertLessEqual(len(slug("x" * 200)), 32)
         self.assertRegex(slug("你好"), r"^[0-9a-f]{8}$")
 
@@ -226,7 +256,10 @@ class PolicyTest(unittest.TestCase):
 class AppKitTaskTest(unittest.TestCase):
     def sources(self, task, name: str = "initial", foreground=frozenset()) -> TaskSources:
         ax = NativeAccessibilitySource.from_observation(
-            observe(window_state(name)), "macos", redact=task.redact_text, text_method=task.text_method
+            observe(window_state(name)),
+            "macos",
+            redact=task.redact_text,
+            text_method=task.text_method,
         )
         return TaskSources(ax=ax, foreground_ids=frozenset(foreground))
 
@@ -243,10 +276,15 @@ class AppKitTaskTest(unittest.TestCase):
         self.assertEqual(setter.arguments["element_token"], "s00000086:21")
         self.assertEqual(setter.snapshot_id, "s00000086")
         save = by_id["ax:button:save-note"]
-        self.assertEqual(dict(save.arguments), {
-            "pid": 20535, "window_id": 71364, "element_token": "s00000086:22",
-            "delivery_mode": "background",
-        })
+        self.assertEqual(
+            dict(save.arguments),
+            {
+                "pid": 20535,
+                "window_id": 71364,
+                "element_token": "s00000086:22",
+                "delivery_mode": "background",
+            },
+        )
         request = native_choice_request(task, self.sources(task), step, [])
         validate_request(request)
         wire = json.dumps(request)
@@ -257,7 +295,9 @@ class AppKitTaskTest(unittest.TestCase):
         self.assertEqual({c.get("source") for c in request["candidates"][:-2]}, {"ax"})
 
     def test_type_text_method(self) -> None:
-        ax = NativeAccessibilitySource.from_observation(observe(window_state()), "macos", text_method="type_text")
+        ax = NativeAccessibilitySource.from_observation(
+            observe(window_state()), "macos", text_method="type_text"
+        )
         control = ax.find("text_input", "Note")
         candidate = ax.type_text(control, "hi", candidate_id="x", description="d")
         self.assertEqual(candidate.tool, "type_text")
@@ -291,7 +331,9 @@ class AppKitTaskTest(unittest.TestCase):
         ):
             task = appkit_task(task_id, Path("/tmp/none.json"))
             sources = self.sources(task)
-            choice, confidence, _ = choose_mock_for_task(task, sources, task.candidates(sources), [])
+            choice, confidence, _ = choose_mock_for_task(
+                task, sources, task.candidates(sources), []
+            )
             self.assertEqual((choice, confidence), (expected, 1.0))
         size = appkit_task("appkit-choose-size", Path("/tmp/none.json"))
         sources = self.sources(size, "after-actions")
@@ -301,14 +343,28 @@ class AppKitTaskTest(unittest.TestCase):
     def test_oracle_and_classification(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
-            state = {"schema": "cua.appkit_task_state_v1", "pid": 42, "counter": 3,
-                     "agreed": True, "size": "large", "note_saved": "n"}
+            state = {
+                "schema": "cua.appkit_task_state_v1",
+                "pid": 42,
+                "counter": 3,
+                "agreed": True,
+                "size": "large",
+                "note_saved": "n",
+            }
             path.write_text(json.dumps(state))
             counter = appkit_task("appkit-counter", path, pid=42)
             self.assertEqual(counter.classify(counter.read_oracle(), steps=3), "verified")
-            self.assertEqual(appkit_task("appkit-save-note", path, note_text="n").classify(state, steps=2), "verified")
-            self.assertEqual(appkit_task("appkit-save-note", path, note_text="m").classify(state, steps=2), "refuted")
-            self.assertEqual(appkit_task("appkit-choose-size", path).classify(state, steps=2), "verified")
+            self.assertEqual(
+                appkit_task("appkit-save-note", path, note_text="n").classify(state, steps=2),
+                "verified",
+            )
+            self.assertEqual(
+                appkit_task("appkit-save-note", path, note_text="m").classify(state, steps=2),
+                "refuted",
+            )
+            self.assertEqual(
+                appkit_task("appkit-choose-size", path).classify(state, steps=2), "verified"
+            )
             self.assertEqual(counter.classify({**state, "counter": 4}, steps=4), "refuted")
             self.assertEqual(counter.classify({**state, "counter": 1}, steps=1), "unknown")
             self.assertEqual(counter.classify({**state, "counter": 1}, steps=6), "budget_exhausted")
@@ -316,7 +372,9 @@ class AppKitTaskTest(unittest.TestCase):
                 appkit_task("appkit-counter", path, pid=43).read_oracle()
             with self.assertRaises(OracleError):
                 AppStateOracle(Path(directory) / "missing.json", "cua.appkit_task_state_v1").read()
-        self.assertEqual(set(APPKIT_TASK_IDS), {"appkit-counter", "appkit-save-note", "appkit-choose-size"})
+        self.assertEqual(
+            set(APPKIT_TASK_IDS), {"appkit-counter", "appkit-save-note", "appkit-choose-size"}
+        )
 
     def test_history_is_compact_and_redacted(self) -> None:
         task = appkit_task("appkit-save-note", Path("/tmp/none.json"), note_text="topsecret")
@@ -326,11 +384,17 @@ class AppKitTaskTest(unittest.TestCase):
 
     def test_visual_fallback_rule(self) -> None:
         task = appkit_task("appkit-counter", Path("/tmp/none.json"))
-        visual_task = type(task)(**{
-            **{k: getattr(task, k) for k in task.__dataclass_fields__ if k != "completion_candidate_ids"},
-            "allowed_actions": frozenset({"press", "visual_click"}),
-            "visual_targets": ("Increment",),
-        })
+        visual_task = type(task)(
+            **{
+                **{
+                    k: getattr(task, k)
+                    for k in task.__dataclass_fields__
+                    if k != "completion_candidate_ids"
+                },
+                "allowed_actions": frozenset({"press", "visual_click"}),
+                "visual_targets": ("Increment",),
+            }
+        )
 
         def reason(payload: dict, count: int) -> str | None:
             ax = NativeAccessibilitySource.from_observation(observe(payload), "macos")
@@ -338,17 +402,30 @@ class AppKitTaskTest(unittest.TestCase):
 
         self.assertIsNone(reason(window_state(), 0))  # macOS never claims completeness
         self.assertIsNone(reason(synthetic([], truncated=True, elements_complete=True), 0))
-        self.assertEqual(reason(synthetic([], degraded=True, degraded_reason="ax_tree_empty: none"), 0), "tree_empty")
+        self.assertEqual(
+            reason(synthetic([], degraded=True, degraded_reason="ax_tree_empty: none"), 0),
+            "tree_empty",
+        )
         self.assertEqual(reason(synthetic([], elements_complete=True), 0), "no_native_candidates")
         complete = synthetic([element(1, "AXButton", "Other")], elements_complete=True)
         self.assertEqual(reason(complete, 1), "target_without_element")
-        self.assertIsNone(visual_fallback_reason(
-            TaskSources(ax=NativeAccessibilitySource.from_observation(observe(synthetic([], elements_complete=True)), "macos")),
-            task, 0))  # visual_click not allowed
+        self.assertIsNone(
+            visual_fallback_reason(
+                TaskSources(
+                    ax=NativeAccessibilitySource.from_observation(
+                        observe(synthetic([], elements_complete=True)), "macos"
+                    )
+                ),
+                task,
+                0,
+            )
+        )  # visual_click not allowed
 
     def test_observation_rejects_other_windows(self) -> None:
         with self.assertRaises(ValueError):
-            NativeObservation.from_window_state(window_state(), expected_pid=1, expected_window_id=2)
+            NativeObservation.from_window_state(
+                window_state(), expected_pid=1, expected_window_id=2
+            )
 
 
 if __name__ == "__main__":

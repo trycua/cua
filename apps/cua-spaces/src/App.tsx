@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 
 import { Ambient } from "./components/Ambient";
+import { DeleteFailedSheet, DeleteSpaceSheet } from "./components/DeleteSpaceSheet";
 import { AppTeleportPicker } from "./components/AppTeleportPicker";
 import { createHostBridge, type HostBridge, type HostStatus } from "./native/host";
 import { createSpacesListBridge, type SpacesListBridge } from "./native/spacesList";
@@ -43,6 +44,8 @@ import type { DisplayStyle, PortalEnvironment, WindowMode } from "./native/types
 import { agentsToolCall, type ToolCall } from "./native/persistent";
 import { createSetTrayMenu, type SetTrayMenu } from "./native/tray";
 import { SpacesContext, useSpacesSync, viewerRequestFor } from "./state/cloud";
+import { useAppUpdate } from "./state/appUpdate";
+import { useDeleteSpace } from "./state/deleteSpace";
 import { useTrayMenu } from "./state/trayMenu";
 import { NEW_SPACE_DROP_ID, NEW_TILE_INDEX, initialState, reduce, type PortalState } from "./state/portal";
 import { readMenuBar, type SwitcherTheme } from "./state/settings";
@@ -87,8 +90,20 @@ function reportBridgeError(operation: string, error: unknown) {
   console.error(`[Cua Spaces] ${operation} failed`, error);
 }
 
-export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesList, windowDrag, teleportApps, host, tray, now = Date.now, collapseDelayMs = SWITCH_COLLAPSE_MS, initial }: AppProps) {
-  const t = useT(["settings", "teleport"]);
+export function App({
+  bridge,
+  spacesBridge: spacesBridgeProp,
+  teleport,
+  spacesList,
+  windowDrag,
+  teleportApps,
+  host,
+  tray,
+  now = Date.now,
+  collapseDelayMs = SWITCH_COLLAPSE_MS,
+  initial,
+}: AppProps) {
+  const t = useT(["settings", "teleport", "spaces"]);
   const [state, dispatch] = useReducer(reduce, initial, (preset) => preset ?? initialState());
   const [env, setEnv] = useState<PortalEnvironment | null>(null);
   // Menu-bar presentation: when on, the ambient "N Spaces" tab is hidden and a
@@ -131,6 +146,15 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
   const defaultWindowDrag = useMemo(() => createWindowDragBridge(), []);
   const windowDragBridge = windowDrag ?? defaultWindowDrag;
   const spacesSync = useSpacesSync(spacesBridge, dispatch, now);
+  // A tile's trash button asks first. A failure stays until it is dismissed,
+  // also when the notch folded away while the delete ran.
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deletion = useDeleteSpace(state.spaces, spacesSync, setDeleteError);
+  const { cancel: cancelDelete } = deletion;
+  useEffect(() => {
+    if (state.mode !== "switcher") cancelDelete();
+  }, [state.mode, cancelDelete]);
+  const { update: appUpdate, restart: restartToUpdate } = useAppUpdate();
   const defaultHost = useMemo(() => createHostBridge(), []);
   const hostBridge = host ?? defaultHost;
   // First-run onboarding lives in the main window; the notch only needs the
@@ -228,14 +252,12 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
     let unlisten: (() => void) | undefined;
     void import("@tauri-apps/api/event")
       .then(({ listen }) =>
-        listen<{ active: boolean; sent_bytes?: number; total_bytes?: number }>(
-          "notch:transfer",
-          (event) =>
-            setTransfer({
-              active: !!event.payload.active,
-              sent: event.payload.sent_bytes,
-              total: event.payload.total_bytes,
-            }),
+        listen<{ active: boolean; sent_bytes?: number; total_bytes?: number }>("notch:transfer", (event) =>
+          setTransfer({
+            active: !!event.payload.active,
+            sent: event.payload.sent_bytes,
+            total: event.payload.total_bytes,
+          }),
         ),
       )
       .then((stop) => {
@@ -362,10 +384,7 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
   // teleport grows the *ambient* window taller so the "Teleport to Cua" box has
   // room to hang below the notch. The selector/create modes already own the
   // screen, so they are unaffected.
-  const effectiveMode: WindowMode =
-    state.mode === "ambient" && teleportTall
-      ? "ambient-teleport"
-      : state.mode;
+  const effectiveMode: WindowMode = state.mode === "ambient" && teleportTall ? "ambient-teleport" : state.mode;
 
   // Keep the native window in step with the effective mode.
   useEffect(() => {
@@ -537,8 +556,7 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
         const committing = Boolean(space && space.status !== "local");
         // Capture the dragged app before the cleanup nulls it — the "+" drop
         // creates a Space asynchronously and teleports it in afterwards.
-        const droppedApp =
-          dragAppRef.current?.app && dragAppRef.current.supported ? dragAppRef.current.app : null;
+        const droppedApp = dragAppRef.current?.app && dragAppRef.current.supported ? dragAppRef.current.app : null;
         const droppedEntry = dragAppRef.current?.supported ? (dragAppRef.current.entry ?? null) : null;
         // `drop` commits over a valid tile (→ consent picker → push → item B)
         // and dismisses both surfaces. The real window is never moved.
@@ -613,17 +631,18 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
         setDropTargetId(id);
         // The "+" tile is a drop target but not a real Space: keep the box's
         // "over <Space>" copy neutral while the cursor is over it.
-        dispatchOverlay(
-          id && id !== NEW_SPACE_DROP_ID ? { type: "over", spaceId: id } : { type: "out" },
-        );
+        dispatchOverlay(id && id !== NEW_SPACE_DROP_ID ? { type: "over", spaceId: id } : { type: "out" });
       }
       if (tickTimer != null) window.clearTimeout(tickTimer);
       tickTimer = null;
       if (t.tickAtMs != null) {
-        tickTimer = window.setTimeout(() => {
-          tickTimer = null;
-          feed({ type: "tick", tMs: now() }, x, y);
-        }, Math.max(0, t.tickAtMs - now()));
+        tickTimer = window.setTimeout(
+          () => {
+            tickTimer = null;
+            feed({ type: "tick", tMs: now() }, x, y);
+          },
+          Math.max(0, t.tickAtMs - now()),
+        );
       }
     };
 
@@ -634,8 +653,7 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
         // (full or install only, per the SDK catalog), and never while the
         // notch is hidden (menu bar only).
         if (!event.supported || menuBarRef.current) return;
-        const app: LocalApp | null =
-          event.appId && event.appName ? { id: event.appId, name: event.appName } : null;
+        const app: LocalApp | null = event.appId && event.appName ? { id: event.appId, name: event.appName } : null;
         dragAppRef.current = { app, entry: event.entry ?? null, supported: Boolean(event.supported) };
         refreshDisplays();
         feed(
@@ -742,14 +760,9 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
           const paths = event.payload.paths;
           if (!hasAppPath(paths)) return;
           const scale = window.devicePixelRatio || 1;
-          const element = document.elementFromPoint(
-            event.payload.position.x / scale,
-            event.payload.position.y / scale,
-          );
+          const element = document.elementFromPoint(event.payload.position.x / scale, event.payload.position.y / scale);
           const tile = element?.closest<HTMLElement>("[data-space-id]");
-          const space = tile
-            ? stateRef.current.spaces.find((s) => s.id === tile.dataset.spaceId)
-            : undefined;
+          const space = tile ? stateRef.current.spaces.find((s) => s.id === tile.dataset.spaceId) : undefined;
           if (!space || space.status === "local") return;
           void handleAppDrop(paths, space, beginTeleportRef.current, teleportAppsBridge);
         })
@@ -809,9 +822,7 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
     }
     if (islandCollapseTimer.current !== null) window.clearTimeout(islandCollapseTimer.current);
     setIslandCollapsing(true);
-    const reduce =
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const reduce = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     islandCollapseTimer.current = window.setTimeout(
       () => {
         islandCollapseTimer.current = null;
@@ -837,6 +848,15 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
       if (meta && event.shiftKey && event.key.toLowerCase() === "d" && import.meta.env.DEV && env) {
         event.preventDefault();
         setDisplayStyle(env.displayStyle === "notched" ? "no-notch" : "notched");
+        return;
+      }
+      if (state.mode === "switcher" && (deletion.asking || deleteError !== null)) {
+        // The sheet has the keyboard: nothing reaches the tiles behind it.
+        if (event.key === "Escape") {
+          event.preventDefault();
+          if (deletion.asking) cancelDelete();
+          else setDeleteError(null);
+        }
         return;
       }
       if (meta && event.key.toLowerCase() === "n") {
@@ -890,7 +910,19 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [state.mode, state.focusIndex, state.spaces, now, env, setDisplayStyle, openCreate, dismiss]);
+  }, [
+    state.mode,
+    state.focusIndex,
+    state.spaces,
+    now,
+    env,
+    setDisplayStyle,
+    openCreate,
+    dismiss,
+    deletion.asking,
+    cancelDelete,
+    deleteError,
+  ]);
 
   const displayStyle: DisplayStyle = env?.displayStyle ?? "no-notch";
   const handlers = useMemo(
@@ -966,7 +998,6 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
     };
   }, [spacesBridge, handlers]);
 
-
   return (
     <SpacesContext.Provider value={spacesContext}>
       <div
@@ -995,7 +1026,6 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
           <NotchCap mode={state.mode} teleport={teleportTall} />
         )}
 
-
         {state.mode === "ambient" && (
           <Ambient
             spaces={state.spaces}
@@ -1020,7 +1050,7 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
             onCollapse={dismiss}
             onPin={spacesSync.live || spacesBridge.isNative ? handlers.pin : undefined}
             onShareApp={handlers.shareApp}
-            onDelete={spacesSync.live ? spacesSync.deleteSpace : undefined}
+            onDelete={spacesSync.live ? deletion.ask : undefined}
             onPower={spacesSync.live ? spacesSync.setPower : undefined}
             hotspotActive={hotspot.active}
             hotspotSpaceId={hotspot.spaceId}
@@ -1031,14 +1061,37 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
             dropTargetId={dropTargetId}
             spacesList={spacesListBridge}
             footer={
-              axNeeded ? (
-                <button type="button" className="ax-prompt" data-owns-enter onClick={enableWindowDrag}>
-                  {t("settings.accessibility.enable_window_drag")}
-                </button>
-              ) : null
+              <>
+                {appUpdate && (
+                  <button
+                    type="button"
+                    className="ax-prompt"
+                    data-owns-enter
+                    disabled={appUpdate.phase === "installing"}
+                    title={t(appUpdate.phase === "failed" ? "spaces.update.failed" : "spaces.update.ready", {
+                      version: appUpdate.version,
+                    })}
+                    onClick={restartToUpdate}
+                  >
+                    {t(appUpdate.phase === "installing" ? "spaces.update.installing" : "spaces.update.restart")}
+                  </button>
+                )}
+                {axNeeded && (
+                  <button type="button" className="ax-prompt" data-owns-enter onClick={enableWindowDrag}>
+                    {t("settings.accessibility.enable_window_drag")}
+                  </button>
+                )}
+              </>
             }
           />
         )}
+
+        {state.mode === "switcher" &&
+          (deletion.asking ? (
+            <DeleteSpaceSheet key={deletion.asking.space.id} flow={deletion} />
+          ) : (
+            deleteError !== null && <DeleteFailedSheet text={deleteError} onClose={() => setDeleteError(null)} />
+          ))}
 
         {state.mode === "switcher" && teleportState && (
           <div className="teleport-backdrop" role="presentation" onClick={() => setTeleportState(null)}>
@@ -1058,7 +1111,6 @@ export function App({ bridge, spacesBridge: spacesBridgeProp, teleport, spacesLi
             </section>
           </div>
         )}
-
       </div>
     </SpacesContext.Provider>
   );

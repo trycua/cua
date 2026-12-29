@@ -289,7 +289,6 @@ fn exact_secondary_window_is_verified_and_prior_app_can_recover_focus() {
         result.raw
     );
     assert_eq!(result.structured()["activated"], true);
-    assert_eq!(result.structured()["process_activated"], true);
     assert_eq!(result.structured()["exact_window_effect"]["verified"], true);
     assert_eq!(
         frontmost_pid(),
@@ -357,10 +356,11 @@ fn modal_sheet_never_yields_false_parent_success() {
     );
     assert_eq!(
         result.structured()["code"],
-        "bring_to_front_exact_window_unverified",
+        "foreground_unavailable",
         "{}",
         result.raw
     );
+    assert_eq!(result.structured()["reason"], "not_in_front");
     assert_eq!(result.structured()["activated"], false);
     assert_ne!(focused_window_title(target.pid), MAIN_TITLE);
 }
@@ -613,11 +613,9 @@ fn floating_panel_is_typed_nonordinary_without_focus_theft() {
         "floating panel falsely reported success: {}",
         result.raw
     );
-    assert_eq!(
-        result.structured()["code"],
-        "bring_to_front_window_not_ordinary"
-    );
-    assert_eq!(result.structured()["request_accepted"], false);
+    assert_eq!(result.structured()["code"], "foreground_unavailable");
+    assert_eq!(result.structured()["reason"], "not_ordinary");
+    assert_eq!(result.structured()["effect"], "refused");
     assert_eq!(
         frontmost_pid(),
         occluder.pid,

@@ -170,7 +170,10 @@ class AsyncVolume(ClientFactory):
         try:
             await s.volume_write(f"{ROOT}/{name}/{MARKER}", meta, None, True, None)
         except Exception as e:  # noqa: BLE001
-            if "exist" not in str(e).lower():
+            # An error may also say "does not exist": ask whether there is one.
+            try:
+                await s.volume_read(f"{ROOT}/{name}/{MARKER}", None, None)
+            except Exception:  # noqa: BLE001
                 raise VolumeException(str(e)) from e
         return cls._from_params(name, "", params)
 
@@ -295,7 +298,9 @@ class AsyncVolume(ClientFactory):
 
     async def _remove_tree(self, path: str) -> None:
         s = await _client()
-        for e in await self._entries(path):
+        # The marker goes last: while files are left the volume still exists, so
+        # that a delete that failed halfway can be repeated.
+        for e in sorted(await self._entries(path), key=lambda e: e.name == MARKER):
             if e.folder:
                 await self._remove_tree(_norm(f"{path}/{e.name}"))
             else:

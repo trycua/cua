@@ -4,74 +4,6 @@ import Virtualization
 @testable import lume
 
 @MainActor
-@Test("VMVirtualizationService starts correctly")
-func testVMVirtualizationServiceStart() async throws {
-    let service = MockVMVirtualizationService()
-    
-    // Initial state
-    #expect(await service.state == .stopped)
-    #expect(await service.startCallCount == 0)
-    
-    // Start service
-    try await service.start()
-    #expect(await service.state == .running)
-    #expect(await service.startCallCount == 1)
-}
-
-@MainActor
-@Test("VMVirtualizationService stops correctly")
-func testVMVirtualizationServiceStop() async throws {
-    let service = MockVMVirtualizationService()
-    
-    // Start then stop
-    try await service.start()
-    try await service.stop()
-    
-    #expect(await service.state == .stopped)
-    #expect(await service.stopCallCount == 1)
-}
-
-@MainActor
-@Test("VMVirtualizationService handles pause and resume")
-func testVMVirtualizationServicePauseResume() async throws {
-    let service = MockVMVirtualizationService()
-    
-    // Start and pause
-    try await service.start()
-    try await service.pause()
-    #expect(await service.state == .paused)
-    #expect(await service.pauseCallCount == 1)
-    
-    // Resume
-    try await service.resume()
-    #expect(await service.state == .running)
-    #expect(await service.resumeCallCount == 1)
-}
-
-@MainActor
-@Test("VMVirtualizationService handles operation failures")
-func testVMVirtualizationServiceFailures() async throws {
-    let service = MockVMVirtualizationService()
-    await service.configure(shouldFail: true)
-    
-    // Test start failure
-    do {
-        try await service.start()
-        #expect(Bool(false), "Expected start to throw")
-    } catch let error as VMError {
-        switch error {
-        case .internalError(let message):
-            #expect(message == "Mock operation failed")
-        default:
-            #expect(Bool(false), "Unexpected error type: \(error)")
-        }
-    }
-    
-    #expect(await service.state == .stopped)
-    #expect(await service.startCallCount == 1)
-}
-
-@MainActor
 @Test("macOS automount directories keep a live-update placeholder and disambiguate names")
 func testSharedDirectoryGrouping() throws {
     let tag = VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
@@ -124,4 +56,183 @@ func testLiveSharePlaceholderScope() throws {
     )
     let regularDeviceShare = try #require(regularDevice.share as? VZMultipleDirectoryShare)
     #expect(regularDeviceShare.directories[".lume-live-share"] == nil)
+}
+
+@MainActor
+private func withTemporaryDiskImages(
+    _ specs: [(name: String, readOnlyOnDisk: Bool)],
+    body: ([Path]) throws -> Void
+) throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("lume-vm-service-tests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer {
+        for spec in specs where spec.readOnlyOnDisk {
+            let fileURL = directory.appendingPathComponent(spec.name, isDirectory: false)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o644],
+                ofItemAtPath: fileURL.path
+            )
+        }
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    let sector = Data(repeating: 0, count: 512)
+    let paths = try specs.map { spec -> Path in
+        let fileURL = directory.appendingPathComponent(spec.name, isDirectory: false)
+        try sector.write(to: fileURL)
+        if spec.readOnlyOnDisk {
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o444],
+                ofItemAtPath: fileURL.path
+            )
+        }
+        return Path(fileURL)
+    }
+    try body(paths)
+}
+
+private func canonicalFileURL(_ url: URL) -> URL {
+    url.resolvingSymlinksInPath().standardizedFileURL
+}
+
+@MainActor
+private func expectDiskAttachment(
+    _ device: VZStorageDeviceConfiguration,
+    expectedPath: Path,
+    readOnly: Bool,
+    cachingMode: VZDiskImageCachingMode = .cached,
+    synchronizationMode: VZDiskImageSynchronizationMode = .fsync
+) throws {
+    let attachment = try #require(device.attachment as? VZDiskImageStorageDeviceAttachment)
+    #expect(canonicalFileURL(attachment.url) == canonicalFileURL(expectedPath.url))
+    #expect(attachment.isReadOnly == readOnly)
+    #expect(attachment.cachingMode == cachingMode)
+    #expect(attachment.synchronizationMode == synchronizationMode)
+}
+
+private func makeStorageContext(
+    diskPath: Path,
+    mount: Path? = nil,
+    usbMassStoragePaths: [Path]? = nil,
+    additionalDiskPaths: [Path]? = nil
+) -> VMVirtualizationServiceContext {
+    VMVirtualizationServiceContext(
+        cpuCount: 2,
+        memorySize: 2 * 1024 * 1024 * 1024,
+        display: "1024x768",
+        sharedDirectories: nil,
+        mount: mount,
+        hardwareModel: nil,
+        machineIdentifier: nil,
+        macAddress: "02:00:00:00:00:01",
+        diskPath: diskPath,
+        nvramPath: Path("/tmp/lume-test-nvram"),
+        recoveryMode: false,
+        usbMassStoragePaths: usbMassStoragePaths,
+        additionalDiskPaths: additionalDiskPaths,
+        networkMode: .nat
+    )
+}
+
+@MainActor
+@Test("macOS VM storage devices use cached mode with fsync and preserve read-only semantics")
+func testDarwinStorageDevicesUseCachedFsync() throws {
+    try withTemporaryDiskImages([
+        ("disk.img", false),
+        ("mount.iso", true),
+        ("usb.img", true),
+        ("extra.img", false),
+    ]) { paths in
+        let primary = paths[0]
+        let mount = paths[1]
+        let usb = paths[2]
+        let extra = paths[3]
+
+        do {
+            let primaryOnly = try DarwinVirtualizationService.createStorageDevices(
+                for: makeStorageContext(diskPath: primary)
+            )
+            #expect(primaryOnly.count == 1)
+            #expect(primaryOnly[0] is VZVirtioBlockDeviceConfiguration)
+            try expectDiskAttachment(primaryOnly[0], expectedPath: primary, readOnly: false)
+        }
+
+        let allDevices = try DarwinVirtualizationService.createStorageDevices(
+            for: makeStorageContext(
+                diskPath: primary,
+                mount: mount,
+                usbMassStoragePaths: [usb],
+                additionalDiskPaths: [extra]
+            )
+        )
+
+        if #available(macOS 15.0, *) {
+            #expect(allDevices.count == 4)
+            #expect(allDevices[0] is VZVirtioBlockDeviceConfiguration)
+            try expectDiskAttachment(allDevices[0], expectedPath: primary, readOnly: false)
+            #expect(allDevices[1] is VZVirtioBlockDeviceConfiguration)
+            try expectDiskAttachment(allDevices[1], expectedPath: mount, readOnly: true)
+            #expect(allDevices[2] is VZUSBMassStorageDeviceConfiguration)
+            try expectDiskAttachment(allDevices[2], expectedPath: usb, readOnly: true)
+            #expect(allDevices[3] is VZVirtioBlockDeviceConfiguration)
+            try expectDiskAttachment(allDevices[3], expectedPath: extra, readOnly: false)
+        } else {
+            #expect(allDevices.count == 3)
+            #expect(allDevices[0] is VZVirtioBlockDeviceConfiguration)
+            try expectDiskAttachment(allDevices[0], expectedPath: primary, readOnly: false)
+            #expect(allDevices[1] is VZVirtioBlockDeviceConfiguration)
+            try expectDiskAttachment(allDevices[1], expectedPath: mount, readOnly: true)
+            #expect(allDevices[2] is VZVirtioBlockDeviceConfiguration)
+            try expectDiskAttachment(allDevices[2], expectedPath: extra, readOnly: false)
+        }
+    }
+}
+
+@MainActor
+@Test("Base storage device helpers default to cached mode with fsync and honor overrides")
+func testBaseStorageDeviceDefaultsAndOverrides() throws {
+    try withTemporaryDiskImages([
+        ("rw.img", false),
+        ("ro.img", true),
+        ("usb-ro.img", true),
+    ]) { paths in
+        let rw = paths[0]
+        let ro = paths[1]
+        let usbRo = paths[2]
+
+        let defaultRW = try BaseVirtualizationService.createStorageDeviceConfiguration(diskPath: rw)
+        #expect(defaultRW is VZVirtioBlockDeviceConfiguration)
+        try expectDiskAttachment(defaultRW, expectedPath: rw, readOnly: false)
+
+        let defaultRO = try BaseVirtualizationService.createStorageDeviceConfiguration(
+            diskPath: ro,
+            readOnly: true
+        )
+        #expect(defaultRO is VZVirtioBlockDeviceConfiguration)
+        try expectDiskAttachment(defaultRO, expectedPath: ro, readOnly: true)
+
+        let defaultUSB = try BaseVirtualizationService.createUSBMassStorageDeviceConfiguration(
+            diskPath: usbRo,
+            readOnly: true
+        )
+        if #available(macOS 15.0, *) {
+            #expect(defaultUSB is VZUSBMassStorageDeviceConfiguration)
+        } else {
+            #expect(defaultUSB is VZVirtioBlockDeviceConfiguration)
+        }
+        try expectDiskAttachment(defaultUSB, expectedPath: usbRo, readOnly: true)
+
+        let explicitAutomatic = try BaseVirtualizationService.createStorageDeviceConfiguration(
+            diskPath: ro,
+            readOnly: true,
+            cachingMode: .automatic
+        )
+        try expectDiskAttachment(
+            explicitAutomatic,
+            expectedPath: ro,
+            readOnly: true,
+            cachingMode: .automatic
+        )
+    }
 }

@@ -17,7 +17,11 @@ fn caller<T>(r: &Request<T>) -> Result<Caller, Status> {
 
 fn ts_ns(t: &Option<prost_types::Timestamp>, default: u64) -> u64 {
     t.as_ref()
-        .map(|t| (t.seconds.max(0) as u64) * 1_000_000_000 + t.nanos.max(0) as u64)
+        .map(|t| {
+            (t.seconds.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(t.nanos.max(0) as u64)
+        })
         .unwrap_or(default)
 }
 
@@ -621,5 +625,19 @@ impl crate::modal::Modal {
         }
         out.sort_by_key(|e| e.0);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_beyond_the_clock_is_its_end() {
+        let t = prost_types::Timestamp {
+            seconds: i64::MAX,
+            nanos: 999,
+        };
+        assert_eq!(ts_ns(&Some(t), 0), u64::MAX);
     }
 }

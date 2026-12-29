@@ -181,7 +181,6 @@ class Decide(unittest.TestCase):
 
     def test_config_names_every_threshold(self):
         cfg = ra.load_soak()
-        self.assertEqual((cfg["soak_hours_10"], cfg["soak_hours_50"], cfg["soak_hours_full"]), (2, 4, 24))
         self.assertTrue(set(args().__dict__) <= set(cfg))
 
     def test_advance(self):

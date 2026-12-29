@@ -32,7 +32,7 @@ AFTER = FIXTURE["snapshots"]["after_typing"]
 
 def with_field_value(value: str | None) -> dict:
     snapshot = json.loads(json.dumps(BEFORE))
-    for ref in snapshot["refs"]:
+    for ref in snapshot["controls"]:
         if ref["role"] == "textbox" and ref["name"] == "verification value":
             ref["value"] = value
     return snapshot
@@ -67,10 +67,13 @@ class FormStateTest(unittest.TestCase):
             form_state(with_field_value("something-else"), TOKEN)["verification_field"],
             "contains_other_value",
         )
-        no_button = {**AFTER, "refs": [ref for ref in AFTER["refs"] if ref["role"] != "button"]}
+        no_button = {
+            **AFTER,
+            "controls": [ref for ref in AFTER["controls"] if ref["role"] != "button"],
+        }
         self.assertEqual(form_state(no_button, TOKEN)["submit_button"], "not_in_page_structure")
         self.assertEqual(
-            form_state({"refs": []}, TOKEN),
+            form_state({"controls": []}, TOKEN),
             {"verification_field": "not_found", "submit_button": "not_in_page_structure"},
         )
 
@@ -132,7 +135,7 @@ class SubmitStepObservationTest(unittest.TestCase):
     def test_visual_text_is_redacted_too(self) -> None:
         region = VisualRegion("r1", "text", TOKEN, None, 0.9, False, 1, 1, 10, 10)
         visual = VisualObservation(
-            "cap", "ref", 100, 100, 7, 9, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), (region,)
+            "cap", "objectId", 100, 100, 7, 9, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), (region,)
         )
         state = decision_state(AFTER, visual, [], TOKEN)
         self.assertEqual(state["observation"]["visual"]["regions"][0]["text"], REDACTED_TOKEN)

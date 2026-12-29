@@ -7,6 +7,11 @@
 //! component, no empty component, no backslash, no control character. A
 //! key ending in `/` names a folder (a prefix). The three top-level areas
 //! are `public/`, `agents/<agent>/` and `spaces/<space>/`.
+//!
+//! A new name must also be one Windows can hold ([`check_portable`]): no
+//! `:` and no device name. On Windows such a key is not a key at all. Other
+//! systems can still read, update and remove a file that has one from
+//! before.
 
 use crate::{Error, Result};
 
@@ -31,22 +36,8 @@ pub fn normalize(p: &str) -> Result<String> {
     if body.is_empty() {
         return Ok(String::new());
     }
-    if body.contains('\\') {
-        return Err(Error::Invalid(format!("{p:?}: use / as the separator")));
-    }
-    let mut parts = vec![];
-    for c in body.split('/') {
-        if c.is_empty() || c == "." || c == ".." {
-            return Err(Error::Invalid(format!(
-                "{p:?}: empty, `.` or `..` components are not allowed"
-            )));
-        }
-        if c.chars().any(|ch| ch.is_control()) {
-            return Err(Error::Invalid(format!("{p:?}: control characters")));
-        }
-        parts.push(c);
-    }
-    let mut key = parts.join("/");
+    check_components(body, cfg!(windows))?;
+    let mut key = body.to_string();
     if folder {
         key.push('/');
     }
@@ -54,6 +45,69 @@ pub fn normalize(p: &str) -> Result<String> {
         return Err(Error::Invalid(format!("path longer than {MAX_KEY} bytes")));
     }
     Ok(key)
+}
+
+/// Whether every component of `body` (no leading or trailing `/`) can be
+/// part of a key; `windows` adds what Windows resolves to something else.
+pub(crate) fn check_components(body: &str, windows: bool) -> Result<()> {
+    for c in body.split('/') {
+        let problem = if c.is_empty() || c == "." || c == ".." {
+            Some("empty, `.` or `..` components are not allowed")
+        } else if c.contains('\\') {
+            Some("use / as the separator")
+        } else if c.chars().any(|ch| ch.is_control()) {
+            Some("control characters")
+        } else if windows {
+            windows_problem(c)
+        } else {
+            None
+        };
+        if let Some(why) = problem {
+            return Err(Error::Invalid(format!("{body:?}: {why}")));
+        }
+    }
+    Ok(())
+}
+
+/// Why Windows would not take `component` for a plain file name.
+fn windows_problem(component: &str) -> Option<&'static str> {
+    // `C:x` is a path on another drive and `x:y` a stream of `x`.
+    if component.contains(':') {
+        return Some("`:` is not allowed in a name");
+    }
+    // A device keeps its name under any extension: `NUL.txt` is `NUL`.
+    let stem = component.split('.').next().unwrap_or("").trim_end();
+    let stem = stem.to_ascii_uppercase();
+    let numbered = |port: &str| {
+        stem.strip_prefix(port).is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+    };
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT");
+    device.then_some("a device name on Windows")
+}
+
+/// Refuses a key that a Windows machine sharing the volume could not hold.
+/// Every new name is checked with this, on every system.
+pub fn check_portable(key: &str) -> Result<()> {
+    check_components(key.trim_end_matches('/'), true)
 }
 
 /// Normalizes to a folder key (always ending in `/`, or `""` for the root).
@@ -67,7 +121,7 @@ pub fn folder(p: &str) -> Result<String> {
 }
 
 /// Whether `name` is a valid agent name: 1 to 63 of `[a-z0-9._-]`, starting
-/// with a letter or digit.
+/// with a letter or digit, and not a device name on Windows.
 pub fn valid_agent_name(name: &str) -> bool {
     let b = name.as_bytes();
     !b.is_empty()
@@ -76,6 +130,7 @@ pub fn valid_agent_name(name: &str) -> bool {
         && b.iter().all(|c| {
             c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
         })
+        && windows_problem(name).is_none()
 }
 
 /// Whether `name` is a valid named volume: the rules of an agent name
@@ -172,6 +227,32 @@ pub fn space_folder(space_id: &str) -> String {
     format!("{SPACES}{}/", space_folder_name(space_id))
 }
 
+/// The one form of every spelling of a key component that a filesystem may
+/// treat as the same name, for comparing with a reserved name: case (APFS,
+/// HFS+ and NTFS ignore it), the letters that fold to ASCII ones, characters
+/// HFS+ ignores, the trailing dots and spaces Windows drops, and its `:`
+/// stream suffix (`sessions:x` is a stream of `sessions`). Never store it: distinct names share a form.
+pub fn fold_component(name: &str) -> String {
+    let name = name.split_once(':').map_or(name, |(base, _)| base);
+    let mut out = String::with_capacity(name.len());
+    for c in name.trim_end_matches(['.', ' ']).chars() {
+        match c {
+            '\u{17f}' => out.push('s'),
+            '\u{df}' | '\u{1e9e}' => out.push_str("ss"),
+            '\u{ad}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' => {}
+            c => out.extend(c.to_lowercase()),
+        }
+    }
+    // Dots and spaces can also trail once the ignored characters are gone.
+    out.truncate(out.trim_end_matches(['.', ' ']).len());
+    out
+}
+
 /// The area a key is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Area {
@@ -232,6 +313,84 @@ mod tests {
         }
         assert!(normalize(&"a".repeat(MAX_KEY + 1)).is_err());
         assert_eq!(folder("agents/ada").unwrap(), "agents/ada/");
+    }
+
+    #[test]
+    fn names_windows_resolves_elsewhere_are_not_portable() {
+        for bad in [
+            "C:x",
+            "C:/dir/key",
+            "public/C:x",
+            "public/notes.md:stream",
+            "public/a\\b",
+            "\\\\host\\share\\x",
+            "public/nul\0",
+            "public/NUL",
+            "public/nul.txt",
+            "public/Con/x",
+            "public/aux .c",
+            "public/com1",
+            "public/LPT9.log",
+            "public/com\u{b9}",
+            "public/conin$",
+            "/public/x",
+            "public/../x",
+        ] {
+            let e = check_portable(bad).unwrap_err();
+            assert_eq!(e.tag(), "invalid_argument", "{bad:?}");
+        }
+        for good in [
+            "public/console.log",
+            "public/com10",
+            "public/comet",
+            "public/null",
+            "public/.env",
+            "public/a b (1).tar.gz",
+            "public/caf\u{e9}/",
+            "spaces/local-work--0a1b2c3d/out.txt",
+        ] {
+            check_portable(good).unwrap();
+            normalize(good).unwrap();
+        }
+        // Windows does not even address them; elsewhere a file that has
+        // such a name from before stays within reach.
+        assert_eq!(normalize("public/C:x").is_err(), cfg!(windows));
+        assert_eq!(normalize("public/nul.txt").is_err(), cfg!(windows));
+        assert!(!valid_agent_name("nul"));
+        assert!(!valid_volume_name("com1.data"));
+    }
+
+    #[test]
+    fn spellings_of_one_name_fold_together() {
+        for s in [
+            "sessions",
+            "Sessions",
+            "SESSIONS",
+            "sessions.",
+            "Sessions. .",
+            "\u{17f}e\u{17f}sions",
+            "se\u{df}ions",
+            "SE\u{1e9e}IONS",
+            "ses\u{200c}sions",
+            "sessions.\u{feff}",
+            "sessions::$INDEX_ALLOCATION",
+            "sessions:stream",
+            "Sessions.:stream:$DATA",
+        ] {
+            assert_eq!(fold_component(s), "sessions", "{s:?}");
+        }
+        assert_eq!(fold_component("thread:alt"), "thread");
+        assert_eq!(fold_component("s:essions"), "s");
+        for s in [
+            "session",
+            "sessions2",
+            "sessions.md",
+            "sessions.md:x",
+            "my sessions",
+            "s:essions",
+        ] {
+            assert_ne!(fold_component(s), "sessions", "{s:?}");
+        }
     }
 
     #[test]

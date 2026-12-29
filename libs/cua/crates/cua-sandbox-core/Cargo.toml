@@ -18,6 +18,8 @@ testing = ["rmcp/server", "rmcp/transport-streamable-http-server", "dep:axum"]
 cua-home.workspace = true
 cua-repo-cache.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider", "base64"] }
+# The HTTP client rmcp's transport takes (rmcp's own major version).
+reqwest = { version = "0.13", default-features = false }
 axum = { workspace = true, optional = true }
 # External runtime providers send guest output and screenshots as base64.
 base64.workspace = true
@@ -51,4 +53,5 @@ url.workspace = true
 cua-sandbox-core = { path = ".", features = ["testing"] }
 cua-spacesd-client = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 base64.workspace = true

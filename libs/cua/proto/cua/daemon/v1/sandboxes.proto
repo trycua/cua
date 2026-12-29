@@ -368,6 +368,12 @@ message CreateSandboxRequest {
   // A local pool (`PoolService`): the sandbox takes its image and shape.
   // (4, the Cua Cloud pool, is reserved.)
   string local_pool = 42;
+  // Whether a local gVisor container keeps its files across a stop and a
+  // start: "keep" (the default when empty) or "discard" (it starts warm and
+  // can take memory checkpoints, and its root filesystem is gone after a
+  // stop). Other kinds keep their disk and ignore it. Anything else is
+  // rejected.
+  string files = 43;
   // Removed with Cua Cloud (Fleets), which ended on 18 Oct 2026: the cloud
   // runtime, the pool replicas, claim TTL, warm and size options, and
   // apply. Their numbers and names are never reused.
@@ -595,18 +601,20 @@ message GetServiceEndpointRequest {
 // Response for `SandboxService.GetServiceEndpoint`.
 message GetServiceEndpointResponse {
   // Base URL, for example
-  // "http://127.0.0.1:52011/v1/sandboxes/dev/svc/mcp". Append the path.
+  // "http://127.0.0.1:52011/v1/sandboxes/local:dev/svc/mcp". Append the path.
   string url = 1;
-  // Headers every request needs (the daemon's loopback bearer).
+  // Headers every request needs: a bearer for this service only, good until
+  // the sandbox stops, is suspended or is deleted. Ask again then.
   repeated HttpHeader headers = 2;
 }
 
 // Response for `SandboxService.GetEnvEndpoint`.
 message GetEnvEndpointResponse {
   // Loopback passthrough base URL, for example
-  // "http://127.0.0.1:52011/v1/sandboxes/dev/env". Append the gRPC path.
+  // "http://127.0.0.1:52011/v1/sandboxes/local:dev/env". Append the gRPC path.
   string url = 1;
-  // Bearer token for the passthrough (the daemon's loopback token).
+  // Bearer for `url`: opens this env only, until the sandbox stops, is
+  // suspended or is deleted. Ask again then.
   string token = 2;
   // spacesd version reported by the probe.
   string spacesd_version = 3;

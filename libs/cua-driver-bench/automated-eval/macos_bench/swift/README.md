@@ -3,7 +3,7 @@
 Two small AppKit apps used by the Bench v2 harness.
 
 - **BenchSentinel** (`ai.cua.benchsentinel`) is a witness. It sits frontmost and key while an agent works in other apps, so a run can be scored for focus theft, leaked keystrokes, clicks and scrolls, and pointer movement.
-- **BenchLab** (`ai.cua.benchlab`) is the test bench. One app with several modes. Bench v2 uses `listdrag`, `hover` and `tooltip` (MB-09 to MB-11) and `irmodal`, `irbanner`, `irunsaved` and `irconsent` (IR-01 to IR-04, in `BenchLabInterrupts.swift`); [`../TASKS.md`](../TASKS.md) describes them. The other modes, documented below, served earlier pilot tasks that are not in this repository.
+- **BenchLab** (`ai.cua.benchlab`) is the test bench. One app with several modes. Bench v2 uses `listdrag`, `hover` and `tooltip` (MB-09 to MB-11) and `irmodal`, `irbanner`, `irunsaved` and `irconsent` (IR-01 to IR-04, in `BenchLabInterrupts.swift`); `menubutton` (a SwiftUI `Menu`, in `BenchLabMenuButton.swift`) belongs to no registered task and serves only the no-model controls in `tools/controls/controls_ui.py`; [`../TASKS.md`](../TASKS.md) describes them. The other modes, documented below, served earlier pilot tasks that are not in this repository.
 
 Neither app is committed as a binary. Build them with:
 

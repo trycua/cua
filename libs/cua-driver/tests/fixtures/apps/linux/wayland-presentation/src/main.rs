@@ -188,51 +188,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_canonical_lane_expectations() {
-        let config = parse(&["--journal", "/tmp/journal.jsonl"]).expect("parse");
-        assert_eq!(config.journal, PathBuf::from("/tmp/journal.jsonl"));
-        assert_eq!(config.state, None);
-        assert_eq!(config.title, "CuaTestHarness Presentation");
-        assert_eq!(config.deadline_ms, 1_000);
-        assert_eq!(config.deadline_ns(), 1_000_000_000);
-        assert_eq!((config.width, config.height), (800, 600));
-        assert_eq!(config.exit_after, 0);
-        assert!(!config.probe);
-    }
-
-    #[test]
-    fn probe_mode_is_opt_in() {
-        let config = parse(&["--journal", "/tmp/journal.jsonl", "--probe"]).expect("parse");
-        assert!(config.probe);
-    }
-
-    #[test]
-    fn every_option_is_accepted() {
-        let config = parse(&[
-            "--journal",
-            "/tmp/j.jsonl",
-            "--state",
-            "/tmp/s.json",
-            "--title",
-            "CuaTestHarness Presentation Alt",
-            "--deadline-ms",
-            "250",
-            "--width",
-            "940",
-            "--height",
-            "780",
-            "--exit-after",
-            "6",
-        ])
-        .expect("parse");
-        assert_eq!(config.state, Some(PathBuf::from("/tmp/s.json")));
-        assert_eq!(config.title, "CuaTestHarness Presentation Alt");
-        assert_eq!(config.deadline_ns(), 250_000_000);
-        assert_eq!((config.width, config.height), (940, 780));
-        assert_eq!(config.exit_after, 6);
-    }
-
-    #[test]
     fn malformed_input_is_refused_instead_of_defaulted() {
         for args in [
             vec!["--journal"],

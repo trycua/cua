@@ -37,7 +37,13 @@ final class MockVNCService: VNCService {
         return nil
     }
 
-    func start(port: Int, password: String? = nil, virtualMachine: VZVirtualMachine?) async throws {
+    private(set) var requestedListen: VNCListen?
+
+    func start(
+        port: Int, password: String? = nil, listen: VNCListen = .loopback,
+        virtualMachine: VZVirtualMachine?
+    ) async throws {
+        requestedListen = listen
         startCallCount += 1
         isRunning = true
         url = "vnc://localhost:\(port)"

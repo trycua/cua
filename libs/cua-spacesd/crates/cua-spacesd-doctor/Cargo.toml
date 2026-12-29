@@ -46,6 +46,8 @@ tempfile.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+async-trait = "0.1"
+cua-driver-core = { path = "../../../cua-driver/rust/crates/cua-driver-core" }
 tempfile.workspace = true
 # The volume test prints the driver's mount log (which export answered, the
 # portmapper calls).

@@ -11,6 +11,7 @@
 //! | platform | prefix | key |
 //! |----------|--------|-----|
 //! | macOS    | `v10`  | PBKDF2-HMAC-SHA1(`Chrome Safe Storage` Keychain secret, `saltysalt`, 1003 rounds, 16 bytes) |
+//! | macOS    | `v11`  | PBKDF2-HMAC-SHA1(the same Keychain secret, `pepper`, 1003 rounds, 16 bytes) |
 //! | Linux    | `v10`  | PBKDF2-HMAC-SHA1(`peanuts`, `saltysalt`, 1 round, 16 bytes) |
 //! | Linux    | `v11`  | PBKDF2-HMAC-SHA1(the libsecret `chrome` secret, `saltysalt`, 1 round, 16 bytes) |
 //!
@@ -348,11 +349,12 @@ struct Row {
 fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
     // Chrome holds `Login Data` open; read a private copy so a running
     // browser's lock never blocks the import and the original is untouched.
-    let tmp = tempfile_copy(db)?;
+    let tmp = crate::plain_copy::PrivateCopy::of("Login Data", db)?;
     let result = (|| -> rusqlite::Result<Vec<Row>> {
         let conn = rusqlite::Connection::open_with_flags(
             tmp.path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            // Writable: SQLite must be able to roll back a copied journal.
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         let mut stmt = conn.prepare(
             "SELECT origin_url, username_value, password_value FROM logins \
@@ -368,40 +370,6 @@ fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
         rows.collect()
     })();
     result.map_err(|e| TeleportError::Provider(format!("reading Login Data failed: {e}")))
-}
-
-/// A private copy of `path` that is deleted on drop.
-struct TempCopy(PathBuf);
-
-impl TempCopy {
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempCopy {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        if let Some(dir) = self.0.parent() {
-            let _ = std::fs::remove_dir(dir);
-        }
-    }
-}
-
-fn tempfile_copy(src: &Path) -> Result<TempCopy, TeleportError> {
-    let dir = std::env::temp_dir().join(format!("cua-logins-{:016x}", rand::random::<u64>()));
-    std::fs::create_dir(&dir)
-        .map_err(|e| TeleportError::Provider(format!("temp dir for Login Data: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let dst = dir.join("Login Data");
-    crate::plain_copy::copy_named("Login Data", src, &dst).inspect_err(|_| {
-        let _ = std::fs::remove_dir(&dir);
-    })?;
-    Ok(TempCopy(dst))
 }
 
 /// Writes a Chrome-shaped `Login Data` with `rows` of (origin, username,

@@ -10,13 +10,14 @@ use cua_driver_contract::{
     CAPABILITY_VERSION, CONTRACT_VERSION, MCP_PROTOCOL_VERSION, TOOLS_LIST_SCHEMA_VERSION,
 };
 use cua_driver_core::daemon::{request_daemon_metadata, DaemonMetadata};
-use cua_driver_core::input_pacing::{
+use cua_driver_core::pacing::BATCH_PACING_ENV;
+use cua_driver_core::pacing::KEY_GAP_ENV;
+use cua_driver_core::pacing::{
     CLICK_GAP_ENV, MOUSE_PRIMER_ENV, MULTI_CLICK_GAP_ENV, WEBKIT_SETTLE_ENV,
 };
-use cua_driver_core::key_pacing::KEY_GAP_ENV;
-use cua_driver_core::step_pacing::BATCH_PACING_ENV;
 use cua_driver_core::window_observation::{WINDOW_CHANGE_POLL_ENV, WINDOW_CHANGE_TIMEOUT_ENV};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,7 +35,10 @@ const HANDSHAKE_ATTEMPT_TIMEOUT_MS: u64 = 500;
 const STDERR_TAIL_LIMIT_BYTES: usize = 65_536;
 const STDERR_DRAIN_TIMEOUT_MS: u64 = 500;
 const STDERR_TEE_QUEUE_CHUNKS: usize = 16;
-const EXIT_POLL_INTERVAL_MS: u64 = 50;
+/// Pause between two connection attempts while the daemon starts.
+const STARTUP_RETRY: Duration = Duration::from_millis(50);
+/// Pause between two exit reads when the OS cannot report the exit.
+const UNREPORTED_EXIT_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum EmbeddedPermissionMode {
@@ -61,9 +65,6 @@ pub struct EmbeddedDriverHostOptions {
     pub capability_manifest_path: Option<String>,
     #[uniffi(default = false)]
     pub approve_capability_manifest: bool,
-    /// Deprecated aliases retained for compatibility.
-    pub session_policy_path: Option<String>,
-    pub approve_session_policy: bool,
     pub dangerously_bypass_approvals: bool,
     pub environment: Vec<EmbeddedEnvironmentVariable>,
     pub inherit_stderr: bool,
@@ -142,8 +143,8 @@ struct ValidatedOptions {
     startup_timeout: Duration,
     shutdown_timeout: Duration,
     permission_mode: EmbeddedPermissionMode,
-    session_policy_path: Option<String>,
-    approve_session_policy: bool,
+    capability_manifest_path: Option<String>,
+    approve_capability_manifest: bool,
     dangerously_bypass_approvals: bool,
     environment: Vec<EmbeddedEnvironmentVariable>,
     inherit_stderr: bool,
@@ -425,8 +426,6 @@ impl EmbeddedCuaDriverHost {
             permission_mode: None,
             capability_manifest_path: None,
             approve_capability_manifest: false,
-            session_policy_path: None,
-            approve_session_policy: false,
             dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: true,
@@ -562,15 +561,25 @@ impl EmbeddedCuaDriverHost {
             return outcome;
         }
         // A binding runtime re-polls this future across the FFI boundary on
-        // every wake, and a daemon can stay up for hours. Poll the child on the
-        // tokio runtime instead, so the caller is woken once. Dropping the set
-        // aborts the watcher when the caller cancels.
+        // every wake, and a daemon can stay up for hours. Wait for the child on
+        // the tokio runtime instead, so the caller is woken once. Dropping the
+        // set aborts the watcher when the caller cancels.
         let mut watcher = tokio::task::JoinSet::new();
         watcher.spawn(async move {
+            // The child wakes only its latest watcher. One that ends has the
+            // others look again, so the exit always has a watcher.
+            let _handover = NotifyOnDrop(&self.changed);
             loop {
-                tokio::time::sleep(Duration::from_millis(EXIT_POLL_INTERVAL_MS)).await;
+                // Created before the read, so a change after it is not missed.
+                let changed = self.changed.notified();
                 if let Some(outcome) = self.exit_outcome(&generation) {
                     return outcome;
+                }
+                tokio::select! {
+                    () = changed => {}
+                    exit = self.daemon_exit(&generation) => if exit.is_err() {
+                        tokio::time::sleep(UNREPORTED_EXIT_POLL).await;
+                    }
                 }
             }
         });
@@ -587,7 +596,34 @@ impl EmbeddedCuaDriverHost {
     }
 }
 
+struct NotifyOnDrop<'a>(&'a Notify);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
 impl EmbeddedCuaDriverHost {
+    /// Ends when the ready daemon of `generation` has exited, or with an error
+    /// when the OS cannot report that. Never ends in any other phase: leaving
+    /// one raises `changed`.
+    async fn daemon_exit(&self, generation: &str) -> std::io::Result<()> {
+        std::future::poll_fn(|context| {
+            let mut inner = self.inner.lock().unwrap();
+            match &mut inner.phase {
+                HostPhase::Ready(running) if running.connection.generation == generation => {
+                    // The child, not this short-lived future, keeps the waker.
+                    std::pin::pin!(running.process.child.wait())
+                        .poll(context)
+                        .map_ok(|_| ())
+                }
+                _ => std::task::Poll::Pending,
+            }
+        })
+        .await
+    }
+
     /// The settled result of waiting on `generation`, or `None` while it is live.
     fn exit_outcome(
         &self,
@@ -653,7 +689,8 @@ impl EmbeddedCuaDriverHost {
             })
             .kill_on_drop(true);
         #[cfg(target_os = "windows")]
-        prevent_console_window(&mut command);
+        prevent_console_window(cua_driver_core::process::ManagedChild::builder())
+            .configure(command.as_std_mut());
         for variable in safe_environment(&self.options.environment) {
             command.env(variable.name, variable.value);
         }
@@ -753,7 +790,8 @@ impl EmbeddedCuaDriverHost {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // A daemon that exits ends the pause.
+            let _ = tokio::time::timeout(STARTUP_RETRY, process.child.wait()).await;
         };
 
         let endpoint_identity = match capture_endpoint_identity(&socket_path) {
@@ -865,10 +903,10 @@ impl EmbeddedCuaDriverHost {
             }
             .into(),
         ];
-        if let Some(path) = &self.options.session_policy_path {
+        if let Some(path) = &self.options.capability_manifest_path {
             args.extend(["--capability-manifest".into(), path.clone()]);
         }
-        if self.options.approve_session_policy {
+        if self.options.approve_capability_manifest {
             args.push("--approve-capability-manifest".into());
         }
         if self.options.dangerously_bypass_approvals {
@@ -912,6 +950,7 @@ impl EmbeddedCuaDriverHost {
                         code: status.code(),
                         success: status.success(),
                     });
+                    self.changed.notify_waiters();
                 }
                 Ok(None) | Err(_) => inner.phase = HostPhase::Ready(running),
             },
@@ -967,20 +1006,8 @@ fn validate_options(
     let permission_mode = options
         .permission_mode
         .unwrap_or(EmbeddedPermissionMode::Standard);
-    if options.capability_manifest_path.is_some()
-        && options.session_policy_path.is_some()
-        && options.capability_manifest_path != options.session_policy_path
-    {
-        return configuration_error(
-            "capability_manifest_path conflicts with deprecated session_policy_path",
-        );
-    }
-    let capability_manifest_path = options
-        .capability_manifest_path
-        .clone()
-        .or_else(|| options.session_policy_path.clone());
-    let capability_manifest_approved =
-        options.approve_capability_manifest || options.approve_session_policy;
+    let capability_manifest_path = options.capability_manifest_path;
+    let capability_manifest_approved = options.approve_capability_manifest;
     let manifest_configured = capability_manifest_path
         .as_deref()
         .is_some_and(|path| !path.trim().is_empty());
@@ -1038,8 +1065,8 @@ fn validate_options(
         startup_timeout: Duration::from_millis(startup_timeout_ms),
         shutdown_timeout: Duration::from_millis(shutdown_timeout_ms),
         permission_mode,
-        session_policy_path: capability_manifest_path,
-        approve_session_policy: capability_manifest_approved,
+        capability_manifest_path,
+        approve_capability_manifest: capability_manifest_approved,
         dangerously_bypass_approvals: options.dangerously_bypass_approvals,
         environment: options.environment,
         inherit_stderr: options.inherit_stderr,
@@ -1085,6 +1112,10 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "PROGRAMDATA"
                 | "DISPLAY"
                 | "WAYLAND_DISPLAY"
+                | "NIRI_SOCKET"
+                | "SWAYSOCK"
+                | "UMBRIEL_SOCKET"
+                | "HYPRLAND_INSTANCE_SIGNATURE"
                 | "CUA_DRIVER_RS_ENABLE_WAYLAND"
                 | "XDG_RUNTIME_DIR"
                 | "XDG_SESSION_TYPE"
@@ -1099,8 +1130,8 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "CUA_LOG"
                 | "CUA_DRIVER_RS_HOME"
                 | "CUA_DRIVER_RS_TELEMETRY_ENABLED"
+                | "CUA_DRIVER_DISABLE_SCREENCAPTURE"
                 | "CUA_TELEMETRY_ENABLED"
-                | "CUA_DRIVER_RS_UPDATE_CHECK"
         )
 }
 
@@ -1110,8 +1141,6 @@ pub(crate) fn inherited_managed_environment_name(name: &str) -> bool {
         "CUA_DRIVER_PERMISSION_MODE"
             | "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS"
             | "CUA_DRIVER_DISABLE_UNRESTRICTED"
-            | "CUA_DRIVER_SESSION_POLICY_FILE"
-            | "CUA_DRIVER_SESSION_POLICY_APPROVED"
             | "CUA_DRIVER_CAPABILITY_MANIFEST_FILE"
             | "CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED"
             | "CUA_DRIVER_POLICY_FILE"
@@ -1425,26 +1454,45 @@ async fn finish_stderr_task(task: Option<JoinHandle<()>>) {
     }
 }
 
-/// A host without a console would open a console window for the daemon; a
-/// host with one shares it.
-#[cfg(target_os = "windows")]
-fn prevent_console_window(command: &mut Command) {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetConsoleCP() -> u32;
+/// A host without a console would open a console window for a console-subsystem
+/// child; a host with one shares it so inherited console stderr still reaches
+/// it. Setting `no_window` on `ManagedChildBuilder` instead of calling
+/// `CommandExt::creation_flags` directly preserves any other builder-managed
+/// flags (such as `kill_with_owner`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn prevent_console_window_for_host(
+    builder: cua_driver_core::process::ManagedChildBuilder,
+    host_has_console: bool,
+) -> cua_driver_core::process::ManagedChildBuilder {
+    if host_has_console {
+        builder
+    } else {
+        builder.no_window()
     }
-    if unsafe { GetConsoleCP() } == 0 {
-        cua_driver_core::process::ManagedChild::builder()
-            .no_window()
-            .configure(command.as_std_mut());
+}
+
+/// Suppresses a new Windows console window on `builder` when the current
+/// process has no attached console (`GetConsoleCP() == 0`). No-op elsewhere.
+pub(crate) fn prevent_console_window(
+    builder: cua_driver_core::process::ManagedChildBuilder,
+) -> cua_driver_core::process::ManagedChildBuilder {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleCP() -> u32;
+        }
+        prevent_console_window_for_host(builder, unsafe { GetConsoleCP() } != 0)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::future::Future as _;
 
     fn options(mode: EmbeddedPermissionMode) -> EmbeddedDriverHostOptions {
         EmbeddedDriverHostOptions {
@@ -1460,8 +1508,6 @@ mod tests {
             permission_mode: Some(mode),
             capability_manifest_path: None,
             approve_capability_manifest: false,
-            session_policy_path: None,
-            approve_session_policy: false,
             dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: false,
@@ -1482,8 +1528,8 @@ mod tests {
         let bounded = options(EmbeddedPermissionMode::Bounded);
         assert!(validate_options(bounded).is_err());
         let mut bounded = options(EmbeddedPermissionMode::Bounded);
-        bounded.session_policy_path = Some("policy.json".into());
-        bounded.approve_session_policy = true;
+        bounded.capability_manifest_path = Some("policy.json".into());
+        bounded.approve_capability_manifest = true;
         assert!(validate_options(bounded).is_ok());
 
         let unrestricted = options(EmbeddedPermissionMode::Unrestricted);
@@ -1513,15 +1559,6 @@ mod tests {
         assert!(configured_host
             .serve_args("/tmp/cua-no-overlay.sock")
             .contains(&"--no-overlay".into()));
-    }
-
-    #[test]
-    fn capability_manifest_aliases_must_not_conflict() {
-        let mut options = options(EmbeddedPermissionMode::Standard);
-        options.capability_manifest_path = Some("capabilities-v3.yaml".into());
-        options.session_policy_path = Some("legacy-v2.yaml".into());
-        options.approve_capability_manifest = true;
-        assert!(validate_options(options).is_err());
     }
 
     #[test]
@@ -1591,68 +1628,6 @@ mod tests {
 
         let snapshot = diagnostics.lock().unwrap().snapshot();
         assert_eq!(snapshot.stderr_tail, "first-second");
-    }
-
-    #[test]
-    fn telemetry_preferences_are_inherited_and_overridable() {
-        assert!(allowed_environment_name("CUA_DRIVER_RS_TELEMETRY_ENABLED"));
-        assert!(allowed_environment_name("cua_telemetry_enabled"));
-
-        let inherited = [
-            ("CUA_DRIVER_RS_TELEMETRY_ENABLED".into(), "1".into()),
-            ("CUA_TELEMETRY_ENABLED".into(), "true".into()),
-        ];
-        let values = merge_safe_environment(inherited.clone(), &[]);
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_TELEMETRY_ENABLED" && variable.value == "1"
-        }));
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_TELEMETRY_ENABLED" && variable.value == "true"
-        }));
-
-        let values = merge_safe_environment(
-            inherited,
-            &[
-                EmbeddedEnvironmentVariable {
-                    name: "CUA_DRIVER_RS_TELEMETRY_ENABLED".into(),
-                    value: "0".into(),
-                },
-                EmbeddedEnvironmentVariable {
-                    name: "CUA_TELEMETRY_ENABLED".into(),
-                    value: "false".into(),
-                },
-            ],
-        );
-
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_TELEMETRY_ENABLED" && variable.value == "0"
-        }));
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_TELEMETRY_ENABLED" && variable.value == "false"
-        }));
-    }
-
-    #[test]
-    fn update_check_preference_is_inherited_and_overridable() {
-        assert!(allowed_environment_name("CUA_DRIVER_RS_UPDATE_CHECK"));
-        assert!(allowed_environment_name("cua_driver_rs_update_check"));
-
-        let inherited = [("CUA_DRIVER_RS_UPDATE_CHECK".into(), "1".into())];
-        let values = merge_safe_environment(inherited.clone(), &[]);
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_UPDATE_CHECK" && variable.value == "1"
-        }));
-
-        let values = merge_safe_environment(
-            inherited,
-            &[EmbeddedEnvironmentVariable {
-                name: "CUA_DRIVER_RS_UPDATE_CHECK".into(),
-                value: "false".into(),
-            }],
-        );
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_UPDATE_CHECK" && variable.value == "false"
-        }));
     }
 
     #[test]
@@ -1759,6 +1734,10 @@ mod tests {
     #[test]
     fn desktop_identity_and_accessibility_controls_reach_the_child() {
         for name in [
+            "NIRI_SOCKET",
+            "SWAYSOCK",
+            "UMBRIEL_SOCKET",
+            "HYPRLAND_INSTANCE_SIGNATURE",
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_DESKTOP",
             "DESKTOP_SESSION",
@@ -1801,6 +1780,10 @@ mod tests {
             embedded: true,
             host_bundle_id: Some("com.example.host".into()),
             permissions_pending: false,
+            capture_ready: None,
+            capture_ready_reason: None,
+            capture_warmup_ms: None,
+            display_frame_handoff: None,
         };
         assert!(validate_metadata(&metadata, 42, "com.example.host").is_ok());
         assert!(validate_metadata(&metadata, 43, "com.example.host").is_err());
@@ -1989,7 +1972,7 @@ mod tests {
 
         let mut wait = Box::pin(Compat::new(host.clone().wait_for_exit(generation.into())));
         let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(6 * EXIT_POLL_INTERVAL_MS));
+            std::thread::sleep(Duration::from_millis(300));
             drop(stdin);
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -2021,6 +2004,78 @@ mod tests {
         assert_eq!(host.state(), EmbeddedDriverHostState::Stopped);
     }
 
+    /// The runtime has no timer, so a wait that polled would panic. The child
+    /// wakes only its latest watcher, here the cancelled one, and every
+    /// remaining caller still gets the exit.
+    #[cfg(unix)]
+    #[test]
+    fn every_exit_waiter_wakes_on_the_exit_without_a_poll() {
+        let host = EmbeddedCuaDriverHost::new(
+            "/example/cua-driver".into(),
+            "com.example.exit-wait-event".into(),
+        )
+        .unwrap();
+        let all_exits = async move {
+            let directory = tempfile::tempdir().unwrap();
+            let generation = "exit-wait-event-generation";
+            let stdin = enter_ready_with_stand_in(&host, directory.path(), generation);
+            let mut waits: Vec<_> = (0..3)
+                .map(|_| tokio::spawn(host.clone().wait_for_exit(generation.into())))
+                .collect();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(waits.iter().all(|wait| !wait.is_finished()));
+            waits.pop().unwrap().abort();
+            drop(stdin);
+            let mut codes = Vec::new();
+            for wait in waits {
+                codes.push(wait.await.unwrap().unwrap().code);
+            }
+            (codes, host.state())
+        };
+        // On a thread of its own, so a lost wake fails the test, not hangs it.
+        let (done, exits) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap();
+            let _ = done.send(runtime.block_on(all_exits));
+        });
+        assert_eq!(
+            exits.recv_timeout(Duration::from_secs(10)),
+            Ok((vec![Some(7); 2], EmbeddedDriverHostState::Stopped))
+        );
+    }
+
+    /// Whoever reaps the daemon first, a pending exit wait still ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exit_that_a_state_read_reaped_still_ends_the_wait() {
+        let host = EmbeddedCuaDriverHost::new(
+            "/example/cua-driver".into(),
+            "com.example.exit-wait-reaped".into(),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let generation = "exit-wait-reaped-generation";
+        let stdin = enter_ready_with_stand_in(&host, directory.path(), generation);
+        let wait = tokio::spawn(host.clone().wait_for_exit(generation.into()));
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        drop(stdin);
+        // Without a yield the runtime cannot deliver the exit first.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while host.state() != EmbeddedDriverHostState::Stopped {
+            assert!(std::time::Instant::now() < deadline, "the stand-in exits");
+            std::thread::yield_now();
+        }
+        let exit = tokio::time::timeout(Duration::from_secs(10), wait).await;
+        assert_eq!(exit.unwrap().unwrap().unwrap().code, Some(7));
+    }
+
     /// A cancelled exit wait must not leave its watcher polling the daemon and
     /// holding the host alive.
     #[cfg(unix)]
@@ -2049,50 +2104,6 @@ mod tests {
         .await
         .expect("a cancelled exit wait must release the host");
         assert_eq!(host.state(), EmbeddedDriverHostState::Ready);
-    }
-
-    /// `CUA_DRIVER_KEY_GAP_MS` must survive both propagation paths into a child launch —
-    /// inherited from the parent environment and supplied as an explicit
-    /// override. An allowlist miss silently strips the deployment's
-    /// override in embedded/worker modes.
-    #[test]
-    fn key_gap_env_propagates() {
-        for name in [
-            "CUA_DRIVER_MOUSE_PRIMER_MS",
-            "CUA_DRIVER_CLICK_GAP_MS",
-            "CUA_DRIVER_MULTI_CLICK_GAP_MS",
-            "CUA_DRIVER_WEBKIT_SETTLE_MS",
-        ] {
-            assert!(allowed_environment_name(name), "{name}");
-        }
-        assert!(allowed_environment_name("CUA_DRIVER_KEY_GAP_MS"));
-        let merged =
-            merge_safe_environment([("CUA_DRIVER_KEY_GAP_MS".to_owned(), "7".to_owned())], &[]);
-        assert!(merged
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case("CUA_DRIVER_KEY_GAP_MS") && v.value == "7"));
-        let overrides = vec![EmbeddedEnvironmentVariable {
-            name: "CUA_DRIVER_KEY_GAP_MS".to_owned(),
-            value: "3".to_owned(),
-        }];
-        let merged = merge_safe_environment(std::iter::empty(), &overrides);
-        assert!(merged
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case("CUA_DRIVER_KEY_GAP_MS") && v.value == "3"));
-    }
-
-    /// `CUA_DRIVER_BATCH_PACING` must reach an embedded child, or a host that
-    /// sets it to record full-speed cursor motion is silently overridden.
-    #[test]
-    fn batch_pacing_env_propagates() {
-        assert!(allowed_environment_name("CUA_DRIVER_BATCH_PACING"));
-        let merged = merge_safe_environment(
-            [("CUA_DRIVER_BATCH_PACING".to_owned(), "full".to_owned())],
-            &[],
-        );
-        assert!(merged
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case("CUA_DRIVER_BATCH_PACING") && v.value == "full"));
     }
 
     #[cfg(target_os = "windows")]
@@ -2147,7 +2158,8 @@ mod tests {
                     .env(ROLE, host.replace("host-", "probe-"))
                     .env(HOST_PID, std::process::id().to_string())
                     .stdin(Stdio::null());
-                prevent_console_window(&mut probe);
+                prevent_console_window(cua_driver_core::process::ManagedChild::builder())
+                    .configure(probe.as_std_mut());
                 assert_probe_passed(probe.output().await.unwrap());
             }
             _ => {

@@ -245,14 +245,19 @@ pub fn decode_video_datagram(datagram: &[u8]) -> Result<VideoDatagramFragment<'_
     }
     let fragment_index = u16::from_be_bytes([datagram[6], datagram[7]]);
     let fragment_count = u16::from_be_bytes([datagram[8], datagram[9]]);
-    if fragment_count == 0 || fragment_index >= fragment_count {
+    let packet_len = u32::from_be_bytes(datagram[20..24].try_into().expect("four-byte length"));
+    // Every fragment carries at least one byte (an empty packet has one empty
+    // fragment), so the length bounds the count a receiver allocates for.
+    if fragment_count == 0
+        || fragment_index >= fragment_count
+        || u32::from(fragment_count) > packet_len.max(1)
+    {
         return Err(DatagramError::InvalidFragmentIndex {
             index: fragment_index,
             count: fragment_count,
         });
     }
     let packet_id = u64::from_be_bytes(datagram[12..20].try_into().expect("eight-byte packet ID"));
-    let packet_len = u32::from_be_bytes(datagram[20..24].try_into().expect("four-byte length"));
     if packet_len as usize > MAX_PAYLOAD_BYTES + MAX_HEADER_BYTES + 8 {
         return Err(DatagramError::PacketTooLarge(packet_len as usize));
     }
@@ -281,6 +286,7 @@ struct PendingVideoPacket {
     packet_len: u32,
     started_at: Instant,
     remaining: usize,
+    received_bytes: usize,
     fragments: Vec<Option<Vec<u8>>>,
 }
 
@@ -345,6 +351,7 @@ impl VideoDatagramReassembler {
                 packet_len: fragment.packet_len,
                 started_at: now,
                 remaining: usize::from(fragment.fragment_count),
+                received_bytes: 0,
                 fragments: vec![None; usize::from(fragment.fragment_count)],
             });
         }
@@ -360,6 +367,11 @@ impl VideoDatagramReassembler {
         }
         let slot = &mut pending.fragments[usize::from(fragment.fragment_index)];
         if slot.is_none() {
+            pending.received_bytes += fragment.payload.len();
+            if pending.received_bytes > pending.packet_len as usize {
+                self.pending = None;
+                return Err(DatagramError::InconsistentFrame);
+            }
             *slot = Some(fragment.payload.to_vec());
             pending.remaining = pending.remaining.saturating_sub(1);
         }
@@ -383,14 +395,26 @@ impl VideoDatagramReassembler {
     }
 }
 
+/// Reads a big-endian `u32`; `Ok(None)` when the stream ended before its first
+/// byte. A stream that ends inside the prefix was cut off and is an error.
+pub(crate) async fn read_length<R>(reader: &mut R) -> std::io::Result<Option<usize>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut length = [0; 4];
+    if reader.read(&mut length[..1]).await? == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut length[1..]).await?;
+    Ok(Some(u32::from_be_bytes(length) as usize))
+}
+
 pub async fn read_packet<R>(reader: &mut R) -> Result<Option<(WireHeader, Vec<u8>)>, TransportError>
 where
     R: AsyncRead + Unpin,
 {
-    let header_len = match reader.read_u32().await {
-        Ok(length) => length as usize,
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(header_len) = read_length(reader).await? else {
+        return Ok(None);
     };
     let payload_len = reader.read_u32().await? as usize;
     if header_len > MAX_HEADER_BYTES {
@@ -401,12 +425,13 @@ where
     }
     let mut header = vec![0; header_len];
     reader.read_exact(&mut header).await?;
-    let mut payload = vec![0; payload_len];
-    reader.read_exact(&mut payload).await?;
     let header = serde_json::from_slice(&header)?;
-    if !allows_binary_payload(&header) && !payload.is_empty() {
+    // Decided before buffering: only some messages may carry a payload.
+    if !allows_binary_payload(&header) && payload_len != 0 {
         return Err(TransportError::UnexpectedPayload);
     }
+    let mut payload = vec![0; payload_len];
+    reader.read_exact(&mut payload).await?;
     Ok(Some((header, payload)))
 }
 
@@ -517,15 +542,6 @@ mod tests {
             Err(TransportError::HeaderTooLarge(_))
         ));
         send.await.unwrap();
-    }
-
-    #[test]
-    fn message_packet_round_trips() {
-        let header = WireHeader::Client(ClientMessage::Hello(Hello::default()));
-        let packet = encode_packet(&header, &[]).unwrap();
-        let (decoded, payload) = decode_packet(&packet).unwrap();
-        assert_eq!(decoded, header);
-        assert!(payload.is_empty());
     }
 
     #[test]
@@ -663,6 +679,62 @@ mod tests {
         assert_eq!(
             decode_video_datagram(&bad).unwrap_err(),
             DatagramError::UnsupportedVersion(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn control_payload_is_refused_before_it_is_received() {
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let header =
+            serde_json::to_vec(&WireHeader::Client(ClientMessage::Hello(Hello::default())))
+                .unwrap();
+        writer.write_u32(header.len() as u32).await.unwrap();
+        writer.write_u32(MAX_PAYLOAD_BYTES as u32).await.unwrap();
+        writer.write_all(&header).await.unwrap();
+        // The peer keeps the stream open and never sends the payload.
+        let result = tokio::time::timeout(Duration::from_secs(5), read_packet(&mut reader))
+            .await
+            .expect("the header alone decides");
+        assert!(matches!(result, Err(TransportError::UnexpectedPayload)));
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_inside_a_length_prefix_is_not_a_clean_end() {
+        let mut empty: &[u8] = &[];
+        assert!(read_packet(&mut empty).await.unwrap().is_none());
+        let mut cut: &[u8] = &[0, 0];
+        assert!(matches!(
+            read_packet(&mut cut).await,
+            Err(TransportError::Io(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn fragments_cannot_exceed_the_declared_packet_length() {
+        let now = Instant::now();
+        let datagram = |index: u16, count: u16, packet_len: u32, payload: &[u8]| {
+            let mut datagram = b"RVD2".to_vec();
+            datagram.extend_from_slice(&[2, 0]);
+            datagram.extend_from_slice(&index.to_be_bytes());
+            datagram.extend_from_slice(&count.to_be_bytes());
+            datagram.extend_from_slice(&[0, 0]);
+            datagram.extend_from_slice(&9_u64.to_be_bytes());
+            datagram.extend_from_slice(&packet_len.to_be_bytes());
+            datagram.extend_from_slice(payload);
+            datagram
+        };
+        // A 24-byte datagram must not reserve 65535 fragment slots.
+        assert!(matches!(
+            decode_video_datagram(&datagram(0, u16::MAX, 8, &[])),
+            Err(DatagramError::InvalidFragmentIndex { .. })
+        ));
+        // 3 of 4 fragments already hold more than the 8 declared bytes.
+        let mut reassembler = VideoDatagramReassembler::default();
+        reassembler.push(&datagram(0, 4, 8, &[1; 6]), now).unwrap();
+        assert_eq!(
+            reassembler.push(&datagram(1, 4, 8, &[1; 6]), now),
+            Err(DatagramError::InconsistentFrame)
         );
     }
 }

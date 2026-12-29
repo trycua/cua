@@ -38,7 +38,7 @@ import type {
   LocalStorage,
   SpaceCreateProgress,
 } from "../native/generated/index";
-import type { BulkResult, CreatingElsewhereRow, ListRead, LocalRuntimes, SpacesBackend } from "./backend";
+import { PROBE_SECONDS, type BulkResult, type CreatingElsewhereRow, type ListRead, type LocalRuntimes, type SpacesBackend } from "./backend";
 
 /** How many Spaces a bulk delete or leave works on at the same time. */
 const BULK_CONCURRENCY = 3;
@@ -178,6 +178,9 @@ export class AppModel {
   runtimeDoctor: LocalRuntimes | null = null;
   /** Your machines that provide Spaces, as New Space last read them. */
   hosts: AppSpaceHost[] = [];
+  /** Why the last read of your machines that provide Spaces failed, when it did (null when the last read worked). */
+  hostsError: string | null = null;
+  private hostsGeneration = 0;
   /** Windows or Linux without a usable local runtime: why, and the fix New Space offers (null when one is ready). */
   runtimeAdvice: WindowsRuntimeAdvice | null = null;
   /** Windows: the app's own engine is installed but waits for a restart, so local Spaces can't be made yet. */
@@ -412,9 +415,8 @@ export class AppModel {
 
   /** The live services are in: read the account again and show what the backend has. */
   attachLive(): void {
-    this.identity = this.account?.identity() ?? null;
-    this.host.identity = this.identity;
-    this.devices.signedIn = this.identity !== null;
+    const who = this.account?.identity() ?? null;
+    if (who !== this.identity) this.setIdentity(who);
     this.listWatchedSince = Date.now();
     this.changed("session");
     void (async () => {
@@ -502,8 +504,13 @@ export class AppModel {
     let stopped = false;
     void (async () => {
       while (!stopped) {
-        await this.refresh();
-        await this.checkListHealth();
+        try {
+          await this.refresh();
+          await this.checkListHealth();
+        } catch (error) {
+          // One failed round never ends the poll: nothing else would read the list again.
+          console.warn(`[cua-spaces] the list poll: ${words(error)}`);
+        }
         await sleep(intervalMs);
       }
     })();
@@ -527,9 +534,15 @@ export class AppModel {
     console.log(`[cua-spaces] reconnecting to the cua daemon (${reason})`);
     this.rowsInFlight = null;
     this.hostInFlight = null;
-    const ok = await this.reconnect();
-    this.listWatchedSince = Date.now();
-    this.reconnecting = false;
+    let ok = false;
+    try {
+      ok = await this.reconnect();
+    } catch (error) {
+      console.warn(`[cua-spaces] reconnect: ${words(error)}`);
+    } finally {
+      this.listWatchedSince = Date.now();
+      this.reconnecting = false;
+    }
     if (!ok) console.log("[cua-spaces] the reconnect did not make a new connection; trying again later");
     await this.refresh();
   }
@@ -675,14 +688,43 @@ export class AppModel {
     if (kinds) this.runtimeKinds = kinds;
   }
 
+  static hostsErrorMessage(error: unknown): string {
+    if (error instanceof TimeoutError) {
+      return `Could not check your other computers within ${PROBE_SECONDS} s. Try again.`;
+    }
+    const detail = words(error).trim();
+    if (!detail) return "Could not load your other computers. Try again.";
+    return `Could not load your other computers: ${detail}`;
+  }
+
+  private static isDirectHost(space: AppSpace): boolean {
+    return (
+      space.provider === "direct" &&
+      !space.host &&
+      space.id.startsWith("direct:") &&
+      space.id.length > "direct:".length &&
+      space.sdk?.features.includes("host_spaces") === true
+    );
+  }
+
+  private static directHostId(space: AppSpace): string | undefined {
+    if (!AppModel.isDirectHost(space)) return undefined;
+    return space.name.trim() || space.id.slice("direct:".length);
+  }
+
   /** What New Space knows, freshly probed; every probe runs at once and each is bounded. */
   async newSpaceEnv(): Promise<AppWizardEnv> {
     const b = this.backend;
-    const [runtimes, storage, gpus, hosts, lume, linux, vms] = await Promise.all([
+    const generation = ++this.hostsGeneration;
+    const readHosts = b.hosts().then(
+      (hosts) => ({ ok: true as const, hosts }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    const [runtimes, storage, gpus, hostsResult, lume, linux, vms] = await Promise.all([
       b.localRuntimes(),
       b.localStorage(),
       b.gpuChoices(),
-      b.hosts(),
+      readHosts,
       b.lumeSource(),
       b.linuxSource(),
       b.runningMacosVms(),
@@ -690,7 +732,14 @@ export class AppModel {
     ]);
     this.lumeSource = lume;
     this.linuxSource = linux;
-    this.hosts = hosts;
+    if (generation === this.hostsGeneration) {
+      if (hostsResult.ok) {
+        this.hosts = hostsResult.hosts;
+        this.hostsError = null;
+      } else {
+        this.hostsError = AppModel.hostsErrorMessage(hostsResult.error);
+      }
+    }
     // Lume did not answer this time: keep what it said last.
     this.runningMacosVms = vms ?? this.runningMacosVms;
     await this.readRuntimeAdvice(runtimes);
@@ -815,7 +864,15 @@ export class AppModel {
     // on vmnet): ask now, while the person who pressed Create is here.
     if (args.on === "local") this.host.requestLocalNetwork();
     const machine = args.on.startsWith("host:") ? args.on.slice("host:".length) : undefined;
-    const provider = args.on === "local" ? this.native.AppSpaceProvider.Local : this.native.AppSpaceProvider.Relay;
+    const hostEntry = machine !== undefined ? this.hosts.find((h) => h.id === machine) : undefined;
+    const isDirect =
+      machine !== undefined &&
+      (hostEntry !== undefined
+        ? hostEntry.via === "direct"
+        : (this.hosts.length === 0 || machine.startsWith("direct:")) &&
+          this.spaces.some((s) => AppModel.isDirectHost(s) && (s.id === machine || AppModel.directHostId(s) === machine)));
+    const provider =
+      args.on === "local" ? this.native.AppSpaceProvider.Local : isDirect ? this.native.AppSpaceProvider.Direct : this.native.AppSpaceProvider.Relay;
     this.sendCreate(
       new this.native.AppCreateAction.Start({
         id: pendingId,
@@ -833,9 +890,14 @@ export class AppModel {
     );
   }
 
-  /** The name of one of your machines, from the Spaces it provides (or its own entry on the relay). */
+  /** The name of one of your machines, from the Spaces it provides (or its own entry on the relay or direct host list). */
   private machineName(id: string): string | undefined {
-    return this.spaces.find((s) => s.id === `relay:${id}`)?.name ?? this.spaces.find((s) => s.host === id && s.hostName)?.hostName;
+    return (
+      this.spaces.find((s) => s.id === `relay:${id}`)?.name ??
+      this.spaces.find((s) => s.host === id && s.hostName)?.hostName ??
+      this.hosts.find((h) => h.id === id)?.name ??
+      this.spaces.find((s) => AppModel.isDirectHost(s) && (s.id === id || AppModel.directHostId(s) === id))?.name
+    );
   }
 
   private async followCreate(args: AppCreateSpaceArgs, pendingId: string, progress?: (p: SpaceCreateProgress) => void): Promise<string> {
@@ -1068,13 +1130,18 @@ export class AppModel {
     await this.signIns.begin(opts);
   }
 
+  /** Who is signed in changed: what was read for the account before is forgotten, answers still on their way too. */
+  private setIdentity(who: string | null): void {
+    this.identity = who;
+    this.host.identity = who;
+    this.devices.reset(who !== null);
+    this.teams.reset();
+  }
+
   /** A session is stored (by a sign-in here or `cua auth login`). */
   private async signedIn(who: string | null): Promise<void> {
     if (!this.account) return;
-    this.identity = who ?? this.account.identity();
-    this.host.identity = this.identity;
-    this.devices.signedIn = this.identity !== null;
-    this.teams.reset();
+    this.setIdentity(who ?? this.account.identity());
     this.signInUrl = null;
     this.setSignIn(new this.native.AppSignInPhase.Idle());
     // Relay sharing paused while signed out comes back for its owner.
@@ -1117,16 +1184,10 @@ export class AppModel {
     this.setSignIn(new this.native.AppSignInPhase.Idle());
   }
 
+  /** Signs out. Throws when the session could not be removed: it is still stored, so the app still shows it. */
   async signOut(): Promise<void> {
-    try {
-      await this.account?.signOut();
-    } catch (error) {
-      console.warn(`[cua-spaces] sign out: ${words(error)}`);
-    }
-    this.identity = null;
-    this.host.identity = null;
-    this.devices.signedIn = false;
-    this.teams.reset();
+    await this.account?.signOut();
+    this.setIdentity(null);
     // Signed out: relay sharing stops (the setup stays to resume).
     await this.host.reconcileAccount();
     await this.devices.refresh();

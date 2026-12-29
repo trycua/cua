@@ -40,7 +40,7 @@
 //! id, clock and entropy; the guest address is the same in every VM, each
 //! in its own network namespace, so there is no lease to renew.
 //!
-//! Layout under `~/.cua/vmm/microvm`: `bases/<digest>/rootfs.{ext4,sqfs}`,
+//! Layout under `~/.cua/vmm/microvm`: `bases/<digest>/rootfs{-v2.ext4,.sqfs}`,
 //! `kernel/`, `initrd/<init-hash>.cpio`, `templates/scratch-<n>g.ext4`,
 //! `golden/<key>/`, `checkpoints/<name>/` and `instances/<name>/`.
 // Off Linux/macOS only the parts the rest of cua names are used.
@@ -48,7 +48,11 @@
 
 pub mod agent;
 pub mod assets;
+pub mod console;
+mod ext4;
 pub mod fcapi;
+mod layers;
+mod publish;
 pub mod qmp;
 pub mod rootfs;
 pub mod vz;
@@ -101,6 +105,7 @@ use tokio::sync::Mutex;
 use crate::error::{Result, VmmError};
 use crate::exec::GuestExec;
 use crate::host;
+use crate::process::{self, Found, Liveness, ProcId, Signal};
 use crate::runtime::{RootfsResolver, Runtime};
 use crate::types::*;
 
@@ -108,6 +113,8 @@ pub use agent::{Agent, VsockExec};
 pub use assets::MicroVmReport;
 pub use fcapi::FcApi;
 pub use vz::VzApi;
+
+use publish::{Marker, Staged, blocking};
 
 /// The monitor a microVM runs in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,7 +290,7 @@ pub struct VmState {
     pub name: String,
     pub kind: EntryKind,
     pub image: String,
-    /// The rootfs (`bases/<base>/rootfs.{sqfs,ext4}`).
+    /// The rootfs (`bases/<base>/`, see [`BaseFormat`]).
     pub base: String,
     #[serde(default)]
     pub base_format: BaseFormat,
@@ -316,9 +323,18 @@ pub struct VmState {
     /// (macOS, [`crate::netgw`]).
     #[serde(default)]
     pub pasta_pid: Option<u32>,
-    /// The monitor's process: `firecracker` or `cua-vz`.
+    /// Which process `pasta_pid` is, for the network gateway (`pasta` has a
+    /// record of its own, [`crate::pasta::record_pid`]). `None` in a state an
+    /// older cua wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_process_id: Option<ProcId>,
+    /// The monitor's process: `firecracker`, `cua-vz` or QEMU. Only to be
+    /// trusted through [`VmState::process`].
     #[serde(default)]
     pub fc_pid: Option<u32>,
+    /// Which process `fc_pid` is; `None` in a state an older cua wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fc_process_id: Option<ProcId>,
     /// `cua-vz`'s socket directory (`<root>/run/<id>`: short, as a Unix
     /// socket path must be), for the run in progress.
     #[serde(default)]
@@ -385,7 +401,9 @@ impl std::fmt::Debug for VmState {
             .field("egress", &self.egress)
             .field("network", &self.network)
             .field("pasta_pid", &self.pasta_pid)
+            .field("net_process_id", &self.net_process_id)
             .field("fc_pid", &self.fc_pid)
+            .field("fc_process_id", &self.fc_process_id)
             .field("sock_id", &self.sock_id)
             .field("paused", &self.paused)
             .field("agent_port", &self.agent_port)
@@ -402,6 +420,66 @@ impl std::fmt::Debug for VmState {
             .field("standby_ready", &self.standby_ready)
             .finish()
     }
+}
+
+impl VmState {
+    /// The monitor's process, for the VM in directory `dir`.
+    pub fn process(&self, dir: &Path) -> Found {
+        process::find(self.fc_pid, self.fc_process_id.as_ref(), |pid| {
+            if let Some(sock) = &self.qmp_sock {
+                // QEMU: its control socket is this run's.
+                let sock = sock.to_string_lossy();
+                let argv = process::argv(pid)?;
+                return Some(
+                    process::runs(&argv, "qemu-") && argv.iter().any(|a| a.contains(sock.as_ref())),
+                );
+            }
+            // Firecracker and cua-vz run in the VM's directory. What else
+            // runs there is not known to be the monitor, nor not to be.
+            if !in_dir(pid, dir)? {
+                return Some(false);
+            }
+            let argv = process::argv(pid)?;
+            (process::runs(&argv, "firecracker") || process::runs(&argv, "cua-vz")).then_some(true)
+        })
+    }
+
+    /// The network gateway's process ([`Vmm::Vz`]), for the VM in directory
+    /// `dir`.
+    fn net_process(&self, dir: &Path) -> Found {
+        process::find(self.pasta_pid, self.net_process_id.as_ref(), |pid| {
+            Some(in_dir(pid, dir)? && crate::netgw::is_gateway(&vz::pid_path(pid)?))
+        })
+    }
+
+    fn set_process(&mut self, id: Option<ProcId>) {
+        self.fc_pid = id.as_ref().map(|p| p.pid);
+        self.fc_process_id = id;
+    }
+
+    fn set_net_process(&mut self, id: Option<ProcId>) {
+        self.pasta_pid = id.as_ref().map(|p| p.pid);
+        self.net_process_id = id;
+    }
+}
+
+/// Whether process `pid` runs in directory `dir` (`None`: not readable).
+fn in_dir(pid: u32, dir: &Path) -> Option<bool> {
+    let cwd = vz::pid_cwd(pid)?;
+    Some(cwd == dir || std::fs::canonicalize(dir).is_ok_and(|d| d == cwd))
+}
+
+/// The first child of process `pid`: pasta's command (Linux).
+#[cfg(unix)]
+fn first_child(pid: u32) -> Option<ProcId> {
+    let read = || {
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<u32>().ok())
+    };
+    let child = ProcId::of(read()?)?;
+    // Still its child: the identity is that child's.
+    (read() == Some(child.pid)).then_some(child)
 }
 
 /// A memory file, and the inode it had, so a file replaced or deleted
@@ -529,11 +607,58 @@ impl Drop for VcpuReservation<'_> {
     }
 }
 
+/// Tears down a `pasta` helper (and any verified child) when a Firecracker
+/// launch fails or is cancelled before its state is persisted.
+#[cfg(unix)]
+struct PastaGuard {
+    pasta: Option<(u32, Option<u64>)>,
+    dir: PathBuf,
+    tree_key: String,
+}
+
+#[cfg(unix)]
+impl PastaGuard {
+    fn disarm(&mut self) {
+        self.pasta = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PastaGuard {
+    fn drop(&mut self) {
+        if let Some((pid, starttime)) = self.pasta.take() {
+            let dir = self.dir.clone();
+            let tree_key = self.tree_key.clone();
+            crate::cleanup::spawn(async move {
+                crate::pasta::stop_launched_microvm(pid, starttime, &dir, &tree_key).await;
+            });
+        }
+    }
+}
+
 fn now_nanos() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+/// Whether process `vm` may still run (`None`: it had ended at once).
+fn is_up(vm: Option<&ProcId>) -> bool {
+    vm.is_some_and(|p| p.liveness() != Liveness::Gone)
+}
+
+/// The identity of `child`, which was just started ([`process::started`]). One
+/// that cannot be told is ended: nothing could end it later.
+async fn identify(child: &mut tokio::process::Child) -> Result<Option<ProcId>> {
+    let Some(pid) = child.id() else {
+        return Ok(None);
+    };
+    let id = process::started(pid).await;
+    if id.is_err() {
+        let _ = child.start_kill();
+    }
+    id
 }
 
 /// A microVM's key in the tree book ([`crate::tree`]).
@@ -624,6 +749,9 @@ const QEMU_GATEWAY: &str = "10.0.2.2";
 const QEMU_DNS: &str = "10.0.2.3";
 const QEMU_AGENT_PORT: u16 = 3212;
 
+/// The console's socket in a QEMU microVM's run directory.
+const CONSOLE_SOCK: &str = "c.sock";
+
 /// The kernel command line of a QEMU microVM: PCI on (q35), the init's network
 /// fixed by `ip=`, its host link a TCP port with a key, quiet, and reboot =
 /// exit (QEMU ends when the guest powers off or resets).
@@ -644,7 +772,8 @@ struct QemuLaunch<'a> {
     initrd: &'a Path,
     base: &'a Path,
     scratch: &'a Path,
-    console: &'a Path,
+    /// The socket QEMU serves the serial console on.
+    console_sock: &'a Path,
     /// Guest port, host port: published on the host's loopback.
     ports: &'a BTreeMap<u16, u16>,
     agent_host_port: u16,
@@ -659,7 +788,8 @@ struct QemuLaunch<'a> {
 /// only), the image and the scratch disk as virtio block devices in that
 /// order (the init mounts `/dev/vda` and `/dev/vdb`), user-mode networking with
 /// `hostfwd` for the published ports and the init's link, and the serial
-/// console in a file.
+/// console on a socket ([`console::follow`] writes what it says to a file of
+/// bounded size; QEMU itself has no such limit, and drops what nobody reads).
 fn qemu_args(l: &QemuLaunch<'_>) -> Vec<String> {
     let mut fwd = String::new();
     for (guest, host) in l.ports {
@@ -694,8 +824,13 @@ fn qemu_args(l: &QemuLaunch<'_>) -> Vec<String> {
         a("none"),
         a("-monitor"),
         a("none"),
+        a("-chardev"),
+        format!(
+            "socket,id=console,path={},server=on,wait=off",
+            l.console_sock.display()
+        ),
         a("-serial"),
-        format!("file:{}", l.console.display()),
+        a("chardev:console"),
         a("-no-reboot"),
         a("-drive"),
         format!(
@@ -881,10 +1016,11 @@ fn net_script(
          echo 1 > /proc/sys/net/ipv4/conf/all/route_localnet\n\
          echo 1 > /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal 2>/dev/null || true\n\
          iptables-restore <<'EOF'\n{nat}{filter}EOF\n\
-         {relay}\
+         {relay}{guard}\
          exec \"$CUA_FIRECRACKER_BIN\" --api-sock api.sock{}\n",
         if config { " --config-file vm.json" } else { "" },
         relay = crate::tree::relay_start(),
+        guard = console::guard(console::MAX_BYTES, console::GUARD_SECS),
     )
 }
 
@@ -899,7 +1035,15 @@ pub enum BaseFormat {
     /// An ext4 image on virtio-pmem, mapped with DAX: every VM reads the
     /// host's page cache, so shared files (a browser) cost memory once per
     /// host. The default.
+    ///
+    /// Version 2: written by [`ext4`] from the merged layers.
+    #[serde(rename = "ext4_dax_v2")]
     Ext4Dax,
+    /// An ext4 image an older cua made with external tools. No new VM gets
+    /// one; a VM or snapshot that started on one keeps that exact file, whose
+    /// block layout its guest kernel remembers.
+    #[serde(rename = "ext4_dax")]
+    Ext4DaxV1,
 }
 
 impl BaseFormat {
@@ -914,14 +1058,16 @@ impl BaseFormat {
     fn file(self) -> &'static str {
         match self {
             BaseFormat::Squashfs => "rootfs.sqfs",
-            BaseFormat::Ext4Dax => "rootfs.ext4",
+            BaseFormat::Ext4Dax => "rootfs-v2.ext4",
+            BaseFormat::Ext4DaxV1 => "rootfs.ext4",
         }
     }
 
     fn marker(self) -> &'static str {
         match self {
             BaseFormat::Squashfs => ".complete",
-            BaseFormat::Ext4Dax => ".complete-ext4",
+            BaseFormat::Ext4Dax => ".complete-ext4-v2",
+            BaseFormat::Ext4DaxV1 => ".complete-ext4",
         }
     }
 
@@ -930,9 +1076,14 @@ impl BaseFormat {
     fn link(self) -> &'static str {
         match self {
             BaseFormat::Squashfs => "base.sqfs",
-            BaseFormat::Ext4Dax => "base.img",
+            BaseFormat::Ext4Dax | BaseFormat::Ext4DaxV1 => "base.img",
         }
     }
+}
+
+/// Whether file `path` is there with all of its `len` bytes.
+fn holds(path: &Path, len: usize) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() == len as u64)
 }
 
 /// Removes the memory-base links in VM directory `dir` but `keep`.
@@ -948,22 +1099,50 @@ fn drop_bases(dir: &Path, keep: Option<&Path>) {
     }
 }
 
-/// Opens `path` and takes an exclusive `flock` on it (blocking); the lock
-/// lasts as long as the returned file.
-fn lock_exclusive(path: &Path) -> Result<std::fs::File> {
-    let f = std::fs::OpenOptions::new()
+fn lock_file(path: &Path) -> Result<std::fs::File> {
+    Ok(std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
+        .open(path)?)
+}
+
+/// Opens `path` and takes an exclusive lock on it (blocking), held against
+/// other processes too for as long as the returned file is open.
+fn lock_exclusive(path: &Path) -> Result<std::fs::File> {
+    let f = lock_file(path)?;
+    f.lock()?;
     Ok(f)
+}
+
+/// [`lock_exclusive`] without waiting: `None` while another has it.
+fn try_lock_exclusive(path: &Path) -> Result<Option<std::fs::File>> {
+    let f = lock_file(path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// Moves a finished snapshot to `target`. `false`: one was finished there
+/// first, and stays (VMs may be restoring from it).
+async fn publish_snapshot(staged: Staged, target: &Path) -> Result<bool> {
+    let target = target.to_path_buf();
+    let done = target.join("meta.json");
+    blocking(move || {
+        if done.is_file() {
+            return Ok(false);
+        }
+        // What a removal that was cut short left there.
+        let _ = std::fs::remove_dir_all(&target);
+        match staged.publish(&target) {
+            Ok(()) => Ok(true),
+            Err(_) if done.is_file() => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    })
+    .await
 }
 
 /// The VM namespace's own address on pasta's link, and its gateway (from
@@ -1022,8 +1201,47 @@ impl MicroVmRuntime {
         self.cfg.root.join("checkpoints").join(name)
     }
 
+    /// Reserves checkpoint name `name`, against every process, until the
+    /// returned file is dropped (or this process ends). `None`: another is
+    /// saving or deleting a checkpoint of that name now.
+    fn reserve_checkpoint(&self, name: &str) -> Result<Option<std::fs::File>> {
+        let locks = self.cfg.root.join("checkpoints").join(".locks");
+        std::fs::create_dir_all(&locks)?;
+        try_lock_exclusive(&locks.join(name))
+    }
+
     fn base_dir(&self, base: &str) -> PathBuf {
         self.cfg.root.join("bases").join(base)
+    }
+
+    /// Whether the image of `format` in base directory `dir` was finished
+    /// and is still whole. An older cua marked images done without syncing
+    /// them, so a power loss could leave one cut off next to its marker.
+    fn base_complete(&self, dir: &Path, format: BaseFormat) -> bool {
+        let whole = Marker::read(&dir.join(format.marker()))
+            .is_some_and(|m| publish::is_whole(&dir.join(format.file()), m.size));
+        if !whole && dir.join(format.marker()).exists() {
+            tracing::warn!(dir = %dir.display(), ?format, "a microVM rootfs is cut off or damaged");
+        }
+        whole
+    }
+
+    /// The image `st` boots from. An error when it is not whole: the guest
+    /// must not start on part of a filesystem.
+    fn base_image(&self, st: &VmState) -> Result<PathBuf> {
+        let dir = self.base_dir(&st.base);
+        let image = dir.join(st.base_format.file());
+        let size = Marker::read(&dir.join(st.base_format.marker())).and_then(|m| m.size);
+        if publish::is_whole(&image, size) {
+            return Ok(image);
+        }
+        Err(VmmError::other(format!(
+            "the root filesystem of {} ({}) is missing or cut off; creating a new Space from \
+             {} builds it again",
+            st.name,
+            image.display(),
+            st.image
+        )))
     }
 
     fn golden_dir(&self, key: &str) -> PathBuf {
@@ -1050,6 +1268,14 @@ impl MicroVmRuntime {
         let dir = self.dir(&st.name);
         std::fs::create_dir_all(&dir)?;
         host::write_private(&dir.join("state.json"), &serde_json::to_vec_pretty(st)?)?;
+        Ok(())
+    }
+
+    /// [`Self::save`], and a power loss right after does not bring the state
+    /// before it back.
+    fn save_durable(&self, st: &VmState) -> Result<()> {
+        self.save(st)?;
+        host::sync_parent(&self.dir(&st.name).join("state.json"))?;
         Ok(())
     }
 
@@ -1086,28 +1312,28 @@ impl MicroVmRuntime {
             .filter_map(|e| self.load(&e.file_name().to_string_lossy()).ok())
             .collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
+        if self.cfg.vmm == Vmm::Qemu {
+            // VMs another process started (the one before this one, a CLI
+            // that is gone): their console is this one's to keep now.
+            for (st, id) in v.iter().filter_map(|s| Some((s, s.sock_id.as_ref()?))) {
+                if self.running(st) {
+                    console::follow(
+                        &self.run_dir(id).join(CONSOLE_SOCK),
+                        &self.dir(&st.name).join("console.log"),
+                    );
+                }
+            }
+        }
         v
     }
 
-    /// Whether `pid` is this VM's `firecracker` (pids are reused: its
-    /// working directory must be the VM's).
-    fn owns(&self, name: &str, pid: Option<u32>) -> bool {
-        let Some(pid) = pid else { return false };
-        if !host::pid_alive(pid) {
-            return false;
-        }
-        match vz::pid_cwd(pid) {
-            Some(cwd) => {
-                let dir = self.dir(name);
-                cwd == dir || std::fs::canonicalize(&dir).is_ok_and(|d| d == cwd)
-            }
-            // Not readable (another user, or no procfs): trust the pid.
-            None => true,
-        }
+    /// The monitor's process of `st`.
+    fn process(&self, st: &VmState) -> Found {
+        st.process(&self.dir(&st.name))
     }
 
     fn running(&self, st: &VmState) -> bool {
-        st.kind == EntryKind::Instance && self.owns(&st.name, st.fc_pid)
+        st.kind == EntryKind::Instance && self.process(st).running()
     }
 
     fn status_of(&self, st: &VmState) -> Status {
@@ -1211,9 +1437,6 @@ impl MicroVmRuntime {
         let rd = std::fs::read_dir(self.cfg.root.join("bases")).ok()?;
         for e in rd.flatten() {
             let dir = e.path();
-            if !dir.join(format.marker()).exists() {
-                continue;
-            }
             let Ok(raw) = std::fs::read(dir.join("image.json")) else {
                 continue;
             };
@@ -1222,6 +1445,7 @@ impl MicroVmRuntime {
             };
             if meta.spacesd.as_deref() == spacesd
                 && (meta.reference == reference || meta.pinned.iter().any(|p| p == reference))
+                && self.base_complete(&dir, format)
             {
                 crate::disk::mark_used(&dir);
                 return Some((e.file_name().to_string_lossy().into_owned(), meta.run));
@@ -1279,11 +1503,11 @@ impl MicroVmRuntime {
                 && !m.pinned.iter().any(|p| p == reference)
             {
                 m.pinned.push(reference.to_string());
-                std::fs::write(dir.join("image.json"), serde_json::to_vec_pretty(&m)?)?;
+                host::write_durable(&dir.join("image.json"), &serde_json::to_vec_pretty(&m)?)?;
             }
             Ok(())
         };
-        if dir.join(format.marker()).exists() {
+        if self.base_complete(&dir, format) {
             crate::disk::mark_used(&dir);
             remember(&dir)?;
             return Ok((base, layers.config));
@@ -1296,10 +1520,11 @@ impl MicroVmRuntime {
         let _flock = tokio::task::spawn_blocking(move || lock_exclusive(&lock_path))
             .await
             .map_err(|e| VmmError::other(e.to_string()))??;
-        if dir.join(format.marker()).exists() {
+        if self.base_complete(&dir, format) {
             remember(&dir)?;
             return Ok((base, layers.config));
         }
+        publish::sweep(&dir);
         let mut image_layers = layers.layers.clone();
         if let Some((tar, _)) = &extra {
             image_layers.push(tar.clone());
@@ -1311,9 +1536,9 @@ impl MicroVmRuntime {
             .sum();
         crate::disk::ensure_space(
             &dir,
-            // The in-process squashfs writer also keeps the merged tarball.
+            // The in-process squashfs writer also keeps the files' contents.
             total.saturating_mul(match format {
-                BaseFormat::Ext4Dax => 6,
+                BaseFormat::Ext4Dax | BaseFormat::Ext4DaxV1 => 4,
                 BaseFormat::Squashfs if self.cfg.vmm != Vmm::Firecracker => 5,
                 BaseFormat::Squashfs => 2,
             }),
@@ -1331,21 +1556,30 @@ impl MicroVmRuntime {
             BaseFormat::Squashfs if native => rootfs::build_squashfs_native(&files, &out),
             BaseFormat::Squashfs => rootfs::build_squashfs(&files, &out),
             BaseFormat::Ext4Dax => rootfs::build_ext4(&files, &out),
+            BaseFormat::Ext4DaxV1 => Err(VmmError::other(
+                "this ext4 rootfs format is no longer built",
+            )),
         })
         .await
         .map_err(|e| VmmError::other(e.to_string()))??;
-        if !dir.join("image.json").exists() {
+        let recorded = std::fs::read(dir.join("image.json"))
+            .is_ok_and(|b| serde_json::from_slice::<BaseMeta>(&b).is_ok());
+        if !recorded {
             let meta = BaseMeta {
                 reference: reference.to_string(),
                 run: layers.config.clone(),
                 pinned: vec![],
                 spacesd: sd_id.map(str::to_string),
             };
-            std::fs::write(dir.join("image.json"), serde_json::to_vec_pretty(&meta)?)?;
+            host::write_durable(&dir.join("image.json"), &serde_json::to_vec_pretty(&meta)?)?;
         } else {
             remember(&dir)?;
         }
-        std::fs::write(dir.join(format.marker()), &layers.digest)?;
+        Marker::write(
+            &dir.join(format.marker()),
+            &layers.digest,
+            &dir.join(format.file()),
+        )?;
         tracing::info!(
             reference,
             base,
@@ -1364,11 +1598,10 @@ impl MicroVmRuntime {
         tokio::task::spawn_blocking(move || {
             let id = crate::inject::content_id(&binary)?;
             let tar = root.join(format!("{id}.tar"));
-            if !tar.is_file() {
+            let layer = crate::inject::layer_tar(&binary)?;
+            if !holds(&tar, layer.len()) {
                 std::fs::create_dir_all(&root)?;
-                let tmp = tar.with_extension("partial");
-                std::fs::write(&tmp, crate::inject::layer_tar(&binary)?)?;
-                std::fs::rename(&tmp, &tar)?;
+                host::write_durable(&tar, &layer)?;
             }
             Ok((tar, id))
         })
@@ -1411,11 +1644,10 @@ impl MicroVmRuntime {
             .root
             .join("initrd")
             .join(format!("{}.cpio", &hash[..16]));
-        if !p.is_file() {
+        let cpio = rootfs::initramfs(&bytes);
+        if !holds(&p, cpio.len()) {
             std::fs::create_dir_all(p.parent().unwrap_or(&self.cfg.root))?;
-            let tmp = p.with_extension("partial");
-            std::fs::write(&tmp, rootfs::initramfs(&bytes))?;
-            std::fs::rename(&tmp, &p)?;
+            host::write_durable(&p, &cpio)?;
         }
         Ok(p)
     }
@@ -1424,12 +1656,12 @@ impl MicroVmRuntime {
     /// disk is backed by (written once, sparse).
     async fn qemu_template(&self) -> Result<PathBuf> {
         let t = self.cfg.root.join("templates").join("scratch-1g.raw");
-        if t.is_file() {
+        if publish::is_whole(&t, Some(1 << 30)) {
             return Ok(t);
         }
         let lock = self.lock_for("tmpl:qemu");
         let _g = lock.lock().await;
-        if !t.is_file() {
+        if !publish::is_whole(&t, Some(1 << 30)) {
             std::fs::create_dir_all(t.parent().unwrap_or(&self.cfg.root))?;
             let to = t.clone();
             tokio::task::spawn_blocking(move || {
@@ -1446,13 +1678,12 @@ impl MicroVmRuntime {
     async fn fresh_scratch_qcow2(&self, dest: &Path, gib: u32) -> Result<()> {
         let tmpl = self.qemu_template().await?;
         let img = whpx::qemu_img_bin().ok_or_else(whpx::qemu_missing)?;
-        let partial = dest.with_extension("partial");
-        let _ = std::fs::remove_file(&partial);
+        let staged = Staged::file(dest);
         let out = tokio::process::Command::new(img)
             .args(["create", "-q", "-f", "qcow2", "-b"])
             .arg(&tmpl)
             .args(["-F", "raw"])
-            .arg(&partial)
+            .arg(staged.path())
             .arg(format!("{}G", gib.max(1)))
             .stdin(std::process::Stdio::null())
             .output()
@@ -1464,35 +1695,40 @@ impl MicroVmRuntime {
                 stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
             });
         }
-        std::fs::rename(&partial, dest)?;
-        Ok(())
+        staged.publish_async(dest).await
     }
 
-    /// Copies a VM's scratch disk: a plain copy of the qcow2 file for QEMU (it
-    /// holds only what the VM changed, over the shared template), a sparse
-    /// copy of the ext4 image otherwise.
+    /// Copies a VM's scratch disk to `to`, whole and durable or not at all.
     async fn copy_scratch(&self, from: &Path, to: &Path) -> Result<()> {
+        let staged = Staged::file(to);
+        self.clone_scratch(from, staged.path()).await?;
+        staged.publish_async(to).await
+    }
+
+    /// Copies a VM's scratch disk into a directory still being written: a
+    /// plain copy of the qcow2 file for QEMU (it holds only what the VM
+    /// changed, over the shared template), a sparse copy of the ext4 image
+    /// otherwise.
+    async fn clone_scratch(&self, from: &Path, to: &Path) -> Result<()> {
         if self.cfg.vmm == Vmm::Qemu {
-            let partial = to.with_extension("partial");
-            tokio::fs::copy(from, &partial).await?;
-            tokio::fs::rename(&partial, to).await?;
+            tokio::fs::copy(from, to).await?;
             return Ok(());
         }
-        rootfs::copy_sparse(from, to).await
+        rootfs::clone_sparse(from, to).await
     }
 
     /// A disk-only snapshot of running QEMU VM `st` into `target` (its
     /// scratch disk and `meta.json`, `memory` false: a fork boots it cold).
     /// The guest flushes, the CPUs stop while `qemu-img convert` writes what
-    /// the disk holds over the template, and they run again.
-    async fn snapshot_to_qemu(&self, st: &VmState, target: &Path, meta_name: &str) -> Result<()> {
+    /// the disk holds over the template, and they run again. Whether it was
+    /// published (see [`publish_snapshot`]).
+    async fn snapshot_to_qemu(&self, st: &VmState, target: &Path, meta_name: &str) -> Result<bool> {
         let img = whpx::qemu_img_bin().ok_or_else(whpx::qemu_missing)?;
         let tmpl = self.qemu_template().await?;
         let agent = self.agent(&st.name);
         let ctl = self.ctl(&st.name);
-        let partial = target.with_extension(format!("partial-{}", random_hex(4)));
-        let _ = std::fs::remove_dir_all(&partial);
-        std::fs::create_dir_all(&partial)?;
+        let staged = Staged::dir(target)?;
+        let partial = staged.path().to_path_buf();
         let started = std::time::Instant::now();
         if !st.paused {
             let _ = agent.request(&Request::Sync, Duration::from_secs(20)).await;
@@ -1527,10 +1763,7 @@ impl MicroVmRuntime {
         if !was_paused {
             ctl.resume().await?;
         }
-        if let Err(e) = snap {
-            let _ = std::fs::remove_dir_all(&partial);
-            return Err(e);
-        }
+        snap?;
         tracing::info!(
             name = st.name,
             sync_ms = t_sync.as_millis() as u64,
@@ -1541,18 +1774,7 @@ impl MicroVmRuntime {
             partial.join("meta.json"),
             serde_json::to_vec_pretty(&self.meta_of(st, meta_name, false))?,
         )?;
-        if target.join("meta.json").is_file() {
-            let _ = std::fs::remove_dir_all(&partial);
-            return Ok(());
-        }
-        let _ = std::fs::remove_dir_all(target);
-        if let Err(e) = std::fs::rename(&partial, target) {
-            let _ = std::fs::remove_dir_all(&partial);
-            if !target.join("meta.json").is_file() {
-                return Err(e.into());
-            }
-        }
-        Ok(())
+        publish_snapshot(staged, target).await
     }
 
     /// What a QEMU microVM needs first: WHPX, QEMU and its version (before
@@ -1588,16 +1810,20 @@ impl MicroVmRuntime {
             .root
             .join("templates")
             .join(format!("scratch-{gib}g.ext4"));
-        if !tmpl.is_file() {
+        let size = Some(u64::from(gib) << 30);
+        if !publish::is_whole(&tmpl, size) {
             let lock = self.lock_for(&format!("tmpl:{gib}"));
             let _g = lock.lock().await;
-            if !tmpl.is_file() {
+            if !publish::is_whole(&tmpl, size) {
                 std::fs::create_dir_all(tmpl.parent().unwrap_or(&self.cfg.root))?;
                 let t = tmpl.clone();
                 tokio::task::spawn_blocking(move || {
                     let _flock = lock_exclusive(&t.with_extension("lock"))?;
-                    if t.is_file() {
+                    if publish::is_whole(&t, size) {
                         return Ok(());
+                    }
+                    if let Some(dir) = t.parent() {
+                        publish::sweep(dir);
                     }
                     rootfs::make_ext4(&t, gib)
                 })
@@ -1616,10 +1842,11 @@ impl MicroVmRuntime {
     async fn launch_qemu(&self, st: &mut VmState, kernel: &Path, initrd: &Path) -> Result<()> {
         let dir = self.dir(&st.name);
         let qemu = whpx::qemu_bin().ok_or_else(whpx::qemu_missing)?;
-        let base = self.base_dir(&st.base).join(st.base_format.file());
+        let base = self.base_image(st)?;
         let scratch = dir.join("scratch.ext4");
         let console = dir.join("console.log");
         let _ = std::fs::remove_file(&console);
+        let _ = std::fs::remove_file(dir.join("console.log.1"));
         let mut host_ports = self.pick_ports(st.ports.len() + 1)?;
         let agent_port = host_ports
             .pop()
@@ -1631,6 +1858,7 @@ impl MicroVmRuntime {
         let run = self.run_dir(&sock_id);
         std::fs::create_dir_all(&run)?;
         let qmp_sock = run.join("q.sock");
+        let console_sock = run.join(CONSOLE_SOCK);
         let args = qemu_args(&QemuLaunch {
             name: &st.name,
             cpus: st.cpus,
@@ -1639,7 +1867,7 @@ impl MicroVmRuntime {
             initrd,
             base: &base,
             scratch: &scratch,
-            console: &console,
+            console_sock: &console_sock,
             ports: &st.host_ports,
             agent_host_port: agent_port,
             agent_key: &key,
@@ -1662,8 +1890,9 @@ impl MicroVmRuntime {
         let mut child = cmd
             .spawn()
             .map_err(|e| VmmError::other(format!("qemu: {e}")))?;
-        st.fc_pid = child.id();
-        st.pasta_pid = None;
+        console::follow(&console_sock, &console);
+        st.set_process(identify(&mut child).await?);
+        st.set_net_process(None);
         st.agent_port = Some(agent_port);
         st.agent_key = Some(key);
         st.qmp_sock = Some(qmp_sock);
@@ -1695,7 +1924,7 @@ impl MicroVmRuntime {
         let fc = assets::ensure_firecracker().await?;
         let link = dir.join(st.base_format.link());
         let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(self.base_dir(&st.base).join(st.base_format.file()), &link)?;
+        std::os::unix::fs::symlink(self.base_image(st)?, &link)?;
         if let Some(c) = &config {
             std::fs::write(dir.join("vm.json"), serde_json::to_vec_pretty(c)?)?;
         }
@@ -1770,12 +1999,22 @@ impl MicroVmRuntime {
                 args.extend(["-t".into(), format!("127.0.0.1/{h}:{g}")]);
             }
         }
-        args.extend(["--".into(), "/bin/sh".into(), "net.sh".into()]);
+        let script_dir = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())
+        };
+        args.extend([
+            "--".into(),
+            "/bin/sh".into(),
+            script_dir.join("net.sh").display().to_string(),
+        ]);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(dir.join("console.log"))?;
         let mut cmd = tokio::process::Command::new(&pasta);
+        crate::pasta::configure_command(&mut cmd);
         cmd.args(&args)
             .current_dir(&dir)
             .env("CUA_FIRECRACKER_BIN", &fc)
@@ -1791,13 +2030,21 @@ impl MicroVmRuntime {
         let mut child = cmd
             .spawn()
             .map_err(|e| VmmError::other(format!("pasta: {e}")))?;
+        st.set_net_process(None);
         st.pasta_pid = child.id();
+        let pasta_start = st.pasta_pid.and_then(|p| crate::pasta::record_pid(&dir, p));
+        let mut pasta_guard = PastaGuard {
+            pasta: st.pasta_pid.map(|p| (p, pasta_start)),
+            dir: dir.clone(),
+            tree_key: tree_key(&st.name),
+        };
+        let pasta_id = identify(&mut child).await?;
         // Reap it whenever it exits (the VM outlives this handle).
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
         let api = self.api(&st.name);
-        let alive = || st.pasta_pid.is_some_and(host::pid_alive);
+        let alive = || is_up(pasta_id.as_ref());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             if dir.join("api.sock").exists()
@@ -1818,11 +2065,7 @@ impl MicroVmRuntime {
         }
         // pasta runs its command in new PID namespace: the VMM is pasta's
         // child (the script execs it), seen from here by its host pid.
-        st.fc_pid = st.pasta_pid.and_then(|p| {
-            std::fs::read_to_string(format!("/proc/{p}/task/{p}/children"))
-                .ok()
-                .and_then(|s| s.split_whitespace().next().and_then(|c| c.parse().ok()))
-        });
+        st.set_process(st.pasta_pid.and_then(first_child));
         if st.fc_pid.is_none() {
             return Err(VmmError::other(
                 "cannot find the firecracker process under pasta",
@@ -1833,22 +2076,36 @@ impl MicroVmRuntime {
         {
             // The forwarder is off now: launch again with pasta's forwards.
             tracing::warn!(sandbox = %st.name, error = %e, "port forwarder failed; launching again with pasta's forwards");
-            if let Some(p) = st.pasta_pid.take() {
-                host::signal(p, "KILL");
-            }
-            if let Some(p) = st.fc_pid.take() {
-                host::signal(p, "KILL");
+            if let Some(vm) = st.fc_process_id.clone() {
+                st.set_process(None);
+                vm.signal(Signal::Kill);
                 for _ in 0..250 {
-                    if !host::pid_alive(p) {
+                    if !is_up(Some(&vm)) {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
+            if let Some(p) = st.pasta_pid {
+                if crate::pasta::stop_process(
+                    p,
+                    pasta_start,
+                    crate::pasta::Target::MicroVm { dir: &dir },
+                )
+                .await
+                {
+                    st.pasta_pid = None;
+                    crate::pasta::clear_pid_if_matches(&dir, p, pasta_start);
+                } else {
+                    tracing::warn!(sandbox = %st.name, "pasta helper did not exit or could not be verified");
+                }
+            }
+            pasta_guard.disarm();
             return Box::pin(self.launch(st, config)).await;
         }
         st.paused = false;
         self.save(st)?;
+        pasta_guard.disarm();
         Ok(())
     }
 
@@ -1865,8 +2122,8 @@ impl MicroVmRuntime {
     }
 
     /// Starts `cua-vz` (and the VM's network process) for `st`: a cold boot of
-    /// `kernel` and `initrd`, or a restore of the saved state `restore`
-    /// (the monitor resumes it). Returns once the VM runs.
+    /// `kernel` and `initrd`, or a restore of the saved state `restore`, which
+    /// stays paused. Returns once the VM runs, or is restored.
     #[cfg(unix)]
     async fn launch_vz(
         &self,
@@ -1911,7 +2168,7 @@ impl MicroVmRuntime {
         st.sock_id = Some(id);
         let link = dir.join(st.base_format.link());
         let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(self.base_dir(&st.base).join(st.base_format.file()), &link)?;
+        std::os::unix::fs::symlink(self.base_image(st)?, &link)?;
         let pid_file = dir.join(if secure {
             crate::netgw::PID_FILE
         } else {
@@ -1977,7 +2234,7 @@ impl MicroVmRuntime {
             .kill_on_drop(false)
             .spawn()
             .map_err(|e| VmmError::other(format!("cua-vz: {e}")))?;
-        st.fc_pid = child.id();
+        st.set_process(identify(&mut child).await?);
         let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = exited.clone();
         // Reap it whenever it exits (the VM outlives this handle).
@@ -1993,9 +2250,10 @@ impl MicroVmRuntime {
                 break;
             }
             if exited.load(std::sync::atomic::Ordering::SeqCst) {
-                let tail = std::fs::read_to_string(dir.join("console.log")).unwrap_or_default();
+                let tail = std::fs::read(dir.join("console.log")).unwrap_or_default();
+                let tail = String::from_utf8_lossy(&tail);
                 let why: Vec<&str> = tail.lines().filter(|l| l.starts_with("cua-vz:")).collect();
-                st.fc_pid = None;
+                st.set_process(None);
                 return Err(VmmError::other(format!(
                     "the microVM monitor exited: {}",
                     why.last().copied().unwrap_or("see console.log")
@@ -2006,9 +2264,13 @@ impl MicroVmRuntime {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        st.pasta_pid = std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|p| p.trim().parse().ok());
+        // Just written by the gateway, which the monitor started.
+        st.set_net_process(
+            std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|p| p.trim().parse().ok())
+                .and_then(ProcId::of),
+        );
         st.paused = false;
         self.save(st)?;
         Ok(())
@@ -2016,14 +2278,14 @@ impl MicroVmRuntime {
 
     fn vm_config(&self, st: &VmState, kernel: &Path, initrd: &Path) -> serde_json::Value {
         let mut c = self.vm_config_blocks(st, kernel, initrd);
-        if st.base_format == BaseFormat::Ext4Dax {
+        if st.base_format != BaseFormat::Squashfs {
             // The image on virtio-pmem (DAX in the guest); the scratch
             // disk is then the only block device.
             c["drives"] = json!([
                 {"drive_id": "scratch", "path_on_host": "scratch.ext4", "is_root_device": false, "is_read_only": false},
             ]);
             c["pmem"] = json!([
-                {"id": "base", "path_on_host": BaseFormat::Ext4Dax.link(), "root_device": false, "read_only": true},
+                {"id": "base", "path_on_host": st.base_format.link(), "root_device": false, "read_only": true},
             ]);
         }
         c
@@ -2096,48 +2358,83 @@ impl MicroVmRuntime {
         MemBase::of(&kept)
     }
 
-    /// Kills the VM's processes (no clean shutdown).
-    fn kill(&self, st: &mut VmState) {
-        if self.owns(&st.name, st.fc_pid)
-            && let Some(p) = st.fc_pid
-        {
-            host::signal(p, "KILL");
+    /// Kills the VM's processes (no clean shutdown). Fails, with nothing
+    /// changed, when it cannot be told whether its monitor still runs: the VM
+    /// must then keep its files, and its record of that process.
+    async fn kill(&self, st: &mut VmState) -> Result<()> {
+        let dir = self.dir(&st.name);
+        match self.process(st) {
+            Found::Ours(vm) => {
+                vm.signal(Signal::Kill);
+            }
+            Found::Gone => {}
+            Found::Unverified(pid) => {
+                tracing::warn!(sandbox = %st.name, pid, "a process that may be this VM's was not stopped");
+                return Err(process::unverified(&st.name, pid));
+            }
         }
-        if let Some(p) = st.pasta_pid.filter(|p| host::pid_alive(*p)) {
-            // gvproxy outlives a killed cua-vz: only ever signal it if the
-            // pid is still a gvproxy.
-            let ours = self.cfg.vmm == Vmm::Firecracker
-                || vz::pid_path(p).is_some_and(|e| {
-                    e.to_string_lossy().contains("gvproxy") || crate::netgw::is_gateway(&e)
-                });
-            if ours {
-                host::signal(p, "TERM");
+        if self.cfg.vmm == Vmm::Firecracker {
+            let recorded = crate::pasta::read_pid(&dir);
+            let mut all_gone = true;
+            if let Some((p, starttime)) = recorded
+                && !crate::pasta::stop_process(
+                    p,
+                    starttime,
+                    crate::pasta::Target::MicroVm { dir: &dir },
+                )
+                .await
+            {
+                all_gone = false;
+            }
+            if let Some(p) = st.pasta_pid
+                && recorded.is_none_or(|(rp, _)| rp != p)
+                && !crate::pasta::stop_process(p, None, crate::pasta::Target::MicroVm { dir: &dir })
+                    .await
+            {
+                all_gone = false;
+            }
+            if all_gone {
+                crate::pasta::clear_pid(&dir);
+            } else {
+                tracing::warn!(sandbox = %st.name, "pasta helper did not exit or could not be verified");
+            }
+        } else {
+            // The network gateway outlives a killed cua-vz.
+            match st.net_process(&dir) {
+                Found::Ours(net) => {
+                    net.signal(Signal::Term);
+                }
+                Found::Gone => {}
+                Found::Unverified(pid) => {
+                    tracing::warn!(sandbox = %st.name, pid, "a process that may be this VM's network was not stopped");
+                }
             }
         }
         if let Some(id) = st.sock_id.take() {
             let _ = std::fs::remove_dir_all(self.run_dir(&id));
         }
         #[cfg(unix)]
-        crate::nsfwd::stop(&self.dir(&st.name));
-        st.fc_pid = None;
-        st.pasta_pid = None;
+        crate::nsfwd::stop(&dir);
+        st.set_process(None);
+        st.set_net_process(None);
         st.paused = false;
         st.host_ports.clear();
         st.mem_base = None;
-        drop_bases(&self.dir(&st.name), None);
+        drop_bases(&dir, None);
         // Its tree stops sending it connections.
         let _ = crate::tree::leave(&tree_key(&st.name));
+        Ok(())
     }
 
     async fn wait_exit(&self, st: &VmState, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         while tokio::time::Instant::now() < deadline {
-            if !self.owns(&st.name, st.fc_pid) {
+            if self.process(st) == Found::Gone {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        !self.owns(&st.name, st.fc_pid)
+        self.process(st) == Found::Gone
     }
 
     // ------------------------------------------------------------ boot paths
@@ -2210,10 +2507,7 @@ impl MicroVmRuntime {
             };
         }
         if let Some(snap) = st.restore_from.clone() {
-            self.restore(st, &snap, timeout, "restore").await?;
-            st.restore_from = None;
-            self.save(st)?;
-            return Ok(());
+            return self.restore(st, &snap, timeout, "restore").await;
         }
         let initrd = self.ensure_initrd().await?;
         // A QEMU microVM has no snapshots to warm-start from.
@@ -2229,7 +2523,7 @@ impl MicroVmRuntime {
                         // A snapshot this host cannot load (a new kernel,
                         // a changed CPU): drop it and boot cold.
                         tracing::warn!(golden = %g.display(), error = %e, "golden snapshot did not restore; booting cold");
-                        self.kill(st);
+                        self.kill(st).await?;
                         let _ = std::fs::remove_dir_all(&g);
                         let _ = std::fs::remove_file(self.dir(&st.name).join("scratch.ext4"));
                     }
@@ -2275,11 +2569,9 @@ impl MicroVmRuntime {
             Vmm::Qemu => self.launch_qemu(st, &kernel, initrd).await?,
         }
         let agent = self.agent(&st.name);
-        let (name, fc) = (st.name.clone(), st.fc_pid);
+        let vm = st.fc_process_id.clone();
         agent
-            .wait(timeout.min(Duration::from_secs(60)), || {
-                self.owns(&name, fc)
-            })
+            .wait(timeout.min(Duration::from_secs(60)), || is_up(vm.as_ref()))
             .await?;
         // A golden snapshot must not hold this VM's identity: it is applied
         // after the snapshot.
@@ -2321,6 +2613,21 @@ impl MicroVmRuntime {
         Ok(())
     }
 
+    /// Lets a restored VM run (`resume`), once its state on disk says that
+    /// the snapshot is used. The guest then writes to its disk, and the
+    /// snapshot's memory no longer matches it: loading that memory again
+    /// would corrupt the disk. So whatever interrupts a start from here on,
+    /// the next one boots from the disk.
+    async fn run_restored(
+        &self,
+        st: &mut VmState,
+        resume: impl AsyncFnOnce() -> Result<()>,
+    ) -> Result<()> {
+        st.restore_from = None;
+        self.save_durable(st)?;
+        resume().await
+    }
+
     /// Restores `snap` into `st` (whose scratch disk is replaced by the
     /// snapshot's), then gives it its identity.
     async fn restore(
@@ -2336,7 +2643,8 @@ impl MicroVmRuntime {
         // A fork's own snapshot is used once: its disk moves into place.
         if snap.starts_with(&dir) {
             if snap.join("scratch.ext4").is_file() {
-                std::fs::rename(snap.join("scratch.ext4"), &scratch)?;
+                let (from, to) = (snap.join("scratch.ext4"), scratch.clone());
+                blocking(move || Ok(host::publish_file(&from, &to)?)).await?;
             }
         } else {
             rootfs::copy_sparse(&snap.join("scratch.ext4"), &scratch).await?;
@@ -2349,11 +2657,16 @@ impl MicroVmRuntime {
                 t_launch = started.elapsed();
                 let api = self.api(&st.name);
                 if let Err(e) = api.load(&snap.join("vmstate"), &snap.join("mem")).await {
-                    self.kill(st);
+                    let _ = self.kill(st).await;
                     self.save(st)?;
                     return Err(e);
                 }
                 st.mem_base = self.own_base(&st.name, &snap.join("mem"));
+                if let Err(e) = self.run_restored(st, async || api.resume().await).await {
+                    let _ = self.kill(st).await;
+                    self.save(st)?;
+                    return Err(e);
+                }
             }
             Vmm::Qemu => return Err(qemu_unsupported("restoring a snapshot")),
             Vmm::Vz => {
@@ -2366,13 +2679,19 @@ impl MicroVmRuntime {
                     .launch_vz(st, &kernel, &initrd, Some(&snap.join("vzstate")), timeout)
                     .await
                 {
-                    self.kill(st);
+                    let _ = self.kill(st).await;
                     self.save(st)?;
                     return Err(e);
                 }
                 // Restoring is the launch; the guest's memory is its own.
                 t_launch = t_disk;
                 st.mem_base = None;
+                let api = self.vz_api(&st.name);
+                if let Err(e) = self.run_restored(st, async || api.resume().await).await {
+                    let _ = self.kill(st).await;
+                    self.save(st)?;
+                    return Err(e);
+                }
                 // A fork's own snapshot is spent.
                 if snap.starts_with(&dir) {
                     let _ = std::fs::remove_dir_all(snap);
@@ -2380,14 +2699,12 @@ impl MicroVmRuntime {
             }
         }
         let agent = self.agent(&st.name);
-        let (name, fc) = (st.name.clone(), st.fc_pid);
+        let vm = st.fc_process_id.clone();
         // A restored guest answers in milliseconds, but on a slow nested
         // host its first page faults can take seconds: allow what a boot
         // gets.
         agent
-            .wait(timeout.min(Duration::from_secs(60)), || {
-                self.owns(&name, fc)
-            })
+            .wait(timeout.min(Duration::from_secs(60)), || is_up(vm.as_ref()))
             .await?;
         // The guest holds its snapshot's token file: a VM without a token
         // of its own empties it, so it never opens with another's.
@@ -2468,7 +2785,7 @@ impl MicroVmRuntime {
                 if ok {
                     break;
                 }
-                if !self.owns(&st.name, st.fc_pid) {
+                if self.process(st) == Found::Gone {
                     return Err(VmmError::other(format!(
                         "microVM '{}' exited before {probe:?} passed; see {}",
                         st.name,
@@ -2494,14 +2811,13 @@ impl MicroVmRuntime {
     /// first (Firecracker syncs its memory file; on a network disk that is
     /// slow, on tmpfs it is a memory copy).
     fn stage_dir(&self, bytes: u64) -> Option<PathBuf> {
-        let base = self.cfg.stage.clone().unwrap_or_else(|| {
-            #[cfg(unix)]
-            let uid = unsafe { libc::getuid() };
-            #[cfg(not(unix))]
-            let uid = 0;
-            PathBuf::from(format!("/dev/shm/cua-microvm-{uid}"))
-        });
-        std::fs::create_dir_all(&base).ok()?;
+        let base = match &self.cfg.stage {
+            Some(dir) => {
+                std::fs::create_dir_all(dir).ok()?;
+                dir.clone()
+            }
+            None => crate::shm::user_dir("cua-microvm")?,
+        };
         let free = crate::disk::space(&base).map(|s| s.available).unwrap_or(0);
         (free > bytes.saturating_add(bytes / 4)).then_some(base)
     }
@@ -2515,39 +2831,35 @@ impl MicroVmRuntime {
     /// writes only the pages changed since (a diff snapshot, while paused),
     /// and the full memory file is that file's copy with them laid over it
     /// (after it resumes). Returns the memory file the VM now equals, when
-    /// it tracks its writes: the caller records it as its new base.
+    /// it tracks its writes: the caller records it as its new base. Also
+    /// whether it was published (see [`publish_snapshot`]).
+    ///
+    /// Callers go through [`Self::snapshot_vm`], which keeps the VM's
+    /// recorded base right when this fails half way.
     async fn snapshot_to(
         &self,
         st: &VmState,
         target: &Path,
         meta_name: &str,
-    ) -> Result<Option<MemBase>> {
+    ) -> Result<(bool, Option<MemBase>)> {
         if self.cfg.vmm == Vmm::Vz {
-            return self
-                .snapshot_to_vz(st, target, meta_name)
-                .await
-                .map(|()| None);
+            return Ok((self.snapshot_to_vz(st, target, meta_name).await?, None));
         }
         let agent = self.agent(&st.name);
         let api = self.api(&st.name);
-        let partial = target.with_extension(format!("partial-{}", random_hex(4)));
-        let _ = std::fs::remove_dir_all(&partial);
-        std::fs::create_dir_all(&partial)?;
+        let staged = Staged::dir(target)?;
+        let partial = staged.path().to_path_buf();
         let tracks = st.mem_base.is_some();
         let base = st.mem_base.clone().filter(MemBase::intact);
         let mem_bytes = st.memory_mb << 20;
-        let stage = self
-            .stage_dir(mem_bytes)
-            .map(|d| d.join(format!("{}-{}", st.name, random_hex(4))));
-        let write_dir = stage.clone().unwrap_or_else(|| partial.clone());
-        std::fs::create_dir_all(&write_dir)?;
-        let cleanup = |e: VmmError| {
-            let _ = std::fs::remove_dir_all(&partial);
-            if let Some(s) = &stage {
-                let _ = std::fs::remove_dir_all(s);
+        let stage = match self.stage_dir(mem_bytes) {
+            Some(d) => {
+                publish::sweep(&d);
+                Some(Staged::dir(&d.join(&st.name))?)
             }
-            e
+            None => None,
         };
+        let write_dir = stage.as_ref().unwrap_or(&staged).path().to_path_buf();
         let started = std::time::Instant::now();
         if !st.paused {
             // Flush the guest's dirty pages: the disk copy is then usable
@@ -2568,7 +2880,8 @@ impl MicroVmRuntime {
             )
             .await?;
             t_mem = started.elapsed();
-            rootfs::copy_sparse(
+            // On disk once the VM runs again: it is paused for this.
+            rootfs::clone_sparse(
                 &self.dir(&st.name).join("scratch.ext4"),
                 &partial.join("scratch.ext4"),
             )
@@ -2579,32 +2892,30 @@ impl MicroVmRuntime {
             api.resume().await?;
         }
         let t_paused = started.elapsed();
-        snap.map_err(cleanup)?;
+        snap?;
         let built = async {
             if let Some(b) = &base {
                 // The full memory: the base's copy with the changed pages
                 // laid over it.
-                rootfs::copy_sparse(&b.path, &partial.join("mem")).await?;
+                rootfs::clone_sparse(&b.path, &partial.join("mem")).await?;
                 let (diff, full) = (write_dir.join("mem"), partial.join("mem"));
                 tokio::task::spawn_blocking(move || rootfs::overlay_data(&diff, &full))
                     .await
                     .map_err(|e| VmmError::other(e.to_string()))??;
                 if write_dir != partial {
-                    rootfs::copy_sparse(&write_dir.join("vmstate"), &partial.join("vmstate"))
+                    rootfs::clone_sparse(&write_dir.join("vmstate"), &partial.join("vmstate"))
                         .await?;
                 }
             } else if write_dir != partial {
                 for f in ["vmstate", "mem"] {
-                    rootfs::copy_sparse(&write_dir.join(f), &partial.join(f)).await?;
+                    rootfs::clone_sparse(&write_dir.join(f), &partial.join(f)).await?;
                 }
             }
             Ok::<_, VmmError>(())
         }
         .await;
-        if let Some(s) = &stage {
-            let _ = std::fs::remove_dir_all(s);
-        }
-        built.map_err(cleanup)?;
+        drop(stage);
+        built?;
         tracing::debug!(
             name = st.name,
             diff = base.is_some(),
@@ -2637,35 +2948,42 @@ impl MicroVmRuntime {
         // Never replace a snapshot another process finished first (VMs may
         // be restoring from it): keep the one that is there. The VM then
         // has no file it equals: its next snapshot is a full one.
-        if target.join("meta.json").is_file() {
-            let _ = std::fs::remove_dir_all(&partial);
-            return Ok(None);
+        let published = publish_snapshot(staged, target).await?;
+        let base = (published && tracks)
+            .then(|| self.own_base(&st.name, &target.join("mem")))
+            .flatten();
+        Ok((published, base))
+    }
+
+    /// Snapshots running `st` into `target` and records the memory file it
+    /// then equals. Whether the snapshot was published (see
+    /// [`publish_snapshot`]).
+    async fn snapshot_vm(&self, mut st: VmState, target: &Path, meta_name: &str) -> Result<bool> {
+        let before = st.clone();
+        if st.mem_base.take().is_some() {
+            // Taking a snapshot starts the VM's record of changed pages over,
+            // so its base is right no more, even if the snapshot then fails:
+            // a later one on top of it would miss those pages.
+            self.save(&st)?;
         }
-        let _ = std::fs::remove_dir_all(target);
-        if let Err(e) = std::fs::rename(&partial, target) {
-            let _ = std::fs::remove_dir_all(&partial);
-            if !target.join("meta.json").is_file() {
-                return Err(e.into());
-            }
-            return Ok(None);
+        let (published, base) = self.snapshot_to(&before, target, meta_name).await?;
+        if base.is_some() {
+            st.mem_base = base;
+            self.save(&st)?;
         }
-        Ok(if tracks {
-            self.own_base(&st.name, &target.join("mem"))
-        } else {
-            None
-        })
+        Ok(published)
     }
 
     /// [`Self::snapshot_to`] under `cua-vz`: the framework's saved state of
     /// the paused VM (`vzstate`), an APFS clone of its disk and its machine
-    /// identifier. The VM is paused for the save and the clone.
-    async fn snapshot_to_vz(&self, st: &VmState, target: &Path, meta_name: &str) -> Result<()> {
+    /// identifier. The VM is paused for the save and the clone. Whether it was
+    /// published (see [`publish_snapshot`]).
+    async fn snapshot_to_vz(&self, st: &VmState, target: &Path, meta_name: &str) -> Result<bool> {
         let agent = self.agent(&st.name);
         let api = self.vz_api(&st.name);
         let dir = self.dir(&st.name);
-        let partial = target.with_extension(format!("partial-{}", random_hex(4)));
-        let _ = std::fs::remove_dir_all(&partial);
-        std::fs::create_dir_all(&partial)?;
+        let staged = Staged::dir(target)?;
+        let partial = staged.path().to_path_buf();
         let started = std::time::Instant::now();
         if !st.paused {
             // Flush the guest's dirty pages: the disk clone is then usable
@@ -2679,7 +2997,7 @@ impl MicroVmRuntime {
         }
         let snap = async {
             api.save(&partial.join("vzstate")).await?;
-            rootfs::copy_sparse(&dir.join("scratch.ext4"), &partial.join("scratch.ext4")).await?;
+            rootfs::clone_sparse(&dir.join("scratch.ext4"), &partial.join("scratch.ext4")).await?;
             std::fs::copy(dir.join("machine-id"), partial.join("machine-id"))?;
             Ok::<_, VmmError>(())
         }
@@ -2688,10 +3006,7 @@ impl MicroVmRuntime {
         if !was_paused {
             api.resume().await?;
         }
-        if let Err(e) = snap {
-            let _ = std::fs::remove_dir_all(&partial);
-            return Err(e);
-        }
+        snap?;
         let state_bytes = std::fs::metadata(partial.join("vzstate"))
             .map(|m| m.len())
             .unwrap_or(0);
@@ -2704,19 +3019,7 @@ impl MicroVmRuntime {
         );
         let meta = self.meta_of(st, meta_name, true);
         std::fs::write(partial.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
-        // Never replace a snapshot another process finished first.
-        if target.join("meta.json").is_file() {
-            let _ = std::fs::remove_dir_all(&partial);
-            return Ok(());
-        }
-        let _ = std::fs::remove_dir_all(target);
-        if let Err(e) = std::fs::rename(&partial, target) {
-            let _ = std::fs::remove_dir_all(&partial);
-            if !target.join("meta.json").is_file() {
-                return Err(e.into());
-            }
-        }
-        Ok(())
+        publish_snapshot(staged, target).await
     }
 
     async fn record_golden(&self, st: &VmState, key: &str) -> Result<()> {
@@ -2728,7 +3031,9 @@ impl MicroVmRuntime {
         if target.join("meta.json").is_file() {
             return Ok(());
         }
-        std::fs::create_dir_all(target.parent().unwrap_or(&self.cfg.root))?;
+        let all = target.parent().unwrap_or(&self.cfg.root);
+        std::fs::create_dir_all(all)?;
+        publish::sweep(all);
         // Every VM restored from it would share its cua-spacesd's
         // per-machine secrets unless that cua-spacesd renews them
         // ([`crate::identity_gate`]); a guest awaiting its token still
@@ -2762,6 +3067,8 @@ impl MicroVmRuntime {
         };
         let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = rd
             .flatten()
+            // Hidden: one still being written.
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
             .filter(|e| e.path().join("meta.json").is_file())
             .map(|e| {
                 let t = crate::disk::last_used(&e.path())
@@ -2828,7 +3135,9 @@ impl MicroVmRuntime {
             egress: meta.egress.clone(),
             network: meta.network.clone(),
             pasta_pid: None,
+            net_process_id: None,
             fc_pid: None,
+            fc_process_id: None,
             sock_id: None,
             agent_port: None,
             agent_key: None,
@@ -2961,7 +3270,7 @@ impl MicroVmRuntime {
         }
         .await;
         if let Err(e) = built {
-            self.kill(&mut st);
+            let _ = self.kill(&mut st).await;
             let _ = Runtime::delete(self, &name).await;
             return Err(e);
         }
@@ -3003,13 +3312,20 @@ impl MicroVmRuntime {
     /// pool member: its files get a second name, it resumes). `None` when
     /// there is none, or the claim failed.
     async fn take_standby(&self, checkpoint: &str, new_name: &str) -> Option<()> {
-        let mut s = self.standbys().into_iter().find(|s| {
+        let ready = |s: &VmState| {
             s.standby_of.as_deref() == Some(checkpoint) && s.standby_ready && self.running(s)
-        })?;
-        s.pool_member = true;
-        s.standby_of = None;
-        s.standby_ready = false;
-        self.save(&s).ok()?;
+        };
+        let s = self.standbys().into_iter().find(ready)?;
+        {
+            let lock = self.lock_for(&s.name);
+            let _g = lock.lock().await;
+            // Unless another fork took it, or it was reaped, meanwhile.
+            let mut s = self.load(&s.name).ok().filter(ready)?;
+            s.pool_member = true;
+            s.standby_of = None;
+            s.standby_ready = false;
+            self.save(&s).ok()?;
+        }
         match Runtime::claim(self, &s.name, new_name, &ClaimIdentity::default()).await {
             Ok(_) => Some(()),
             Err(_) => {
@@ -3111,6 +3427,35 @@ impl MicroVmRuntime {
             token,
         ))
     }
+
+    /// Shared deletion body once the per-name lock is held and `st` is loaded.
+    async fn delete_locked(&self, name: &str, mut st: VmState) -> Result<()> {
+        // The pid is gone from `st` once killed: wait for the process itself, then
+        // remove the directory (Windows refuses while the VMM holds its files open).
+        let vm = self.process(&st);
+        self.kill(&mut st).await?;
+        if let Found::Ours(vm) = vm {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while is_up(Some(&vm)) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let dir = self.dir(name);
+        let mut tries = 0;
+        loop {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(e) if cfg!(windows) && tries < 40 && dir.exists() => {
+                    tries += 1;
+                    let _ = e;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -3189,16 +3534,23 @@ impl Runtime for MicroVmRuntime {
         }
         let lock = self.lock_for(&spec.name);
         let _g = lock.lock().await;
-        // Its tree (the start spec's), for its tree address and members.
-        crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
         if let Ok(mut st) = self.load(&spec.name) {
+            if let Some(want) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty())
+                && st.labels.get(LABEL_CREATE) != Some(want)
+            {
+                return Err(VmmError::AlreadyExists(spec.name.clone()));
+            }
             if st.kind == EntryKind::Base {
                 return Err(VmmError::invalid(format!(
                     "{} is a base, not a VM",
                     spec.name
                 )));
             }
-            if self.running(&st) {
+            // Its tree (the start spec's), recorded only after ownership is confirmed.
+            crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
+            // A monitor whose fork was never let run (the process starting
+            // it ended first) holds a paused VM: it starts over below.
+            if self.running(&st) && st.restore_from.is_none() {
                 if st.paused {
                     self.ctl(&st.name).resume().await?;
                     st.paused = false;
@@ -3238,10 +3590,10 @@ impl Runtime for MicroVmRuntime {
             if st.network.is_none() {
                 st.network = spec.network.clone();
             }
-            self.kill(&mut st);
+            self.kill(&mut st).await?;
             let _vcpus = self.reserve_vcpus(st.cpus)?;
             if let Err(e) = self.boot(&mut st, false, spec.ready_timeout).await {
-                self.kill(&mut st);
+                let _ = self.kill(&mut st).await;
                 let _ = self.save(&st);
                 return Err(e);
             }
@@ -3256,10 +3608,11 @@ impl Runtime for MicroVmRuntime {
                 ));
             }
         };
+        let creds = spec.bound_registry_auth();
         let (base, run) = self
             .ensure_rootfs(
                 &reference,
-                spec.registry_auth.as_ref(),
+                creds.as_ref(),
                 self.base_format(),
                 spec.inject_spacesd.as_deref(),
             )
@@ -3283,7 +3636,9 @@ impl Runtime for MicroVmRuntime {
             egress: (!spec.egress.is_empty()).then(|| spec.egress.clone()),
             network: spec.network.clone(),
             pasta_pid: None,
+            net_process_id: None,
             fc_pid: None,
+            fc_process_id: None,
             sock_id: None,
             agent_port: None,
             agent_key: None,
@@ -3301,9 +3656,20 @@ impl Runtime for MicroVmRuntime {
         };
         let _vcpus = self.reserve_vcpus(st.cpus)?;
         let dir = self.dir(&st.name);
-        std::fs::create_dir_all(&dir)?;
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(VmmError::AlreadyExists(spec.name.clone()));
+            }
+            Err(e) => return Err(e.into()),
+        }
         st.pool_member = spec.pool_member;
         let result = async {
+            // Its tree (the start spec's), recorded only after atomic `create_dir`.
+            crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
             self.save(&st)?;
             self.boot(&mut st, true, spec.ready_timeout).await?;
             if st.pool_member {
@@ -3318,7 +3684,11 @@ impl Runtime for MicroVmRuntime {
         }
         .await;
         if let Err(e) = result {
-            self.kill(&mut st);
+            if self.kill(&mut st).await.is_err() {
+                // It may still run on these files.
+                let _ = self.save(&st);
+                return Err(e);
+            }
             // Keep the console for `why did it fail`.
             let logs = self.cfg.root.join("logs");
             let kept = logs.join(format!("{}.log", st.name));
@@ -3357,7 +3727,7 @@ impl Runtime for MicroVmRuntime {
                 tracing::warn!(name, "microVM did not power off; killing it");
             }
         }
-        self.kill(&mut st);
+        self.kill(&mut st).await?;
         self.save(&st)
     }
 
@@ -3449,6 +3819,11 @@ impl Runtime for MicroVmRuntime {
             }
         }
         st.pool_member = false;
+        if let Some(cid) = identity.create_id.as_deref().filter(|v| !v.is_empty()) {
+            st.labels.insert(LABEL_CREATE.into(), cid.to_string());
+        } else {
+            st.labels.remove(LABEL_CREATE);
+        }
         if identity.token.is_some() {
             st.token = identity.token.clone();
         }
@@ -3474,7 +3849,7 @@ impl Runtime for MicroVmRuntime {
         .await;
         if let Err(e) = bound {
             // Never hand out a member that may still hold another identity.
-            self.kill(&mut st);
+            let _ = self.kill(&mut st).await;
             let _ = self.save(&st);
             return Err(e);
         }
@@ -3528,7 +3903,8 @@ impl Runtime for MicroVmRuntime {
                     std::fs::create_dir_all(&new_dir)?;
                     let snap = new_dir.join("snap");
                     self.snapshot_to_qemu(&src, &snap, source).await?;
-                    std::fs::rename(snap.join("scratch.ext4"), new_dir.join("scratch.ext4"))?;
+                    let (from, to) = (snap.join("scratch.ext4"), new_dir.join("scratch.ext4"));
+                    blocking(move || Ok(host::publish_file(&from, &to)?)).await?;
                     let _ = std::fs::remove_dir_all(&snap);
                     let st = self.new_state(new_name, &self.meta_of(&src, source, false));
                     self.save(&st)
@@ -3536,9 +3912,7 @@ impl Runtime for MicroVmRuntime {
                 EntryKind::Instance if self.running(&src) => {
                     std::fs::create_dir_all(&new_dir)?;
                     let snap = new_dir.join("snap");
-                    let mut src = src;
-                    src.mem_base = self.snapshot_to(&src, &snap, source).await?;
-                    self.save(&src)?;
+                    self.snapshot_vm(src.clone(), &snap, source).await?;
                     // No token of the source's: the fork gets its own when
                     // it starts, and until then none opens it.
                     let mut st = self.new_state(new_name, &self.meta_of(&src, source, true));
@@ -3700,35 +4074,39 @@ impl Runtime for MicroVmRuntime {
     async fn checkpoint(&self, name: &str, checkpoint: &str) -> Result<CheckpointInfo> {
         validate_name(checkpoint)?;
         let target = self.checkpoint_dir(checkpoint);
-        if target.exists() {
-            return Err(VmmError::AlreadyExists(checkpoint.into()));
-        }
-        std::fs::create_dir_all(target.parent().unwrap_or(&self.cfg.root))?;
+        // The name is this call's before anything is written, whichever VM
+        // or process another checkpoint of that name comes from.
+        let _reserved = self
+            .reserve_checkpoint(checkpoint)?
+            .filter(|_| !target.join("meta.json").is_file())
+            .ok_or_else(|| VmmError::AlreadyExists(checkpoint.into()))?;
+        publish::sweep(target.parent().unwrap_or(&self.cfg.root));
         let lock = self.lock_for(name);
         let _g = lock.lock().await;
         let st = self.load(name)?;
         if st.kind != EntryKind::Instance {
             return Err(VmmError::invalid(format!("{name} is a base, not a VM")));
         }
-        if self.running(&st) && self.cfg.vmm == Vmm::Qemu {
-            self.snapshot_to_qemu(&st, &target, checkpoint).await?;
+        let published = if self.running(&st) && self.cfg.vmm == Vmm::Qemu {
+            self.snapshot_to_qemu(&st, &target, checkpoint).await?
         } else if self.running(&st) {
-            let mut st = st;
-            st.mem_base = self.snapshot_to(&st, &target, checkpoint).await?;
-            self.save(&st)?;
+            self.snapshot_vm(st, &target, checkpoint).await?
         } else {
-            let partial = target.with_extension("partial");
-            std::fs::create_dir_all(&partial)?;
-            self.copy_scratch(
+            let staged = Staged::dir(&target)?;
+            self.clone_scratch(
                 &self.dir(name).join("scratch.ext4"),
-                &partial.join("scratch.ext4"),
+                &staged.path().join("scratch.ext4"),
             )
             .await?;
             std::fs::write(
-                partial.join("meta.json"),
+                staged.path().join("meta.json"),
                 serde_json::to_vec_pretty(&self.meta_of(&st, checkpoint, false))?,
             )?;
-            std::fs::rename(&partial, &target)?;
+            publish_snapshot(staged, &target).await?
+        };
+        if !published {
+            // An older cua, which reserves no names, finished one meanwhile.
+            return Err(VmmError::AlreadyExists(checkpoint.into()));
         }
         self.spawn_standby(checkpoint, false);
         Ok(CheckpointInfo::now(
@@ -3744,6 +4122,11 @@ impl Runtime for MicroVmRuntime {
         if !d.exists() {
             return Err(VmmError::NotFound(checkpoint.into()));
         }
+        let _reserved = self.reserve_checkpoint(checkpoint)?.ok_or_else(|| {
+            VmmError::invalid(format!(
+                "checkpoint {checkpoint} is being saved or deleted; try again when that is done"
+            ))
+        })?;
         if self.read_meta(&d).is_some_and(|m| m.pinned) {
             return Err(VmmError::invalid(format!(
                 "checkpoint {checkpoint} is pinned (a fork source to keep); unpin it first"
@@ -3781,32 +4164,26 @@ impl Runtime for MicroVmRuntime {
     async fn delete(&self, name: &str) -> Result<()> {
         let lock = self.lock_for(name);
         let _g = lock.lock().await;
-        let mut st = self.load(name)?;
-        // The pid is gone from `st` once killed: wait for the process itself, then
-        // remove the directory (Windows refuses while the VMM holds its files open).
-        let pid = st.fc_pid;
-        self.kill(&mut st);
-        if let Some(p) = pid {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while host::pid_alive(p) && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        let st = self.load(name)?;
+        self.delete_locked(name, st).await
+    }
+
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        if create_id.is_empty() {
+            return Ok(DeleteOwned::NotOwned);
         }
-        let dir = self.dir(name);
-        let mut tries = 0;
-        loop {
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => break,
-                Err(e) if cfg!(windows) && tries < 40 && dir.exists() => {
-                    tries += 1;
-                    let _ = e;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => return Err(e.into()),
-            }
+        let lock = self.lock_for(name);
+        let _g = lock.lock().await;
+        let st = match self.load(name) {
+            Ok(st) => st,
+            Err(VmmError::NotFound(_)) => return Ok(DeleteOwned::NotFound),
+            Err(e) => return Err(e),
+        };
+        if st.labels.get(LABEL_CREATE).map(String::as_str) != Some(create_id) {
+            return Ok(DeleteOwned::NotOwned);
         }
-        Ok(())
+        self.delete_locked(name, st).await?;
+        Ok(DeleteOwned::Deleted)
     }
 
     async fn endpoints(&self, name: &str) -> Result<Endpoints> {
@@ -3845,9 +4222,7 @@ impl MicroVmRuntime {
             .read_meta(&d)
             .ok_or_else(|| VmmError::NotFound(checkpoint.into()))?;
         meta.pinned = pinned;
-        let tmp = d.join("meta.json.partial");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&meta)?)?;
-        std::fs::rename(tmp, d.join("meta.json"))?;
+        host::write_durable(&d.join("meta.json"), &serde_json::to_vec_pretty(&meta)?)?;
         Ok(())
     }
 }
@@ -3858,6 +4233,8 @@ pub fn list_checkpoints(rt: &MicroVmRuntime) -> Vec<SnapshotMeta> {
         return vec![];
     };
     rd.flatten()
+        // Hidden: one still being written.
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .filter_map(|e| std::fs::read(e.path().join("meta.json")).ok())
         .filter_map(|b| serde_json::from_slice(&b).ok())
         .collect()
@@ -3965,6 +4342,9 @@ mod tests {
         assert!(!s.contains("-j DROP\n-A INPUT -s"), "no restriction");
         assert!(s.contains("-A INPUT -m conntrack --ctstate INVALID -j DROP"));
         assert!(s.contains("nf_conntrack_tcp_be_liberal"));
+        // The console's bound runs beside firecracker, in its namespace.
+        let guard = console::guard(console::MAX_BYTES, console::GUARD_SECS);
+        assert!(s.find(&guard).unwrap() < s.find("\nexec ").unwrap(), "{s}");
         // The egress chain and its jumps are always there (empty without
         // a policy), so a policy set later only refills the chain.
         assert!(s.contains(":CUA_EGRESS - [0:0]\n"), "{s}");
@@ -4113,7 +4493,7 @@ mod tests {
             initrd: Path::new("i"),
             base: Path::new("base.sqfs"),
             scratch: Path::new("scratch.ext4"),
-            console: Path::new("console.log"),
+            console_sock: Path::new("c.sock"),
             ports: &ports,
             agent_host_port: 41001,
             agent_key: "kkk",
@@ -4131,6 +4511,14 @@ mod tests {
             "no wildcard forwards: {line}"
         );
         assert!(!line.contains("restrict=on"), "{line}");
+        // The console never goes to a file QEMU would grow without limit.
+        assert!(
+            line.contains(
+                "socket,id=console,path=c.sock,server=on,wait=off -serial chardev:console"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("file:"), "{line}");
         let base = line.find("file=base.sqfs").unwrap();
         let scratch = line.find("file=scratch.ext4").unwrap();
         assert!(base < scratch, "the image is vda: {line}");
@@ -4147,7 +4535,7 @@ mod tests {
                 initrd: Path::new("i"),
                 base: Path::new("b"),
                 scratch: Path::new("s"),
-                console: Path::new("c"),
+                console_sock: Path::new("c"),
                 ports: &ports,
                 agent_host_port: 1,
                 agent_key: "k",
@@ -4415,6 +4803,7 @@ mod tests {
         let id = ClaimIdentity {
             token: Some("t".repeat(32)),
             hostname: None,
+            create_id: None,
         };
         assert!(matches!(
             rt.claim("missing", "space", &id).await,
@@ -4504,6 +4893,357 @@ mod tests {
         rt.reap_standbys().await;
         assert!(matches!(rt.load("sb-1"), Err(VmmError::NotFound(_))));
         assert!(rt.load("plain").is_ok());
+    }
+
+    /// A rootfs an older cua built is not used for a new VM, while a VM or
+    /// snapshot recorded on one still finds that exact file.
+    #[test]
+    fn an_older_ext4_rootfs_is_rebuilt_for_new_vms() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = MicroVmRuntime::new(MicroVmConfig {
+            root: d.path().to_path_buf(),
+            ..Default::default()
+        });
+        let dir = rt.base_dir("abc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = BaseMeta {
+            reference: "img".into(),
+            run: run(),
+            pinned: vec![],
+            spacesd: None,
+        };
+        std::fs::write(dir.join("image.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        std::fs::write(dir.join(".complete-ext4"), "sha256:abc").unwrap();
+        assert!(rt.built_base("img", BaseFormat::Ext4Dax, None).is_none());
+        let image = dir.join(BaseFormat::Ext4Dax.file());
+        rootfs::expand_template(rootfs::SCRATCH_TEMPLATE, &image, 1).unwrap();
+        std::fs::write(dir.join(BaseFormat::Ext4Dax.marker()), "sha256:abc").unwrap();
+        assert!(rt.built_base("img", BaseFormat::Ext4Dax, None).is_some());
+
+        let recorded: BaseFormat = serde_json::from_str("\"ext4_dax\"").unwrap();
+        assert_eq!(recorded.file(), "rootfs.ext4");
+        assert_ne!(BaseFormat::Ext4Dax.file(), recorded.file());
+        assert_eq!(
+            serde_json::to_string(&BaseFormat::Ext4Dax).unwrap(),
+            "\"ext4_dax_v2\""
+        );
+    }
+
+    fn meta(name: &str) -> SnapshotMeta {
+        SnapshotMeta {
+            name: name.into(),
+            source: None,
+            image: "img".into(),
+            base: "abc".into(),
+            base_format: BaseFormat::Squashfs,
+            cpus: 1,
+            memory_mb: 512,
+            disk_gb: 1,
+            ports: vec![],
+            boot: BootConfig::default(),
+            probes: vec![],
+            restrict_network: false,
+            egress: None,
+            network: None,
+            memory: false,
+            created_at: 0,
+            pinned: false,
+        }
+    }
+
+    /// A runtime over `root` with stopped VMs `names`, whose disk holds the
+    /// VM's name.
+    fn with_vms(root: &Path, names: &[&str]) -> MicroVmRuntime {
+        let rt = MicroVmRuntime::new(MicroVmConfig {
+            root: root.to_path_buf(),
+            ..Default::default()
+        });
+        for n in names {
+            rt.save(&rt.new_state(n, &meta("c"))).unwrap();
+            std::fs::write(rt.dir(n).join("scratch.ext4"), n).unwrap();
+        }
+        rt
+    }
+
+    /// An image cut off by a power loss is built again, whether its marker
+    /// recorded a size or is an older cua's, and no VM starts on it.
+    #[tokio::test]
+    async fn a_cut_off_rootfs_is_never_trusted() {
+        let d = tempfile::tempdir().unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(6);
+        h.set_mode(0o644);
+        b.append_data(&mut h, "etc/os-release", &b"alpine"[..])
+            .unwrap();
+        let layer = d.path().join("l0.tar");
+        std::fs::write(&layer, b.into_inner().unwrap()).unwrap();
+        let rt = MicroVmRuntime::new(MicroVmConfig {
+            root: d.path().join("root"),
+            resolver: Some(Arc::new(OneLayer { layer })),
+            vmm: Vmm::Vz,
+            ..Default::default()
+        });
+        for format in [BaseFormat::Squashfs, BaseFormat::Ext4Dax] {
+            let build = || rt.ensure_rootfs("alpine:3.20", None, format, None);
+            let (base, _) = build().await.unwrap();
+            let dir = rt.base_dir(&base);
+            let (image, marker) = (dir.join(format.file()), dir.join(format.marker()));
+            let whole = std::fs::read(&image).unwrap();
+            let taken = publish::fs_bytes(&image).unwrap() as usize;
+            let mut st = rt.new_state("vm", &meta("c"));
+            (st.base, st.base_format) = (base, format);
+            assert_eq!(rt.base_image(&st).unwrap(), image);
+            let recorded = Marker::read(&marker).unwrap();
+            assert_eq!(recorded.id, "sha256:0123456789abcdef");
+            assert_eq!(recorded.size, Some(whole.len() as u64));
+
+            for (marked, left) in [
+                (true, whole.len() - 1),
+                (true, 0),
+                // Past what the filesystem takes there is only padding.
+                (false, taken - 1),
+                (false, 0),
+            ] {
+                if !marked {
+                    std::fs::write(&marker, "sha256:0123456789abcdef").unwrap();
+                    assert!(
+                        rt.built_base("alpine:3.20", format, None).is_some(),
+                        "an older cua's whole image is kept"
+                    );
+                }
+                std::fs::write(&image, &whole[..left]).unwrap();
+                assert!(rt.built_base("alpine:3.20", format, None).is_none());
+                let e = rt.base_image(&st).unwrap_err().to_string();
+                assert!(e.contains("cut off"), "{e}");
+                build().await.unwrap();
+                assert_eq!(std::fs::read(&image).unwrap().len(), whole.len());
+                assert!(rt.built_base("alpine:3.20", format, None).is_some());
+                assert!(rt.base_image(&st).is_ok());
+            }
+        }
+    }
+
+    /// Many VMs, through two runtimes (two processes share the files the same
+    /// way), save one checkpoint name at once: one of them does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_of_many_checkpoints_of_a_name_is_saved() {
+        let d = tempfile::tempdir().unwrap();
+        let names = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"];
+        let rts = [(); 2].map(|()| Arc::new(with_vms(d.path(), &names)));
+        for round in 0..10 {
+            let name = format!("world-{round}");
+            let mut all = tokio::task::JoinSet::new();
+            for (i, vm) in names.into_iter().enumerate() {
+                let (rt, name) = (rts[i % 2].clone(), name.clone());
+                all.spawn(async move { (vm, rt.checkpoint(vm, &name).await) });
+            }
+            let (saved, refused): (Vec<_>, Vec<_>) = all
+                .join_all()
+                .await
+                .into_iter()
+                .partition(|(_, r)| r.is_ok());
+            assert_eq!(saved.len(), 1, "{saved:?}");
+            for (_, r) in refused {
+                assert!(matches!(r, Err(VmmError::AlreadyExists(_))), "{r:?}");
+            }
+            // And it is the one that was told so.
+            let ckpt = rts[0].checkpoint_dir(&name);
+            let disk = std::fs::read_to_string(ckpt.join("scratch.ext4")).unwrap();
+            assert_eq!(disk, saved[0].0);
+            let source = rts[0].read_meta(&ckpt).unwrap().source;
+            assert_eq!(source.as_deref(), Some(saved[0].0));
+        }
+        assert_eq!(list_checkpoints(&rts[0]).len(), 10);
+    }
+
+    #[tokio::test]
+    async fn checkpoints_that_differ_after_a_dot_do_not_mix() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &["one", "two"]);
+        let (b, c) = tokio::join!(rt.checkpoint("one", "a.b"), rt.checkpoint("two", "a.c"));
+        b.unwrap();
+        c.unwrap();
+        for (ckpt, vm) in [("a.b", "one"), ("a.c", "two")] {
+            let dir = rt.checkpoint_dir(ckpt);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("scratch.ext4")).unwrap(),
+                vm
+            );
+            assert_eq!(rt.read_meta(&dir).unwrap().source.as_deref(), Some(vm));
+        }
+        // Nothing half written is left, or listed.
+        let mut left: Vec<_> = std::fs::read_dir(d.path().join("checkpoints"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".locks", "a.b", "a.c"]);
+        assert_eq!(list_checkpoints(&rt).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_checkpoint_name_is_neither_saved_nor_deleted() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &["vm"]);
+        rt.checkpoint("vm", "kept").await.unwrap();
+        let held = rt.reserve_checkpoint("kept").unwrap().unwrap();
+        assert!(rt.delete_checkpoint("kept").await.is_err());
+        drop(held);
+        rt.delete_checkpoint("kept").await.unwrap();
+        // A failed save frees the name, and so does a deletion cut short.
+        assert!(rt.checkpoint("missing", "kept").await.is_err());
+        std::fs::create_dir_all(rt.checkpoint_dir("kept")).unwrap();
+        std::fs::write(rt.checkpoint_dir("kept").join("mem"), b"old").unwrap();
+        rt.checkpoint("vm", "kept").await.unwrap();
+        assert!(!rt.checkpoint_dir("kept").join("mem").exists());
+    }
+
+    /// Once a restored guest runs, no state on disk names its snapshot: a
+    /// start interrupted right there cannot load old memory over a disk the
+    /// guest has changed.
+    #[tokio::test]
+    async fn a_snapshot_is_recorded_as_used_before_its_guest_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &["fork"]);
+        let mut st = rt.load("fork").unwrap();
+        st.restore_from = Some(d.path().join("snap"));
+        rt.save(&st).unwrap();
+        let mut resumed = false;
+        rt.run_restored(&mut st, async || {
+            assert_eq!(rt.load("fork").unwrap().restore_from, None);
+            resumed = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(resumed);
+        // Whether it ran or not is unknown when resuming fails: still used.
+        st.restore_from = Some(d.path().join("snap"));
+        rt.save(&st).unwrap();
+        let e = rt
+            .run_restored(&mut st, async || Err(VmmError::other("gone")))
+            .await;
+        assert!(e.is_err() && st.restore_from.is_none());
+        assert_eq!(rt.load("fork").unwrap().restore_from, None);
+    }
+
+    /// A VM's pid went to another program: neither a stop nor a delete ends
+    /// it. An older cua's bare pid is that program too, unless it runs in the
+    /// VM's directory; then it may be the monitor, and the VM keeps its files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_known_monitor_is_ever_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &["reused", "bare", "unsure"]);
+        let sleeper = |dir: &Path| {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .current_dir(dir)
+                .spawn()
+                .unwrap()
+        };
+        let mut other = sleeper(d.path());
+        let mut inside = sleeper(&rt.dir("unsure"));
+        let edit = |name: &str, change: &dyn Fn(&mut VmState)| {
+            let mut st = rt.load(name).unwrap();
+            change(&mut st);
+            rt.save(&st).unwrap();
+        };
+        let id = ProcId::of(other.id()).unwrap();
+        edit("reused", &|st| {
+            st.set_process(Some(ProcId {
+                start: id.start - 1,
+                ..id.clone()
+            }))
+        });
+        edit("bare", &|st| st.fc_pid = Some(id.pid));
+        edit("unsure", &|st| st.fc_pid = Some(inside.id()));
+        for name in ["reused", "bare", "unsure"] {
+            assert_eq!(rt.status(name).await.unwrap(), Status::Stopped, "{name}");
+        }
+        for name in ["reused", "bare"] {
+            rt.stop(name).await.unwrap();
+            assert_eq!(rt.load(name).unwrap().fc_pid, None);
+            rt.delete(name).await.unwrap();
+            assert!(!rt.dir(name).exists());
+        }
+        for e in [rt.stop("unsure").await, rt.delete("unsure").await] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("left alone"), "{e}");
+        }
+        assert_eq!(rt.load("unsure").unwrap().fc_pid, Some(inside.id()));
+        assert!(rt.dir("unsure").join("scratch.ext4").exists());
+        for child in [&mut other, &mut inside] {
+            assert!(child.try_wait().unwrap().is_none());
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+
+    /// The monitor an older cua started is told by its program and directory;
+    /// one this cua starts by its identity.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_known_monitor_is_stopped() {
+        use std::io::BufRead as _;
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &["old", "new"]);
+        let program = d.path().join("firecracker");
+        std::fs::write(&program, "#!/bin/sh\necho ready\nread go\n").unwrap();
+        for name in ["old", "new"] {
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg(&program)
+                .current_dir(rt.dir(name))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut said)
+                .unwrap();
+            let mut st = rt.load(name).unwrap();
+            st.set_process(ProcId::of(child.id()));
+            if name == "old" {
+                st.fc_process_id = None;
+            }
+            assert!(rt.running(&st), "{name}");
+            rt.kill(&mut st).await.unwrap();
+            assert!(!child.wait().unwrap().success(), "{name}");
+            assert_eq!((st.fc_pid, st.fc_process_id), (None, None));
+        }
+    }
+
+    /// Firecracker loads a snapshot paused, so nothing runs before that.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn firecracker_does_not_resume_what_it_loads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("api.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        let served = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut got = Vec::new();
+            while !got.ends_with(b"}") {
+                let mut buf = [0; 1024];
+                let n = s.read(&mut buf).await.unwrap();
+                got.extend(&buf[..n]);
+            }
+            s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(got).unwrap()
+        });
+        FcApi::new(&sock)
+            .load(Path::new("/s/vmstate"), Path::new("/s/mem"))
+            .await
+            .unwrap();
+        let req = served.await.unwrap();
+        assert!(req.contains("/snapshot/load HTTP/1.1"), "{req}");
+        assert!(req.contains("\"resume_vm\":false"), "{req}");
     }
 
     #[test]

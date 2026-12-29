@@ -49,6 +49,7 @@ concurrency:
 env:
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
   CUA_TELEMETRY: "0"
   DO_NOT_TRACK: "1"
   CARGO_TERM_COLOR: always
@@ -74,8 +75,9 @@ jobs:
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
       - uses: ./.github/actions/rust-cache
@@ -94,10 +96,10 @@ jobs:
       - name: The guest init is static (both architectures)
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: |
           for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            cargo build --locked --release -p cua-microvm-init --target "$t"
+            cargo build --locked --release -p cua-microvm-init --target "$t" \
+              --config 'target.aarch64-unknown-linux-musl.linker="rust-lld"'
             if file "target/$t/release/cua-microvm-init" | grep -q interpreter; then
               echo "::error::cua-microvm-init ($t) is dynamically linked"; exit 1
             fi
@@ -113,8 +115,9 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: aarch64-unknown-linux-musl
       - uses: ./.github/actions/rust-cache
         with:
@@ -144,9 +147,9 @@ jobs:
         working-directory: libs/cua
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: |
-          cargo build --locked --release -p cua-microvm-init --target aarch64-unknown-linux-musl
+          cargo build --locked --release -p cua-microvm-init --target aarch64-unknown-linux-musl \
+            --config 'target.aarch64-unknown-linux-musl.linker="rust-lld"'
           file target/aarch64-unknown-linux-musl/release/cua-microvm-init | grep -q "statically linked"
       - name: Perf guard self-test
         working-directory: libs/cua/bench/microvm-fork

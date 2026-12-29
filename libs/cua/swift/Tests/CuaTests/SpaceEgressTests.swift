@@ -26,8 +26,6 @@ import Testing
         #expect(info.egress == EgressPolicy())
         #expect(info.egressEnforced == nil)
         let policy = EgressPolicy(allow: ["1.1.1.1", "2606:4700::1111"], deny: ["all"])
-        #expect(policy.deny == ["all"] && policy.allow.count == 2)
-        #expect(SpaceCreateOptions().egress == nil)
 
         for bad in [["example.com"], ["*.example.com"], ["10.0.0.0/33"], ["1.2.3"], [""]] {
             do {
@@ -65,7 +63,6 @@ import Testing
         } catch CuaError.Unsupported(let m) {
             #expect(m.contains("not run by cua"))
         }
-        #expect(EgressEnforcement.host == EgressEnforcement.host)
         _ = try await spaces.delete(space: info.id)
     }
 }

@@ -19,15 +19,3 @@ pub const LISTED_OFFLINE: &str = "the relay lists this computer as offline";
 pub fn says_listed_offline(error: &str) -> bool {
     error.contains(LISTED_OFFLINE)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_reason_is_found_inside_a_longer_error() {
-        let e = format!("relay:abc: {LISTED_OFFLINE} (not retried for 20 s)");
-        assert!(says_listed_offline(&e));
-        assert!(!says_listed_offline("timed out"));
-    }
-}

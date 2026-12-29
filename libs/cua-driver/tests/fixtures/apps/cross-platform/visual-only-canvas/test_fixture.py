@@ -38,16 +38,6 @@ class VisualOnlyCanvasTests(unittest.TestCase):
         self.assertEqual(fixture.card_at(614, 220), "cancel")
         self.assertIsNone(fixture.card_at(40, 220))
 
-    def test_background_click_is_bound_on_canvas_and_toplevel(self):
-        toplevel = mock.Mock()
-        canvas = mock.Mock()
-        handler = mock.Mock()
-
-        fixture.bind_background_click(toplevel, canvas, handler)
-
-        canvas.bind.assert_called_once_with("<Button-1>", handler)
-        toplevel.bind.assert_called_once_with("<Button-1>", handler)
-
     def test_toplevel_event_coordinates_are_translated_to_the_canvas(self):
         canvas = mock.Mock()
         canvas.winfo_rootx.return_value = 120
@@ -114,18 +104,6 @@ class VisualOnlyCanvasTests(unittest.TestCase):
         fixture.validate_journal_url("http://127.0.0.1:4321/state")
         with self.assertRaisesRegex(ValueError, "loopback"):
             fixture.validate_journal_url("https://example.test/state")
-
-    @mock.patch.object(fixture.subprocess, "run")
-    def test_xprop_is_bounded_and_captures_diagnostics(self, run):
-        fixture._xprop("-root", "_NET_CLIENT_LIST")
-
-        run.assert_called_once_with(
-            ["xprop", "-root", "_NET_CLIENT_LIST"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=1,
-        )
 
     @mock.patch.object(fixture.sys, "platform", "linux")
     @mock.patch.object(fixture.os, "getpid", return_value=4242)

@@ -42,7 +42,7 @@ jobs:
     name: shellcheck + shfmt + manifest unit tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: shellcheck
         run: |
           docker run --rm -v "$PWD:/w:ro" koalaman/shellcheck:stable -s sh \
@@ -68,7 +68,7 @@ jobs:
       matrix:
         image: ["debian:12", "ubuntu:24.04", "alpine:3"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: install.sh test suite (fake release on a local HTTP server)
         run: |
           docker run --rm -v "$PWD/scripts/install:/w:ro" "${{ matrix.image }}" sh -c '
@@ -97,9 +97,10 @@ jobs:
             for t in qemu-img "qemu-system-$(uname -m)"; do printf "#!/bin/sh\nexit 0\n" > "/qemu-stubs/$t" && chmod +x "/qemu-stubs/$t"; done
             export PATH="/qemu-stubs:$PATH"
             CUA_INSTALL_BASE_URL=http://127.0.0.1:8765 sh /w/install.sh --yes --no-onboarding --mode client
+            /usr/local/bin/cua-spaces --version
             /usr/local/bin/cua --version
-            # Linux installs the Spaces AppImage next to the CLI.
-            test -x /usr/local/bin/cua-spaces
+            # Linux installs the Spaces AppImage next to the CLI without colliding on cua-spaces.
+            test -x /usr/local/bin/cua-spaces-app
             # --pair installs the CLI and adds the machine with the code.
             CUA_INSTALL_BASE_URL=http://127.0.0.1:8765 sh /w/install.sh --dry-run --pair K7QM-4XPB-2RHD | grep -q "host setup --pair K7QM-4XPB-2RHD"
           '
@@ -110,7 +111,7 @@ jobs:
     name: installer smoke (macOS, temp prefix + dmg mount + pkg)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: install.sh test suite (includes the .dmg mount into --prefix)
         run: sh scripts/install/tests/run.sh
       - name: uninstall.sh tests under macOS's /bin/sh (a throwaway HOME, no real Keychain or services)
@@ -124,7 +125,7 @@ jobs:
     name: installer smoke (Windows, install.ps1)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Pester
         shell: pwsh
         run: |

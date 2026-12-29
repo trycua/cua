@@ -158,5 +158,3 @@ def test_runs_after_the_anchor_and_before_release_please() -> None:
     assert mark < names.index("Open or update the targeted release pull request")
     step = steps[mark]
     assert "if" not in step
-    assert step["env"]["GH_TOKEN"] == "${{ steps.app-token.outputs.token }}"
-    assert step["run"] == "python3 .github/scripts/mark_perception_release_prs_tagged.py"

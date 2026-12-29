@@ -68,11 +68,11 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
             hotspot_status(&ctx.client),
         )
         .await;
-        rec.run_effectful(
+        rec.run_undoing(
             "hotspot.egress",
             &[HOTSPOT],
             Duration::from_secs(45),
-            hotspot_egress(&ctx.client, &ctx.nonce),
+            |work| hotspot_egress(&ctx.client, &ctx.nonce, work),
         )
         .await;
     }
@@ -112,7 +112,7 @@ async fn echo_listener(connections: usize) -> std::io::Result<(u16, tokio::task:
                 return;
             };
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
+                let mut buf = vec![0u8; 4096];
                 if let Ok(Ok(n)) =
                     tokio::time::timeout(Duration::from_secs(10), socket.read(&mut buf)).await
                 {
@@ -276,7 +276,11 @@ pub async fn forged_tickets(client: &SpacesdClient, hotspot: bool) -> Check {
         .forward(pb::ForwardRequest {
             port: port as u32,
             host: String::new(),
-            ttl: None,
+            // Gone soon even if this check is cut short before closing it.
+            ttl: Some(pbjson_types::Duration {
+                seconds: 60,
+                nanos: 0,
+            }),
         })
         .await
     {
@@ -389,22 +393,58 @@ async fn free_loopback_port() -> std::io::Result<u16> {
     listener.local_addr().map(|a| a.port())
 }
 
-/// The hotspot end to end, with the doctor as the egress peer.
-pub async fn hotspot_egress(client: &SpacesdClient, nonce: &str) -> Check {
-    let id = "hotspot.egress";
+/// Stops the hotspot this check started: `id`, or, when its start was never
+/// answered, the one on the port it asked for.
+async fn stop_own_hotspot(
+    client: &SpacesdClient,
+    id: Option<String>,
+    socks_port: u16,
+) -> Result<(), String> {
     let mut tunnel = client.tunnel();
-    let before = match tunnel
-        .get_hotspot_status(pb::GetHotspotStatusRequest {})
+    let stop = async {
+        let hotspot_id = match id {
+            Some(id) => id,
+            None => {
+                let current = tunnel
+                    .get_hotspot_status(pb::GetHotspotStatusRequest {})
+                    .await
+                    .map_err(|s| format!("GetHotspotStatus: {}", s.message()))?
+                    .into_inner();
+                if !current.socks_address.ends_with(&format!(":{socks_port}")) {
+                    return Ok(());
+                }
+                current.hotspot_id
+            }
+        };
+        tunnel
+            .stop_hotspot(pb::StopHotspotRequest { hotspot_id })
+            .await
+            .map(|_| ())
+            .map_err(|s| format!("StopHotspot: {}", s.message()))
+    };
+    tokio::time::timeout(crate::TIDY_TIME, stop)
         .await
-    {
-        Ok(r) => r.into_inner(),
-        Err(status) => {
+        .unwrap_or_else(|_| Err("StopHotspot: no answer".into()))
+}
+
+/// The hotspot end to end, with the doctor as the egress peer. Works for at
+/// most `work`, then stops what it started.
+pub async fn hotspot_egress(client: &SpacesdClient, nonce: &str, work: Duration) -> Check {
+    let id = "hotspot.egress";
+    let deadline = tokio::time::Instant::now() + work;
+    let late = || format!("timed out after {} ms", work.as_millis());
+    let mut tunnel = client.tunnel();
+    let status = tunnel.get_hotspot_status(pb::GetHotspotStatusRequest {});
+    let before = match tokio::time::timeout_at(deadline, status).await {
+        Ok(Ok(r)) => r.into_inner(),
+        Ok(Err(status)) => {
             return Check::new(
                 id,
                 Status::Fail,
                 format!("GetHotspotStatus: {}", status.message()),
             )
         }
+        Err(_) => return Check::new(id, Status::Fail, late()),
     };
     if pb::HotspotState::try_from(before.state).unwrap_or_default() != pb::HotspotState::Stopped {
         // StartHotspot replaces the current hotspot: never do that to a
@@ -431,20 +471,30 @@ pub async fn hotspot_egress(client: &SpacesdClient, nonce: &str) -> Check {
             return Check::new(id, Status::Fail, format!("pick a SOCKS port: {error}"));
         }
     };
-    let started = match tunnel
-        .start_hotspot(pb::StartHotspotRequest {
-            socks_port: socks_port as u32,
-            set_system_proxy: false,
-            bypass: vec![],
-            ticket_ttl: Some(pbjson_types::Duration {
-                seconds: 30,
-                nanos: 0,
-            }),
-        })
-        .await
-    {
-        Ok(r) => r.into_inner(),
-        Err(status) => {
+    let start = tunnel.start_hotspot(pb::StartHotspotRequest {
+        socks_port: socks_port as u32,
+        set_system_proxy: false,
+        bypass: vec![],
+        ticket_ttl: Some(pbjson_types::Duration {
+            seconds: 30,
+            nanos: 0,
+        }),
+    });
+    let started = match tokio::time::timeout_at(deadline, start).await {
+        Ok(Ok(r)) => r.into_inner(),
+        Err(_) => {
+            echo.abort();
+            let stopped = stop_own_hotspot(client, None, socks_port).await;
+            return Check::new(
+                id,
+                Status::Fail,
+                match stopped {
+                    Ok(()) => late(),
+                    Err(error) => format!("{}; {error}", late()),
+                },
+            );
+        }
+        Ok(Err(status)) => {
             echo.abort();
             return Check::new(
                 id,
@@ -457,7 +507,7 @@ pub async fn hotspot_egress(client: &SpacesdClient, nonce: &str) -> Check {
     let dials = Arc::new(AtomicU32::new(0));
     let refused_dials = Arc::new(AtomicU32::new(0));
     let mut peer: Option<tokio::task::JoinHandle<()>> = None;
-    let result: Result<(String, u8, pb::GetHotspotStatusResponse), String> = async {
+    let egress = async {
         let ws_path = if started.ws_path.is_empty() {
             format!(
                 "{}?ticket={}",
@@ -556,28 +606,29 @@ pub async fn hotspot_egress(client: &SpacesdClient, nonce: &str) -> Check {
             .map_err(|s| format!("GetHotspotStatus: {}", s.message()))?
             .into_inner();
         Ok((socks, foreign_reply, status))
-    }
-    .await;
+    };
+    let result: Result<(String, u8, pb::GetHotspotStatusResponse), String> =
+        tokio::time::timeout_at(deadline, egress)
+            .await
+            .unwrap_or_else(|_| Err(late()));
     // Always stop what this check started.
-    let stopped = tunnel
-        .stop_hotspot(pb::StopHotspotRequest {
-            hotspot_id: hotspot_id.clone(),
-        })
-        .await;
+    let stopped = stop_own_hotspot(client, Some(hotspot_id), socks_port).await;
     if let Some(peer) = peer.take() {
         peer.abort();
     }
     echo.abort();
     let (socks, foreign_reply, status) = match result {
         Ok(v) => v,
-        Err(message) => return Check::new(id, Status::Fail, message),
+        Err(message) => {
+            let message = match stopped {
+                Ok(()) => message,
+                Err(error) => format!("{message}; {error}"),
+            };
+            return Check::new(id, Status::Fail, message);
+        }
     };
-    if let Err(status) = stopped {
-        return Check::new(
-            id,
-            Status::Fail,
-            format!("StopHotspot: {}", status.message()),
-        );
+    if let Err(error) = stopped {
+        return Check::new(id, Status::Fail, error);
     }
     let after = tunnel
         .get_hotspot_status(pb::GetHotspotStatusRequest {})

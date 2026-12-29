@@ -19,7 +19,7 @@ superseded_by:
 
 Cua Driver will treat a session as lifecycle state for one agent run. A session
 owns cursor presentation, recording, per-run configuration, cleanup, and
-telemetry. It does not carry permission authority or a persistent capture mode.
+telemetry. The host controls permissions and each call selects its own target.
 
 The runtime creates an implicit session when a caller makes its first
 session-requiring call without naming one. Calls from the same authenticated
@@ -27,33 +27,22 @@ transport lease reuse that session. Explicit session names remain available for
 coordination and supported reconnection flows.
 
 The public API becomes `start_session`, `get_session`, `list_sessions`, and
-`end_session`. `get_session_state` remains a compatibility alias.
-`escalate_session` and session-level `capture_scope` are deprecated and later
-removed. Each action selects window or desktop capture when it runs, and the
+`end_session`. Each action selects window or desktop capture when it runs, and the
 normal authorization stack evaluates that action independently of session
 lifecycle.
 
 ## Motivation
 
-The current API asks an agent to manage two unrelated concerns through one
-session object:
+The original API asked an agent to manage two unrelated concerns through one session object.
 
 - lifecycle state such as cursor identity, recording, configuration, and
   cleanup; and
 - a permanent window-to-desktop capture transition.
 
-This produces avoidable failures. An agent can omit `start_session`, so the
-colored cursor may never initialize and later actions may attach to a different
-session. An `auto` session that calls `escalate_session` permanently loses
-window-scoped tools and must end before the caller can recover window behavior.
-Adding a reverse transition would make this state machine larger while leaving
-capture and lifecycle coupled.
-
-The current capture gate also runs only when it can resolve a session. A call
-without a public session can bypass capture-scope state even though it still
-passes hard invariants, managed policy, user policy, the selected permission
-profile, and resource adapters. Session capture state is therefore unsuitable
-as an authorization boundary.
+Omitting session creation could leave the cursor uninitialized. Switching
+a session to desktop capture also meant ending it before inspecting a window
+again. A call without a public session could bypass the session's capture
+state, so that state could never serve as an authorization boundary.
 
 Sessions should give callers stable run identity and reliable cleanup. Capture
 modality belongs to the action being performed, and authority belongs to the
@@ -128,24 +117,14 @@ trusted runtime or authenticated connection that admits the action.
   configuration, or another session-owned resource. Pure administrative or
   content-free health reads need not create a session.
 
-## Current state
+## Implementation
 
-The public session contract currently exposes four tools:
-
-| Tool | Current behavior |
-| --- | --- |
-| `start_session` | Requires a public ID and stores `capture_scope=auto|window|desktop`. |
-| `escalate_session` | Permanently moves an `auto` session to desktop scope. |
-| `get_session_state` | Returns capture policy and effective capture scope for one ID. |
-| `end_session` | Ends the session and invokes cleanup. |
-
-The contract describes escalation as permanent and tells callers to end the
-session and start a new ID to recover window scope. The implementation is in
-[`session_tools.rs`](../../libs/cua-driver/rust/crates/cua-driver-core/src/session_tools.rs),
-with public definitions in
-[`session.rs`](../../libs/cua-driver/rust/crates/cua-driver-contract/src/session.rs)
-and capture gating in
-[`capture_scope.rs`](../../libs/cua-driver/rust/crates/cua-driver-core/src/capture_scope.rs).
+The lifecycle tools are implemented in
+[`session_tools.rs`](../../libs/cua-driver/rust/crates/cua-driver-core/src/session_tools.rs).
+Their public definitions live in
+[`session.rs`](../../libs/cua-driver/rust/crates/cua-driver-contract/src/session.rs).
+[`action_target.rs`](../../libs/cua-driver/rust/crates/cua-driver-core/src/action_target.rs)
+normalizes per-call window and desktop targets before authorization.
 
 RFC 2549 already establishes runtime generations, trusted host leases,
 authenticated action connections, and the rule that a public session ID cannot
@@ -164,12 +143,10 @@ requests without a focused lifecycle-session RFC:
   PR references a local `drafts/session-identity-redesign-2026-05-31.md`, but
   that file was not included among the merged changes. This RFC retains the
   lifecycle identity and reverses the explicit-setup requirement.
-- [PR #2329](https://github.com/trycua/cua/pull/2329) moved capture scope from a
-  persistent global setting into immutable per-session policy and introduced
-  one-way escalation. [PR #2857](https://github.com/trycua/cua/pull/2857)
-  later documented that callers must end the session and use a new ID to
-  recover window scope. This RFC deliberately replaces that persistent policy
-  with per-call capture modality.
+- [PR #2329](https://github.com/trycua/cua/pull/2329) and
+  [PR #2857](https://github.com/trycua/cua/pull/2857) established the earlier
+  session rules for window and desktop access. This RFC moves target selection
+  to each call.
 - [PR #2550](https://github.com/trycua/cua/pull/2550) added RFC 2549. It defines
   runtime authorization ceilings, trusted host leases, authenticated action
   connections, compatibility sessions, and the rule that public session IDs
@@ -284,12 +261,8 @@ cursor-free behavior for scripts that rely on it.
 | `list_sessions` | Return content-free summaries of sessions visible to the caller's trusted scope. |
 | `end_session` | End one visible session and run all cleanup hooks exactly once. |
 
-`get_session_state` becomes a deprecated alias for `get_session`. Its response
-must not claim that the cursor rendered when a platform overlay rejected or
-dropped the command.
-
-`escalate_session` is absent from the target API. No `deescalate_session` tool
-is added.
+`get_session` must not claim that the cursor rendered when a platform overlay
+rejected or dropped the command.
 
 ### 6. Constrain named-session reconnection
 
@@ -361,8 +334,7 @@ caller.
 
 ### 8. Select capture modality per call
 
-The target contract removes `capture_scope=auto|window|desktop` from lifecycle
-session identity.
+Capture modality is independent of the session identity.
 
 1. A window-targeted observation or action uses the window adapter and an exact
    window identity.
@@ -421,7 +393,7 @@ This makes names act like bearer tokens and lets unrelated same-user processes
 claim lifecycle state. Trusted namespaces and host-private resume proof provide
 the required boundary.
 
-### Add `deescalate_session`
+### Add a reverse transition
 
 A reverse transition preserves the capture state machine and adds more paths
 for callers to reason about. Per-call modality gives each operation the scope
@@ -431,9 +403,7 @@ it needs without a persistent transition.
 
 An intermediate shim that authorizes desktop capture for the remainder of a
 session recreates the coupling this RFC removes. It also makes lifecycle calls
-capable of changing effective action authority. The migration keeps legacy
-capture behavior only for clients that explicitly use the deprecated contract;
-new behavior uses per-call modality.
+capable of changing effective action authority.
 
 ### Expose every daemon session to every local caller
 
@@ -442,57 +412,13 @@ metadata. Broad enumeration belongs to a trusted operator interface.
 
 ## Compatibility and migration
 
-Migration occurs in two stages.
+Implicit sessions and per-call targets shipped first. The session-scoped
+capture API was then removed in stages. As of 0.82.0, use `get_session` to
+inspect a run and choose the window or desktop on each action. Unknown tools
+and parameters follow the ordinary validation path.
 
-### Additive release
-
-Release N will:
-
-- create implicit sessions for session-requiring calls;
-- add `get_session` and `list_sessions`;
-- make `get_session_state` a deprecated alias;
-- add per-call capture modality;
-- mark `escalate_session` and session-level `capture_scope` deprecated in Rust
-  contracts, generated SDKs, MCP descriptions, CLI help, and documentation;
-- preserve legacy capture behavior when a caller explicitly uses the deprecated
-  fields or tool; and
-- emit structured migration guidance without placing caller content in logs or
-  telemetry.
-
-The additive release must retain current wire compatibility. New SDKs should
-prefer the lifecycle API and typed per-call targets.
-
-### Declared breaking release
-
-After at least two minor releases and at least 90 days, a declared breaking
-release may:
-
-- remove `escalate_session` from advertised MCP and generated SDK surfaces;
-- remove session-level `capture_scope` from `start_session` and session status;
-  and
-- stop creating legacy capture-state sessions.
-
-The dispatcher retains a structured `tool_removed` tombstone for
-`escalate_session` during the supported compatibility period. It identifies the
-replacement per-call contract and does not perform an action.
-
-Because `get_session_state` is a low-risk read-only alias, it remains available
-through this breaking release and may be retained longer. Its earliest removal
-requires separate release notes and SDK usage evidence.
-
-> **Implementation note (12 Nov 2026).** `escalate_session` and
-> `get_session_state` were removed ahead of the rest of this breaking release,
-> after the deprecation window passed and a search of our own repositories found
-> no callers. Both tools, their generated SDK methods and the escalation
-> telemetry fields are gone, and calling either name now returns the ordinary
-> unknown-tool error (no `tool_removed` tombstone was added). `auto` sessions
-> stay window-scoped. Session-level `capture_scope` on `start_session` is still
-> accepted and is the remaining follow-up.
-
-Rollback during the additive stage disables implicit creation and new
-per-call surfaces while leaving legacy calls intact. Once the breaking release
-ships, rollback follows the normal component-version path and does not require
-session data migration because sessions are ephemeral runtime state.
+Rollback follows the normal component-version path. Sessions are ephemeral
+and require no data migration.
 
 ## Security, privacy, and telemetry
 
@@ -531,11 +457,7 @@ will include the cross-platform cursor revival fix from #2976, the new
 lifecycle model, public contract changes, compatibility adapters, generated
 SDKs, documentation, and exact-candidate platform evidence.
 
-The pull request does not include capability-manifest work from #2996. It also
-does not delete deprecated session tools or fields before their announced
-support window ends. A later mechanical cleanup pull request will remove those
-surfaces after at least two minor releases and 90 days. That cleanup does not
-block completion of the additive migration.
+Capability-manifest work from #2996 is separate.
 
 The pull request should use the release-bearing title:
 
@@ -581,10 +503,7 @@ round:
   host-scope listing method. Local administrators use
   `cua-driver sessions list --json`; the operator view is not registered as an
   agent tool.
-- Supplying deprecated `capture_scope` marks an explicit session as legacy for
-  the compatibility window. Lifecycle-only implicit sessions and new typed
-  per-call targets carry no capture state. Compatibility fixtures from the
-  previous supported SDK release must pass before this rule ships.
+- Neither implicit nor explicitly named sessions store capture modality.
 
 ### Commit and review sequence
 
@@ -598,8 +517,8 @@ tested before the next lands.
 | 2. Ownership foundation | Add runtime namespace, transport lease, lifecycle key, and one dispatch context containing separate authorization and lifecycle references. | Unit tests reject cross-lease, cross-host, cross-generation, and concurrent-first-call substitution. |
 | 3. Lifecycle and cleanup | Add implicit creation, five-minute idle expiry, disposable CLI sessions, attachment, revival, and one idempotent cleanup coordinator. | Lifecycle tests cover every start, reuse, end, expiry, revocation, disconnect, and shutdown path. |
 | 4. Cursor correctness | Finish #2976 across macOS, Windows, X11, and supported Wayland paths; make move initialize the overlay and make render acknowledgement observable. | Platform overlay tests prove remove, late-command rejection, explicit revival, lazy recreation, and truthful state. |
-| 5. Public session API | Add `get_session`, scoped `list_sessions`, optional-name behavior, trusted host listing, operator CLI listing, redaction, pagination, and the `get_session_state` alias. | Contract and privacy tests prove each caller sees only its permitted summaries. |
-| 6. Per-call capture | Add the tagged target union, normalization, canonical authorization, and legacy session-capture adapter. Deprecate `escalate_session` and `capture_scope`. | Old-client fixtures retain behavior; new calls have no persistent capture transition; authorization monotonicity passes. |
+| 5. Public session API | Add `get_session`, scoped `list_sessions`, optional-name behavior, trusted host listing, operator CLI listing, redaction, and pagination. | Contract and privacy tests prove each caller sees only its permitted summaries. |
+| 6. Per-call capture | Add the tagged target union, normalization, and canonical authorization. | Calls have no persistent capture transition and cannot expand authority. |
 | 7. Generated surfaces and docs | Regenerate MCP, Rust, Python, TypeScript, Swift, and other current bindings. Update CLI help, health/status, telemetry, examples, migration notes, and reference docs. | Generation drift, package signature snapshots, docs links, and docs hygiene pass. |
 | 8. Candidate certification | Run focused suites, ordinary PR CI, then the canonical desktop matrix once at the stable SHA. Fix findings and recertify affected rows after executable changes. | All required checks and exact-SHA platform evidence are green. |
 
@@ -668,12 +587,6 @@ After merge, run a short main-branch lifecycle smoke and verify the component
 release path resolves the expected Cua Driver version and artifacts. Repeat the
 full desktop matrix only if the merge result differs materially from the
 certified candidate or the smoke exposes a regression.
-
-Record the earliest permitted legacy-removal date and release number in the
-RFC discussion and migration documentation. The later removal pull request is
-mechanical: delete the compatibility decoder and advertised tombstones, update
-generated surfaces, and remove migration text. It must not redesign lifecycle
-or authorization.
 
 ## Test and acceptance plan
 

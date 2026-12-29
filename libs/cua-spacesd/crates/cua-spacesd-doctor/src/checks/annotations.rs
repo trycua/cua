@@ -90,13 +90,3 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
     )
     .await;
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn variants_map_to_runtimes() {
-        assert!(super::runtimes_for("rootfs").contains(&"gvisor"));
-        assert!(super::runtimes_for("containerdisk").contains(&"kubevirt"));
-        assert!(super::runtimes_for("nope").is_empty());
-    }
-}

@@ -17,11 +17,16 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, query
+from claude_agent_sdk import create_sdk_mcp_server, query
 
-from .sandbox_tools import make_sandbox_tools
+from ..agent_options import web_agent_options
+from ..downloads import check_install_script, download_block, pinned_download
+from ..schema import PinnedDownload, app_id_of
+from .sandbox_tools import MAX_FILE_BYTES, destroy_sandboxes, make_sandbox_tools
 
 logger = logging.getLogger(__name__)
+
+_MAX_ICONS = 32
 
 
 # Error-masking patterns: `|| true`, `|| :`, `|| echo ""`, `|| echo ''`.
@@ -354,16 +359,24 @@ async def _read_sandbox_file(sb: Any, path: str) -> bytes:
     ``path`` comes from the agent's metadata, so it must never be interpolated
     into a command unquoted. Prefer the file API; on images without it, fall
     back to a shell command with the path quoted, passed as stdin so it
-    can never be parsed as an option (macOS and GNU base64 both accept this).
+    can never be parsed as an option.
+
+    ``ValueError`` when the file is larger than ``MAX_FILE_BYTES``.
     """
+    limit = MAX_FILE_BYTES + 1
     try:
-        return await sb.files.read_bytes(path)
+        size = await sb.files.size(path)
+        data = b"" if size >= limit else await sb.files.read_bytes(path, length=limit)
     except Exception as api_err:
         logger.info("file API read failed (%s); using quoted shell", api_err)
-        r = await sb.shell.run(f"base64 < {shlex.quote(path)} 2>/dev/null")
+        r = await sb.shell.run(f"head -c {limit} < {shlex.quote(path)} 2>/dev/null | base64")
         if r.returncode != 0 or not (r.stdout or "").strip():
             raise
-        return base64.b64decode(r.stdout.strip())
+        data = base64.b64decode(r.stdout.strip())
+        size = len(data)
+    if max(size, len(data)) >= limit:
+        raise ValueError(f"{path} is larger than {MAX_FILE_BYTES} bytes")
+    return data
 
 
 async def _extract_icon(sb: Any, icon_path: Any, output_dir: Path) -> Path | None:
@@ -389,6 +402,7 @@ def _make_submit_tool(
     sandbox_registry: dict[str, Any] | None = None,
     target_os: str = "linux",
     strict_install_verify: bool = True,
+    pin: PinnedDownload | None = None,
 ):
     """MCP tool that verifies the screenshot before accepting the submission."""
     from claude_agent_sdk import tool
@@ -484,8 +498,23 @@ def _make_submit_tool(
 
         if not sandbox_name:
             return {"content": [{"type": "text", "text": "ERROR: sandbox_name is required."}]}
+        # The name selects a screenshot file and the sandbox for the install check below.
+        if sandbox_registry is not None and sandbox_name not in sandbox_registry:
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"ERROR: sandbox {sandbox_name!r} not found. Submit the result "
+                        "before you delete the sandbox.",
+                    }
+                ]
+            }
 
-        failures = []
+        failures = [
+            f"{field} is missing. Include the contents of the script."
+            for field in ("install_script", "launch_script")
+            if not str(result.get(field) or "").strip()
+        ]
         is_cli = result.get("is_cli", False)
 
         # ── Check 1: screenshot exists and shows the app ──
@@ -525,6 +554,11 @@ def _make_submit_tool(
         # a clean sandbox. Catches cases where the agent debugged interactively
         # under a different filename then submitted a subtly different text.
         install_script = result.get("install_script", "")
+        if pin:
+            try:
+                check_install_script(install_script, pin, target_os)
+            except ValueError as e:
+                failures.append(f"install_script PINNED DOWNLOAD: {e}")
         # Static lints — cheap, always run, catch error-masking & missing
         # fail-fast pragmas before we burn a fresh sandbox on a broken script.
         if install_script and target_os != "windows":
@@ -610,6 +644,7 @@ def _make_submit_tool(
                             await verify_sb.destroy()
                         except Exception as _e:
                             logger.warning("verify sandbox cleanup error: %s", _e)
+                            sandbox_registry[f"verify-{sandbox_name}"] = verify_sb
 
         # ── Check 4: extract_metadata_script was provided and actually inspects artifacts ──
         extract_script = result.get("extract_metadata_script", "")
@@ -641,8 +676,8 @@ def _make_submit_tool(
         icon_paths = metadata.get("icon_paths", []) if metadata else []
         sb = (sandbox_registry or {}).get(sandbox_name)
         extracted_icons = []
-        if sb and icon_paths and output_dir:
-            for icon_path in icon_paths:
+        if sb and isinstance(icon_paths, list) and output_dir:
+            for icon_path in icon_paths[:_MAX_ICONS]:
                 try:
                     saved = await _extract_icon(sb, icon_path, output_dir)
                     if saved is not None:
@@ -671,6 +706,14 @@ def _make_submit_tool(
     return submit_result
 
 
+def _path_inside(apps_dir: Path, *parts: str) -> Path:
+    """``apps_dir`` joined with ``parts``; ``ValueError`` if that leads outside, also by symlink."""
+    path = apps_dir.joinpath(*parts)
+    if not path.resolve().is_relative_to(apps_dir.resolve()):
+        raise ValueError(f"{path} is outside {apps_dir}")
+    return path
+
+
 async def create_app_installer(
     app_entry: dict,
     target_os: str,
@@ -682,20 +725,23 @@ async def create_app_installer(
     """Run a creator agent for one app x OS pair.
 
     Returns the result dict, or None on failure. Always cleans up sandboxes.
+    Raises ValueError, before anything is written, if the app ID is not a slug,
+    its directory is outside ``apps_dir`` or its download_hash is not usable.
     """
     app_name = app_entry.get("name", "unknown")
-    app_id = app_entry.get("id", app_name.lower().replace(" ", "-"))
+    app_id = app_id_of(app_entry)
+    pin = pinned_download(app_entry, target_os)
 
     # All output for this app×OS goes in one directory
-    app_os_dir = apps_dir / app_id / target_os
-    logs_dir = app_os_dir / "logs"
+    app_os_dir = _path_inside(apps_dir, app_id, target_os)
+    logs_dir = _path_inside(apps_dir, app_id, target_os, "logs")
     app_os_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
 
     # Per-agent isolated logger (not root — avoids cross-agent log pollution)
     agent_logger = logging.getLogger(f"creator.{app_id}.{target_os}")
     agent_logger.setLevel(logging.INFO)
-    agent_log_path = logs_dir / "install-agent.log"
+    agent_log_path = _path_inside(apps_dir, app_id, target_os, "logs", "install-agent.log")
     file_handler = logging.FileHandler(str(agent_log_path), mode="w", encoding="utf-8")
     file_handler.setFormatter(
         logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -715,23 +761,11 @@ async def create_app_installer(
         sandbox_registry=my_sandboxes,
         target_os=target_os,
         strict_install_verify=strict_install_verify,
+        pin=pin,
     )
 
     all_tools = sandbox_tools + [submit_tool]
     server = create_sdk_mcp_server(name="sandbox", version="1.0.0", tools=all_tools)
-
-    # Tool names for allowed_tools — NO Bash
-    tool_names = [
-        "WebSearch",
-        "WebFetch",
-        "mcp__sandbox__create_sandbox",
-        "mcp__sandbox__sandbox_run",
-        "mcp__sandbox__sandbox_write",
-        "mcp__sandbox__sandbox_read",
-        "mcp__sandbox__sandbox_screenshot",
-        "mcp__sandbox__delete_sandbox",
-        "mcp__sandbox__submit_result",
-    ]
 
     prompt = (
         f"Create install and launch scripts for: {app_name}\n"
@@ -742,6 +776,13 @@ async def create_app_installer(
         f"The submit_result tool will verify the screenshot — if the app isn't visibly open "
         f"it will reject and you must keep trying. Remember to delete the sandbox when done."
     )
+    if pin:
+        prompt += (
+            "\n\nThe download of this app is pinned. The install script must contain the "
+            "block below unchanged, then call its function on a line of its own (after "
+            "installing curl if needed) and install the file it sets. It must not fetch "
+            f"the file in any other way.\n\n{download_block(pin, target_os)}"
+        )
 
     # Suppress noisy httpx request logging from sandbox HTTP calls
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -750,12 +791,20 @@ async def create_app_installer(
     try:
         async for msg in query(
             prompt=prompt,
-            options=ClaudeAgentOptions(
+            options=web_agent_options(
+                server_name="sandbox",
+                server=server,
+                tools=[
+                    "create_sandbox",
+                    "sandbox_run",
+                    "sandbox_write",
+                    "sandbox_read",
+                    "sandbox_screenshot",
+                    "delete_sandbox",
+                    "submit_result",
+                ],
                 model=model,
-                allowed_tools=tool_names,
-                permission_mode="dontAsk",
                 system_prompt=CREATOR_SYSTEM_PROMPT,
-                mcp_servers={"sandbox": server},
             ),
         ):
             # Capture session ID for transcript export
@@ -765,14 +814,7 @@ async def create_app_installer(
         logger.error("Creator agent failed for %s/%s: %s", app_id, target_os, e)
     finally:
         # Force cleanup any sandboxes this agent created (or forgot to delete)
-        for sb_name in list(my_sandboxes):
-            sb = my_sandboxes.pop(sb_name, None)
-            if sb:
-                try:
-                    await sb.destroy()
-                    logger.info("Force-cleaned sandbox %s for %s/%s", sb_name, app_id, target_os)
-                except Exception as e:
-                    logger.warning("Cleanup error for %s: %s", sb_name, e)
+        await destroy_sandboxes(my_sandboxes)
 
     # Copy session JSONL and convert to HTML transcript
     _save_transcript(session_id, logs_dir, app_id, target_os)
@@ -784,17 +826,17 @@ async def create_app_installer(
     if result_holder:
         result = result_holder[0]
 
-        # Early exit — no download available, just save the result
-        if result.get("download_available") is False:
+        # Early exit: nothing was checked, so save the reason but none of the scripts
+        if result.get("verification_passed") is False:
             app_os_dir.mkdir(parents=True, exist_ok=True)
-            (app_os_dir / "result.json").write_text(
+            _path_inside(apps_dir, app_id, target_os, "result.json").write_text(
                 json.dumps(result, indent=2, default=str, ensure_ascii=True), encoding="utf-8"
             )
-            app_json = apps_dir / app_id / "app.json"
+            app_json = _path_inside(apps_dir, app_id, "app.json")
             if not app_json.exists():
                 app_json.write_text(json.dumps(app_entry, indent=2, default=str), encoding="utf-8")
             logger.info(
-                "Recorded %s/%s as not downloadable: %s", app_id, target_os, result.get("notes")
+                "Recorded %s/%s as not installable: %s", app_id, target_os, result.get("notes")
             )
             return result
 
@@ -802,31 +844,44 @@ async def create_app_installer(
         install_script = result.get("install_script", "")
         launch_script = result.get("launch_script", "")
 
+        if pin and install_script:
+            try:
+                check_install_script(install_script, pin, target_os)
+            except ValueError as e:
+                logger.error("Not saving the installer of %s/%s: %s", app_id, target_os, e)
+                return None
+
         ext = ".ps1" if target_os == "windows" else ".sh"
         if install_script:
-            (app_os_dir / f"install{ext}").write_text(install_script, encoding="utf-8")
+            _path_inside(apps_dir, app_id, target_os, f"install{ext}").write_text(
+                install_script, encoding="utf-8"
+            )
         if launch_script:
-            (app_os_dir / f"launch{ext}").write_text(launch_script, encoding="utf-8")
+            _path_inside(apps_dir, app_id, target_os, f"launch{ext}").write_text(
+                launch_script, encoding="utf-8"
+            )
 
         # Write extract_metadata script
         extract_script = result.get("extract_metadata_script", "")
         if extract_script:
-            (app_os_dir / f"extract_metadata{ext}").write_text(extract_script, encoding="utf-8")
+            _path_inside(apps_dir, app_id, target_os, f"extract_metadata{ext}").write_text(
+                extract_script, encoding="utf-8"
+            )
 
         # Write extracted metadata
         metadata = result.get("metadata")
         if metadata:
-            (app_os_dir / "metadata.json").write_text(
+            _path_inside(apps_dir, app_id, target_os, "metadata.json").write_text(
                 json.dumps(metadata, indent=2, default=str, ensure_ascii=True), encoding="utf-8"
             )
 
         # Write full result to logs
-        (logs_dir / "install-result.json").write_text(
+        _path_inside(apps_dir, app_id, target_os, "logs", "install-result.json").write_text(
             json.dumps(result, indent=2, default=str, ensure_ascii=True), encoding="utf-8"
         )
 
         # Write app.json at the app level (shared across OS targets)
-        app_json = apps_dir / app_id / "app.json"
+        app_json = _path_inside(apps_dir, app_id, "app.json")
         if not app_json.exists():
             app_json.write_text(json.dumps(app_entry, indent=2, default=str), encoding="utf-8")
 

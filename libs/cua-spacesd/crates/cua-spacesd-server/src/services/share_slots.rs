@@ -14,8 +14,9 @@
 //! Per connection: the allowlist (on the client's real address: the
 //! firewall passes it unchanged), a per-address connection rate, a cap of
 //! open connections, and for Minecraft Java the handshake's host. A slot
-//! ends at its TTL (24 h at most), on [`UnpublishShareSlot`], or when this
-//! spacesd stops.
+//! ends at its TTL (24 h at most), on [`UnpublishShareSlot`], when the
+//! sessions of the token that opened it are revoked
+//! ([`ShareSlots::unpublish_all`]), or when this spacesd stops.
 //!
 //! [`PublishShareSlot`]: cua_proto::env::v1::tunnel_service_server::TunnelService::publish_share_slot
 //! [`UnpublishShareSlot`]: cua_proto::env::v1::tunnel_service_server::TunnelService::unpublish_share_slot
@@ -23,11 +24,13 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+use super::listeners::Listeners;
 
 /// Environment variable naming the slot range (`26500-26515`).
 pub const SLOTS_ENV: &str = "CUA_SHARE_SLOTS";
@@ -236,14 +239,50 @@ struct Bucket {
     last: Instant,
 }
 
-/// One served slot.
+/// One served slot. Dropping it stops the listener and its connections.
 struct Served {
-    cut: CancellationToken,
+    /// Which publish this is: a task that ends late must not remove the
+    /// entry of the publish that replaced it.
+    generation: u64,
+    _cut: DropGuard,
     expires: SystemTime,
     port: u16,
     max_bytes: u64,
     moved: Arc<AtomicU64>,
     open: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// The slots, and what outlives each publish.
+#[derive(Default)]
+struct Slots {
+    served: HashMap<u16, Served>,
+    /// The listener tasks of each slot, kept after its entry is gone (at
+    /// most one per slot of the range).
+    listeners: HashMap<u16, Arc<Listeners>>,
+    /// The generation of the last publish.
+    generation: u64,
+    /// How often every slot was revoked.
+    revocations: u64,
+}
+
+impl Slots {
+    /// Removes `slot` if it is still served by publish `generation`.
+    fn ended(&mut self, slot: u16, generation: u64) {
+        if self
+            .served
+            .get(&slot)
+            .is_some_and(|s| s.generation == generation)
+        {
+            self.served.remove(&slot);
+        }
+    }
+}
+
+/// Revocation snapshot for a single publish or unpublish call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Revocation {
+    slots: u64,
+    sessions: u64,
 }
 
 /// A served slot, as [`ShareSlots::stats`] reports it.
@@ -263,29 +302,96 @@ pub struct SlotStats {
     pub expires: SystemTime,
 }
 
-/// The share slots this spacesd serves.
-#[derive(Default, Clone)]
+/// The share slots this spacesd serves. Dropping it stops them all.
+#[derive(Default)]
 pub struct ShareSlots {
-    served: Arc<Mutex<HashMap<u16, Served>>>,
+    slots: Arc<Mutex<Slots>>,
     rate: Arc<Mutex<HashMap<IpAddr, Bucket>>>,
+    /// Held by one publish or unpublish at a time.
+    turn: tokio::sync::Mutex<()>,
+    /// Server-wide session revocation count, checked alongside
+    /// `Slots::revocations` so a call queued behind `turn` fails closed as
+    /// soon as sessions are revoked, even before [`Self::unpublish_all`] runs.
+    session_revocations: Option<tokio::sync::watch::Receiver<u64>>,
 }
 
 impl ShareSlots {
+    /// Creates empty slots that also observe a server-wide session revocation
+    /// count.
+    pub(crate) fn with_revocations(session_revocations: tokio::sync::watch::Receiver<u64>) -> Self {
+        Self {
+            session_revocations: Some(session_revocations),
+            ..Self::default()
+        }
+    }
+
+    fn snapshot(&self, slots: &Slots) -> Revocation {
+        Revocation {
+            slots: slots.revocations,
+            sessions: self
+                .session_revocations
+                .as_ref()
+                .map_or(0, |revoked| *revoked.borrow()),
+        }
+    }
+
+    /// Current revocation snapshot; a call reads it before waiting on `turn`.
+    pub(crate) fn revocation(&self) -> Revocation {
+        let slots = self.slots.lock().expect("slots");
+        self.snapshot(&slots)
+    }
+
+    /// Refuses a call that began before the last revocation.
+    fn not_revoked_since(&self, slots: &Slots, since: Revocation) -> std::io::Result<()> {
+        if self.snapshot(slots) == since {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "the session that asked for it was revoked",
+        ))
+    }
+
     /// Serves `spec`, replacing what the slot served before. The listener
     /// binds every address of the computer-facing interface (the computer
     /// publishes the slot from the Space); connections go to 127.0.0.1 only.
+    /// Fails if every slot is revoked meanwhile: the caller's session is
+    /// one of those that ended.
     pub async fn publish(&self, spec: SlotSpec) -> std::io::Result<SystemTime> {
-        self.unpublish(spec.slot);
-        let listener =
-            tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], spec.slot))).await?;
+        let revocations = self.revocation();
+        self.publish_since(spec, revocations).await
+    }
+
+    /// Like [`Self::publish`], failing if a revocation ran since `revocations`.
+    pub(crate) async fn publish_since(
+        &self,
+        spec: SlotSpec,
+        revocations: Revocation,
+    ) -> std::io::Result<SystemTime> {
+        let _turn = self.turn.lock().await;
+        // Before the stop: by now the slot may be the next owner's.
+        self.stop(spec.slot, revocations).await?;
+        let hold = {
+            let mut slots = self.slots.lock().expect("slots");
+            slots.listeners.entry(spec.slot).or_default().hold()
+        };
+        let listener = hold
+            .bind(SocketAddr::from(([0, 0, 0, 0], spec.slot)))
+            .await?;
         let cut = CancellationToken::new();
         let expires = SystemTime::now() + spec.ttl;
         let moved = Arc::new(AtomicU64::new(0));
         let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        self.served.lock().expect("slots").insert(
-            spec.slot,
+        let mut slots = self.slots.lock().expect("slots");
+        self.not_revoked_since(&slots, revocations)?;
+        slots.generation += 1;
+        let generation = slots.generation;
+        let slot = spec.slot;
+        slots.served.insert(
+            slot,
             Served {
-                cut: cut.clone(),
+                generation,
+                _cut: cut.clone().drop_guard(),
                 expires,
                 port: spec.port,
                 max_bytes: spec.max_bytes,
@@ -293,56 +399,94 @@ impl ShareSlots {
                 open: open.clone(),
             },
         );
-        let me = self.clone();
-        let spec = Arc::new(spec);
-        tokio::spawn(async move {
-            let until = tokio::time::sleep(spec.ttl);
-            tokio::pin!(until);
-            loop {
-                let (stream, peer) = tokio::select! {
-                    _ = cut.cancelled() => break,
-                    _ = &mut until => break,
-                    r = listener.accept() => match r {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    },
-                };
-                if !allowed(&spec.allow, peer.ip()) || !me.admit(peer.ip()) {
-                    continue;
-                }
-                // Over its data cap: no new connections.
-                if spec.max_bytes > 0 && moved.load(Ordering::Relaxed) >= spec.max_bytes {
-                    continue;
-                }
-                if open.load(std::sync::atomic::Ordering::SeqCst) >= MAX_CONNS {
-                    continue;
-                }
-                open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let (spec, cut, open, moved) =
-                    (spec.clone(), cut.clone(), open.clone(), moved.clone());
-                tokio::spawn(async move {
-                    let _ = serve(stream, &spec, cut, moved).await;
-                    open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                });
+        // Weak: the task must not keep the slots open once their owner is
+        // gone.
+        let owner = Arc::downgrade(&self.slots);
+        let task = accept(listener, spec, cut, self.rate.clone(), moved, open);
+        hold.spawn(async move {
+            task.await;
+            if let Some(slots) = Weak::upgrade(&owner) {
+                slots.lock().expect("slots").ended(slot, generation);
             }
-            me.served.lock().expect("slots").remove(&spec.slot);
-            cut.cancel();
         });
         Ok(expires)
     }
 
-    /// Stops serving `slot`; its connections close.
-    pub fn unpublish(&self, slot: u16) {
-        if let Some(s) = self.served.lock().expect("slots").remove(&slot) {
-            s.cut.cancel();
+    /// Stops serving `slot`; its connections close. Returns once the port
+    /// is free. Fails if every slot is revoked meanwhile: by the time the
+    /// call gets its turn, the slot may be the next owner's.
+    pub async fn unpublish(&self, slot: u16) -> std::io::Result<()> {
+        let revocations = self.revocation();
+        self.unpublish_since(slot, revocations).await
+    }
+
+    /// Like [`Self::unpublish`], failing if a revocation ran since
+    /// `revocations`.
+    pub(crate) async fn unpublish_since(
+        &self,
+        slot: u16,
+        revocations: Revocation,
+    ) -> std::io::Result<()> {
+        let _turn = self.turn.lock().await;
+        self.stop(slot, revocations).await
+    }
+
+    /// Stops serving every slot at once, without waiting for the ports to
+    /// be free (the next [`Self::publish`] waits). A publish or unpublish
+    /// still under way fails.
+    pub fn unpublish_all(&self) -> usize {
+        let mut slots = self.slots.lock().expect("slots");
+        slots.revocations += 1;
+        slots.served.drain().count()
+    }
+
+    /// Stops `slot` and waits until its listener is closed, unless a
+    /// revocation ran since `revocations`. The caller holds the turn, so
+    /// nothing serves the slot again meanwhile.
+    async fn stop(&self, slot: u16, revocations: Revocation) -> std::io::Result<()> {
+        let listeners = {
+            let mut slots = self.slots.lock().expect("slots");
+            self.not_revoked_since(&slots, revocations)?;
+            slots.served.remove(&slot);
+            slots.listeners.get(&slot).cloned()
+        };
+        if let Some(listeners) = listeners {
+            listeners.ended().await;
+        }
+        Ok(())
+    }
+
+    /// Acquires `turn` so a test can queue calls behind it.
+    #[cfg(test)]
+    pub(crate) async fn lock_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn.lock().await
+    }
+
+    /// Moves a live `slot` and its listener tracker from `from` into `self`
+    /// without acquiring `turn`, to simulate the next owner publishing while
+    /// a test holds `self`'s turn.
+    #[cfg(test)]
+    pub(crate) fn move_slot_from(&self, slot: u16, from: &Self) {
+        let (served, listeners) = {
+            let mut src = from.slots.lock().expect("slots");
+            (
+                src.served.remove(&slot).expect("slot served"),
+                src.listeners.remove(&slot),
+            )
+        };
+        let mut dst = self.slots.lock().expect("slots");
+        dst.served.insert(slot, served);
+        if let Some(listeners) = listeners {
+            dst.listeners.insert(slot, listeners);
         }
     }
 
     /// The slots served now, with when each stops.
     pub fn served(&self) -> Vec<(u16, SystemTime)> {
-        self.served
+        self.slots
             .lock()
             .expect("slots")
+            .served
             .iter()
             .map(|(k, v)| (*k, v.expires))
             .collect()
@@ -351,9 +495,10 @@ impl ShareSlots {
     /// Every served slot with what it moved.
     pub fn stats(&self) -> Vec<SlotStats> {
         let mut v: Vec<SlotStats> = self
-            .served
+            .slots
             .lock()
             .expect("slots")
+            .served
             .iter()
             .map(|(k, s)| SlotStats {
                 slot: *k,
@@ -367,32 +512,80 @@ impl ShareSlots {
         v.sort_by_key(|s| s.slot);
         v
     }
+}
 
-    fn admit(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let mut g = self.rate.lock().expect("rate");
-        if g.len() > 50_000 {
-            g.retain(|_, b| now.duration_since(b.last) < Duration::from_secs(300));
-        }
-        let b = g.entry(ip).or_insert(Bucket {
-            tokens: CONN_BURST,
-            last: now,
-        });
-        b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * CONN_RPS).min(CONN_BURST);
-        b.last = now;
-        if b.tokens >= 1.0 {
-            b.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+/// Takes one token of `ip`'s connection rate.
+fn admit(rate: &Mutex<HashMap<IpAddr, Bucket>>, ip: IpAddr) -> bool {
+    let now = Instant::now();
+    let mut g = rate.lock().expect("rate");
+    if g.len() > 50_000 {
+        g.retain(|_, b| now.duration_since(b.last) < Duration::from_secs(300));
     }
+    let b = g.entry(ip).or_insert(Bucket {
+        tokens: CONN_BURST,
+        last: now,
+    });
+    b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * CONN_RPS).min(CONN_BURST);
+    b.last = now;
+    if b.tokens >= 1.0 {
+        b.tokens -= 1.0;
+        true
+    } else {
+        false
+    }
+}
+
+/// Accepts a slot's connections until its TTL or `cut`; both end the
+/// connections too.
+async fn accept(
+    listener: tokio::net::TcpListener,
+    spec: SlotSpec,
+    cut: CancellationToken,
+    rate: Arc<Mutex<HashMap<IpAddr, Bucket>>>,
+    moved: Arc<AtomicU64>,
+    open: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let spec = Arc::new(spec);
+    let until = tokio::time::sleep(spec.ttl);
+    tokio::pin!(until);
+    loop {
+        let (stream, peer) = tokio::select! {
+            biased;
+            _ = cut.cancelled() => break,
+            _ = &mut until => break,
+            r = listener.accept() => match r {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+        };
+        if !allowed(&spec.allow, peer.ip()) || !admit(&rate, peer.ip()) {
+            continue;
+        }
+        // Over its data cap: no new connections.
+        if spec.max_bytes > 0 && moved.load(Ordering::Relaxed) >= spec.max_bytes {
+            continue;
+        }
+        if open.load(std::sync::atomic::Ordering::SeqCst) >= MAX_CONNS {
+            continue;
+        }
+        open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (spec, cut, open, moved) = (spec.clone(), cut.clone(), open.clone(), moved.clone());
+        tokio::spawn(async move {
+            // At any point of the connection, the handshake check included.
+            tokio::select! {
+                biased;
+                _ = cut.cancelled() => {}
+                _ = serve(stream, &spec, moved) => {}
+            }
+            open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    cut.cancel();
 }
 
 async fn serve(
     mut client: tokio::net::TcpStream,
     spec: &SlotSpec,
-    cut: CancellationToken,
     moved: Arc<AtomicU64>,
 ) -> std::io::Result<()> {
     let mut first = Vec::new();
@@ -430,7 +623,6 @@ async fn serve(
     let max = spec.max_bytes;
     let over = CancellationToken::new();
     tokio::select! {
-        _ = cut.cancelled() => {}
         _ = over.cancelled() => {}
         _ = async {
             tokio::join!(
@@ -470,6 +662,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::listeners::testing::{free_port, is_free};
     use super::*;
 
     fn handshake(host: &str) -> Vec<u8> {
@@ -539,18 +732,10 @@ mod tests {
         port
     }
 
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     #[tokio::test]
     async fn a_slot_forwards_to_the_space_port_and_stops_when_unpublished() {
         let target = echo().await;
-        let slot = free_port();
+        let slot = free_port().await;
         let slots = ShareSlots::default();
         slots
             .publish(SlotSpec {
@@ -571,21 +756,256 @@ mod tests {
         c.read_exact(&mut b).await.unwrap();
         assert_eq!(&b, b"ping");
         assert_eq!(slots.served().len(), 1);
-        slots.unpublish(slot);
+        slots.unpublish(slot).await.unwrap();
         let mut one = [0u8; 1];
         let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut one))
             .await
             .expect("closed in time")
             .unwrap_or(0);
         assert_eq!(n, 0);
-        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(slots.served().is_empty());
+    }
+
+    fn spec(slot: u16, port: u16) -> SlotSpec {
+        SlotSpec {
+            slot,
+            port,
+            allow: vec![],
+            expect_hosts: vec![],
+            ttl: Duration::from_secs(60),
+            max_bytes: 0,
+        }
+    }
+
+    /// Whether `slot` carries a connection to an echo server.
+    async fn echoes(slot: u16) -> bool {
+        let Ok(mut c) = tokio::net::TcpStream::connect(("127.0.0.1", slot)).await else {
+            return false;
+        };
+        let mut b = [0u8; 4];
+        c.write_all(b"ping").await.is_ok()
+            && tokio::time::timeout(Duration::from_secs(5), c.read_exact(&mut b))
+                .await
+                .expect("answered in time")
+                .is_ok()
+            && &b == b"ping"
+    }
+
+    #[tokio::test]
+    async fn a_slot_is_republished_on_the_same_port_at_once() {
+        let target = echo().await;
+        let slot = free_port().await;
+        let slots = ShareSlots::default();
+        for _ in 0..50 {
+            slots.publish(spec(slot, target)).await.unwrap();
+        }
+        assert!(echoes(slot).await);
+        slots.unpublish(slot).await.unwrap();
+        // Unpublish returns with the port free for anyone.
+        assert!(is_free(slot).await);
+        slots.publish(spec(slot, target)).await.unwrap();
+        // A revocation does not wait; the next publish does.
+        assert_eq!(slots.unpublish_all(), 1);
+        slots.publish(spec(slot, target)).await.unwrap();
+        assert!(echoes(slot).await);
+        assert_eq!(slots.served().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_publishes_of_one_slot_take_turns() {
+        let target = echo().await;
+        let slot = free_port().await;
+        let slots = Arc::new(ShareSlots::default());
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let slots = slots.clone();
+            all.spawn(async move { slots.publish(spec(slot, target)).await });
+        }
+        while let Some(done) = all.join_next().await {
+            done.unwrap().unwrap();
+        }
+        assert_eq!(slots.served().len(), 1);
+        assert!(echoes(slot).await);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_publish_that_ends_late_keeps_the_new_entry() {
+        let target = echo().await;
+        let slot = free_port().await;
+        let slots = ShareSlots::default();
+        slots.publish(spec(slot, target)).await.unwrap();
+        let old = slots.slots.lock().unwrap().served[&slot].generation;
+        slots.publish(spec(slot, target)).await.unwrap();
+        let new = slots.slots.lock().unwrap().served[&slot].generation;
+        assert!(new > old);
+        // The replaced task's exit, however late it runs.
+        slots.slots.lock().unwrap().ended(slot, old);
+        assert_eq!(slots.stats().len(), 1);
+        assert!(echoes(slot).await);
+        // The entry is still the one unpublish stops.
+        slots.unpublish(slot).await.unwrap();
+        assert!(!echoes(slot).await);
+        // Its own exit removes an entry.
+        slots.publish(spec(slot, target)).await.unwrap();
+        let own = slots.slots.lock().unwrap().served[&slot].generation;
+        slots.slots.lock().unwrap().ended(slot, own);
+        assert!(slots.stats().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_slot_past_its_ttl_is_gone_and_can_be_published_again() {
+        let target = echo().await;
+        let slot = free_port().await;
+        let slots = ShareSlots::default();
+        let mut short = spec(slot, target);
+        short.ttl = Duration::from_millis(50);
+        slots.publish(short).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !slots.served().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expired in time");
+        slots.publish(spec(slot, target)).await.unwrap();
+        assert!(echoes(slot).await);
+    }
+
+    #[tokio::test]
+    async fn unpublishing_all_ends_connections_at_every_stage() {
+        let target = echo().await;
+        let (open, checked) = (free_port().await, free_port().await);
+        let slots = ShareSlots::default();
+        slots.publish(spec(open, target)).await.unwrap();
+        let mut mc = spec(checked, target);
+        mc.expect_hosts = vec!["mc-1.example".into()];
+        slots.publish(mc).await.unwrap();
+        let mut a = tokio::net::TcpStream::connect(("127.0.0.1", open))
+            .await
+            .unwrap();
+        a.write_all(b"ping").await.unwrap();
+        let mut b = [0u8; 4];
+        a.read_exact(&mut b).await.unwrap();
+        // Still in its handshake check, which alone would take 5 s.
+        let mut h = tokio::net::TcpStream::connect(("127.0.0.1", checked))
+            .await
+            .unwrap();
+        while slots.stats().iter().any(|s| s.connections == 0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(slots.unpublish_all(), 2);
+        assert!(slots.served().is_empty());
+        for c in [&mut a, &mut h] {
+            let n = tokio::time::timeout(Duration::from_secs(2), c.read(&mut b))
+                .await
+                .expect("closed at once")
+                .unwrap_or(0);
+            assert_eq!(n, 0);
+        }
+        assert!(!echoes(open).await);
+    }
+
+    #[tokio::test]
+    async fn a_publish_under_way_does_not_outlive_a_revocation() {
+        let target = echo().await;
+        let slot = free_port().await;
+        let slots = Arc::new(ShareSlots::default());
+        let turn = slots.turn.lock().await;
+        let publish = slots.publish(spec(slot, target));
+        tokio::pin!(publish);
+        assert!(futures_util::poll!(&mut publish).is_pending());
+        slots.unpublish_all();
+        drop(turn);
+        assert_eq!(
+            publish.await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+        assert!(slots.served().is_empty());
+        assert!(!echoes(slot).await);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_publish_leaves_the_next_owners_slot() {
+        let target = echo().await;
+        let slot = free_port().await;
+        let slots = ShareSlots::default();
+        let turn = slots.turn.lock().await;
+        let revoked = slots.publish(spec(slot, target));
+        tokio::pin!(revoked);
+        assert!(futures_util::poll!(&mut revoked).is_pending());
+        slots.unpublish_all();
+        // The next owner's publish gets in first. This test holds the turn,
+        // so it is served elsewhere and moved in.
+        let next = ShareSlots::default();
+        next.publish(spec(slot, target)).await.unwrap();
+        let served = next.slots.lock().unwrap().served.remove(&slot).unwrap();
+        slots.slots.lock().unwrap().served.insert(slot, served);
+        drop(turn);
+        assert_eq!(
+            revoked.await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(slots.served().len(), 1);
+        assert!(echoes(slot).await);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_unpublish_leaves_the_next_owners_slot() {
+        let target = echo().await;
+        let slot = free_port().await;
+        let slots = ShareSlots::default();
+        let turn = slots.turn.lock().await;
+        let revoked = slots.unpublish(slot);
+        tokio::pin!(revoked);
+        assert!(futures_util::poll!(&mut revoked).is_pending());
+        slots.unpublish_all();
+        let next = ShareSlots::default();
+        next.publish(spec(slot, target)).await.unwrap();
+        slots.move_slot_from(slot, &next);
+        drop(turn);
+        let err = tokio::time::timeout(Duration::from_secs(5), revoked)
+            .await
+            .expect("revoked unpublish returned without waiting on listener")
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert_eq!(slots.served().len(), 1);
+        assert!(echoes(slot).await);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_unpublish_fails_when_the_slot_is_empty() {
+        let slot = free_port().await;
+        let slots = ShareSlots::default();
+        let turn = slots.turn.lock().await;
+        let revoked = slots.unpublish(slot);
+        tokio::pin!(revoked);
+        assert!(futures_util::poll!(&mut revoked).is_pending());
+        slots.unpublish_all();
+        drop(turn);
+        assert_eq!(
+            revoked.await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_slots_closes_them() {
+        let target = echo().await;
+        let slot = free_port().await;
+        let slots = ShareSlots::default();
+        slots.publish(spec(slot, target)).await.unwrap();
+        let listeners = slots.slots.lock().unwrap().listeners[&slot].clone();
+        drop(slots);
+        tokio::time::timeout(Duration::from_secs(5), listeners.ended())
+            .await
+            .expect("closed in time");
+        assert!(!echoes(slot).await);
     }
 
     #[tokio::test]
     async fn a_minecraft_slot_drops_the_wrong_host_and_passes_the_right_one() {
         let target = echo().await;
-        let slot = free_port();
+        let slot = free_port().await;
         let slots = ShareSlots::default();
         slots
             .publish(SlotSpec {
@@ -627,7 +1047,7 @@ mod tests {
     #[tokio::test]
     async fn an_allowlisted_slot_refuses_other_addresses() {
         let target = echo().await;
-        let slot = free_port();
+        let slot = free_port().await;
         let slots = ShareSlots::default();
         slots
             .publish(SlotSpec {
@@ -655,7 +1075,7 @@ mod tests {
     #[tokio::test]
     async fn a_slot_reports_what_it_moved_and_stops_carrying_at_its_cap() {
         let target = echo().await;
-        let slot = free_port();
+        let slot = free_port().await;
         let slots = ShareSlots::default();
         slots
             .publish(SlotSpec {

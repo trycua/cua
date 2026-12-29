@@ -164,6 +164,12 @@ Only what happened: `pending`, `filled` with the site, the origin, a masked
 username and the tab it signed in, or `login_refused`. The password is never in a
 tool result, an error, an event, a log line or the audit log.
 
+On its way to the Space, the login is
+[sealed to that Space's own key](/spaces/guides/relay-security#sealed-delivery-where-it-stands).
+A Space that cannot open a sealed sign-in (an image from before this) is refused
+with `unsupported`: update its `cua-spacesd` or create the Space again. No
+argument of the tool overrides that.
+
 <Callout type="warn">
 Once a page is signed in, its session lives in the Space's browser. An agent
 working in that Space can use the session like you could. Delete the Space when

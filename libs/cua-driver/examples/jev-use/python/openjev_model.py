@@ -76,33 +76,39 @@ def read_openjev_config(env: Mapping[str, str] | None = None) -> OpenJevConfig:
     return OpenJevConfig(base_url, api_key, model, timeout_ms)
 
 
-def validate_openjev_base_url(base_url: str, *, has_api_key: bool) -> str:
+def validate_openjev_base_url(
+    base_url: str,
+    *,
+    has_api_key: bool,
+    url_name: str = "OPENJEV_BASE_URL",
+    key_name: str = "OPENJEV_API_KEY",
+) -> str:
     value = base_url.strip().rstrip("/")
     if not value:
-        raise OpenJevError("missing_base_url", "OPENJEV_BASE_URL is not set")
+        raise OpenJevError("missing_base_url", f"{url_name} is not set")
     try:
         parsed = urlsplit(value)
     except ValueError as error:
-        raise OpenJevError("invalid_url", "OPENJEV_BASE_URL is not a valid URL") from error
+        raise OpenJevError("invalid_url", f"{url_name} is not a valid URL") from error
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise OpenJevError(
             "invalid_url",
-            "OPENJEV_BASE_URL must use http:// or https:// and include a host",
+            f"{url_name} must use http:// or https:// and include a host",
         )
     if parsed.username or parsed.password:
         raise OpenJevError(
             "invalid_url",
-            "OPENJEV_BASE_URL must not embed credentials",
+            f"{url_name} must not embed credentials",
         )
     if parsed.query or parsed.fragment:
         raise OpenJevError(
             "invalid_url",
-            "OPENJEV_BASE_URL must not contain a query or fragment",
+            f"{url_name} must not contain a query or fragment",
         )
     if has_api_key and parsed.scheme != "https":
         raise OpenJevError(
             "insecure_credentials",
-            "OPENJEV_API_KEY may only be sent to an https:// endpoint",
+            f"{key_name} may only be sent to an https:// endpoint",
         )
     return value
 

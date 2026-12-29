@@ -150,17 +150,13 @@ impl ContainerRuntime for SpaceRuntime {
             )
             .await
             .map_err(|e| e.to_string())?;
-        let cleanup = |m: Arc<Modal>, who: crate::backend::Identity, name: String| async move {
-            let _ = m.backend.delete(&who, &name).await;
-        };
-        let client = match m.backend.spacesd(&who, &created.name).await {
-            Ok(c) => c,
-            Err(e) => {
-                cleanup(m.clone(), who, created.name).await;
-                return Err(e.to_string());
-            }
-        };
-        let r = async {
+        // Whatever fails from here on, the Space goes again.
+        let started = async {
+            let client = m
+                .backend
+                .spacesd(&who, &created.name)
+                .await
+                .map_err(|e| e.to_string())?;
             let driver = m.live.drivers.of(&created.name, &client).await;
             for (path, data, mode) in &spec.files {
                 m.put_file_as_root(&client, &driver, path, data.clone(), *mode)
@@ -195,61 +191,62 @@ impl ContainerRuntime for SpaceRuntime {
                 &driver,
             )
             .await?;
-            Ok::<_, String>(driver)
+            let mut env = spec.env.clone();
+            env.insert(
+                "MODAL_CONTAINER_ARGUMENTS_PATH".into(),
+                "/__modal/container-arguments.bin".into(),
+            );
+            let python = m.python_of(&spec.image);
+            let argv: Vec<String> = vec![
+                "python3".into(),
+                "/__modal/_cua_bridge.py".into(),
+                "--port".into(),
+                spec.server_port.to_string(),
+                "--".into(),
+                python,
+                "-m".into(),
+                "modal._container_entrypoint".into(),
+            ];
+            let (program, args, user, cwd) = crate::guest::as_user_in(
+                &driver,
+                "root",
+                argv[0].clone(),
+                argv[1..].to_vec(),
+                "/root".into(),
+            );
+            let mut cmd = cua_spacesd_client::Command::new(program)
+                .args(args)
+                .stdin(true);
+            for (k, v) in &env {
+                cmd = cmd.env(k, v);
+            }
+            if !user.is_empty() {
+                cmd = cmd.user(user);
+            }
+            if !cwd.is_empty() {
+                cmd = cmd.cwd(cwd);
+            }
+            let handle = client
+                .spawn(cmd)
+                .await
+                .map_err(|e| format!("starting the container runtime: {e}"))?;
+            Ok::<_, String>((client, handle))
         }
         .await;
-        let driver = match r {
+        let (client, handle) = match started {
             Ok(x) => x,
             Err(e) => {
-                cleanup(m.clone(), who, created.name).await;
+                m.volsync_stop(&spec.task_id).await;
+                let _ = m.backend.delete(&who, &created.name).await;
+                m.live.drivers.forget(&created.name).await;
                 return Err(e);
             }
         };
-        let mut env = spec.env.clone();
-        env.insert(
-            "MODAL_CONTAINER_ARGUMENTS_PATH".into(),
-            "/__modal/container-arguments.bin".into(),
-        );
-        let python = m.python_of(&spec.image);
-        let argv: Vec<String> = vec![
-            "python3".into(),
-            "/__modal/_cua_bridge.py".into(),
-            "--port".into(),
-            spec.server_port.to_string(),
-            "--".into(),
-            python,
-            "-m".into(),
-            "modal._container_entrypoint".into(),
-        ];
-        let (program, args, user, cwd) = crate::guest::as_user_in(
-            &driver,
-            "root",
-            argv[0].clone(),
-            argv[1..].to_vec(),
-            "/root".into(),
-        );
-        let mut cmd = cua_spacesd_client::Command::new(program)
-            .args(args)
-            .stdin(true);
-        for (k, v) in &env {
-            cmd = cmd.env(k, v);
-        }
-        if !user.is_empty() {
-            cmd = cmd.user(user);
-        }
-        if !cwd.is_empty() {
-            cmd = cmd.cwd(cwd);
-        }
-        let handle = client
-            .spawn(cmd)
-            .await
-            .map_err(|e| format!("starting the container runtime: {e}"))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         // The gateway as the container reaches it: through the bridge, to this API address.
         let api = spec.api_addr.clone();
-        let bridged = client.clone();
         tokio::spawn(async move {
-            let code = crate::modal::bridge::run(bridged, handle, api, logs).await;
+            let code = crate::modal::bridge::run(client, handle, api, logs).await;
             let _ = tx.send(code);
         });
         Ok(Box::new(SpaceContainer {
@@ -312,8 +309,9 @@ impl Modal {
         if self.cfg.dry_run_builds || self.cfg.skip_runtime_layer {
             return Ok(base.clone());
         }
+        // The script is part of what the layer contains.
         let hash = hex::encode(sha2::Sha256::digest(
-            format!("fnrt:{}:{image_hash}", crate::modal::CLIENT_VERSION).as_bytes(),
+            format!("fnrt:{INSTALL_RUNTIME}:{image_hash}").as_bytes(),
         ));
         let cp = format!("modal-fnrt-{}", &hash[..20]);
         let who = self.identity_of_key(key_id).await;
@@ -335,10 +333,9 @@ impl Modal {
         let sp = self
             .open_build_space(key_id, &format!("fnrt-{}", &hash[..16]), source)
             .await?;
-        let script = runtime_install_script(crate::modal::CLIENT_VERSION);
         let r = sp
             .run(
-                &["/bin/sh".into(), "-c".into(), script],
+                &["/bin/sh".into(), "-c".into(), INSTALL_RUNTIME.into()],
                 &BTreeMap::new(),
                 "/",
                 "root",
@@ -353,8 +350,9 @@ impl Modal {
                 tail.join("\n")
             ));
         }
-        sp.checkpoint_as(&cp).await?;
+        let saved = sp.checkpoint_as(&cp).await;
         sp.discard().await;
+        saved?;
         Ok(Built {
             checkpoint: Some(cp),
             image: None,
@@ -363,10 +361,13 @@ impl Modal {
     }
 }
 
-/// Makes `python` exist and installs the `modal` client into it.
-pub fn runtime_install_script(version: &str) -> String {
-    format!(
-        r#"set -e
+/// Makes `python` exist and installs the `modal` client into it, from
+/// `runtime.txt`: every wheel is downloaded and checked against its hash
+/// first, then pip installs from those files alone. In that second step pip
+/// keeps the image's own packages where they satisfy the client; installing
+/// the lock file itself would replace them with the pinned versions.
+const INSTALL_RUNTIME: &str = concat!(
+    r#"set -e
 if ! command -v python >/dev/null 2>&1; then
   if command -v python3 >/dev/null 2>&1; then ln -sf "$(command -v python3)" /usr/local/bin/python
   else echo "this image has no Python: use Image.debian_slim(), a python:* base or add_python=" >&2; exit 1; fi
@@ -374,11 +375,23 @@ fi
 if ! python -m pip --version >/dev/null 2>&1; then
   python -m ensurepip --upgrade >/dev/null 2>&1 || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pip >/dev/null)
 fi
-python -m pip install --quiet --disable-pip-version-check --break-system-packages "modal=={version}" 2>&1 || python -m pip install --quiet --disable-pip-version-check "modal=={version}"
+dir="$(mktemp -d "${TMPDIR:-/tmp}/cua-modal.XXXXXX")"
+trap 'rm -rf "${dir:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+cat >"$dir/runtime.txt" <<'CUA_MODAL_LOCK'
+"#,
+    include_str!("runtime.txt"),
+    r#"CUA_MODAL_LOCK
+# The image's pip settings may name an index; its constraints are not for these pins.
+PIP_CONSTRAINT= python -m pip download --quiet --disable-pip-version-check --no-input --no-deps \
+  --require-hashes --only-binary :all: --dest "$dir/wheels" -r "$dir/runtime.txt"
+case "$(python -m pip install --help)" in *--break-system-packages*) system=--break-system-packages ;; *) system= ;; esac
+# No pip settings here: they could add a source of unchecked packages.
+PIP_CONFIG_FILE=/dev/null python -m pip --isolated install --quiet --disable-pip-version-check --no-input $system \
+  --no-index --find-links "$dir/wheels" --only-binary :all: "$(sed -n 's/^\(modal==[^ ]*\).*/\1/p' "$dir/runtime.txt")"
 python -c "import modal; print('modal', modal.__version__)"
 "#
-    )
-}
+);
 
 // ---- the autoscaler ---------------------------------------------------------
 
@@ -390,6 +403,14 @@ fn scaledown() -> Duration {
             .unwrap_or(60),
     )
 }
+
+/// How long a container may take to end once asked: it hears of it within its
+/// 10 s poll, and its exit handlers have 30 s.
+const STOP_GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(60)
+};
 
 fn max_containers_default() -> u32 {
     std::env::var("CUA_MODAL_MAX_CONTAINERS")
@@ -413,7 +434,7 @@ pub async fn autoscaler(weak: Weak<Modal>) {
 impl Modal {
     async fn scale(self: &Arc<Self>) {
         let mut to_start: Vec<(String, u32)> = Vec::new();
-        let mut failed: Vec<(String, String)> = Vec::new();
+        let mut failed: Vec<(String, i32, String)> = Vec::new();
         let now = Instant::now();
         {
             let mut g = self.fns.lock().expect("fns");
@@ -438,6 +459,22 @@ impl Modal {
                     .map(|s| Duration::from_secs(u64::from(s)))
                     .unwrap_or_else(scaledown);
                 let q = g.queues.get_mut(&fid).expect("queue");
+                // A stopped App runs nothing more. (The one-use container of
+                // an image build ends with the build.)
+                let stopped = !def.is_builder_function
+                    && self
+                        .db
+                        .read(|d| d.apps.get(&f.app_id).is_some_and(|a| a.stopped));
+                if stopped {
+                    for c in q.containers.values_mut() {
+                        c.stop = true;
+                        c.terminate_on_cancel = true;
+                    }
+                    if !q.pending.is_empty() {
+                        failed.push((fid.clone(), 3, "the App was stopped".into()));
+                    }
+                    continue;
+                }
                 let running: usize = q.containers.values().map(|c| c.running_inputs).sum();
                 let demand = q.pending.len() + running;
                 let want = demand.div_ceil(per).max(min as usize).min(max as usize);
@@ -454,6 +491,8 @@ impl Modal {
                 {
                     failed.push((
                         fid.clone(),
+                        // INIT_FAILURE: no container got as far as running it.
+                        5,
                         q.last_error
                             .clone()
                             .unwrap_or_else(|| "the container did not start".into()),
@@ -519,8 +558,8 @@ impl Modal {
                 );
             }
         }
-        for (fid, msg) in failed {
-            self.fail_pending(&fid, &msg);
+        for (fid, status, msg) in failed {
+            self.fail_pending(&fid, status, &msg);
         }
         for (fid, n) in to_start {
             for _ in 0..n {
@@ -531,8 +570,8 @@ impl Modal {
         }
     }
 
-    /// Fails every waiting input of a function whose containers will not start.
-    fn fail_pending(self: &Arc<Self>, fid: &str, msg: &str) {
+    /// Ends every waiting input of a function that no container will run.
+    fn fail_pending(self: &Arc<Self>, fid: &str, status: i32, msg: &str) {
         let waiting: Vec<(String, String)> = {
             let mut g = self.fns.lock().expect("fns");
             g.queues
@@ -541,8 +580,7 @@ impl Modal {
                 .unwrap_or_default()
         };
         for (call, input) in waiting {
-            // INIT_FAILURE: the container never got as far as running the input.
-            self.finish_input(&call, &input, Self::failure_item(5, msg), false);
+            self.finish_input(&call, &input, Self::failure_item(status, msg), false);
         }
     }
 
@@ -585,9 +623,37 @@ impl Modal {
             );
         }
         self.fn_changed();
-        let code = handle.wait().await;
+        let code = tokio::select! {
+            code = handle.wait() => code,
+            _ = self.overstayed(&fid, &task_id) => {
+                tracing::warn!("compat: modal container {task_id} did not stop when asked; ending it");
+                None
+            }
+        };
         handle.kill().await;
         self.container_exited(&fid, &task_id, code);
+    }
+
+    /// Resolves when the container was asked to end [`STOP_GRACE`] ago and is
+    /// still there: code that ignores the request does not keep its Space.
+    async fn overstayed(&self, fid: &str, task_id: &str) {
+        let mut asked: Option<Instant> = None;
+        let mut rx = self.fn_events.subscribe();
+        loop {
+            let ending = {
+                let g = self.fns.lock().expect("fns");
+                g.queues
+                    .get(fid)
+                    .and_then(|q| q.containers.get(task_id))
+                    .is_none_or(|c| c.terminate_on_cancel || (c.stop && c.running_inputs == 0))
+            };
+            if !ending {
+                asked = None;
+            } else if asked.get_or_insert_with(Instant::now).elapsed() >= STOP_GRACE {
+                return;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), rx.changed()).await;
+        }
     }
 
     fn container_exited(self: &Arc<Self>, fid: &str, task_id: &str, code: Option<i32>) {
@@ -648,7 +714,7 @@ impl Modal {
         // Files of the function's mounts.
         let mut files = Vec::new();
         for mid in &def.mount_ids {
-            let Some(m) = self.db.read(|d| d.mounts.get(mid).cloned()) else {
+            let Some(m) = self.mount_of_key(&f.key_id, mid) else {
                 continue;
             };
             for file in &m.files {
@@ -668,7 +734,7 @@ impl Modal {
         }
         let mut env: BTreeMap<String, String> = image.env.clone();
         for sid in &def.secret_ids {
-            if let Some(s) = self.db.read(|d| d.secrets.get(sid).cloned()) {
+            if let Some(s) = self.secret_of_key(&f.key_id, sid) {
                 env.extend(s.env);
             }
         }
@@ -767,7 +833,7 @@ impl Modal {
             if !seen.insert(id.to_string()) {
                 return;
             }
-            objects.push(self.object_for(id));
+            objects.push(self.object_for(&f.key_id, id));
         };
         // What the client published for the App (`AppPublish`), else what
         // was created.
@@ -816,17 +882,22 @@ impl Modal {
         }
     }
 
-    pub fn object_for(&self, id: &str) -> pb::Object {
+    /// An object as `key_id` sees it: another key's has no metadata.
+    pub fn object_for(&self, key_id: &str, id: &str) -> pb::Object {
         use pb::object::HandleMetadataOneof as H;
         let handle = if id.starts_with("fu-") {
             self.function(id)
+                .filter(|f| f.key_id == key_id)
                 .map(|f| H::FunctionHandleMetadata(self.function_handle(&f)))
         } else if id.starts_with("cs-") {
             self.db
-                .read(|d| d.classes.get(id).cloned())
+                .read(|d| d.classes.get(id).filter(|c| c.key_id == key_id).cloned())
                 .map(|c| H::ClassHandleMetadata(self.class_handle(&c)))
         } else if id.starts_with("vo-") {
-            self.db.read(|d| d.volumes.get(id).cloned()).map(|v| {
+            let volume = self
+                .db
+                .read(|d| d.volumes.get(id).filter(|v| v.key_id == key_id).cloned());
+            volume.map(|v| {
                 H::VolumeMetadata(pb::VolumeMetadata {
                     version: pb::VolumeFsVersion::V1 as i32,
                     name: v.name.unwrap_or_default(),
@@ -998,5 +1069,67 @@ impl ContainerRuntime for LocalRuntime {
             child: tokio::sync::Mutex::new(child),
             dir,
         }))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod runtime_tests {
+    use super::INSTALL_RUNTIME;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Every package is at one exact version with a hash, dependencies too.
+    #[test]
+    fn the_runtime_is_locked() {
+        let lock = include_str!("runtime.txt").replace("\\\n", " ");
+        let reqs: Vec<&str> = lock.lines().filter(|l| !l.starts_with('#')).collect();
+        let client = format!("modal=={} ", crate::modal::CLIENT_VERSION);
+        assert_eq!(reqs.iter().filter(|r| r.starts_with(&client)).count(), 1);
+        for r in &reqs {
+            assert!(r.contains("==") && r.contains("--hash=sha256:"), "{r}");
+        }
+        // Linux takes no longer argument (MAX_ARG_STRLEN).
+        assert!(INSTALL_RUNTIME.len() < 128 * 1024);
+    }
+
+    /// Runs the script with a `python` that logs its arguments and whose
+    /// `pip download` ends with `download`: the log, and whether it passed.
+    fn install(download: i32) -> (bool, Vec<String>) {
+        let d = tempfile::tempdir().unwrap();
+        let (python, tmp) = (d.path().join("python"), d.path().join("tmp"));
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::write(
+            &python,
+            format!("#!/bin/sh\necho \"$*\" >>\"$LOG\"\ncase \"$*\" in *\" download \"*) exit {download} ;; esac\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = d.path().join("log");
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", INSTALL_RUNTIME])
+            .env("PATH", format!("{}:/usr/bin:/bin", d.path().display()))
+            .env("TMPDIR", &tmp)
+            .env("LOG", &log)
+            .output()
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        let log = std::fs::read_to_string(&log).unwrap();
+        (o.status.success(), log.lines().map(String::from).collect())
+    }
+
+    #[test]
+    fn only_checked_wheels_are_installed() {
+        let (ok, log) = install(0);
+        assert!(ok);
+        let at = |what: &str| log.iter().position(|l| l.contains(what)).unwrap();
+        let (download, last) = (at(" download "), at(" install --quiet"));
+        assert!(download < last);
+        assert!(log[download].contains("--require-hashes --only-binary :all:"));
+        assert!(log[last].contains("--no-index --find-links"));
+        assert!(log[last].ends_with(&format!("modal=={}", crate::modal::CLIENT_VERSION)));
+
+        // A hash that does not match ends it there.
+        let (ok, log) = install(1);
+        assert!(!ok);
+        assert!(log.last().unwrap().contains(" download "), "{log:?}");
     }
 }

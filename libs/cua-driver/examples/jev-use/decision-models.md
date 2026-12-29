@@ -1,7 +1,8 @@
 # Closed-candidate decision models
 
 The optional Python `choose_decision.py` interface lets an application choose
-between TypeSafe Jev and a local Cua-S1-4B model without giving either model
+between TypeSafe Jev, an OpenJev-compatible or nace.ai Drex endpoint, and a
+local Cua-S1-4B model without giving either model
 control of Cua Driver. It is an example-local integration, not a new Driver,
 MCP, or cross-language contract. The existing Python and TypeScript `jev-use`
 runners remain unchanged.
@@ -10,7 +11,9 @@ runners remain unchanged.
 
 The application observes through Driver, constructs an immutable candidate
 table, and sends only the goal, capture ID, typed visual regions, bounded
-history, and candidate IDs and descriptions to a decision model. The model
+history, and candidate IDs and descriptions to a decision model. The only
+exceptions are the capture's screenshot, which multimodal S1 reads locally and
+Drex receives only when the caller passes `--screenshot` explicitly. The model
 returns a score for each supplied ID. The adapter rejects missing, extra,
 non-finite, out-of-range, or non-normalized scores, then returns one of four
 outcomes: `selected`, `reobserve`, `abstain`, or `error`.
@@ -104,6 +107,55 @@ without retry, and pre-transport request/credential refusals. These prove the
 decision boundary only: the responder is not an external OpenJev service, and
 no Driver binary, browser action, native effect, or speedup is qualified.
 
+### nace.ai Drex
+
+`--model drex` scores the same bounded request through nace.ai's Drex models,
+which serve the System One request and response over plain HTTP. The body
+matches the TypeSafe Jev path: `state.observation` is the JSON text of the
+provider observation (typed regions, history, and for v2 the native elements,
+candidate sources, and progress), and one `choice` question carries the goal
+and the caller-supplied candidate criteria. It needs no SDK; the adapter reuses
+the OpenJev HTTP transport, so redirects, oversized responses, timeouts, and
+malformed decisions fail closed the same way, and the shared validator still
+owns candidate-set, probability-mass, argmax, and selection checks.
+
+```bash
+export NACE_API_KEY=...
+uv run --frozen python/choose_decision.py --model drex \
+  < fixtures/jev-choice-request-v1.json
+```
+
+`NACE_API_KEY` is required and is sent only as a bearer token over HTTPS.
+`DREX_BASE_URL` defaults to `https://console.nace.ai` (a full
+`.../v1/systemone` URL is also accepted), `DREX_MODEL` to `drex-max`, and
+`DREX_TIMEOUT_MS` to 30000, bounded to 100–60000 ms. A missing key or a
+non-HTTPS endpoint stops the CLI with `Drex setup failed` and no JSON response.
+
+Drex Max also reads images. Screenshot pixels leave the machine only when you
+ask for them: pass the capture's image with `--screenshot <png>` and
+`--screenshot-capture-id <capture_id>`, and the adapter sends it as a base64
+data URL in the top-level `images` array. Without both flags the request
+carries no pixels. A capture ID that differs from the request's returns
+`error` before any request is sent; as with multimodal S1, the adapter checks
+the identity but cannot authenticate the image contents. Send only screenshots
+you intend to share with that service, and keep `NACE_API_KEY` out of CI.
+`verify_decision_cli.py --model drex` accepts the same pair and never fills in
+the capture ID for you; it must equal the fixture's.
+
+TypeScript callers use `typescript/drex_model.ts`: `chooseBoundedWithDrex` is
+the twin of `chooseBoundedWithTypeSafe`, and `DrexDecisionModel` scores a
+`cua.jev_choice_request_v1|v2` request. Both languages build byte-identical
+bodies, recorded in `fixtures/drex-systemone-request-golden-v1.json`. The
+focused suites run with no credential or network:
+
+```bash
+python -m unittest discover -s python/tests -p test_drex_model.py -v
+node --import tsx --test typescript/drex_model.test.ts
+```
+
+These prove the request and response boundary only; they do not call the Drex
+service or qualify its decision quality.
+
 ## Run a bounded request
 
 The deterministic mock requires no model weights or credential:
@@ -115,7 +167,8 @@ uv run --frozen python/choose_decision.py --model mock \
 
 To verify the expected fixture choice without printing the full response, run
 `uv run --frozen verify_decision_cli.py --model mock`. The same verifier accepts
-`--model jev` or `--model s1` after configuring that provider. It checks the
+`--model jev`, `--model openjev`, `--model drex`, or `--model s1` after
+configuring that provider. It checks the
 response schema, capture ID, complete candidate set, and selected ID. It does
 not dispatch a Driver action or prove live desktop behavior.
 

@@ -6,12 +6,8 @@
 #
 #   GH_TOKEN=<contents:write on trycua/cloud> request_staging_smoke.sh <component> <sha>
 #
-# Fails (its job, not the release: publishing waits on the staging gate,
-# not on this job) when the dispatch cannot be sent, so a release app that
-# cannot reach trycua/cloud shows as a red job instead of a warning nobody
-# reads. The gate then waits for the smoke trycua/cloud's own tag poller
-# starts, or one started by hand
-# (gh workflow run spaces-staging-smoke.yml -R trycua/cloud ...).
+# Dispatch errors fail the request job. Driver requires its success before
+# the one-shot gate. Spaces can also receive a smoke from the cloud poller.
 set -uo pipefail
 
 component="${1:?component}"

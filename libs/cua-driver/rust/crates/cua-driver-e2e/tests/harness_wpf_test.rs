@@ -26,8 +26,8 @@
 //! Tests are `#[ignore]` so they don't run in plain `cargo test`. The
 //! sandbox runner unignores them explicitly via the `--ignored` arg.
 //!
-//! **Foreground-lock caveat:** a handful of these tests (`double_click`,
-//! `right_click`, `type_text`) rely on `delivery_mode:"foreground"` to reach
+//! **Foreground-lock caveat:** a handful of these tests (double clicks,
+//! right clicks, `type_text`) rely on `delivery_mode:"foreground"` to reach
 //! WPF's input chain reliably. Windows' system-wide foreground-lock
 //! kicks in after ~30s with no real user input — once that happens,
 //! `SetForegroundWindow` is denied for non-UIAccess processes and the
@@ -57,6 +57,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_MINIMIZE,
     WS_EX_TOPMOST,
 };
+
+#[path = "support/pixels.rs"]
+mod pixels;
+use pixels::{pixel_frame, window_bounds};
+use pointer::snapshot;
+#[path = "support/pointer.rs"]
+mod pointer;
 
 #[path = "support/foreground_text_oracle.rs"]
 mod foreground_text_oracle;
@@ -117,30 +124,11 @@ fn launch_harness_with_state_file(
 // Get a UIA snapshot's flat element list — used to assert AutomationIds
 // exist in the tree without depending on tree-walk order, and to read the
 // harness's marker/status text.
-fn snapshot(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
-    driver.call(
-        "get_window_state",
-        serde_json::json!({
-            "pid": pid as i64,
-            "window_id": window_id,
-            "capture_mode": "ax"
-        }),
-    )
-}
 
 fn element_token_by_id(snapshot: &ToolResponse, identifier: &str) -> String {
     let index = ax::element_index_by_id(snapshot.tree_text(), identifier)
         .unwrap_or_else(|| panic!("{identifier} element_index not found"));
-    snapshot.structured()["elements"]
-        .as_array()
-        .and_then(|elements| {
-            elements
-                .iter()
-                .find(|element| element["element_index"].as_u64() == Some(index))
-        })
-        .and_then(|element| element["element_token"].as_str())
-        .unwrap_or_else(|| panic!("{identifier} element_token not found"))
-        .to_owned()
+    snapshot.element_token(index).to_owned()
 }
 
 fn snapshot_lines_containing(text: &str, needles: &[&str]) -> String {
@@ -167,80 +155,9 @@ fn fixture_state_line<'a>(text: &'a str, marker: &str) -> &'a str {
         .unwrap_or_else(|| panic!("fixture state marker {marker:?} missing from snapshot"))
 }
 
-fn window_bounds(driver: &mut McpDriver, pid: u32, wid: u64) -> (f64, f64, f64, f64) {
-    let response = driver.call("list_windows", serde_json::json!({ "pid": pid as i64 }));
-    let window = response.structured()["windows"]
-        .as_array()
-        .and_then(|windows| {
-            windows
-                .iter()
-                .find(|window| window["window_id"].as_u64() == Some(wid))
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "WPF window {wid} is missing from list_windows: {}",
-                response.text()
-            )
-        });
-    let bounds = &window["bounds"];
-    (
-        bounds["x"].as_f64().expect("WPF window bounds need x"),
-        bounds["y"].as_f64().expect("WPF window bounds need y"),
-        bounds["width"]
-            .as_f64()
-            .expect("WPF window bounds need width"),
-        bounds["height"]
-            .as_f64()
-            .expect("WPF window bounds need height"),
-    )
-}
-
 fn pixel_center(state: &ToolResponse, target_id: &str, window: (f64, f64, f64, f64)) -> (f64, f64) {
     let (x, y, width, height) = pixel_frame(state, target_id, window);
     (x + width / 2.0, y + height / 2.0)
-}
-
-fn pixel_frame(
-    state: &ToolResponse,
-    target_id: &str,
-    window: (f64, f64, f64, f64),
-) -> (f64, f64, f64, f64) {
-    let target_index = ax::element_index_by_id(state.text(), target_id)
-        .unwrap_or_else(|| panic!("missing PX target {target_id:?}: {}", state.text()));
-    let elements = state.structured()["elements"]
-        .as_array()
-        .expect("PX targeting requires structured elements");
-    let target = elements
-        .iter()
-        .find(|element| element["element_index"].as_u64() == Some(target_index))
-        .and_then(|element| element["frame"].as_object())
-        .unwrap_or_else(|| panic!("element [{target_index}] has no structured frame"));
-    let target_w = target["w"].as_f64().unwrap_or(0.0);
-    let target_h = target["h"].as_f64().unwrap_or(0.0);
-    let (window_x, window_y, window_w, window_h) = window;
-    assert!(
-        target_w > 0.0 && target_h > 0.0 && window_w > 0.0 && window_h > 0.0,
-        "WPF PX target and window need positive geometry: target={target:?}, window={window:?}"
-    );
-    let screenshot_w = state.structured()["screenshot_width"]
-        .as_f64()
-        .expect("PX targeting requires screenshot_width");
-    let screenshot_h = state.structured()["screenshot_height"]
-        .as_f64()
-        .expect("PX targeting requires screenshot_height");
-    let scale_x = screenshot_w / window_w;
-    let scale_y = screenshot_h / window_h;
-    let x = (target["x"].as_f64().unwrap_or(0.0) + target_w / 2.0 - window_x) * scale_x;
-    let y = (target["y"].as_f64().unwrap_or(0.0) + target_h / 2.0 - window_y) * scale_y;
-    let width = target_w * scale_x;
-    let height = target_h * scale_y;
-    let x = x - width / 2.0;
-    let y = y - height / 2.0;
-    assert!(
-        x >= 0.0 && x + width <= screenshot_w && y >= 0.0 && y + height <= screenshot_h,
-        "WPF PX target frame ({x:.1}, {y:.1}, {width:.1}, {height:.1}) is outside the capture ({screenshot_w:.1}x{screenshot_h:.1})"
-    );
-    (x, y, width, height)
 }
 
 fn wait_for_fixture_file_text(path: &std::path::Path, id: &str, expected: &str) {
@@ -310,119 +227,8 @@ fn harness_wpf_smoke() {
 #[ignore]
 fn harness_wpf_query_projects_structured_elements() {
     run_case(
-        native_readonly_case(
-            "wpf",
-            "query_projection",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, wid, driver| {
-            let response = driver.call(
-                "get_window_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "query": "btn-increment",
-                    "include_screenshot": false
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "query snapshot failed: {}",
-                response.text()
-            );
-            let total = response.structured()["total_element_count"]
-                .as_u64()
-                .expect("total_element_count");
-            let returned = response.structured()["returned_element_count"]
-                .as_u64()
-                .expect("returned_element_count");
-            let elements = response.structured()["elements"]
-                .as_array()
-                .expect("projected elements");
-            assert_eq!(returned as usize, elements.len());
-            assert!(
-                returned < total,
-                "query did not compact {returned}/{total} elements"
-            );
-            assert_eq!(
-                response.structured()["elements_complete"].as_bool(),
-                Some(true),
-                "query projection must preserve the complete underlying UIA snapshot"
-            );
-            let _ = element_token_by_id(&response, "btn-increment");
-
-            let bounded = driver.call(
-                "get_window_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "max_elements": 1,
-                    "include_screenshot": false
-                }),
-            );
-            assert!(
-                !bounded.is_error(),
-                "bounded snapshot failed: {}",
-                bounded.text()
-            );
-            assert_eq!(
-                bounded.structured()["elements_complete"].as_bool(),
-                Some(false),
-                "a bound that skips the WPF root's descendants must report an incomplete snapshot"
-            );
-
-            let shallow = driver.call(
-                "get_window_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "max_depth": 1,
-                    "include_screenshot": false
-                }),
-            );
-            assert!(
-                !shallow.is_error(),
-                "depth-bounded snapshot failed: {}",
-                shallow.text()
-            );
-            assert_eq!(
-                shallow.structured()["elements_complete"].as_bool(),
-                Some(false),
-                "a depth bound that skips WPF descendants must report an incomplete snapshot"
-            );
-
-            let verified = driver.call(
-                "verify_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "expect": [{"element": {
-                        "selector": {"label_contains": "__cua_missing_completeness_probe__"},
-                        "exists": true
-                    }}],
-                    "timeout_ms": 0,
-                    "stable_samples": 1,
-                    "include_screenshot": false
-                }),
-            );
-            assert!(
-                !verified.is_error(),
-                "verification failed: {}",
-                verified.text()
-            );
-            assert_eq!(
-                verified.structured()["status"],
-                "unknown",
-                "a structured projection that omits display-only nodes cannot prove absence"
-            );
-            assert_eq!(
-                verified.structured()["predicates"][0]["unknown_reason"],
-                "observation_unavailable"
-            );
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
+        pointer::tree_case("wpf", "query_projection"),
+        pointer::query_projection,
     );
 }
 
@@ -430,33 +236,8 @@ fn harness_wpf_query_projects_structured_elements() {
 #[ignore]
 fn harness_wpf_stale_element_token_fails_closed() {
     run_case(
-        native_readonly_case(
-            "wpf",
-            "stale_element_token",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, wid, driver| {
-            let first = snapshot(driver, pid, wid);
-            let token = element_token_by_id(&first, "btn-increment");
-            let _newer = snapshot(driver, pid, wid);
-            let refused = driver.call(
-                "click",
-                serde_json::json!({"pid": pid as i64, "element_token": token}),
-            );
-            assert!(
-                refused.is_error(),
-                "stale token was accepted: {}",
-                refused.text()
-            );
-            assert_eq!(
-                refused.structured()["refusal"]["code"].as_str(),
-                Some("stale_element_token")
-            );
-            assert!(snapshot(driver, pid, wid).tree_text().contains("counter=0"));
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
+        pointer::tree_case("wpf", "stale_element_token"),
+        pointer::stale_element_token,
     );
 }
 
@@ -740,94 +521,10 @@ fn harness_wpf_left_click_px_background() {
             .expect("main window");
         wait_for_fixture_file_text(&state_path, "lbl-click-count", "clicks=0");
 
-        let config = driver.call(
-            "set_config",
-            serde_json::json!({"max_image_dimension": 200}),
-        );
-        assert!(
-            !config.is_error(),
-            "small capture config: {}",
-            config.text()
-        );
         let bounds = window_bounds(&mut driver, pid, wid);
-        let ready_state = snapshot(&mut driver, pid, wid);
-        let (x, y) = pixel_center(&ready_state, "border-click-target", bounds);
-        let zoom = driver.call(
-            "zoom",
-            serde_json::json!({
-                "pid": pid as i64, "window_id": wid,
-                "x1": x - 5.0, "y1": y - 5.0, "x2": x + 5.0, "y2": y + 5.0
-            }),
-        );
-        assert!(
-            !zoom.is_error(),
-            "create owned zoom context: {}",
-            zoom.text()
-        );
-        let small_width = ready_state.structured()["screenshot_width"]
-            .as_u64()
-            .expect("small screenshot width");
-        let mut observer = driver
-            .spawn_peer_unrecorded()
-            .expect("start independent capture client on the same daemon");
-        let config = observer.call("set_config", serde_json::json!({"max_image_dimension": 0}));
-        assert!(
-            !config.is_error(),
-            "native capture config: {}",
-            config.text()
-        );
-        let other = snapshot(&mut observer, pid, wid);
-        assert!(
-            other.structured()["screenshot_width"]
-                .as_u64()
-                .expect("native screenshot width")
-                > small_width
-        );
-        // Snapshots belong to the session that read them, so the driver's own
-        // frame and zoom stay valid after another client reads the window. A
-        // third client that never read it holds no frame and must be refused.
-        let mut stranger = driver
-            .spawn_peer_unrecorded()
-            .expect("start a client that has not read the window");
-        for (tool, args) in [
-            (
-                "double_click",
-                serde_json::json!({"pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
-            ),
-            (
-                "right_click",
-                serde_json::json!({"pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
-            ),
-            (
-                "drag",
-                serde_json::json!({"pid":pid as i64,"window_id":wid,"from_x":x,"from_y":y,"to_x":x+1.0,"to_y":y+1.0,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
-            ),
-        ] {
-            let stale = stranger.call(tool, args);
-            assert_eq!(stale.structured()["code"], "screenshot_context_missing");
-        }
-        for (tool, args) in [
-            (
-                "click",
-                serde_json::json!({"pid":pid as i64,"window_id":wid,"x":1.0,"y":1.0,"from_zoom":true,"delivery_mode":"foreground"}),
-            ),
-            (
-                "drag",
-                serde_json::json!({"pid":pid as i64,"window_id":wid,"from_x":1.0,"from_y":1.0,"to_x":2.0,"to_y":2.0,"from_zoom":true,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
-            ),
-        ] {
-            let stale = stranger.call(tool, args);
-            assert_eq!(stale.structured()["code"], "zoom_context_missing");
-        }
-        let stale = stranger.call(
-            "click",
-            serde_json::json!({
-                "pid": pid as i64, "window_id": wid,
-                "x": x, "y": y, "delivery_mode": "foreground"
-            }),
-        );
-        assert_eq!(stale.structured()["code"], "screenshot_context_missing");
-
+        let _observer = pointer::check_peers(&mut driver, pid, wid, "foreground", |_, s| {
+            pixel_frame(s, "border-click-target", bounds)
+        });
         let ready_state = snapshot(&mut driver, pid, wid);
         let (x, y) = pixel_center(&ready_state, "border-click-target", bounds);
         let geometry_probe = driver.call(
@@ -1175,6 +872,72 @@ fn harness_wpf_deferred_type_text_requires_fresh_snapshot_before_retry() {
     );
 }
 
+#[test]
+#[ignore]
+fn harness_wpf_type_text_refuses_to_replace_an_unreadable_value() {
+    let case = background_case("unreadable-value-type-text", DriverRoute::UiaValue)
+        .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
+    let cell_id = case.cell_id.clone();
+
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("create WPF fixture state directory");
+        let state_path = state_dir.path().join("state.json");
+        let mut driver = McpDriver::spawn_named(&cell_id)
+            .expect("required source-built Windows driver did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+        let pid = launch_harness_with_state_file(&mut driver, Some(&state_path))
+            .expect("required WPF harness did not launch");
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WPF")
+            .expect("main window");
+        assert_eq!(stable_text(&state_path, "txt-unreadable-input"), "prefill-");
+
+        let snap = snapshot(&mut driver, pid, wid);
+        let idx = ax::element_index_by_id(snap.text(), "txt-unreadable-input")
+            .expect("txt-unreadable-input not in snapshot");
+        let (response, mut passed) = observe_background(&mut driver, pid, wid, |driver| {
+            driver.call(
+                "type_text",
+                serde_json::json!({
+                    "pid": pid as i64,
+                    "window_id": wid,
+                    "element_token": snap.element_token(idx),
+                    "text": "typed",
+                    "delivery_mode": "background"
+                }),
+            )
+        });
+        println!("type_text: {}", response.text());
+        assert_eq!(
+            stable_text(&state_path, "txt-unreadable-input"),
+            "prefill-",
+            "type_text rewrote a field whose value it could not read: {}",
+            response.text()
+        );
+        assert!(
+            response.is_error(),
+            "type_text reported a write it could not make: {}",
+            response.text()
+        );
+        assert_eq!(
+            response.structured()["code"].as_str(),
+            Some("background_unavailable"),
+            "type_text returned the wrong refusal: {}",
+            response.text()
+        );
+
+        passed.push(OracleKind::FixtureState);
+        passed.sort();
+        passed.dedup();
+        Observation::refused(
+            RefusalCode::BackgroundUnavailable,
+            passed,
+            response.text(),
+            Evidence::default(),
+        )
+    });
+}
+
 // In test-batch mode (many harnesses launched/killed in sequence) the WPF
 // window's input pump occasionally misses background PostMessage events —
 // reproducibly passes in isolation, intermittently fails in batch.
@@ -1225,8 +988,9 @@ fn harness_wpf_right_click() {
                         args["y"] = serde_json::json!(y);
                     }
 
+                    args["button"] = serde_json::json!("right");
                     if click_count == 1 {
-                        let refused = driver.call("right_click", args.clone());
+                        let refused = driver.call("click", args.clone());
                         assert_eq!(
                             refused.structured()["code"],
                             "background_unavailable",
@@ -1258,7 +1022,7 @@ fn harness_wpf_right_click() {
                     let mut cursor_before = POINT::default();
                     unsafe { GetCursorPos(&mut cursor_before) }.expect("read cursor before click");
                     args["delivery_mode"] = serde_json::json!("foreground");
-                    let response = driver.call("right_click", args);
+                    let response = driver.call("click", args);
                     assert!(
                         !response.is_error(),
                         "foreground right-click failed: {}",
@@ -1311,8 +1075,8 @@ fn harness_wpf_double_click() {
             // PostMessage WM_LBUTTONDOWN ×2 doesn't always reach WPF's
             // MouseDoubleClick / ClickCount=2 path under test-batch load.
             let resp = driver.call(
-                "double_click",
-                serde_json::json!({
+                "click",
+                serde_json::json!({"count":2,
                     "pid": pid as i64, "window_id": wid, "element_token": snap.element_token(idx),
                     "delivery_mode": "foreground"
                 }),
@@ -1520,6 +1284,117 @@ fn harness_winforms_background_windowless_key_refuses_without_focus() {
             response.text(),
             Evidence::default(),
         )
+    });
+}
+
+#[test]
+#[ignore]
+fn harness_winforms_background_element_text_reaches_exact_control() {
+    // #6104: element-addressed background text that falls back to posted
+    // WM_CHAR must reach the element's own HWND, not the thread's focused
+    // control (the decoy here) or the frame when nothing is focused.
+    let case = native_background_case(
+        "winforms",
+        "type_text",
+        Targeting::Ax,
+        DriverRoute::PostMessage,
+    );
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let token = element_token_by_id(&snap, "char-target");
+        let (response, passed) = observe_background(driver, pid, wid, |driver| {
+            let before = keyboard_fixture_state(state_path);
+            let response = driver.call(
+                "type_text",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": token,
+                    "text": "Ab1", "delivery_mode": "background"
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "native background text: {}",
+                response.text()
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let state = keyboard_fixture_state(state_path);
+                if state["char_target_chars"] == "Ab1" {
+                    println!("native background text before={before} after={state}");
+                    assert_eq!(state["decoy_chars"], before["decoy_chars"]);
+                    assert_eq!(state["decoy_text"], before["decoy_text"]);
+                    assert_eq!(state["focus_changes"], before["focus_changes"]);
+                    assert_eq!(state["decoy_focused"], before["decoy_focused"]);
+                    assert_eq!(
+                        state["activations"], before["activations"],
+                        "target activated during background text"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "text did not reach exact native control: {state}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            response
+        });
+        assert_eq!(response.structured()["route"], "synthetic_events");
+        delivered_with_fixture_state(passed)
+    });
+}
+
+#[test]
+#[ignore]
+fn harness_winforms_background_list_item_click_selects() {
+    let mut case = native_background_case(
+        "winforms",
+        "left_click",
+        Targeting::Ax,
+        DriverRoute::UiaSelection,
+    );
+    case.cell_id = "windows-winforms-list-item-left-click-ax-background".into();
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let index = ax::element_index_containing(snap.text(), "\"List bravo\"")
+            .unwrap_or_else(|| panic!("list item not in snapshot: {}", snap.text()));
+        let (_, passed) = observe_background(driver, pid, wid, |driver| {
+            let before = keyboard_fixture_state(state_path);
+            assert_eq!(before["list_selected"], "", "list starts with a selection");
+            let response = driver.call(
+                "click",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": snap.element_token(index),
+                    "delivery_mode": "background"
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "background list item click: {}",
+                response.text()
+            );
+            assert!(
+                response.text().contains("SelectionItem.Select"),
+                "list item click took another route: {}",
+                response.text()
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let state = keyboard_fixture_state(state_path);
+                if state["list_selected"] == "List bravo" {
+                    assert_eq!(state["activations"], before["activations"]);
+                    assert_eq!(state["decoy_focused"], before["decoy_focused"]);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "list item click did not select the item: {state}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            response
+        });
+        delivered_with_fixture_state(passed)
     });
 }
 
@@ -1816,7 +1691,7 @@ fn harness_wpf_modal_messagebox() {
             let modal_snap = driver.call(
                 "get_window_state",
                 serde_json::json!({
-                    "pid": pid as i64, "window_id": modal_wid, "capture_mode": "ax"
+                    "pid": pid as i64, "window_id": modal_wid
                 }),
             );
             let modal_text = modal_snap.text();
@@ -1903,7 +1778,7 @@ fn harness_wpf_owned_popup() {
             let owned_snap = driver.call(
                 "get_window_state",
                 serde_json::json!({
-                    "pid": pid as i64, "window_id": owned_wid, "capture_mode": "ax"
+                    "pid": pid as i64, "window_id": owned_wid
                 }),
             );
             let owned_text = owned_snap.text();
@@ -1969,7 +1844,7 @@ fn harness_wpf_layered_popup_capture() {
             let cap = driver.call(
                 "get_window_state",
                 serde_json::json!({
-                    "pid": pid as i64, "window_id": layered_wid, "capture_mode": "vision"
+                    "pid": pid as i64, "window_id": layered_wid
                 }),
             );
             let img_b64 = cap.raw["result"]["content"]
@@ -2222,7 +2097,7 @@ fn harness_wpf_slider_drag_foreground_under_topmost_cover_refuses_without_leak()
     // A foreground drag is coordinate-routed SendInput, so Windows delivers it
     // to whatever window owns the start point. Cover the harness with an
     // always-on-top sentinel: activating the harness cannot bring it above
-    // that cover, so the drag must refuse with foreground_unavailable before
+    // that cover, so the drag must refuse with target_occluded before
     // the button goes down. Previously the z-order-only raise could fail and
     // the whole stroke landed in the cover while the tool reported "Sent drag".
     let mut case = native_foreground_case(
@@ -2231,7 +2106,7 @@ fn harness_wpf_slider_drag_foreground_under_topmost_cover_refuses_without_leak()
         Targeting::Px,
         DriverRoute::WindowsSendInput,
     )
-    .expecting_refusal(vec![RefusalCode::ForegroundUnavailable]);
+    .expecting_refusal(vec![RefusalCode::TargetOccluded]);
     case.oracles.push(OracleKind::NoLeakedInput);
     case.oracles.sort();
     case.oracles.dedup();
@@ -2306,7 +2181,7 @@ fn harness_wpf_slider_drag_foreground_under_topmost_cover_refuses_without_leak()
         );
         assert_eq!(
             response.structured()["code"].as_str(),
-            Some("foreground_unavailable"),
+            Some("target_occluded"),
             "foreground drag under a topmost cover returned the wrong refusal: {}",
             response.text()
         );
@@ -2323,7 +2198,7 @@ fn harness_wpf_slider_drag_foreground_under_topmost_cover_refuses_without_leak()
             passed.push(OracleKind::NoLeakedInput);
         }
         Observation::refused(
-            RefusalCode::ForegroundUnavailable,
+            RefusalCode::TargetOccluded,
             passed,
             response.text(),
             Evidence::default(),
@@ -2391,6 +2266,18 @@ fn harness_wpf_checkbox_toggle() {
             let snap = snapshot(driver, pid, wid);
             let idx =
                 ax::element_index_by_id(snap.text(), "chk-agreed").expect("chk-agreed missing");
+            // The Markdown row carries the toggle state next to the ID (#6385).
+            let chk_row = |text: &str| {
+                text.lines()
+                    .find(|l| l.contains("id=chk-agreed"))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let before = chk_row(snap.text());
+            assert!(
+                before.contains("selected=false"),
+                "unchecked chk-agreed row lacks selected=false: {before}"
+            );
             // CheckBox exposes UIA TogglePattern (actions=[toggle]), not Invoke.
             // cua-driver's click tool tries UIA Invoke first; for elements that
             // don't support it the PostMessage fallback path runs. Use
@@ -2414,6 +2301,11 @@ fn harness_wpf_checkbox_toggle() {
                     .filter(|l| l.contains("agreed="))
                     .collect::<Vec<_>>()
                     .join(" / ")
+            );
+            let after = chk_row(post.text());
+            assert!(
+                after.contains("selected=true"),
+                "checked chk-agreed row lacks selected=true: {after}"
             );
             println!("✅ harness_wpf_checkbox_toggle: agreed=True");
             Vec::new()
@@ -2699,6 +2591,46 @@ fn harness_wpf_invoke_menu_live_path() {
                     .join(" / ")
             );
             println!("✅ harness_wpf_invoke_menu_live_path: menu_action=window_arrange_left");
+            Vec::new()
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_wpf_drag_path_px_foreground() {
+    run_foreground_case(
+        "drag_path",
+        Targeting::Px,
+        DriverRoute::WindowsSendInput,
+        Vec::new(),
+        |pid, wid, driver| {
+            focus_harness(driver, pid, wid);
+            pointer::stroke(driver, pid, wid, |d, s| {
+                pixel_frame(s, "sld-value", window_bounds(d, pid, wid))
+            });
+            Vec::new()
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_wpf_region_click_px_foreground() {
+    run_foreground_case(
+        "region_click",
+        Targeting::Px,
+        DriverRoute::WindowsSendInput,
+        Vec::new(),
+        |pid, wid, driver| {
+            focus_harness(driver, pid, wid);
+            pointer::crop_click(
+                driver,
+                pid,
+                wid,
+                |d, s| pixel_frame(s, "border-click-target", window_bounds(d, pid, wid)),
+                "clicks=1",
+            );
             Vec::new()
         },
     );

@@ -83,6 +83,7 @@ fn qemu_sandbox(l: &Layout, name: &str, backing: &Path) {
         qmp_socket: None,
         vnc_password: None,
         pid: None,
+        process_id: None,
         accel: String::new(),
         ssh: None,
         restrict_network: false,
@@ -107,6 +108,7 @@ fn qemu_sandbox(l: &Layout, name: &str, backing: &Path) {
         pinned: false,
         bulk: false,
         tpm: false,
+        create_id: None,
     };
     std::fs::write(dir.join("state.json"), serde_json::to_vec(&st).unwrap()).unwrap();
 }
@@ -256,6 +258,90 @@ async fn orphans_go_and_in_progress_downloads_stay() {
     assert!(locked.exists() && live.exists());
 }
 
+/// A golden snapshot, a layer in use, one nothing uses.
+fn vm_disks(l: &Layout) -> (PathBuf, PathBuf, PathBuf) {
+    let golden = l.qemu().join("_golden/key");
+    let layers = l.qemu().join("_layers");
+    std::fs::create_dir_all(&golden).unwrap();
+    std::fs::create_dir_all(&layers).unwrap();
+    let used = layers.join("used.qcow2");
+    let unused = layers.join("unused.qcow2");
+    for disk in [&golden.join("disk.qcow2"), &used, &unused] {
+        cua_disk::qcow2::write_header(disk, None).unwrap();
+        mark_used_at(disk, days_ago(30));
+    }
+    mark_used_at(&golden, days_ago(30));
+    (golden, used, unused)
+}
+
+/// What an entry that cannot be read needs is unknown: nothing its disk may
+/// sit on is reported as reclaimable, or removed.
+#[tokio::test]
+async fn an_unreadable_vm_keeps_every_layer_golden_and_cached_disk() {
+    let d = tempfile::tempdir().unwrap();
+    let l = Layout::new(d.path());
+    let (golden, used, unused) = vm_disks(&l);
+    let cached = cached_disk(&l, "aaa", 1, days_ago(30));
+    qemu_sandbox(&l, "on-layer", &used);
+    qemu_sandbox(&l, "on-cached", &cached.join("disk.qcow2"));
+    qemu_sandbox(&l, "on-golden", &golden.join("disk.qcow2"));
+    let s = Scanner::new(l.clone(), config(Budget::Off), None, None);
+    for name in ["on-layer", "on-cached", "on-golden"] {
+        let state = l.qemu().join(name).join("state.json");
+        let whole = std::fs::read(&state).unwrap();
+        // Of a later version: a kind of entry this one does not know.
+        let mut later: serde_json::Value = serde_json::from_slice(&whole).unwrap();
+        later["kind"] = "later".into();
+        let later = serde_json::to_vec(&later).unwrap();
+        for bad in [&whole[..whole.len() / 2], &b""[..], &later[..]] {
+            std::fs::write(&state, bad).unwrap();
+            let r = s.scan_at(now()).await;
+            assert!(
+                r.items.iter().all(|i| !i.orphan && !i.evictable),
+                "{:?}",
+                r.items
+            );
+            assert!(r.notes.iter().any(|n| n.contains("state.json")));
+            for dry_run in [true, false] {
+                let g = collect(&s, opts(Some(Budget::Bytes(0)), true, dry_run)).await;
+                assert!(g.removed.is_empty(), "{:?}", g.removed);
+                assert_eq!(g.freed, 0);
+                assert!(g.notes.iter().any(|n| n.contains("layers are kept")));
+            }
+            assert!(golden.exists() && used.exists() && unused.exists() && cached.exists());
+        }
+        std::fs::write(&state, whole).unwrap();
+    }
+    // All readable again: only what nothing uses goes.
+    let g = collect(&s, opts(Some(Budget::Bytes(0)), true, false)).await;
+    assert_eq!(g.removed.len(), 1);
+    assert!(g.removed[0].item.kind == "qemu-layer" && g.removed[0].error.is_none());
+    assert!(golden.exists() && used.exists() && !unused.exists() && cached.exists());
+}
+
+/// A checkpoint, freeze or fork (here: in another process) holds the lock
+/// from before its layer exists until a state names it.
+#[tokio::test]
+async fn a_layer_in_the_making_is_neither_reported_nor_removed() {
+    let d = tempfile::tempdir().unwrap();
+    let l = Layout::new(d.path());
+    let (golden, making, unused) = vm_disks(&l);
+    let lock = std::fs::File::create(l.qemu().join("_golden.lock")).unwrap();
+    lock.lock_shared().unwrap();
+    let s = Scanner::new(l.clone(), config(Budget::Off), None, None);
+    for dry_run in [true, false] {
+        let g = collect(&s, opts(None, true, dry_run)).await;
+        assert!(g.removed.iter().all(|r| r.item.kind != "qemu-layer"));
+        assert!(g.notes.iter().any(|n| n.contains("being created")));
+    }
+    assert!(golden.exists(), "the disk may be layered on it");
+    assert!(making.exists() && unused.exists());
+    qemu_sandbox(&l, "dev", &making);
+    lock.unlock().unwrap();
+    collect(&s, opts(None, false, false)).await;
+    assert!(making.exists() && !unused.exists());
+}
+
 /// QEMU warm-start memory snapshots (`_golden/<key>/`) are cache: counted
 /// against the budget and evicted oldest first, but never one a sandbox's
 /// disk is backed by, and never by a plain (budget-less) collection.
@@ -371,6 +457,74 @@ fn image(
         size,
         created,
     }
+}
+
+#[tokio::test]
+async fn switching_to_builtin_preserves_and_prunes_desktop_images_on_their_own_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path());
+    let home = cua_vmm::container::home_tag_for(dir.path());
+    let legacy = cua_vmm::container::ledger::PullLedger::new(layout.docker_pulls());
+    let system = legacy.clone().desktop();
+    let vm = legacy.clone().builtin();
+    legacy.record("mine:latest", "private");
+    let base = "linux:slim";
+    system.record(base, "old");
+    mark_used_at(&system.file(base), days_ago(40));
+    vm.record(base, "new");
+    let builtin = Arc::new(FakeDocker {
+        images: Mutex::new(vec![image("new", &[base], labels(&[]), MIB, 1)]),
+        containers: vec![DockerContainer {
+            name: "running".into(),
+            image_id: "new".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let scanner = Scanner::new(layout, config(Budget::Off), Some(builtin.clone()), None)
+        .with_builtin_runtime(None);
+    collect(&scanner, opts(None, true, false)).await;
+    assert_eq!(system.records()[0].image_id, "old");
+
+    let prepared = "cua-vmm/prepared:warm-old";
+    let desktop = Arc::new(FakeDocker {
+        images: Mutex::new(vec![
+            image("old", &[base], labels(&[]), MIB, 1),
+            image(
+                "saved",
+                &[prepared],
+                labels(&[("ai.cua.home", &home)]),
+                MIB,
+                2,
+            ),
+            image(
+                "busy",
+                &["cua-vmm/prepared:warm-busy"],
+                labels(&[("ai.cua.home", &home)]),
+                MIB,
+                3,
+            ),
+            image("private", &["mine:latest"], labels(&[]), MIB, 4),
+        ]),
+        containers: vec![DockerContainer {
+            name: "stopped".into(),
+            image_id: "busy".into(),
+            state: "exited".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let scanner = scanner.with_builtin_runtime(Some(desktop.clone()));
+    let report = scanner.scan_at(now()).await;
+    assert_eq!(report.cache_bytes, 4 * MIB);
+    collect(&scanner, opts(None, true, false)).await;
+    let mut removed = desktop.removed.lock().unwrap().clone();
+    removed.sort();
+    assert_eq!(removed, [prepared, base]);
+    assert!(builtin.removed.lock().unwrap().is_empty());
+    assert!(system.records().is_empty());
+    assert_eq!(vm.records()[0].image_id, "new");
+    assert_eq!(legacy.records()[0].image_id, "private");
 }
 
 #[tokio::test]
@@ -837,6 +991,7 @@ impl Bases {
             kind,
             source: Some(source.into()),
             created_at: pulled.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            create_id: None,
             last_used: None,
         };
         std::fs::create_dir_all(self.owned.dir()).unwrap();

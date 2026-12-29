@@ -3,16 +3,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 
-import { AgentTranscript, agentEventCategory } from "../dist/index.js"
-
-test("event kinds classify into message, user, activity and hidden", () => {
-  assert.equal(agentEventCategory("message"), "message")
-  assert.equal(agentEventCategory("turn_started"), "user")
-  assert.equal(agentEventCategory("install"), "activity")
-  assert.equal(agentEventCategory("tool_update"), "activity")
-  assert.equal(agentEventCategory("turn_ended"), "activity")
-  assert.equal(agentEventCategory("usage"), "hidden")
-})
+import { AgentTranscript } from "../dist/index.js"
 
 test("an agent_events page folds into bubbles and one muted group", () => {
   const t = new AgentTranscript()

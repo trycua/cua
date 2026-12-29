@@ -122,7 +122,7 @@ fn envelope(id: &str, operation: &str, name: Option<&str>) -> Value {
     });
     if let Some(name) = name {
         envelope["name"] = json!(name);
-        envelope["arguments"] = json!({});
+        envelope["arguments"] = json!({"metadata_only":"display"});
     }
     envelope
 }
@@ -179,11 +179,11 @@ async fn envelopes_open_exchange_cancel_close() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names, ["get_screen_size"], "{list}");
+    assert_eq!(names, ["get_desktop_state"], "{list}");
 
     // call returns the MCP CallToolResult verbatim (the SDK's raw_json).
     let mut params = binding.clone();
-    params["envelope"] = envelope("c-1", "call", Some("get_screen_size"));
+    params["envelope"] = envelope("c-1", "call", Some("get_desktop_state"));
     let call = mcp.rpc("cua/driver/v1/exchange", params).await["result"].clone();
     assert_eq!(call["ok"], true, "{call}");
     assert_eq!(call["request_id"], "c-1");
@@ -200,7 +200,7 @@ async fn envelopes_open_exchange_cancel_close() {
 
     // A duplicate request identity is never replayed.
     let mut params = binding.clone();
-    params["envelope"] = envelope("c-1", "call", Some("get_screen_size"));
+    params["envelope"] = envelope("c-1", "call", Some("get_desktop_state"));
     let duplicate = mcp.rpc("cua/driver/v1/exchange", params).await["result"].clone();
     assert_eq!(duplicate["error_code"], "duplicate_request", "{duplicate}");
 
@@ -210,7 +210,7 @@ async fn envelopes_open_exchange_cancel_close() {
     let cancel = mcp.rpc("cua/driver/v1/cancel", params).await;
     assert_eq!(cancel["result"], json!({"ok": true}), "{cancel}");
     let mut params = binding.clone();
-    params["envelope"] = envelope("c-3", "call", Some("get_screen_size"));
+    params["envelope"] = envelope("c-3", "call", Some("get_desktop_state"));
     let late = mcp.rpc("cua/driver/v1/exchange", params).await["result"].clone();
     assert_eq!(late["ok"], false, "{late}");
 
@@ -218,7 +218,7 @@ async fn envelopes_open_exchange_cancel_close() {
     let close = mcp.rpc("cua/driver/v1/close", binding.clone()).await;
     assert_eq!(close["result"], json!({"ok": true}), "{close}");
     let mut params = binding.clone();
-    params["envelope"] = envelope("c-4", "call", Some("get_screen_size"));
+    params["envelope"] = envelope("c-4", "call", Some("get_desktop_state"));
     let after = mcp.rpc("cua/driver/v1/exchange", params).await["result"].clone();
     assert_eq!(after["ok"], false, "{after}");
     assert_eq!(after["error_code"], "connection_closed", "{after}");

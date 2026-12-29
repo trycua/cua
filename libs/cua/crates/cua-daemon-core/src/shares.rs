@@ -9,7 +9,7 @@
 //! it when it can) and hosts the proxy itself only as a fallback.
 
 use crate::{Error, Result};
-use cua_sandbox_core::proxy::{self, HttpProxy, ProxyRoute, RouteDecision, RouteFuture};
+use cua_sandbox_core::proxy::{self, Callers, HttpProxy, ProxyRoute, RouteDecision, RouteFuture};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -75,12 +75,15 @@ fn random_hex(bytes: usize) -> String {
 impl Shares {
     /// The proxy's base (`http://127.0.0.1:<port>`), starting it on first use
     /// (`CUA_SHARE_ADDR` picks the address; default an ephemeral loopback
-    /// port).
+    /// port). A proxy that stopped (its Tokio runtime ended) is replaced, on
+    /// the same port when that is still free, so the links already given out
+    /// work again too.
     async fn base(&self) -> Result<String> {
         let mut p = self.proxy.lock().await;
-        if let Some(p) = p.as_ref() {
+        if let Some(p) = p.as_ref().filter(|p| p.is_running()) {
             return Ok(p.url());
         }
+        let stopped = p.take().map(|p| p.local_addr());
         let bind: SocketAddr = std::env::var("CUA_SHARE_ADDR")
             .ok()
             .filter(|v| !v.is_empty())
@@ -96,13 +99,25 @@ impl Shares {
             ));
         }
         let table = self.table.clone();
-        let router = move |pq: &str| -> RouteFuture {
+        let router = Arc::new(move |pq: &str| -> RouteFuture {
             let d = route(&table, pq, SystemTime::now());
             Box::pin(async move { d })
+        });
+        // The token in each URL is the credential, and the proxy adds none.
+        let start = |addr| HttpProxy::start(addr, Callers::RouterChecked, router.clone());
+        let again = match stopped {
+            Some(addr) => {
+                tracing::warn!(%addr, "the public URL proxy had stopped; starting it again");
+                start(addr).await.ok()
+            }
+            None => None,
         };
-        let started = HttpProxy::start(bind, Arc::new(router))
-            .await
-            .map_err(|e| Error::Internal(format!("public URL proxy: {e}")))?;
+        let started = match again {
+            Some(p) => p,
+            None => start(bind)
+                .await
+                .map_err(|e| Error::Internal(format!("public URL proxy: {e}")))?,
+        };
         let url = started.url();
         *p = Some(started);
         Ok(url)
@@ -262,6 +277,55 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// Starts the proxy on a Tokio runtime of its own, makes a URL, and ends
+    /// that runtime: the proxy's task is gone and nothing listens.
+    async fn stopped_proxy(shares: &Shares, up: &str) -> PublicUrl {
+        let (shares, up) = (shares.clone(), up.to_string());
+        tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(shares.create(&up, DEFAULT_TTL, "sb", "web"))
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    fn port(url: &PublicUrl) -> u16 {
+        url::Url::parse(&url.url).unwrap().port().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stopped_proxy_is_replaced_and_old_links_work_again() {
+        let shares = Shares::default();
+        let up = upstream().await;
+        let old = stopped_proxy(&shares, &up).await;
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port(&old)))
+                .await
+                .is_err()
+        );
+        let new = shares.create(&up, DEFAULT_TTL, "sb", "web").await.unwrap();
+        assert_eq!(get(&new.url).await.0, 200);
+        assert_eq!(port(&new), port(&old));
+        assert_eq!(get(&old.url).await.0, 200);
+        // A running proxy is kept.
+        let third = shares.create(&up, DEFAULT_TTL, "sb", "web").await.unwrap();
+        assert_eq!(port(&third), port(&new));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_proxy_whose_port_is_taken_moves_to_another() {
+        let shares = Shares::default();
+        let up = upstream().await;
+        let old = stopped_proxy(&shares, &up).await;
+        let _taken = tokio::net::TcpListener::bind(("127.0.0.1", port(&old)))
+            .await
+            .unwrap();
+        let new = shares.create(&up, DEFAULT_TTL, "sb", "web").await.unwrap();
+        assert_ne!(port(&new), port(&old));
+        assert_eq!(get(&new.url).await.0, 200);
     }
 
     #[tokio::test]

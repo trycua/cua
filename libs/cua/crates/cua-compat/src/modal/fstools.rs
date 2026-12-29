@@ -512,7 +512,7 @@ async fn dispatch(
                 Err(cua_spacesd_client::Error::PermissionDenied(_)) => {
                     let out = root_sh(t, "cat -- \"$1\"", &[&path]).await?;
                     if out.success() {
-                        s.push(STDOUT, &out.stdout);
+                        s.push_paced(STDOUT, &out.stdout).await;
                         Ok(())
                     } else {
                         Err(tool_error_of(&out.stderr_str()))
@@ -626,8 +626,11 @@ struct SessionSink(Arc<Session>);
 
 impl cua_spacesd_client::DownloadSink for SessionSink {
     async fn write(&mut self, chunk: Bytes) -> cua_spacesd_client::Result<()> {
-        self.0.push(STDOUT, &chunk);
-        Ok(())
+        if self.0.push_paced(STDOUT, &chunk).await {
+            Ok(())
+        } else {
+            Err(tonic::Status::cancelled("the read was ended").into())
+        }
     }
 }
 
@@ -720,7 +723,8 @@ async fn watch(
         })
         .await?
         .into_inner();
-    let deadline = timeout_secs.map(|n| tokio::time::Instant::now() + Duration::from_secs(n));
+    let deadline = timeout_secs
+        .map(|n| tokio::time::Instant::from_std(crate::state::instant_in(Duration::from_secs(n))));
     let mut stdin = stdin;
     loop {
         let sleep = async {
@@ -810,6 +814,5 @@ mod tests {
         let v: Value = serde_json::from_str(&ToolError::not_found().json()).unwrap();
         assert_eq!(v["error_kind"], "NotFound");
         assert!(v["message"].as_str().unwrap().contains("os error 2"));
-        assert!(!v["message"].as_str().unwrap().trim().is_empty());
     }
 }

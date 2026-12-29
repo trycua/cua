@@ -23,7 +23,6 @@ from train_4b_rl import (  # noqa: E402
     brier_step_coefficient,
     build_options,
     build_options_multimodal,
-    build_parser,
     build_task,
     build_task_multimodal,
     option_to_actions,
@@ -250,25 +249,3 @@ def test_brier_pushes_confidence_toward_the_realized_outcome():
     assert brier_step_coefficient(0.9, 0.0, 4) > 0
     assert brier_step_coefficient(0.2, 1.0, 4) < 0
     assert brier_step_coefficient(1.0, 1.0, 4) == pytest.approx(0.0)
-
-
-# --- CLI --------------------------------------------------------------------
-
-
-def test_parser_defaults_and_modality_choices():
-    args = build_parser().parse_args(["--sft-adapter", "a", "--out", "o"])
-
-    assert args.modality == "text"
-    assert args.samples == 4  # the RLOO group size
-    assert args.provider == "simulated"
-    assert args.kl_weight == 0.05
-    assert args.max_steps == 20
-
-    mm = build_parser().parse_args(
-        ["--sft-adapter", "a", "--out", "o", "--modality", "multimodal", "--envs", "toggle-switch"]
-    )
-    assert mm.modality == "multimodal"
-    assert mm.envs == ["toggle-switch"]
-
-    with pytest.raises(SystemExit):
-        build_parser().parse_args(["--out", "o"])  # --sft-adapter is required

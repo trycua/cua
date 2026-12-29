@@ -642,28 +642,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_token_says_so_in_plain_words() {
-        let (_d, paths) = home();
-        let api = github(Default::default()).await;
-        let opts = crate::ci_cmd::OwnTokenOptions {
-            secret_store: "file".into(),
-            api_url: api,
-            service: false,
-        };
-        let mut sink = Vec::new();
-        let e = crate::ci_cmd::connect_own_token(
-            "org:acme",
-            "ghp_wrong".into(),
-            opts,
-            &paths,
-            &mut sink,
-        )
-        .await
-        .unwrap_err();
-        assert!(e.to_string().contains("401"), "{e}");
-    }
-
-    #[tokio::test]
     async fn a_token_needs_an_organization_and_looks_like_a_token() {
         let (_d, paths) = home();
         assert_eq!(

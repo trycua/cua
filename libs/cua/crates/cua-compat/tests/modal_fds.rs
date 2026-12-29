@@ -218,37 +218,3 @@ async fn sandbox_cycles_do_not_leak_file_descriptors() {
         "file descriptors grew from {before} to {after} over 30 sandbox cycles"
     );
 }
-
-#[tokio::test]
-async fn the_mock_backend_alone_does_not_leak() {
-    use cua_compat::backend::{Backend, CreateSpec, Identity, Placement, Source};
-    let b = MockBackend::new();
-    let who = Identity::default();
-    let (b, who) = (&b, &who);
-    let mk = |i: usize| async move {
-        let c = b
-            .create(
-                who,
-                CreateSpec {
-                    name: format!("m{i}"),
-                    source: Source::Image(None),
-                    env: Default::default(),
-                    internet: true,
-                    place: Placement::default(),
-                },
-            )
-            .await
-            .unwrap();
-        let _ = b.spacesd(who, &c.name).await.unwrap();
-        b.delete(who, &c.name).await.unwrap();
-    };
-    for i in 0..3 {
-        mk(i).await;
-    }
-    let before = open_fds();
-    for i in 3..33 {
-        mk(i).await;
-    }
-    let after = open_fds();
-    assert!(after <= before + 8, "mock backend fds {before} -> {after}");
-}

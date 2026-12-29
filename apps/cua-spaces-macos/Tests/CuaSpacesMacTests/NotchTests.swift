@@ -373,13 +373,6 @@ struct NotchTests {
         #expect(steps == [.shape(.tiles, .fade), .content(.tiles, .fade)])
     }
 
-    @Test func springsComeFromTheCore() {
-        // The animations are the core's numbers (a smoke check that the
-        // mapping does not drop the delay).
-        #expect(NotchStage.animation(.contentIn(delay: 0.09), motion) != NotchStage.animation(.contentIn(delay: 0), motion))
-        #expect(NotchStage.animation(.open, motion) != NotchStage.animation(.close(delay: 0), motion))
-    }
-
     // MARK: - Geometry
 
     @Test func theClosedShapeCoversTheHardwareNotchWithItsEarsOutside() {

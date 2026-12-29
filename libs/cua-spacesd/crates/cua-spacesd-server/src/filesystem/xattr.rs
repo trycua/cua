@@ -239,6 +239,46 @@ pub fn set_on_fd(fd: std::os::fd::RawFd, attributes: &Attributes) -> Result<(), 
     Ok(())
 }
 
+/// Copies the user's attributes of `from` (not followed) to the open file
+/// `to`: those under `user.` on Linux, and all on macOS, which has no
+/// namespaces (Finder tags and the quarantine mark have plain names). What
+/// is over [`MAX_READ_BYTES`] or cannot be read or stored is skipped.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn copy_user(from: &Path, to: &std::fs::File) {
+    use std::os::fd::AsRawFd as _;
+    let Ok(path) = c_path(from) else { return };
+    let mut names = vec![0u8; sys::list(&path, false, &mut []).unwrap_or(0)];
+    if names.is_empty() {
+        return;
+    }
+    let len = sys::list(&path, false, &mut names).unwrap_or(0);
+    names.truncate(len);
+    let prefix: &[u8] = if cfg!(target_os = "macos") {
+        b""
+    } else {
+        b"user."
+    };
+    for raw in names
+        .split(|b| *b == 0)
+        .filter(|n| !n.is_empty() && n.starts_with(prefix))
+    {
+        let Ok(name) = std::ffi::CString::new(raw) else {
+            continue;
+        };
+        let Ok(len) = sys::get(&path, false, &name, &mut []) else {
+            continue;
+        };
+        if len > MAX_READ_BYTES {
+            continue;
+        }
+        let mut value = vec![0u8; len];
+        let Ok(len) = sys::get(&path, false, &name, &mut value) else {
+            continue;
+        };
+        let _ = sys::fset(to.as_raw_fd(), &name, &value[..len]);
+    }
+}
+
 /// Stores `attributes` on the open file `fd`.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn set_on_fd(_fd: i32, attributes: &Attributes) -> Result<(), Status> {

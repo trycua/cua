@@ -6,7 +6,12 @@
 //! network drop or a restart goes on where it stopped. Every file's SHA-256
 //! and size are checked before it is kept; one that does not match is
 //! thrown away and asked of the next source. A few files download at once.
+//!
+//! A host is asked with a read grant, so [`HttpSource`] sends it only where
+//! it was meant to go: over `https`, or over plain `http` to an address of
+//! your own network, and never on to where a redirect points.
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,25 +42,97 @@ pub trait BlobSource: Send + Sync {
     ) -> Result<()>;
 }
 
+/// Whether plain HTTP may carry a read grant to `ip`: loopback, a private LAN
+/// address or a Tailscale one, the peers a host serves its files to.
+fn is_own_network(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            // RFC 6598 shared address space (Tailscale's range).
+            v4.is_loopback() || v4.is_private() || (a == 100 && (b & 0xc0) == 64)
+        }
+        // fc00::/7 holds Tailscale's range too.
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    }
+}
+
+/// The addresses of a plain-HTTP host name, all of them on your own network.
+/// The client connects to exactly these: there is no second lookup.
+struct OwnNetworkOnly;
+
+impl reqwest::dns::Resolve for OwnNetworkOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let addrs = tokio::task::spawn_blocking(move || {
+                std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
+                    .map(|a| a.collect::<Vec<SocketAddr>>())
+            })
+            .await??;
+            if let Some(a) = addrs.iter().find(|a| !is_own_network(a.ip())) {
+                return Err(format!(
+                    "{} is {}, which is not on your own network",
+                    name.as_str(),
+                    a.ip()
+                )
+                .into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 /// A host that has the files ([`crate::serve`]).
 pub struct HttpSource {
     /// Base URL (`http://<host>:<port>/v1/snapshots`).
-    pub url: String,
+    url: String,
     /// The read grant.
-    pub grant: String,
+    grant: String,
     /// The host's name.
-    pub name: String,
+    name: String,
     client: reqwest::Client,
+    /// Why this source is not asked at all, if it isn't: its URL is not one
+    /// a grant may be sent to. The other sources still are.
+    refused: Option<String>,
+}
+
+/// Why no read grant may be sent to `url`, or `None`.
+fn refusal(url: &str) -> Option<String> {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return Some("its address is not a URL".into());
+    };
+    match (parsed.scheme(), parsed.host_str()) {
+        ("https", Some(_)) => None,
+        ("http", Some(host)) => {
+            let literal = host.trim_start_matches('[').trim_end_matches(']');
+            match literal.parse::<IpAddr>() {
+                Ok(ip) if !is_own_network(ip) => Some(format!(
+                    "plain HTTP is only used on your own network, and {ip} is not on it"
+                )),
+                // A name is checked when it is looked up ([`OwnNetworkOnly`]).
+                _ => None,
+            }
+        }
+        (scheme, _) => Some(format!("{scheme} is not https or http")),
+    }
 }
 
 impl HttpSource {
     /// A source at `url` with `grant`.
     pub fn new(url: &str, grant: &str, name: &str) -> Result<HttpSource> {
-        let client = reqwest::Client::builder()
+        let mut client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             // A stalled transfer fails (and the next source is asked)
             // instead of hanging.
             .read_timeout(Duration::from_secs(30))
+            // The grant is for this host only.
+            .redirect(reqwest::redirect::Policy::none());
+        let refused = refusal(url);
+        if !reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https") {
+            // Straight to the peer: a proxy would read the grant.
+            client = client.no_proxy().dns_resolver(Arc::new(OwnNetworkOnly));
+        }
+        let client = client
             .build()
             .map_err(|e| Error::Unavailable(format!("http client: {e}")))?;
         Ok(HttpSource {
@@ -63,6 +140,7 @@ impl HttpSource {
             grant: grant.to_string(),
             name: name.to_string(),
             client,
+            refused,
         })
     }
 }
@@ -98,6 +176,9 @@ impl BlobSource for HttpSource {
         partial: &Path,
         on_bytes: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<()> {
+        if let Some(why) = &self.refused {
+            return Err(Error::Denied(format!("{}: {why}", self.name)));
+        }
         let (mut f, have) = open_partial(partial, size).await?;
         if have == size {
             return Ok(());
@@ -122,6 +203,12 @@ impl BlobSource for HttpSource {
             401 | 403 => {
                 let body = resp.text().await.unwrap_or_default();
                 return Err(Error::Denied(format!("{}: {body}", self.name)));
+            }
+            300..=399 => {
+                return Err(Error::Denied(format!(
+                    "{}: HTTP {status}: a host may not redirect to another",
+                    self.name
+                )));
             }
             _ => {
                 let body = resp.text().await.unwrap_or_default();
@@ -712,5 +799,124 @@ mod tests {
             err.contains("changed since the snapshot was exported"),
             "{err}"
         );
+    }
+
+    /// A server that counts its requests and answers each with `status` and
+    /// a `Location`.
+    async fn redirecting(
+        status: u16,
+        to: String,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Option<String>>>>) {
+        let seen: Arc<std::sync::Mutex<Vec<Option<String>>>> = Default::default();
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let (log, to) = (log.clone(), to.clone());
+            async move {
+                let grant = headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_string());
+                log.lock().unwrap().push(grant);
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    [("location", to)],
+                )
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_refused_and_never_sees_the_grant() {
+        let (dir, _served, m, url, grant) = setup().await;
+        for status in [301, 302, 303, 307, 308] {
+            let (target, reached) = redirecting(404, String::new()).await;
+            let (from, asked) = redirecting(status, format!("{target}/v1/snapshots")).await;
+            let b = Store::at(dir.path().join(format!("b{status}")));
+            let src: Arc<dyn BlobSource> =
+                Arc::new(HttpSource::new(&from, &grant, "mac-a").unwrap());
+            let e = pull(&b, &m, vec![src.clone()], None).await.unwrap_err();
+            assert!(e.to_string().contains("may not redirect"), "{e}");
+            assert!(!asked.lock().unwrap().is_empty());
+            assert!(reached.lock().unwrap().is_empty(), "{status} was followed");
+            // The next source still gives the files.
+            let good: Arc<dyn BlobSource> =
+                Arc::new(HttpSource::new(&url, &grant, "mac-b").unwrap());
+            let r = pull(&b, &m, vec![src, good], None).await.unwrap();
+            assert!(r.from.values().all(|f| f == "mac-b"), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_grant_goes_over_https_or_to_your_own_network() {
+        let ts = format!(
+            "http://{}:3211/v1/snapshots",
+            std::net::Ipv4Addr::new(100, 64, 0, 9)
+        );
+        for ok in [
+            "https://203.0.113.7/v1/snapshots",
+            "https://mac.example.com/v1/snapshots",
+            "http://127.0.0.1:3211/v1/snapshots",
+            "http://[::1]:3211/v1/snapshots",
+            "http://192.168.1.20:3211/v1/snapshots",
+            "http://10.0.0.2:3211/v1/snapshots",
+            "http://172.16.4.4:3211/v1/snapshots",
+            ts.as_str(),
+            "http://[fd7a:115c:a1e0::1]:3211/v1/snapshots",
+            // Checked when it is looked up.
+            "http://studio.local:3211/v1/snapshots",
+        ] {
+            assert_eq!(refusal(ok), None, "{ok}");
+        }
+        for bad in [
+            "http://203.0.113.7:3211/v1/snapshots",
+            "http://100.128.0.1/v1/snapshots",
+            "http://169.254.169.254/v1/snapshots",
+            "http://0.0.0.0:3211/v1/snapshots",
+            "http://[2001:db8::1]/v1/snapshots",
+            "http://[::ffff:203.0.113.7]/v1/snapshots",
+            "ftp://192.168.1.20/v1/snapshots",
+            "file:///v1/snapshots",
+            "192.168.1.20:3211",
+            "",
+        ] {
+            assert!(refusal(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_address_does_not_stop_the_other_sources() {
+        let (dir, _served, m, url, grant) = setup().await;
+        let b = Store::at(dir.path().join("b"));
+        let public: Arc<dyn BlobSource> =
+            Arc::new(HttpSource::new("http://203.0.113.7:3211", &grant, "far").unwrap());
+        let e = pull(&b, &m, vec![public.clone()], None).await.unwrap_err();
+        assert!(
+            e.to_string().contains("only used on your own network"),
+            "{e}"
+        );
+        let good: Arc<dyn BlobSource> = Arc::new(HttpSource::new(&url, &grant, "mac-a").unwrap());
+        let r = pull(&b, &m, vec![public, good], None).await.unwrap();
+        assert!(r.from.values().all(|f| f == "mac-a"), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_name_is_used_when_it_is_on_your_own_network() {
+        use reqwest::dns::Resolve as _;
+        let name = |s: &str| s.parse::<reqwest::dns::Name>().unwrap();
+        let got = OwnNetworkOnly.resolve(name("localhost")).await.unwrap();
+        assert!(got.into_iter().all(|a| a.ip().is_loopback()));
+        // An address in a name's place resolves to itself: no network needed.
+        let e = OwnNetworkOnly.resolve(name("203.0.113.7")).await;
+        let e = e.err().unwrap().to_string();
+        assert!(e.contains("not on your own network"), "{e}");
+        // End to end by name.
+        let (dir, _served, m, url, grant) = setup().await;
+        let b = Store::at(dir.path().join("b"));
+        let url = url.replace("127.0.0.1", "localhost");
+        let src: Arc<dyn BlobSource> = Arc::new(HttpSource::new(&url, &grant, "mac-a").unwrap());
+        pull(&b, &m, vec![src], None).await.unwrap();
     }
 }

@@ -615,7 +615,7 @@ public struct ElasticBudget: Sendable, Hashable {
     }
 }
 
-/// The fields `cloud_budget` sets; those left nil stay as they are.
+/// The fields `cloud_budget_set` sets; those left nil stay as they are.
 public struct ElasticBudgetUpdate: Sendable, Hashable {
     public var maxUsdPerHour: Double?
     public var monthlyUsd: Double?
@@ -792,11 +792,13 @@ extension Cloud {
         try await connection.array("cloud_hosts", [:]).compactMap { $0.objectValue }.map(ElasticHost.init)
     }
 
-    /// `cloud_budget`: reads the caps and the spend, after setting the
-    /// fields `update` gives.
+    /// `cloud_budget`: reads the caps and the spend. With fields in `update`,
+    /// `cloud_budget_set` sets them first: for a person only, never an agent.
     @discardableResult
     public func budget(_ update: ElasticBudgetUpdate = ElasticBudgetUpdate()) async throws -> ElasticBudget {
-        ElasticBudget(try await connection.object("cloud_budget", update.arguments))
+        let arguments = update.arguments
+        let tool = arguments.isEmpty ? "cloud_budget" : "cloud_budget_set"
+        return ElasticBudget(try await connection.object(tool, arguments))
     }
 
     /// `cloud_plan`: what the pool would do (and with `apply`, does).

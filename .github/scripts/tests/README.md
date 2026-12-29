@@ -59,12 +59,9 @@ Comprehensive tests for `get_pyproject_version.py` covering:
 - ✅ **File not found**: Tests handling of non-existent files
 - ✅ **Malformed TOML**: Tests handling of invalid TOML syntax
 - ✅ **Argument validation**: Tests proper argument count validation
-- ✅ **Semantic versioning**: Tests various semantic version formats
-- ✅ **Pre-release tags**: Tests versions with alpha, beta, rc tags
-- ✅ **Build metadata**: Tests versions with build metadata
 - ✅ **Edge cases**: Tests empty versions and other edge cases
 
-**Total Tests**: 17+ test cases covering all functionality
+**Total Tests**: 8 test cases covering all functionality
 
 ## Best Practices Implemented
 
@@ -105,33 +102,13 @@ test_missing_project_section (test_get_pyproject_version.TestGetPyprojectVersion
 Test handling of pyproject.toml without a project section. ... ok
 test_missing_version_field (test_get_pyproject_version.TestGetPyprojectVersion)
 Test handling of pyproject.toml without a version field. ... ok
-test_no_arguments (test_get_pyproject_version.TestGetPyprojectVersion)
-Test that providing no arguments results in usage error. ... ok
-test_semantic_version_0_0_1 (test_get_pyproject_version.TestGetPyprojectVersion)
-Test semantic version 0.0.1. ... ok
-test_semantic_version_1_0_0 (test_get_pyproject_version.TestGetPyprojectVersion)
-Test semantic version 1.0.0. ... ok
-test_semantic_version_10_20_30 (test_get_pyproject_version.TestGetPyprojectVersion)
-Test semantic version 10.20.30. ... ok
-test_semantic_version_alpha (test_get_pyproject_version.TestGetPyprojectVersion)
-Test semantic version with alpha tag. ... ok
-test_semantic_version_beta (test_get_pyproject_version.TestGetPyprojectVersion)
-Test semantic version with beta tag. ... ok
-test_semantic_version_rc_with_build (test_get_pyproject_version.TestGetPyprojectVersion)
-Test semantic version with rc and build metadata. ... ok
 test_too_few_arguments (test_get_pyproject_version.TestGetPyprojectVersion)
 Test that providing too few arguments results in usage error. ... ok
-test_too_many_arguments (test_get_pyproject_version.TestGetPyprojectVersion)
-Test that providing too many arguments results in usage error. ... ok
 test_version_mismatch (test_get_pyproject_version.TestGetPyprojectVersion)
 Test that mismatched versions result in failure with appropriate error message. ... ok
-test_version_with_build_metadata (test_get_pyproject_version.TestGetPyprojectVersion)
-Test matching versions with build metadata. ... ok
-test_version_with_prerelease_tags (test_get_pyproject_version.TestGetPyprojectVersion)
-Test matching versions with pre-release tags like alpha, beta, rc. ... ok
 
 ----------------------------------------------------------------------
-Ran 18 tests in 0.XXXs
+Ran 8 tests in 0.XXXs
 
 OK
 ```

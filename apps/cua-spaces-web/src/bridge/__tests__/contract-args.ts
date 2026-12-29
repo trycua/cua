@@ -132,6 +132,7 @@ export const DEMO_ARGS: { [K in OpName]: OpArgs<K> } = {
   "volume.reveal": { path: "/Users/ada/Cua Volume/public" },
   "agents.setupDriver": { agents: ["codex"] },
   "spaces.openStream": { spaceId: SPACE, tier: "tile" },
+  "spaces.pasteClipboard": { spaceId: SPACE },
   "relay.usage": {},
   "nudges.pending": {},
   "agents.recentThreads": { limit: 4 },
@@ -260,6 +261,7 @@ export const DEMO_ARGS: { [K in OpName]: OpArgs<K> } = {
 /** Operations the demo host refuses on purpose, and why. */
 export const DEMO_REFUSES: Partial<Record<OpName, string>> = {
   "spaces.openStream": "the demo host has no video; the page keeps its drawn thumbnail",
+  "spaces.pasteClipboard": "the demo host has no live Space clipboard",
   "presence.join": "the demo host has no video to draw cursors over",
   "presence.publish": "the demo host has no video to draw cursors over",
   "presence.leave": "the demo host has no video to draw cursors over",

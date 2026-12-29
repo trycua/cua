@@ -13,7 +13,7 @@ from cua_sandbox.interfaces.driver import DriverConnectionError
 from cua_sandbox.sandbox import Sandbox
 from cua_sandbox.transport.base import Transport as BaseTransport
 
-from ._driver_env_support import EnvHttp, McpTransport, env_sandbox
+from ._driver_env_support import EnvHttp, McpTransport, display_input, env_sandbox
 from ._driver_env_support import native as _native_fixture
 from ._driver_env_support import records as _records_fixture
 from ._driver_env_support import shared as _shared_fixture
@@ -124,11 +124,11 @@ async def test_actual_generated_driver_over_spacesd_mcp(sdk, records):
     try:
         async with sb.driver.connect() as driver:
             assert type(driver) is sdk.CuaDriver
-            result = await driver.get_screen_size(sdk.GetScreenSizeInput(session=None))
+            result = await driver.get_desktop_state(display_input(sdk))
             assert result.text == "typed-env-fixture"
             request = mcp.events[-1][3]
             assert request["method"] == "cua/driver/v1/exchange"
-            assert request["params"]["envelope"]["name"] == "get_screen_size"
+            assert request["params"]["envelope"]["name"] == "get_desktop_state"
         assert not mcp.sessions
         assert env.requests and all(r.path == "/mcp" for r in env.requests)
     finally:

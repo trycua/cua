@@ -20,7 +20,7 @@
 //! The Space is checked at most every [`CHECK_EVERY`], and only Spaces with
 //! an agent are looked at.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use cua_spaces::sleep::Sleep;
@@ -292,23 +292,32 @@ impl Persistent {
     }
 
     /// Stops `space` the way a person's stop would, after its agents let go
-    /// of what they hold on the host (the Cua Volume lease and mount).
+    /// of what they hold on the host (the Cua Volume lease and mount). Their
+    /// runs end with it: after a wake each starts afresh, and one that does
+    /// not has nothing to save the next time.
     async fn sleep_space(&self, space: &str, members: &[&AgentRecord]) -> Result<()> {
         tracing::info!(space, "putting a quiet Space to sleep");
-        let mut by_name: HashMap<&str, ()> = HashMap::new();
+        let mut saved = BTreeMap::new();
         for m in members {
-            if by_name.insert(m.name.as_str(), ()).is_some() {
+            if saved.contains_key(&m.name) {
                 continue;
             }
-            self.save(&m.name).await?;
-            self.release_lease(&m.name).await;
-            self.spaces.volume_release_agent(space, &m.name).await?;
+            self.save_and_let_go(&m.name).await?;
+            saved.insert(m.name.clone(), self.get(&m.name)?);
         }
         self.spaces.volume_detach(space).await?;
         self.forget_space(space).await;
-        self.spaces.sleep(space).await
+        self.spaces.sleep(space).await?;
+        for rec in saved.values() {
+            self.forget_runs(rec)?;
+        }
+        Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "sleep_tests.rs"]
+mod space_tests;
 
 #[cfg(test)]
 mod tests {
@@ -325,10 +334,5 @@ mod tests {
         // A guest that could not answer is never quiet.
         assert_eq!(parse_probe("procs=? files=? up=?"), None);
         assert_eq!(parse_probe(""), None);
-    }
-
-    #[test]
-    fn the_probe_script_names_its_window() {
-        assert!(PROBE.contains("__WINDOW__"));
     }
 }

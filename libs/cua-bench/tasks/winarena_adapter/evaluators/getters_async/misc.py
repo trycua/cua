@@ -1,10 +1,7 @@
 """Async misc getters - rules, accessibility tree."""
 
 import json
-import logging
-from typing import Any, Dict, Optional
-
-logger = logging.getLogger("winarena.getters_async.misc")
+from typing import Any, Dict
 
 
 async def get_rule(session, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -21,20 +18,16 @@ async def get_rule(session, config: Dict[str, Any]) -> Dict[str, Any]:
     return config.get("rules", {})
 
 
-async def get_accessibility_tree(session, config: Dict[str, Any]) -> Optional[str]:
+async def get_accessibility_tree(session, config: Dict[str, Any]) -> str:
     """Get the accessibility tree from the VM.
 
     Returns:
-        Accessibility tree as JSON string, or None
+        Accessibility tree as JSON string
     """
-    try:
-        tree = await session.get_accessibility_tree()
-        if isinstance(tree, dict):
-            return json.dumps(tree)
-        return str(tree)
-    except Exception as e:
-        logger.error(f"Failed to get accessibility tree: {e}")
-        return None
+    tree = await session.get_accessibility_tree()
+    if not tree:
+        raise RuntimeError("the session has no accessibility tree")
+    return json.dumps(tree) if isinstance(tree, dict) else str(tree)
 
 
 async def get_rule_relativeTime(session, config: Dict[str, Any]) -> Dict[str, Any]:

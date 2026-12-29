@@ -34,7 +34,10 @@ pub struct AwsArgs {
     /// connection's, 8).
     #[arg(long)]
     pub ttl_hours: Option<u32>,
-    /// An extra `key=value` tag on every resource. Repeatable.
+    /// An extra `key=value` tag applied only to each EC2 instance and its root
+    /// EBS volume (not the primary network interface, and not the shared pool
+    /// security group, VPC, subnets, route table or internet gateway).
+    /// Repeatable.
     #[arg(long = "tag", value_name = "KEY=VALUE")]
     pub tags: Vec<String>,
     /// Root disk in GiB (default 60 for CPU types, 100 for GPU types).
@@ -46,13 +49,19 @@ pub struct AwsArgs {
     /// The hosts `cua cloud add aws` made, their state and whether they joined.
     #[arg(long, conflicts_with = "down")]
     pub list: bool,
-    /// Terminate the hosts `cua cloud add aws` made (all, or `--name`) and remove
-    /// them from your pool.
+    /// Terminate hosts `cua cloud add aws` made (one with `--name`, every one
+    /// with `--all`) and remove them from your pool. Lists them and asks first.
     #[arg(long)]
     pub down: bool,
     /// With --down: only this host (`aws-3`).
     #[arg(long, requires = "down")]
     pub name: Option<String>,
+    /// With --down: every AWS host this home made.
+    #[arg(long, requires = "down", conflicts_with = "name")]
+    pub all: bool,
+    /// With --down: do not ask for confirmation (needed without a terminal).
+    #[arg(short, long, requires = "down")]
+    pub yes: bool,
 }
 
 /// Where `cua host pair` and `cua cloud add aws` install cua from.

@@ -46,15 +46,50 @@ PY_CLASSES = {
     "Image": ("daytona", "Image"),
 }
 
+PY_V0_CLASSES = {
+    key: (
+        ("daytona.v0._sync.daytona", "Daytona")
+        if key == "Daytona"
+        else (
+            "daytona.v0" if mod == "daytona" else "daytona.v0." + mod.removeprefix("daytona."),
+            cls,
+        )
+    )
+    for key, (mod, cls) in PY_CLASSES.items()
+}
 
-def py_surface() -> dict[str, list[str]]:
+
+def _uses_v0_namespace() -> bool:
+    """True when daytona 2.x moved the v0 SDK under `daytona.v0`."""
+    import importlib.util
+
+    try:
+        return (
+            importlib.util.find_spec("daytona._sync") is None
+            and importlib.util.find_spec("daytona.v0") is not None
+        )
+    except (ImportError, ValueError):
+        return False
+
+
+def py_surface(unresolved: list[str] | None = None) -> dict[str, list[str]]:
+    """Each class in PY_CLASSES (or PY_V0_CLASSES on SDK 2.x) with its public
+    methods. A class that does not import is left out and, when `unresolved`
+    is given, named there with the reason, so a moved class reads as moved
+    rather than as every method removed."""
     import importlib
 
+    classes = PY_V0_CLASSES if _uses_v0_namespace() else PY_CLASSES
     out: dict[str, list[str]] = {}
-    for key, (mod, cls) in PY_CLASSES.items():
+    for key, (mod, cls) in classes.items():
         try:
             c = getattr(importlib.import_module(mod), cls)
-        except (ImportError, AttributeError):
+        except (ImportError, AttributeError) as e:
+            if unresolved is not None:
+                reason = str(e).split(". ")[0]
+                unresolved.append(
+                    f"python {key} ({mod}.{cls}) does not import: {type(e).__name__}: {reason}"
+                )
             continue
         names = []
         for n in dir(c):
@@ -75,8 +110,13 @@ def py_surface() -> dict[str, list[str]]:
     return out
 
 
-def ts_surface() -> dict[str, list[str]]:
-    root = os.path.join(HERE, "ts", "node_modules", "@daytonaio", "sdk", "esm")
+TS_SDK = os.path.join("ts", "node_modules", "@daytonaio", "sdk")
+
+
+def ts_surface(unresolved: list[str] | None = None) -> dict[str, list[str]]:
+    """Each class's public members, read from the SDK's .d.ts files. A missing
+    file is left out and, when `unresolved` is given, named there."""
+    root = os.path.join(HERE, TS_SDK, "esm")
     files = {
         "Daytona": "Daytona.d.ts",
         "Sandbox": "Sandbox.d.ts",
@@ -96,6 +136,10 @@ def ts_surface() -> dict[str, list[str]]:
     for key, f in files.items():
         p = os.path.join(root, f)
         if not os.path.exists(p):
+            if unresolved is not None:
+                unresolved.append(
+                    f"typescript {key}: {os.path.join(TS_SDK, 'esm', f)} does not exist"
+                )
             continue
         text = open(p).read()
         sub_classes = re.findall(
@@ -140,27 +184,64 @@ def ts_surface() -> dict[str, list[str]]:
     return out
 
 
+def sdk_versions() -> dict[str, str | None]:
+    """The installed `daytona` and `@daytonaio/sdk` versions the surface is read from."""
+    import importlib
+    from importlib import metadata
+
+    try:
+        py = metadata.version("daytona")
+    except metadata.PackageNotFoundError:
+        py = "not installed"
+    py_v0: str | None = py
+    if _uses_v0_namespace():
+        try:
+            bundle = importlib.import_module("daytona.v0._bundle")
+            py_v0 = getattr(bundle, "BUNDLED_VERSION", None)
+        except ImportError:
+            py_v0 = None
+    try:
+        ts = json.load(open(os.path.join(HERE, TS_SDK, "package.json")))["version"]
+    except (OSError, ValueError, KeyError):
+        ts = "not installed"
+    return {"python": py, "python_v0": py_v0, "typescript": ts}
+
+
+def _parse_version(v: str | None) -> tuple[int, ...] | None:
+    if not isinstance(v, str) or not re.fullmatch(r"\d+(?:\.\d+)*", v):
+        return None
+    return tuple(int(part) for part in v.split("."))
+
+
 def load_cov() -> dict:
     return json.load(open(os.path.join(HERE, "coverage.json")))
 
 
-def covered(cov: dict) -> tuple[set[str], set[str]]:
+def covered(
+    cov: dict, *, py_version: str | None = None, ts_version: str | None = None
+) -> tuple[set[str], set[str]]:
+    py_ver = _parse_version(py_version)
+    ts_ver = _parse_version(ts_version)
     py, ts = set(), set()
     for row in cov["rows"]:
-        for a in row.get("py", []):
-            py.add(a)
-        for a in row.get("ts", []):
-            ts.add(a)
+        since = _parse_version(row.get("since"))
+        if since is None or py_ver is None or py_ver >= since:
+            for a in row.get("py", []):
+                py.add(a)
+        if since is None or ts_ver is None or ts_ver >= since:
+            for a in row.get("ts", []):
+                ts.add(a)
     return py, ts
 
 
 def check() -> int:
     cov = load_cov()
     cases = {c["id"] for c in json.load(open(os.path.join(HERE, "cases.json")))}
-    problems = []
-    py_c, ts_c = covered(cov)
-    ps = py_surface()
-    ts = ts_surface()
+    v = sdk_versions()
+    problems: list[str] = []
+    py_c, ts_c = covered(cov, py_version=v["python_v0"], ts_version=v["typescript"])
+    ps = py_surface(problems)
+    ts = ts_surface(problems)
     for cls, names in ps.items():
         for n in names:
             if f"{cls}.{n}" not in py_c:
@@ -176,6 +257,8 @@ def check() -> int:
     for a in sorted(ts_c - known_ts):
         problems.append(f"coverage.json lists typescript {a}, which the SDK does not have")
     for row in cov["rows"]:
+        if "since" in row and _parse_version(row["since"]) is None:
+            problems.append(f"row {row.get('area')}: invalid since version {row['since']!r}")
         if row["status"] not in ("implemented", "native-error"):
             problems.append(f"row {row.get('area')}: unknown status {row['status']}")
         if row["status"] == "implemented" and not row.get("cases"):
@@ -187,7 +270,13 @@ def check() -> int:
                 problems.append(f"row {row['area']}: case {c} does not exist")
     for p in problems:
         print("COVERAGE", p)
+    py_label = (
+        f"{v['python']} (v0 {v['python_v0']})"
+        if v["python_v0"] and v["python_v0"] != v["python"]
+        else str(v["python"])
+    )
     print(
+        f"daytona {py_label}, @daytonaio/sdk {v['typescript']} (coverage.json: {cov['sdk']}): "
         f"{len(cov['rows'])} rows, {len(known_py)} Python and {len(known_ts)} TypeScript public methods, {len(problems)} problems"
     )
     return 1 if problems else 0

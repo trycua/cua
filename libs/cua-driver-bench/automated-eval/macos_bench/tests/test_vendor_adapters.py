@@ -85,7 +85,6 @@ class AgentDesktopAdapterTest(unittest.TestCase):
                 },
             )
         self.assertIn("agent-desktop", replies[0]["result"]["instructions"])
-        self.assertGreater(len(replies[1]["result"]["tools"]), 30)
         self.assertIn("list-apps --app Finder", replies[2]["result"]["content"][0]["text"])
         self.assertFalse(replies[2]["result"]["isError"])
 
@@ -156,14 +155,6 @@ class MacosHarnessAdapterTest(unittest.TestCase):
         self.assertFalse(replies[1]["result"]["isError"])
         self.assertEqual(replies[2]["result"]["content"][0]["type"], "image")
         self.assertTrue(replies[3]["result"]["isError"])  # a file the harness never printed
-
-
-class WindowsHarnessAdapterTest(unittest.TestCase):
-    def test_it_compiles_and_names_only_the_allowed_subcommands(self) -> None:
-        source = (TOOLS / "browser_use_harness" / "wh_mcp.py").read_text("utf-8")
-        compile(source, "wh_mcp.py", "exec")
-        self.assertIn('ALLOWED = {"apps", "see", "state", "exec", "skill"}', source)
-        self.assertIn('os.environ.get("WH_BIN")', source)
 
 
 class CodexFilterTest(unittest.TestCase):

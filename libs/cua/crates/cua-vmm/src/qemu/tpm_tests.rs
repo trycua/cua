@@ -83,7 +83,7 @@ async fn daemon_script_success_failure_and_force_stop() {
                 .parse()
                 .unwrap();
             assert!(host::pid_alive(pid));
-            st.pid = None;
+            st.set_process(None);
             runtime.force_stop(&mut st, Duration::ZERO).await.unwrap();
             assert!(!dir.join("swtpm.test.pid").exists());
             assert!(!host::pid_alive(pid));
@@ -280,13 +280,8 @@ fn spawn_fake_ignoring_term(link: &Path, record: &Path, tpm_dir: &Path) -> std::
     child
 }
 
-pub(super) fn tpm_state(name: &str, dir: &Path) -> QemuState {
-    serde_json::from_value(serde_json::json!({
-        "name":name, "kind":"instance", "arch":"aarch64", "os":"windows",
-        "disk":dir.join("disk"), "disk_format":"qcow2", "firmware":{"type":"bios"},
-        "cpus":2, "memory_mb":4096, "created_at":0, "tpm":true
-    }))
-    .unwrap()
+fn tpm_state(name: &str, dir: &Path) -> QemuState {
+    test_instance_state(name, dir, true)
 }
 
 #[test]
@@ -342,7 +337,7 @@ async fn stop_tpm_leaves_other_processes() {
     ] {
         let record = dir.join("swtpm.mine.pid");
         std::fs::write(&record, &pid).unwrap();
-        st.pid = None;
+        st.set_process(None);
         runtime.force_stop(&mut st, Duration::ZERO).await.unwrap();
         assert!(!record.exists(), "{pid}");
     }
@@ -687,7 +682,7 @@ async fn a_tpm_vm_cannot_be_claimed() {
     let dir = runtime.dir("vm");
     std::fs::create_dir_all(dir.join("tpm")).unwrap();
     let mut st = tpm_state("vm", &dir);
-    st.pid = Some(std::process::id());
+    st.set_process(ProcId::of(std::process::id()));
     runtime.save(&st).unwrap();
     let id = crate::types::ClaimIdentity::default();
     let e = runtime
@@ -753,7 +748,7 @@ async fn a_queued_start_returns_the_vm_its_predecessor_started() {
         .arg("30")
         .spawn()
         .unwrap();
-    st.pid = Some(sleeper.id());
+    st.set_process(ProcId::of(sleeper.id()));
     runtime.save(&st).unwrap();
     let record = dir.join("swtpm.a.pid");
     let mut fake = spawn_fake(&link, &record, &dir.join("tpm"));
@@ -885,6 +880,7 @@ async fn failed_start_child() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut st = tpm_state("vm", &dir);
     st.arch = Arch::host();
+    crate::disk_image::testing::Qcow2::default().write(&st.disk);
     runtime.save(&st).unwrap();
     let mut spec = StartSpec::new("vm", ImageSource::Existing);
     spec.os = GuestOs::Windows;
@@ -965,7 +961,7 @@ async fn an_unreadable_run_dir_stops_and_copies_nothing() {
     };
     denied(tpm_records(&dir).unwrap_err());
     denied(runtime.stop_tpm(&st).await.unwrap_err());
-    st.pid = None;
+    st.set_process(None);
     denied(
         runtime
             .force_stop(&mut st, Duration::ZERO)
@@ -999,7 +995,7 @@ async fn an_unreadable_or_malformed_record_stops_and_copies_nothing() {
     let mut fake = spawn_fake(&link, &record, &tpm);
     let text = std::fs::read_to_string(&record).unwrap();
     let mut st = tpm_state("vm", &dir);
-    st.pid = None;
+    st.set_process(None);
     let dst = tmp.path().join("dst");
     std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
     let unreadable = std::fs::read_to_string(&record).is_err();

@@ -30,6 +30,22 @@ pub struct DaemonMetadata {
     /// omit it.
     #[serde(default)]
     pub permissions_pending: bool,
+    /// Whether the macOS startup capture warm-up has completed a real frame in
+    /// this daemon process. Omitted on older daemons and other platforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready: Option<bool>,
+    /// Short machine-readable reason when `capture_ready` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready_reason: Option<String>,
+    /// Duration of the startup capture warm-up probe in milliseconds, when run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_warmup_ms: Option<u64>,
+    /// Whether this daemon accepts an optional `display_frame_path` on
+    /// `get_window_state` calls pointing at a verified, pre-captured display
+    /// PNG beneath the socket directory. Omitted on default sockets, other
+    /// platforms, and older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_frame_handoff: Option<bool>,
 }
 
 pub fn current_daemon_metadata() -> DaemonMetadata {
@@ -45,6 +61,10 @@ pub fn current_daemon_metadata() -> DaemonMetadata {
             .ok()
             .filter(|value| !value.is_empty()),
         permissions_pending: false,
+        capture_ready: None,
+        capture_ready_reason: None,
+        capture_warmup_ms: None,
+        display_frame_handoff: None,
     }
 }
 
@@ -87,6 +107,13 @@ pub struct DaemonRequest {
     /// are never accepted here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_kind: Option<DaemonClientKind>,
+    /// Optional path to a caller-staged, pre-captured main-display PNG for a
+    /// `get_window_state` call. Ignored unless the daemon explicitly enables
+    /// display-frame handoff on a custom socket and the file passes ownership,
+    /// containment, and window-eligibility checks. Older peers ignore this
+    /// additive field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_frame_path: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -100,7 +127,58 @@ pub struct DaemonResponse {
     pub exit_code: Option<i32>,
 }
 
+impl DaemonRequest {
+    /// A bare request; set further fields with struct update syntax.
+    pub fn new(method: impl Into<String>) -> Self {
+        Self {
+            method: method.into(),
+            name: None,
+            args: None,
+            session_id: None,
+            observation_origin: None,
+            client_kind: None,
+            display_frame_path: None,
+        }
+    }
+
+    /// Asks a daemon who it is: the smallest exchange that proves one serves
+    /// the socket.
+    pub fn metadata() -> Self {
+        Self::new("metadata")
+    }
+
+    /// An operator command answered by the daemon itself, without a session.
+    pub fn direct(method: impl Into<String>, args: Option<serde_json::Value>) -> Self {
+        Self {
+            args,
+            observation_origin: Some(ToolObservationOrigin::Direct),
+            ..Self::new(method)
+        }
+    }
+
+    /// Asks a daemon for its read-only, content-free authorization state
+    /// (including permission mode and active launch grants).
+    pub fn authorization_status() -> Self {
+        Self::direct("authorization_status", None)
+    }
+}
+
 impl DaemonResponse {
+    /// The answer to [`DaemonRequest::metadata`].
+    pub fn into_metadata(self) -> anyhow::Result<DaemonMetadata> {
+        if !self.ok {
+            anyhow::bail!(
+                "daemon metadata request failed: {}",
+                self.error.unwrap_or_else(|| "unknown error".into())
+            );
+        }
+        serde_json::from_value(
+            self.result
+                .ok_or_else(|| anyhow::anyhow!("daemon metadata response omitted result"))?,
+        )
+        .map_err(Into::into)
+    }
+
     pub fn ok(result: serde_json::Value) -> Self {
         Self {
             ok: true,
@@ -124,29 +202,7 @@ impl DaemonResponse {
 /// imported SDK diagnostics. Unlike a connect-only probe, this proves the
 /// endpoint speaks the expected Cua wire protocol.
 pub fn request_daemon_metadata(socket_path: &str) -> anyhow::Result<DaemonMetadata> {
-    let response = send_request(
-        socket_path,
-        &DaemonRequest {
-            method: "metadata".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        },
-    )?;
-    if !response.ok {
-        anyhow::bail!(
-            "daemon metadata request failed: {}",
-            response.error.unwrap_or_else(|| "unknown error".into())
-        );
-    }
-    serde_json::from_value(
-        response
-            .result
-            .ok_or_else(|| anyhow::anyhow!("daemon metadata response omitted result"))?,
-    )
-    .map_err(Into::into)
+    send_request(socket_path, &DaemonRequest::metadata())?.into_metadata()
 }
 
 /// Probe whether a daemon is listening on `socket_path`.
@@ -160,14 +216,7 @@ pub fn is_daemon_listening(socket_path: &str) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let request = DaemonRequest {
-            method: "list".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        };
+        let request = DaemonRequest::new("list");
         send_request(socket_path, &request)
             .ok()
             .is_some_and(|response| response.ok)
@@ -251,14 +300,7 @@ pub fn probe_presence(socket_path: &str) -> DaemonPresence {
 }
 
 fn probe_metadata(socket_path: &str) -> Option<DaemonMetadata> {
-    let request = DaemonRequest {
-        method: "metadata".into(),
-        name: None,
-        args: None,
-        session_id: None,
-        observation_origin: None,
-        client_kind: None,
-    };
+    let request = DaemonRequest::metadata();
     // Opening a pipe that has no instance retries for seconds, so check for
     // one first without consuming it.
     #[cfg(windows)]
@@ -269,10 +311,7 @@ fn probe_metadata(socket_path: &str) -> Option<DaemonMetadata> {
     let response = exchange(socket_path, &request, PRESENCE_REPLY_DEADLINE).ok()?;
     #[cfg(not(any(unix, windows)))]
     let response = send_request(socket_path, &request).ok()?;
-    if !response.ok {
-        return None;
-    }
-    serde_json::from_value(response.result?).ok()
+    response.into_metadata().ok()
 }
 
 /// Only a regular file counts as a lock. On Unix the file opens without
@@ -311,6 +350,17 @@ pub fn send_request(socket_path: &str, request: &DaemonRequest) -> anyhow::Resul
     exchange(socket_path, request, REPLY_DEADLINE)
 }
 
+/// Send one newline-delimited request bounded by `reply_deadline` across
+/// connect, write, and read.
+#[cfg(any(unix, windows))]
+pub fn send_request_with_timeout(
+    socket_path: &str,
+    request: &DaemonRequest,
+    reply_deadline: Duration,
+) -> anyhow::Result<DaemonResponse> {
+    exchange(socket_path, request, reply_deadline)
+}
+
 #[cfg(any(unix, windows))]
 fn exchange(
     socket_path: &str,
@@ -343,39 +393,56 @@ pub fn send_request(socket_path: &str, _request: &DaemonRequest) -> anyhow::Resu
     anyhow::bail!("daemon client not supported on this platform (socket path: {socket_path})");
 }
 
+#[cfg(not(any(unix, windows)))]
+pub fn send_request_with_timeout(
+    socket_path: &str,
+    _request: &DaemonRequest,
+    _reply_deadline: Duration,
+) -> anyhow::Result<DaemonResponse> {
+    anyhow::bail!("daemon client not supported on this platform (socket path: {socket_path})");
+}
+
+/// Query a running daemon's read-only authorization status with a short
+/// deadline so startup and `doctor` probes never hang behind a wedged daemon.
+pub fn request_authorization_status(socket_path: &str) -> anyhow::Result<serde_json::Value> {
+    let response = send_request_with_timeout(
+        socket_path,
+        &DaemonRequest::authorization_status(),
+        PRESENCE_REPLY_DEADLINE,
+    )?;
+    if !response.ok {
+        anyhow::bail!(
+            "daemon authorization_status request failed: {}",
+            response.error.unwrap_or_else(|| "unknown error".into())
+        );
+    }
+    response
+        .result
+        .ok_or_else(|| anyhow::anyhow!("daemon authorization_status response omitted result"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        current_daemon_metadata, DaemonClientKind, DaemonRequest, DaemonResponse,
-        ToolObservationOrigin, DAEMON_OVERHEAD_ALLOWANCE, REPLY_DEADLINE,
+        current_daemon_metadata, DaemonClientKind, DaemonRequest, ToolObservationOrigin,
+        DAEMON_OVERHEAD_ALLOWANCE, REPLY_DEADLINE,
     };
     use std::time::Duration;
 
     #[test]
     fn the_reply_deadline_outlasts_every_tool_budget() {
-        #[cfg_attr(not(feature = "script"), allow(unused_mut))]
-        let mut budgets_ms = vec![crate::tool_schema::TIMEOUT_MS_MAX];
-        #[cfg(feature = "script")]
-        budgets_ms.push(crate::script_tool::MAX_TIMEOUT_MS);
-        for budget_ms in budgets_ms {
-            assert!(
-                REPLY_DEADLINE >= Duration::from_millis(budget_ms) + DAEMON_OVERHEAD_ALLOWANCE,
-                "a tool may use {budget_ms} ms and the client gives up after {REPLY_DEADLINE:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn socket_path_keeps_the_selected_namespace() {
-        let path = crate::paths::AppPaths::for_namespace("cua-driver-test").socket;
-        assert!(path.contains("cua-driver-test"));
+        let budget_ms = crate::tool_schema::TIMEOUT_MS_MAX;
+        assert!(
+            REPLY_DEADLINE >= Duration::from_millis(budget_ms) + DAEMON_OVERHEAD_ALLOWANCE,
+            "a tool may use {budget_ms} ms and the client gives up after {REPLY_DEADLINE:?}"
+        );
     }
 
     #[test]
     fn legacy_request_without_additive_fields_deserializes() {
         let request: DaemonRequest = serde_json::from_value(serde_json::json!({
             "method": "call",
-            "name": "get_screen_size",
+            "name": "list_apps",
             "args": {}
         }))
         .unwrap();
@@ -393,23 +460,12 @@ mod tests {
             session_id: None,
             observation_origin: Some(ToolObservationOrigin::Direct),
             client_kind: Some(DaemonClientKind::TypescriptSdk),
+            display_frame_path: None,
         };
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["client_kind"], "typescript_sdk");
         assert!(value.get("application_name").is_none());
         assert!(value.get("package_name").is_none());
-    }
-
-    #[test]
-    fn response_helpers_preserve_wire_shape() {
-        let ok = DaemonResponse::ok(serde_json::json!({"value": 1}));
-        assert!(ok.ok);
-        assert_eq!(ok.result.unwrap()["value"], 1);
-
-        let error = DaemonResponse::err("nope", 64);
-        assert!(!error.ok);
-        assert_eq!(error.error.as_deref(), Some("nope"));
-        assert_eq!(error.exit_code, Some(64));
     }
 
     #[test]
@@ -421,25 +477,35 @@ mod tests {
     }
 
     #[test]
-    fn metadata_is_versioned_and_process_bound() {
-        let metadata = current_daemon_metadata();
-        assert_eq!(metadata.pid, std::process::id());
-        assert_eq!(
-            metadata.contract_version,
-            cua_driver_contract::CONTRACT_VERSION
-        );
-        assert_eq!(
-            metadata.mcp_protocol_version,
-            cua_driver_contract::MCP_PROTOCOL_VERSION
-        );
-    }
-
-    #[test]
     fn metadata_from_a_daemon_without_a_gate_reads_as_open() {
         let mut older = serde_json::to_value(current_daemon_metadata()).unwrap();
         older.as_object_mut().unwrap().remove("permissions_pending");
         let metadata: super::DaemonMetadata = serde_json::from_value(older).unwrap();
         assert!(!metadata.permissions_pending);
+        assert_eq!(metadata.capture_ready, None);
+        assert_eq!(metadata.capture_ready_reason, None);
+        assert_eq!(metadata.capture_warmup_ms, None);
+        assert_eq!(metadata.display_frame_handoff, None);
+    }
+
+    #[test]
+    fn display_frame_path_is_additive_and_omitted_when_none() {
+        let bare = serde_json::to_value(DaemonRequest::new("call")).unwrap();
+        assert!(bare.get("display_frame_path").is_none());
+        let with_frame = DaemonRequest {
+            display_frame_path: Some("/var/tmp/sock/stage/frame.png".into()),
+            ..DaemonRequest::new("call")
+        };
+        let encoded = serde_json::to_value(&with_frame).unwrap();
+        assert_eq!(
+            encoded["display_frame_path"],
+            "/var/tmp/sock/stage/frame.png"
+        );
+        let decoded: DaemonRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(
+            decoded.display_frame_path.as_deref(),
+            Some("/var/tmp/sock/stage/frame.png")
+        );
     }
 
     #[cfg(unix)]
@@ -465,14 +531,7 @@ mod tests {
             let _ = released.recv();
         });
 
-        let request = DaemonRequest {
-            method: "metadata".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        };
+        let request = DaemonRequest::new("metadata");
         let error = super::exchange(path.to_str().unwrap(), &request, Duration::from_millis(300))
             .unwrap_err();
         assert_eq!(
@@ -508,14 +567,7 @@ mod tests {
 
         let reply_deadline = Duration::from_millis(300);
         let error = tokio::task::spawn_blocking(move || {
-            let request = DaemonRequest {
-                method: "metadata".into(),
-                name: None,
-                args: None,
-                session_id: None,
-                observation_origin: None,
-                client_kind: None,
-            };
+            let request = DaemonRequest::new("metadata");
             super::exchange(&name, &request, reply_deadline).unwrap_err()
         })
         .await

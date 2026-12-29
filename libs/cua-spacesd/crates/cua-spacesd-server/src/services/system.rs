@@ -17,6 +17,7 @@ use crate::context::ServerContext;
 use crate::error::status;
 use crate::provider::ServiceProvider;
 use crate::services::diagnose::DiagnoseState;
+use crate::services::driver::DriverServiceImpl;
 use crate::util::{proto_duration, system_time, timestamp};
 
 /// Everything `GetCapabilities` and `Health` report.
@@ -24,6 +25,7 @@ pub struct SystemServiceImpl {
     ctx: ServerContext,
     providers: Arc<Vec<Arc<dyn ServiceProvider>>>,
     core_features: Vec<Feature>,
+    driver: DriverServiceImpl,
     diagnose: DiagnoseState,
 }
 
@@ -54,10 +56,17 @@ impl SystemServiceImpl {
         }
         Self {
             diagnose: DiagnoseState::new(ctx.clone(), None),
+            driver: DriverServiceImpl::new(None, ctx.clone()),
             ctx,
             providers,
             core_features,
         }
+    }
+
+    /// Reports the sealed calls `driver` can open.
+    pub fn with_driver(mut self, driver: DriverServiceImpl) -> Self {
+        self.driver = driver;
+        self
     }
 
     /// Serves `Diagnose` / `DiagnoseOnce` from `state`.
@@ -77,6 +86,8 @@ impl SystemServiceImpl {
         for feature in &self.core_features {
             merged.insert(feature.name.clone(), feature.clone());
         }
+        let sealed_call = self.driver.sealed_call_feature();
+        merged.insert(sealed_call.name.clone(), sealed_call);
         for name in crate::provider::DESKTOP_FEATURES {
             merged.entry((*name).to_owned()).or_insert_with(|| {
                 crate::provider::feature(name, false, crate::provider::NO_DESKTOP_PROVIDER)
@@ -573,9 +584,9 @@ async fn run_power_command(mode: ShutdownMode) {
 }
 
 /// Only the root-token holder (the Space's owner through its own
-/// credential) may attach or detach a relay: never a relay caller, a view
-/// share or a viewer ticket, and never an unauthenticated loopback caller
-/// when a token exists.
+/// credential) may set the driver up (`Init`), stop it, or attach or detach
+/// a relay: never a relay caller, a view share or a viewer ticket, and never
+/// an unauthenticated loopback caller when a token exists.
 fn require_root(caller: &crate::auth::CallerIdentity, what: &str) -> Result<(), Status> {
     if caller.asserted || caller.viewer.is_some() {
         return Err(status(
@@ -702,11 +713,16 @@ impl SystemService for SystemServiceImpl {
                 default_scrollback_bytes: config.default_scrollback_bytes,
             }),
             machine_seal_public_key: self.ctx.machine_seal_public_key(),
+            machine_seal_guest_id: self.ctx.machine_seal_guest_id().unwrap_or_default(),
             bulk,
         }))
     }
 
     async fn init(&self, request: Request<InitRequest>) -> Result<Response<InitResponse>, Status> {
+        // It sets the token, the machine's identity and trust, and what every
+        // process starts with. A bootstrap Init has no credential yet and
+        // passes: the first one becomes the owner.
+        require_root(&crate::auth::caller(&request), "initialize the driver")?;
         // Gateway bootstrap: an Init that reached us without a token (the
         // driver has none yet on a non-loopback bind) must carry one.
         let bootstrapping = self.ctx.access_mode() == crate::auth::AccessMode::Bootstrap
@@ -964,6 +980,7 @@ impl SystemService for SystemServiceImpl {
         &self,
         request: Request<ShutdownRequest>,
     ) -> Result<Response<ShutdownResponse>, Status> {
+        require_root(&crate::auth::caller(&request), "shut the driver down")?;
         let body = request.into_inner();
         let mode = ShutdownMode::try_from(body.mode)
             .ok()
@@ -1354,19 +1371,6 @@ mod os_info_tests {
         assert_eq!(parse_cgroup_limit("max\n"), None);
         assert_eq!(parse_cgroup_limit("9223372036854771712"), None); // v1: no limit
         assert_eq!(parse_cgroup_limit("0"), None);
-    }
-}
-
-#[cfg(test)]
-mod os_override_tests {
-    use super::{os_family_named, OsFamily};
-
-    #[test]
-    fn os_override_names_map_to_families() {
-        assert_eq!(os_family_named("linux"), OsFamily::Linux);
-        assert_eq!(os_family_named("macos"), OsFamily::Macos);
-        assert_eq!(os_family_named("windows"), OsFamily::Windows);
-        assert_eq!(os_family_named("plan9"), OsFamily::Unspecified);
     }
 }
 

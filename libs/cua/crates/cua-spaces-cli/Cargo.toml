@@ -41,9 +41,6 @@ contrib-modal = ["dep:cua-contrib", "cua-contrib/modal"]
 cua-cli = { path = "../cua-cli", default-features = false, features = ["byoc"] }
 cua-compat.workspace = true
 cua-compat-cmd.workspace = true
-# Hetzner and Modal tokens sealed with the pool keys (cloud_tokens).
-cua-byoc = { workspace = true, features = ["federation"] }
-zeroize = "1"
 cua-spaces-ext = { workspace = true, features = ["mount"] }
 cua-spaces-ffi = { path = "../cua-spaces-ffi", default-features = false }
 cua-spacesd-html5 = { path = "../cua-spacesd-html5", features = ["standalone"] }

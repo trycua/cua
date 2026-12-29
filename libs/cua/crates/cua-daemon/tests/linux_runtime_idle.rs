@@ -47,6 +47,8 @@ fn spec(name: &str) -> LocalStartSpec {
         warm: None,
         mounts: vec![],
         forkable: false,
+        keep_files: None,
+        create_id: None,
         headless: false,
         egress: Default::default(),
         network: None,

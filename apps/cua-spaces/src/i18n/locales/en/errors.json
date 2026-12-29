@@ -5,5 +5,8 @@
   "errors.spaces.create_failed": "Couldn’t create a Space",
   "errors.spaces.refresh_failed": "Could not refresh Spaces. Previously loaded rows may be out of date.",
   "errors.spaces.load_failed": "Could not load Spaces. Try refreshing again.",
-  "errors.settings.sign_in_start_failed": "Could not start sign-in"
+  "errors.settings.sign_in_start_failed": "Could not start sign-in",
+  "errors.settings.sign_out_failed": "Could not sign out. Try again.",
+  "errors.settings.sign_out_failed_reason": "Could not sign out: {reason}",
+  "errors.settings.sign_in_failed_reason": "Sign-in failed: {reason}"
 }

@@ -4,6 +4,8 @@ _Published Aug 26, 2025 by Francesco Bonacci_
 
 > Update, October 2026: Cua Cloud (Fleets) ended on 18 October 2026. This post describes it as it was. See [what changed](https://cua.ai/docs/cua-sdk/guides/cua-cloud-ended).
 
+> Update, December 2026: the `trycua/cua-ubuntu` Kasm image is no longer maintained and its source has been removed from the repository. Do not use the commands below for new work. Use `ghcr.io/trycua/linux:24.04` through the [`cua` SDK](https://cua.ai/docs/cua-sdk/quickstart).
+
 Today we’re shipping **Ubuntu Docker support** in Cua. You get a full Linux desktop inside a Docker container, viewable right in your browser—no VM spin-up, no extra clients. It behaves the same on macOS, Windows, and Linux.
 
 <img src="./assets/docker-ubuntu-support.png" alt="Cua + KasmVNC Ubuntu container desktop">
@@ -50,15 +52,10 @@ Your System
 
 1. **Install Docker** — Docker Desktop (macOS/Windows) or Docker Engine (Linux).
 
-2. **Pull or build the image**
+2. **Pull the image**
 
 ```bash
-# Pull (recommended)
 docker pull --platform=linux/amd64 trycua/cua-ubuntu:latest
-
-# Or build locally
-cd libs/kasm
-docker build -t cua-ubuntu:latest .
 ```
 
 3. **Run with Cua’s Computer SDK**
@@ -178,7 +175,7 @@ await computer.run()
 
 - **Docker Provider Docs:** [https://cua.ai/docs/cua/reference/computer-sdk](https://cua.ai/docs/cua/reference/computer-sdk)
 - **KasmVNC:** [https://github.com/kasmtech/KasmVNC](https://github.com/kasmtech/KasmVNC)
-- **Container Source:** [https://github.com/trycua/cua/tree/main/libs/kasm](https://github.com/trycua/cua/tree/main/libs/kasm)
+- **Container Source:** removed from the repository; use the images in [libs/images](https://github.com/trycua/cua/tree/main/libs/images)
 - **Computer SDK:** [https://cua.ai/docs/cua/reference/computer-sdk](https://cua.ai/docs/cua/reference/computer-sdk)
 - **Discord:** [https://discord.gg/cua-ai](https://discord.gg/cua-ai)
 

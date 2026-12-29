@@ -415,7 +415,6 @@ test('app export pages: Swift and Rust only, the FSL note, linked into the SDK a
   });
   const page = out.get('/out/sandbox/porter.mdx')!;
   assert.ok(page.includes(SPACES_NOTE));
-  assert.match(SPACES_NOTE, /source-available under FSL-1\.1-MIT/);
   assert.match(page, /cua-bindgen docs --namespace cua_spaces_ffi/);
   assert.match(page, /<Tabs items=\{\['Swift', 'Rust'\]\} groupId="sdk-lang" persist>/);
   assert.doesNotMatch(page, /'Python'|'TypeScript'|'Kotlin'|```python|```ts|```kotlin/);

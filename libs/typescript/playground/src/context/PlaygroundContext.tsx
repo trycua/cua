@@ -3,6 +3,7 @@
 
 import { createContext, type Dispatch } from 'react';
 import type { PlaygroundAdapters, ComputerInfo } from '../adapters/types';
+import type { AgentRuns } from './agentRuns';
 import type {
   Chat,
   Model,
@@ -38,6 +39,8 @@ export interface PlaygroundState {
   // Loading & Error
   isLoading: boolean;
   error: string | null;
+  /** Why the latest save failed, or null if it succeeded */
+  persistenceError: string | null;
 
   // Generation state (tracks which chats have active agent requests)
   generatingChatIds: Set<string>;
@@ -83,6 +86,11 @@ export type PlaygroundAction =
   | { type: 'DELETE_CHAT'; payload: string }
   | { type: 'SET_ACTIVE_CHAT_ID'; payload: string | null }
   | { type: 'SET_CHAT_MESSAGES'; payload: { id: string; messages: AgentMessage[] } }
+  /** Stored messages, ignored if the chat's messages have changed since the load began */
+  | {
+      type: 'LOAD_CHAT_MESSAGES';
+      payload: { id: string; replaces: AgentMessage[] | undefined; messages: AgentMessage[] };
+    }
   // Computer actions
   | { type: 'SET_COMPUTERS'; payload: ComputerInfo[] }
   | { type: 'SET_CURRENT_COMPUTER'; payload: string | null }
@@ -92,6 +100,7 @@ export type PlaygroundAction =
   // Loading & Error actions
   | { type: 'SET_LOADING'; payload: boolean }
   | { type: 'SET_ERROR'; payload: string | null }
+  | { type: 'SET_PERSISTENCE_ERROR'; payload: string | null }
   // Generation state actions
   | { type: 'SET_CHAT_GENERATING'; payload: { chatId: string; generating: boolean } }
   | { type: 'RESET_REQUEST_START_TIME'; payload: { chatId: string } }
@@ -122,6 +131,10 @@ export interface PlaygroundContextValue {
   adapters: PlaygroundAdapters;
   state: PlaygroundState;
   dispatch: Dispatch<PlaygroundAction>;
+  /** Runs and saves in progress. They continue when the user opens another chat. */
+  agentRuns: AgentRuns;
+  /** Most agent steps one message or retry may run. Defaults to DEFAULT_MAX_AGENT_STEPS. */
+  maxAgentSteps?: number;
 }
 
 export interface ChatContextValue {

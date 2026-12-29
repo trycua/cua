@@ -7,7 +7,7 @@ import type { Space, SpaceOs } from "@/bridge";
 import { OsIcon } from "@/components/os-icon";
 import { t } from "@/i18n";
 import type { TaskWhere } from "@/lib/ask-first";
-import { thisComputerLabel } from "@/lib/host-labels";
+import { hostOs, thisComputerLabel } from "@/lib/host-labels";
 import { cn } from "@/lib/utils";
 
 /** A computer `@` can pick in the prompt box: where the job then runs. */
@@ -50,7 +50,7 @@ export function atPlaces({
         where: m.current ? { kind: "this-mac" } : { kind: "machine", machine: { id: m.id, name: m.name } },
       }))
     : [
-        { id: "this-mac", name: thisComputerLabel(), os: "macos", online: true, current: true, where: { kind: "this-mac" } },
+        { id: "this-mac", name: thisComputerLabel(), os: hostOs(), online: true, current: true, where: { kind: "this-mac" } },
         ...computers.map((c): AtPlace => ({ id: c.id, name: c.name, os: c.os, online: true, current: false, where: { kind: "space", space: c } })),
       ];
   // Online first, this computer leading, the order given otherwise.

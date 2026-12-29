@@ -265,7 +265,7 @@ pub(super) fn calibrate(
         }
         fn move_cursor(&mut self, point: Point) -> Result<(), String> {
             let response = self.driver.call(
-                "move_cursor",
+                "hover",
                 serde_json::json!({
                     "x": point.0, "y": point.1, "scope": "desktop",
                 }),

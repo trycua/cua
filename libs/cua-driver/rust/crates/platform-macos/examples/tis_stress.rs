@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Stress the keyboard-layout lookup that `press_key` and `hotkey` run, the
-//! way the daemon runs it: AppKit's event loop on the main thread, key
+//! Stress the `press_key` keyboard-layout lookup as the daemon runs it,
+//! with AppKit's event loop on the main thread, key
 //! lookups on worker threads, and input-source switches in between.
 //!
 //! ```text

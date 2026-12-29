@@ -7,6 +7,7 @@ import { Server, Globe, RefreshCcw, EllipsisVertical, Trash, Pen, CirclePlus } f
 import { usePlayground } from '../../hooks/usePlayground';
 import type { ComputerInfo } from '../../adapters/types';
 import { cn } from '../../utils/cn';
+import { getErrorMessage } from '../../utils/errors';
 
 interface ComputerListProps {
   /** Optional class name for styling */
@@ -52,6 +53,7 @@ export function ComputerList({
         await adapters.computer.removeCustomComputer(selectedComputer.id);
       } catch (error) {
         console.error('Failed to remove computer:', error);
+        dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
       }
     }
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import re
 import subprocess
 import textwrap
 
@@ -163,52 +162,221 @@ def test_lume_exact_pin_rejects_cross_component_and_malformed_tags(
     assert "exact x.y.z stable version or canonical nightly tag" in result.stderr
 
 
-def test_lume_api_filter_is_exact_draft_aware_and_channel_scoped():
-    body = shell_function(LUME_INSTALLER.read_text(), "get_latest_lume_tag")
-    assert 'awk -v prefix="$LUME_TAG_PREFIX" -v channel="$LUME_CHANNEL"' in body
-    assert 'channel == "stable"' in body
-    assert 'channel == "nightly"' in body
-    assert '"draft"[[:space:]]*:[[:space:]]*false' in body
-
-
-def test_installers_make_channel_persistent_but_keep_exact_pins_one_shot():
-    lume = LUME_INSTALLER.read_text()
-    driver = (ROOT / "libs/cua-driver/scripts/_install-rust.sh").read_text()
-    windows = (ROOT / "libs/cua-driver/scripts/install.ps1").read_text(encoding="utf-8-sig")
-
-    assert 'RELEASE_CHANNEL_PATH="$LUME_HOME/release-channel"' in lume
-    assert 'if [ "$LUME_CHANNEL_EXPLICIT" = true ]' in lume
-    assert "--channel cannot be combined with LUME_VERSION" in lume
-    assert 'if [ -n "$LUME_VERSION" ]; then' in lume
-    assert lume.index('if [ -n "$LUME_VERSION" ]; then') < lume.index(
-        'elif [ -f "$RELEASE_CHANNEL_PATH" ]; then'
+def run_lume_daemon_loader(
+    tmp_path: Path,
+    refuse: bool,
+    loaded: bool = False,
+    bootout_removes: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run the installer's LaunchAgent loader. `launchctl` is stubbed: it
+    records each call in `launchctl.log`, and `print` finds the service once a
+    `bootstrap` loaded it. With `refuse`, `bootstrap` fails as launchd does
+    for a caller outside the GUI session (over SSH). `loaded` starts with an
+    older copy of the service loaded; set `bootout_removes=False` to keep that
+    older copy registered after `bootout`."""
+    if loaded:
+        (tmp_path / "loaded").touch()
+    bootout_action = f'rm -f "{tmp_path}/loaded"' if bootout_removes else ":"
+    script = tmp_path / "lume-daemon-loader.sh"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            set -e
+            RED=""
+            NORMAL=""
+            SERVICE_NAME="com.trycua.lume_daemon"
+            PLIST_PATH="{tmp_path}/com.trycua.lume_daemon.plist"
+            id() {{ echo 501; }}
+            sleep() {{ :; }}
+            launchctl() {{
+              echo "$*" >> "{tmp_path}/launchctl.log"
+              case "$1" in
+                bootstrap)
+                  if [ "{str(refuse).lower()}" = true ]; then
+                    echo "Bootstrap failed: 5: Input/output error" >&2
+                    return 5
+                  fi
+                  touch "{tmp_path}/loaded" ;;
+                bootout) {bootout_action} ;;
+                print) [ -f "{tmp_path}/loaded" ] || return 113 ;;
+              esac
+            }}
+            {shell_function(LUME_INSTALLER.read_text(), "load_lume_daemon")}
+            load_lume_daemon
+            echo "the installer goes on"
+            """
+        )
     )
-    assert 'CHANNEL_STATE_FILE="$HOME_DIR/release-channel"' in driver
-    assert 'if [[ "$CHANNEL_EXPLICIT" == "1" ]]' in driver
-    assert "--channel cannot be combined with CUA_DRIVER_RS_VERSION" in driver
-    assert 'elif [[ -n "${CUA_DRIVER_RS_VERSION:-}" ]]; then' in driver
-    assert '$ReleaseChannelPath = Join-Path $HomeDir "release-channel"' in windows
-    assert "if ($ChannelWasExplicit)" in windows
-    assert "-Channel cannot be combined with an exact release pin" in windows
-    pin_precedence = "if ($env:CUA_DRIVER_RS_VERSION -or $Release -ne 'latest')"
-    assert windows.index(pin_precedence) < windows.index(
-        "if (Test-Path -LiteralPath $ReleaseChannelPath)"
+    return subprocess.run(["bash", str(script)], capture_output=True, text=True)
+
+
+def test_lume_daemon_is_bootstrapped_into_the_gui_session_and_checked(tmp_path: Path):
+    result = run_lume_daemon_loader(tmp_path, refuse=False, loaded=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "the installer goes on" in result.stdout
+    target = "gui/501/com.trycua.lume_daemon"
+    assert (tmp_path / "launchctl.log").read_text().splitlines() == [
+        f"bootout {target}",
+        f"print {target}",
+        f"enable {target}",
+        f"bootstrap gui/501 {tmp_path}/com.trycua.lume_daemon.plist",
+        f"print {target}",
+    ]
+    installer = LUME_INSTALLER.read_text()
+    main = shell_function(installer, "main")
+    assert "\n    load_lume_daemon\n" in main
+    assert "launchctl load" not in main
+    assert "launchctl unload" not in main
+    updater_cleanup = shell_function(installer, "cleanup_deprecated_auto_updater")
+    assert 'launchctl bootout "gui/$(id -u)/$UPDATER_SERVICE_NAME"' in updater_cleanup
+    assert "launchctl unload" not in updater_cleanup
+
+
+def test_lume_daemon_logs_are_private_to_the_user(tmp_path: Path):
+    source = LUME_INSTALLER.read_text()
+    logs = tmp_path / "Library" / "Logs" / "lume"
+    logs.mkdir(parents=True)
+    (logs / "lume_daemon.log").write_text("old\n")
+    (logs / "lume_daemon.log").chmod(0o644)
+    script = f"""
+        set -eu
+        LOG_DIR="{logs}"
+        rm() {{ echo "rm $*"; }}
+        {shell_function(source, "prepare_daemon_logs")}
+        prepare_daemon_logs
+    """
+    result = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, check=True)
+    # The world-readable logs of earlier versions go.
+    assert result.stdout.splitlines() == [
+        "rm -f /tmp/lume_daemon.log",
+        "rm -f /tmp/lume_daemon.error.log",
+    ]
+    assert logs.stat().st_mode & 0o777 == 0o700
+    for name in ("lume_daemon.log", "lume_daemon.error.log"):
+        assert (logs / name).stat().st_mode & 0o777 == 0o600
+        assert f"<string>$LOG_DIR/{name}</string>" in source
+    assert 'LOG_DIR="$HOME/Library/Logs/lume"' in source
+    assert "<string>/tmp/" not in source
+
+
+def test_lume_daemon_logs_use_umask_077_and_reject_symlinks(tmp_path: Path):
+    source = LUME_INSTALLER.read_text()
+    logs = tmp_path / "Library" / "Logs" / "lume"
+    # Even under umask 000, mkdir and file creation start private before chmod runs.
+    script = f"""
+        set -eu
+        umask 000
+        LOG_DIR="{logs}"
+        rm() {{ :; }}
+        chmod() {{
+          /bin/chmod "$@"
+        }}
+        {shell_function(source, "prepare_daemon_logs")}
+        prepare_daemon_logs
+    """
+    subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, check=True)
+    assert "(umask 077 &&" in shell_function(source, "prepare_daemon_logs")
+    assert logs.stat().st_mode & 0o777 == 0o700
+    assert (logs / "lume_daemon.log").stat().st_mode & 0o777 == 0o600
+    assert (logs / "lume_daemon.error.log").stat().st_mode & 0o777 == 0o600
+
+    # Verify creation mode without chmod by replacing chmod with a no-op under umask 000.
+    fresh = tmp_path / "fresh" / "lume"
+    no_chmod = f"""
+        set -eu
+        umask 000
+        LOG_DIR="{fresh}"
+        rm() {{ :; }}
+        chmod() {{ :; }}
+        {shell_function(source, "prepare_daemon_logs")}
+        prepare_daemon_logs
+    """
+    subprocess.run(["/bin/bash", "-c", no_chmod], capture_output=True, text=True, check=True)
+    assert fresh.stat().st_mode & 0o777 == 0o700
+    assert (fresh / "lume_daemon.log").stat().st_mode & 0o777 == 0o600
+    assert (fresh / "lume_daemon.error.log").stat().st_mode & 0o777 == 0o600
+
+    victim_dir = tmp_path / "victim-dir"
+    victim_dir.mkdir()
+    victim_dir.chmod(0o755)
+    victim_file = tmp_path / "victim-file"
+    victim_file.write_text("keep\n")
+    victim_file.chmod(0o644)
+
+    for case in ("dir", "dir-slash", "dangling-dir", "log", "error-log", "dangling-log"):
+        case_root = tmp_path / f"case-{case}"
+        case_logs = case_root / "lume"
+        log_dir_arg = str(case_logs)
+        if case == "dir":
+            case_root.mkdir()
+            case_logs.symlink_to(victim_dir)
+        elif case == "dir-slash":
+            case_root.mkdir()
+            case_logs.symlink_to(victim_dir)
+            log_dir_arg = f"{case_logs}/"
+        elif case == "dangling-dir":
+            case_root.mkdir()
+            case_logs.symlink_to(tmp_path / "missing")
+        elif case == "log":
+            case_logs.mkdir(parents=True)
+            (case_logs / "lume_daemon.log").symlink_to(victim_file)
+        elif case == "error-log":
+            case_logs.mkdir(parents=True)
+            (case_logs / "lume_daemon.error.log").symlink_to(victim_file)
+        elif case == "dangling-log":
+            case_logs.mkdir(parents=True)
+            (case_logs / "lume_daemon.log").symlink_to(tmp_path / "missing")
+
+        refuse_script = f"""
+            set -eu
+            LOG_DIR="{log_dir_arg}"
+            rm() {{ :; }}
+            {shell_function(source, "prepare_daemon_logs")}
+            prepare_daemon_logs
+        """
+        res = subprocess.run(["/bin/bash", "-c", refuse_script], capture_output=True, text=True)
+        assert res.returncode != 0, case
+        assert "symlink" in res.stderr, case
+
+    assert victim_dir.stat().st_mode & 0o777 == 0o755
+    assert list(victim_dir.iterdir()) == []
+    assert victim_file.read_text() == "keep\n"
+    assert victim_file.stat().st_mode & 0o777 == 0o644
+
+
+def test_lume_no_background_service_cleans_legacy_tmp_logs():
+    source = LUME_INSTALLER.read_text()
+    main = shell_function(source, "main")
+    no_bg = main.split('if [ "$INSTALL_BACKGROUND_SERVICE" = true ]; then', 1)[1].split(
+        "\n  else\n", 1
+    )[1].split("\n  fi\n", 1)[0]
+    assert "rm -f /tmp/lume_daemon.log" in no_bg
+    assert "rm -f /tmp/lume_daemon.error.log" in no_bg
+
+
+def test_lume_daemon_launchd_refuses_fails_the_install(tmp_path: Path):
+    result = run_lume_daemon_loader(tmp_path, refuse=True)
+    assert result.returncode == 1
+    assert "the installer goes on" not in result.stdout
+    assert "Error: launchd did not load the Lume daemon LaunchAgent into gui/501." in result.stdout
+    assert "launchctl: Bootstrap failed: 5: Input/output error" in result.stdout
+    assert f'launchctl bootstrap gui/501 "{tmp_path}/com.trycua.lume_daemon.plist"' in result.stdout
+
+
+def test_lume_daemon_stale_bootout_does_not_mask_bootstrap_failure(tmp_path: Path):
+    result = run_lume_daemon_loader(
+        tmp_path, refuse=True, loaded=True, bootout_removes=False
     )
-
-
-def test_driver_download_uses_the_resolved_tag_not_the_stable_prefix():
-    source = (ROOT / "libs/cua-driver/scripts/_install-rust.sh").read_text()
-    body = shell_function(source, "download_release_tarball")
-    assert "$RELEASE_DOWNLOAD_BASE/${TAG}/" in body
-    assert "/${TAG_PREFIX}" not in body
-
-
-def test_windows_driver_has_disjoint_exact_pin_grammars():
-    source = (ROOT / "libs/cua-driver/scripts/install.ps1").read_text(encoding="utf-8-sig")
-    assert '$NightlyTagPrefix = "nightly-cua-driver-rs-v"' in source
-    stable = re.search(
-        r"\^\(\?:cua-driver-rs-v\|v\)\?\(\[0-9\]\+.*?\$", source
-    )
-    assert stable
-    assert "^nightly-cua-driver-rs-v" in source
-    assert "$ReleaseDownloadBase/$Script:CuaDriverRsReleaseTag/" in source
+    assert result.returncode == 1
+    assert "the installer goes on" not in result.stdout
+    assert "Error: launchd did not load the Lume daemon LaunchAgent into gui/501." in result.stdout
+    assert "launchctl: Bootstrap failed: 5: Input/output error" in result.stdout
+    assert f'launchctl bootstrap gui/501 "{tmp_path}/com.trycua.lume_daemon.plist"' in result.stdout
+    target = "gui/501/com.trycua.lume_daemon"
+    assert (tmp_path / "launchctl.log").read_text().splitlines() == [
+        f"bootout {target}",
+        *([f"print {target}"] * 10),
+        f"enable {target}",
+        f"bootstrap gui/501 {tmp_path}/com.trycua.lume_daemon.plist",
+    ]
+    assert (tmp_path / "loaded").exists()

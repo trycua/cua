@@ -13,9 +13,7 @@ import {
   useLastRequestDuration,
   useRequestStartTime,
 } from '../../hooks/usePlayground';
-
-/** Request timeout in seconds */
-const REQUEST_TIMEOUT_SECONDS = 60;
+import { REQUEST_TIMEOUT_SECONDS } from '../../hooks/useAgentRequest';
 
 interface ChatAreaProps {
   onRetry: () => void;
@@ -131,8 +129,7 @@ export function ChatArea({ onRetry, onTimeout }: ChatAreaProps) {
                   className="rounded-md bg-amber-50 px-3 py-2 dark:bg-amber-950/30"
                 >
                   <p className="text-amber-700 text-sm dark:text-amber-400">
-                    Connection failed. Retrying... (attempt {retryState.attempt + 1}/
-                    {retryState.maxRetries})
+                    Server busy. Retrying... (attempt {retryState.attempt}/{retryState.maxRetries})
                   </p>
                 </motion.div>
               )}

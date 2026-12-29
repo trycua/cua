@@ -941,22 +941,28 @@ def from_file(
     os_type: str = 'windows',
     kind: str = 'vm',
     agent_type: Optional[str] = None,
+    sha256: Optional[str] = None,
 ) -> Image
 ```
 
 Create an image from a local disk, ISO file, or URL.
 
-Supported formats: qcow2, vhdx, raw, img, iso.
-URLs (http/https) are downloaded automatically. Zip files are extracted.
+Supported formats: self-contained qcow2, raw (.raw, .img) and iso. The
+format is read from the header, and an image that names other files
+(a backing file, VMDK, VHD, VHDX and so on) is refused; convert it with
+`qemu-img convert -O qcow2` first, if you trust it.
+An https URL is downloaded and cached; http, also after a redirect, is
+refused. A zip file has to hold exactly one disk image.
 For ISOs, the runtime will create a qcow2 disk and attach the ISO
 as a CD-ROM for installation/boot.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `path` | `str` | required | Local file path or URL (http/https). |
+| `path` | `str` | required | Local file path or https URL. |
 | `os_type` | `str` | `'windows'` | OS type hint ("linux", "windows", "macos", "android"). |
 | `kind` | `str` | `'vm'` | "vm" or "container". |
 | `agent_type` | `Optional[str]` | `None` | Agent type hint (e.g. "osworld" for OSWorld Flask server). |
+| `sha256` | `Optional[str]` | `None` | The expected SHA-256 of the file at `path` (the archive, for a zip). `ValueError` when it does not match. |
 
 #### Image.from_dict
 
@@ -1021,6 +1027,9 @@ def apk_install(*apk_paths: str) -> Image
 
 Install APK files via adb (Android only).
 
+URLs must be https. `CUA_ALLOW_LOCALHOST_HTTP_APK=1` also allows http
+from a server on this machine.
+
 #### Image.pwa_install
 
 ```python
@@ -1045,11 +1054,13 @@ Two builder backends are supported:
 * `"bubblewrap"`: generates a Chrome Trusted Web Activity (TWA) APK.
   Requires Chrome on the device and a matching
   `/.well-known/assetlinks.json` on the server.  Shows a mandatory
-  "Running in Chrome" privacy disclosure on every launch.
+  "Running in Chrome" privacy disclosure on every launch.  Only the
+  local Android emulator runtime can build it; `to_cloud_init`
+  raises `ValueError`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `manifest_url` | `str` | required | Full URL to the PWA's `manifest.json` or           `manifest.webmanifest`.           Example: `"http://10.0.2.2:3000/manifest.json"` |
+| `manifest_url` | `str` | required | Full URL to the PWA's `manifest.json` or           `manifest.webmanifest`.  Must be https; http is           accepted for a local development server only           (`localhost`, `127.0.0.1`, `10.0.2.2`,           `10.0.3.2`).           Example: `"http://10.0.2.2:3000/manifest.json"` |
 | `package_name` | `Optional[str]` | `None` | Android package ID.  Defaults to a reversed-hostname           derivation (e.g. `"com.example.app"`). |
 | `keystore` | `Optional[str]` | `None` | Path to a `*.keystore` / `*.jks` file.  When           omitted a fresh keystore is generated and cached.           Pass the keystore bundled with your PWA repo so the           fingerprint is deterministic. |
 | `keystore_alias` | `str` | `'android'` | Key alias inside the keystore (default `"android"`). |
@@ -1131,6 +1142,10 @@ def to_cloud_init() -> str
 ```
 
 Generate a cloud-init user-data script from the image layers.
+
+Raises `ValueError` for an unsafe environment variable name or package
+spec, and for a `pwa_install` layer with an unsafe manifest URL or with
+`builder="bubblewrap"`.
 
 #### Image.local_support
 

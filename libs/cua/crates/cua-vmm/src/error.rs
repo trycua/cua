@@ -207,6 +207,20 @@ impl VmmError {
     pub fn other(msg: impl Into<String>) -> Self {
         Self::Other(msg.into())
     }
+
+    /// Replaces the reported wait duration on a [`Self::Timeout`] so a phase
+    /// handed only the remaining slice of a shared budget still reports the
+    /// full budget when it expires.
+    pub(crate) fn with_timeout(self, timeout: std::time::Duration) -> Self {
+        match self {
+            Self::Timeout { name, detail, .. } => Self::Timeout {
+                name,
+                secs: timeout.as_secs(),
+                detail,
+            },
+            other => other,
+        }
+    }
 }
 
 #[cfg(test)]

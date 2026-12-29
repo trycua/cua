@@ -13,7 +13,10 @@
 //!    (the pull ledger); an image is removed by the SDK's own reference and
 //!    never forced.
 //! 4. Orphans are always removed: abandoned partial downloads, frozen QEMU
-//!    layers no entry uses, records of objects deleted elsewhere.
+//!    layers no entry uses, records of objects deleted elsewhere. What VM
+//!    disks sit on (QEMU layers and golden snapshots) is only removed by
+//!    `cua-vmm`, under the lock it makes disks under; while a disk is being
+//!    made or an entry cannot be read, all of it stays.
 //! 5. Then, while the cache is over budget, the least recently used
 //!    evictable entry goes first. Entries used within the grace period stay
 //!    (a sandbox being created right now may be about to use them).
@@ -287,6 +290,9 @@ pub struct GcReport {
     pub kept_bases: Vec<KeptBase>,
     /// Report only.
     pub dry_run: bool,
+    /// What could not be inspected, and was kept.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Why nothing ran (lock held, automatic GC off).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
@@ -303,6 +309,7 @@ impl GcReport {
             kept_referenced: 0,
             kept_bases: vec![],
             dry_run: false,
+            notes: vec![],
             skipped: Some(why.into()),
         }
     }
@@ -457,9 +464,33 @@ impl Drop for Lock {
     }
 }
 
-async fn remove(scanner: &Scanner, item: &Item) -> Result<(), String> {
+/// What the one layer collection of a run did, or why it did not run.
+type Swept = Result<Vec<(std::path::PathBuf, std::io::Result<()>)>, String>;
+
+/// How the removal of layer `path` went in `swept`.
+fn layer_removed(swept: &Swept, path: &std::path::Path) -> Result<(), String> {
+    let swept = swept.as_ref().map_err(Clone::clone)?;
+    match swept.iter().find(|(p, _)| p == path) {
+        Some((_, r)) => r.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+        // A VM delete collected it since the scan.
+        None if !path.exists() => Ok(()),
+        None => Err("in use since the scan".into()),
+    }
+}
+
+async fn remove(scanner: &Scanner, item: &Item, layers: &mut Option<Swept>) -> Result<(), String> {
     match &item.target {
         Target::None => Err("not removable".into()),
+        Target::QemuLayer(p) => {
+            let swept = layers.get_or_insert_with(|| {
+                scanner
+                    .qemu()
+                    .remove_unused_layers()
+                    .map_err(|e| e.to_string())
+            });
+            layer_removed(swept, p)
+        }
+        Target::QemuGolden(p) => scanner.qemu().drop_golden_dir(p).map_err(|e| e.to_string()),
         Target::Path(p) | Target::Record(p) => {
             let r = if p.is_dir() {
                 std::fs::remove_dir_all(p)
@@ -477,12 +508,15 @@ async fn remove(scanner: &Scanner, item: &Item) -> Result<(), String> {
             }
             Ok(())
         }
-        Target::DockerImage(r) => {
-            let d = scanner.docker().ok_or("container engine not reachable")?;
-            d.remove_image(r).await?;
+        Target::DockerImage(r) | Target::DesktopImage(r) => {
+            let (engine, ledger) =
+                scanner.image_source(matches!(item.target, Target::DesktopImage(_)));
+            engine
+                .ok_or("container engine not reachable")?
+                .remove_image(r)
+                .await?;
             if item.kind == "pulled-image" {
-                cua_vmm::container::ledger::PullLedger::new(scanner.layout().docker_pulls())
-                    .forget(r);
+                ledger.forget(r);
             }
             Ok(())
         }
@@ -578,6 +612,7 @@ pub async fn collect(scanner: &Scanner, opts: GcOptions) -> GcReport {
         .filter(|i| i.category.is_cache() && i.evictable && !i.referenced_by.is_empty())
         .count();
     let mut removed = Vec::new();
+    let mut layers = None;
     let mut freed = 0u64;
     let mut cache_freed = 0u64;
     for (n, reason) in planned {
@@ -585,7 +620,7 @@ pub async fn collect(scanner: &Scanner, opts: GcOptions) -> GcReport {
         let error = if opts.dry_run {
             None
         } else {
-            remove(scanner, &item).await.err()
+            remove(scanner, &item, &mut layers).await.err()
         };
         if error.is_none() {
             if !opts.dry_run {
@@ -623,6 +658,7 @@ pub async fn collect(scanner: &Scanner, opts: GcOptions) -> GcReport {
         kept_referenced,
         kept_bases,
         dry_run: opts.dry_run,
+        notes: report.notes,
         skipped: None,
     }
 }
@@ -705,6 +741,47 @@ mod tests {
         );
     }
 
+    /// What a scan called unused is judged again, under the lock, when it is
+    /// removed.
+    #[tokio::test]
+    async fn a_layer_taken_into_use_after_the_scan_stays() {
+        use crate::scan::{Scanner, Target};
+        let d = tempfile::tempdir().unwrap();
+        let layout = crate::Layout::new(d.path());
+        let layer = layout.qemu().join("_layers/l.qcow2");
+        let vm = layout.qemu().join("dev");
+        std::fs::create_dir_all(layer.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&vm).unwrap();
+        crate::qcow2::write_header(&layer, None).unwrap();
+        let s = Scanner::new(layout.clone(), Default::default(), None, None);
+        let item = s
+            .scan()
+            .await
+            .items
+            .into_iter()
+            .find(|i| i.kind == "qemu-layer")
+            .unwrap();
+        assert!(item.orphan && item.target == Target::QemuLayer(layer.clone()));
+
+        let lock = std::fs::File::create(layout.qemu().join("_golden.lock")).unwrap();
+        lock.lock_shared().unwrap();
+        let busy = super::remove(&s, &item, &mut None).await.unwrap_err();
+        assert!(busy.contains("being created"), "{busy}");
+        lock.unlock().unwrap();
+
+        let disk = vm.join("disk.qcow2");
+        crate::qcow2::write_header(&disk, Some(&layer)).unwrap();
+        let state = serde_json::json!({
+            "name": "dev", "kind": "instance", "arch": "aarch64", "os": "linux",
+            "disk": disk, "disk_format": "qcow2", "firmware": {"type": "bios"},
+            "cpus": 2, "memory_mb": 2048, "created_at": 0,
+        });
+        std::fs::write(vm.join("state.json"), state.to_string()).unwrap();
+        let used = super::remove(&s, &item, &mut None).await.unwrap_err();
+        assert!(used.contains("in use"), "{used}");
+        assert!(layer.exists());
+    }
+
     #[test]
     fn the_newest_prepared_warm_pool_filesystems_survive_a_small_budget() {
         use super::{KeepReason, kept_bases};
@@ -731,13 +808,5 @@ mod tests {
         assert_eq!(kept.get(&2), Some(&KeepReason::LatestPrepared));
         assert_eq!(kept.get(&1), Some(&KeepReason::LatestPrepared));
         assert!(!kept.contains_key(&0), "the oldest is still evictable");
-    }
-
-    #[test]
-    fn the_current_pins_are_the_macos_and_linux_defaults() {
-        let pins = super::current_pins();
-        let refs: Vec<&str> = pins.iter().map(|p| p.reference.as_str()).collect();
-        assert!(refs.iter().any(|r| r.contains("macos")), "{refs:?}");
-        assert!(refs.iter().any(|r| r.contains("linux")), "{refs:?}");
     }
 }

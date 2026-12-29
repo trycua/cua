@@ -74,7 +74,6 @@ const text = () => document.body.textContent ?? "";
 
 describe("no step to pick where agents work (Francesco, 8 Nov 2026)", () => {
   it("is not among the setup's screens: welcome, sign-in, then the permissions on a Mac or the agents", () => {
-    expect(NEW_RUN_SCREENS).toEqual(["welcome", "signin", "permissions", "agent", "ready"]);
     expect(nextStepScreen({ os: "macos", permissions: "ask" }, "signin")).toBe("permissions");
     expect(nextStepScreen({ os: "windows", permissions: null }, "signin")).toBe("agent");
     expect(nextStepScreen({ os: "linux", permissions: null }, "signin")).toBe("agent");
@@ -431,11 +430,6 @@ describe("2b, Cua Spaces' permissions (a Mac only)", () => {
 });
 
 describe("after the first job, on Home: the rest of setup", () => {
-  it("is not one of setup's screens: Ready is the last", () => {
-    expect(NEW_RUN_SCREENS.at(-1)).toBe("ready");
-    expect(NEW_RUN_SCREENS).not.toContain("next");
-  });
-
   it("offers to invite a teammate and add another computer, and Not now", () => {
     const onRow = vi.fn();
     const onDismiss = vi.fn();
@@ -454,7 +448,6 @@ describe("after the first job, on Home: the rest of setup", () => {
   it("no longer asks to let agents use apps on this Mac: setup's agents step connects Cua Driver (CUA-4067)", () => {
     expect(bringRestView({ os: "macos" }).rows.map((r) => r.id)).toEqual(["invite", "add-computer"]);
     expect(bringRestView({ os: "windows" }).rows.map((r) => r.id)).toEqual(["invite", "add-computer"]);
-    expect(text()).not.toContain("Let agents use apps");
   });
 
   it("adds Use Cua from Terminal as the last row, only where this app can install the command", () => {

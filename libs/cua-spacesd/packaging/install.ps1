@@ -20,8 +20,8 @@ $exe = Join-Path $InstallDir "cua-spacesd.exe"
 if ($Binary) {
   Copy-Item -Force $Binary $exe
 } elseif ($Version) {
-  $arch = if ([Environment]::Is64BitOperatingSystem -and $env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
-  $url = "https://github.com/$Repo/releases/download/cua-spacesd-v$Version/cua-spacesd-$arch-pc-windows-msvc.exe"
+  # Releases publish only x64 for Windows. Windows 11 on ARM runs it under emulation.
+  $url = "https://github.com/$Repo/releases/download/cua-spacesd-v$Version/cua-spacesd-x86_64-pc-windows-msvc.exe"
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   $download = Join-Path $InstallDir "cua-spacesd.exe.download"
   Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $download

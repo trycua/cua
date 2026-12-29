@@ -188,6 +188,10 @@ public final class ElasticModel {
     /// The relay machines that are cloud hosts: the Machines list shows each once.
     public var machineIds: Set<String> { Set(hosts.map(\.machine).filter { !$0.isEmpty }) }
 
+    /// Timer for `readSeconds` (tests replace it so a pause on the main actor
+    /// from another suite does not expire an in-memory read).
+    @ObservationIgnored var refreshDeadline: DeadlineScheduler = dispatchDeadline
+
     /// Reads the hosts, the spend and the ledger again (no more often than
     /// every few seconds unless `force`). A daemon without the tools, or one
     /// that does not answer in time, leaves what was read.
@@ -195,8 +199,9 @@ public final class ElasticModel {
         guard let tools else { return }
         if !force, let readAt, Date().timeIntervalSince(readAt) < Self.minInterval { return }
         readAt = Date()
-        async let h = withTimeout(seconds: Self.readSeconds) { Box(value: try await tools.cloudTool("cloud_hosts", [:])) }
-        async let b = withTimeout(seconds: Self.readSeconds) { Box(value: try await tools.cloudTool("cloud_budget", [:])) }
+        let deadline = refreshDeadline
+        async let h = withTimeout(seconds: Self.readSeconds, deadline: deadline) { Box(value: try await tools.cloudTool("cloud_hosts", [:])) }
+        async let b = withTimeout(seconds: Self.readSeconds, deadline: deadline) { Box(value: try await tools.cloudTool("cloud_budget", [:])) }
         let (hostsResult, budgetResult) = await (h, b)
         if case .success(let answer) = hostsResult {
             apply(hosts: answer.value)

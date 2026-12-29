@@ -5,6 +5,9 @@
 // app's SpacesBackend.swift). Every decision about what they mean (names,
 // status, grouping, what is allowed) is the app core's; this only moves
 // data. Bounded where the app waits on it.
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { Native } from "../native/load";
 import type {
   AppCreateSpaceArgs,
@@ -212,6 +215,7 @@ export interface SpacesBackend {
   create(args: AppCreateSpaceArgs, createId: string, progress: (p: SpaceCreateProgress) => void): Promise<string>;
   cancelCreate(createId: string): Promise<void>;
   gpuChoices(): Promise<AppGpuChoice[] | null>;
+  /** Your machines that provide Spaces (`Spaces.hosts()`). Throws on errors or timeout. */
   hosts(): Promise<AppSpaceHost[]>;
   /** The hostname a reachable Space's cua-spacesd reported at the last `rows()`. */
   reportedHostname(id: string): string | null;
@@ -238,6 +242,10 @@ export interface SpacesBackend {
   ackNetworkNotice?(id: string): Promise<void>;
   /** `spaces.setAccess`: a Space's clipboard and/or Volume setting. */
   setAccess?(id: string, clipboard: string | null, volume: string | null): Promise<void>;
+  /** A Space's current clipboard setting (`viewing`, `ask`, or `off`), read from its record. */
+  clipboardSetting?(id: string): Promise<string>;
+  /** Sets a Space's clipboard text (`ComputerService.SetClipboard`). */
+  setClipboard?(id: string, text: string): Promise<void>;
   /** `spaces.tree`: every Space's parent, depth and whether it may make
    * children (the SDK's `Spaces.list`). */
   spaceTree?(): Promise<TreeNodeJson[]>;
@@ -494,6 +502,28 @@ export function runningMacosVms(vms: unknown): number | null {
   }).length;
 }
 
+/**
+ * The headers `lume serve` at `base` requires: its API token, from
+ * `$LUME_API_TOKEN`, else `server.token` in the Lume home. The file holds this
+ * Mac's token, so it goes to loopback addresses only.
+ */
+export function lumeAuthHeaders(base: string, env: NodeJS.ProcessEnv, home: string = homedir()): Record<string, string> {
+  const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
+  const given = env.LUME_API_TOKEN?.trim();
+  if (given) return bearer(given);
+  if (!URL.canParse(base) || !["localhost", "127.0.0.1", "[::1]"].includes(new URL(base).hostname)) return {};
+  for (const dir of [env.LUME_HOME?.trim(), join(home, ".lume")]) {
+    if (!dir) continue;
+    try {
+      const token = readFileSync(join(dir, "server.token"), "utf8").trim();
+      if (token) return bearer(token);
+    } catch {
+      // No token there: a Lume that has not started yet, or an older one.
+    }
+  }
+  return {};
+}
+
 /** The live backend: the cua SDK in this process, on this app's daemon when it runs, else embedded. */
 export class LiveSpacesBackend implements SpacesBackend {
   private readonly hostnames = new Map<string, string>();
@@ -642,8 +672,9 @@ export class LiveSpacesBackend implements SpacesBackend {
   }
 
   async hosts(): Promise<AppSpaceHost[]> {
-    const hosts = await bounded(PROBE_SECONDS, () => this.cua.spaces().hosts());
-    return (hosts ?? []).map((h) => this.native.appSpaceHost(h));
+    const result = await withTimeout(PROBE_SECONDS, () => this.cua.spaces().hosts());
+    if (!result.ok) throw result.error;
+    return result.value.map((h) => this.native.appSpaceHost(h));
   }
 
   async add(url: string, token: string | null, name: string | null): Promise<void> {
@@ -728,6 +759,15 @@ export class LiveSpacesBackend implements SpacesBackend {
   async setAccess(id: string, clipboard: string | null, volume: string | null): Promise<void> {
     if (clipboard) await this.cua.spaces().setClipboard(id, clipboard);
     if (volume) await this.cua.spaces().setVolume(id, volume);
+  }
+
+  async clipboardSetting(id: string): Promise<string> {
+    return (await this.cua.spaces().resolve(id)).clipboard;
+  }
+
+  async setClipboard(id: string, text: string): Promise<void> {
+    const space = await this.cua.spaces().space(id);
+    await space.spacesd().setClipboard(text);
   }
 
   async spaceTree(): Promise<TreeNodeJson[]> {
@@ -903,7 +943,10 @@ export class LiveSpacesBackend implements SpacesBackend {
     if (process.platform !== "darwin") return null;
     const base = (this.env.LUME_API ?? "http://127.0.0.1:7777").replace(/\/+$/, "");
     const answer = await bounded(PROBE_SECONDS, async () => {
-      const r = await this.fetchImpl(`${base}/lume/vms`, { signal: AbortSignal.timeout(PROBE_SECONDS * 1000) });
+      const r = await this.fetchImpl(`${base}/lume/vms`, {
+        headers: lumeAuthHeaders(base, this.env),
+        signal: AbortSignal.timeout(PROBE_SECONDS * 1000),
+      });
       return r.ok ? ((await r.json()) as unknown) : null;
     });
     return runningMacosVms(answer);

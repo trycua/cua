@@ -140,6 +140,9 @@ impl std::fmt::Debug for DoctorArgs {
 impl DoctorArgs {
     /// Whether resolving the target may need the signed-in session (relay Spaces).
     pub fn needs_session(&self) -> bool {
+        if let Some(machine) = &self.machine {
+            return !target_is_this(machine);
+        }
         self.target.as_deref().is_some_and(|t| {
             !(t.starts_with("http://")
                 || t.starts_with("https://")
@@ -572,6 +575,21 @@ pub async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_machine_doctor_needs_a_session_only_for_remote_machines() {
+        use clap::Parser;
+
+        for (machine, expected) in [("computer-123", true), ("this", false), (" local ", false)] {
+            let cli =
+                crate::Cli::try_parse_from(["cua", "--embedded", "doctor", "--machine", machine])
+                    .unwrap();
+            let crate::Command::Doctor(cmd) = cli.command else {
+                panic!("expected doctor");
+            };
+            assert_eq!(cmd.args.needs_session(), expected, "{machine:?}");
+        }
+    }
 
     fn finalized(strict: bool) -> Report {
         let mut report = Report {

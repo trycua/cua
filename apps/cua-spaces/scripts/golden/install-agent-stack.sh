@@ -40,6 +40,12 @@
 # goes on argv.
 set -uo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_verify.sh
+. "$HERE/_verify.sh"
+# shellcheck source=golden-pins.env
+. "$HERE/golden-pins.env"
+
 STAGE="${STAGE:-$HOME/.cua/stage}"
 BIN="$HOME/.local/bin"
 SRV="$HOME/.cua-server"
@@ -54,11 +60,14 @@ fail() { echo "$*" >&2; exit 1; }
 mkdir -p "$BIN" "$SRV" "$AGENTS"
 
 say "Installing app bundles"
-for pair in "CuaDriverLocal.app|$DRIVER_APP" "Cua Spacesd.app|$ENV_APP"; do
-  src="$STAGE/${pair%%|*}"; dst="${pair##*|}"
+for entry in "CuaDriverLocal.app|$DRIVER_APP|$CUA_DRIVER_BUNDLE_ID" \
+  "Cua Spacesd.app|$ENV_APP|$CUA_SPACESD_BUNDLE_ID"; do
+  IFS='|' read -r name dst bundle_id <<<"$entry"
+  src="$STAGE/$name"
   [ -d "$src" ] || fail "missing $src — stage the signed .app bundle (see header)"
   rm -rf "$dst"
   cp -R "$src" "$dst" || fail "could not install $dst"
+  verify_cua_app "$dst" "$bundle_id" || { rm -rf "$dst"; exit 1; }
   # A copied bundle is quarantined; launching it would raise an unanswerable
   # Gatekeeper dialog inside a Space.
   xattr -dr com.apple.quarantine "$dst" 2>/dev/null || true
@@ -71,10 +80,11 @@ say "Creating the helper venv"
 # this interpreter's real path. (This venv used to host computer-server.)
 export PATH="$BIN:$PATH"
 if [ ! -x "$SRV/venv/bin/python" ]; then
-  "$BIN/uv" venv --python 3.13 "$SRV/venv" >/dev/null 2>&1 \
+  "$BIN/uv" venv --no-config --managed-python --python "$PYTHON_VERSION" "$SRV/venv" >/dev/null 2>&1 \
     || fail "uv venv failed (run blender-setup.sh first for uv)"
 fi
-"$BIN/uv" pip install --python "$SRV/venv/bin/python" pyobjc-framework-Quartz >/dev/null 2>&1 \
+"$BIN/uv" pip install --no-config --python "$SRV/venv/bin/python" \
+  --require-hashes --only-binary :all: -r "$HERE/helper-requirements.txt" >/dev/null 2>&1 \
   || fail "could not install pyobjc-framework-Quartz into the helper venv"
 "$SRV/venv/bin/python" -c "import Quartz" 2>/dev/null \
   || fail "Quartz not importable in the helper venv"

@@ -28,6 +28,9 @@ struct FakeRuntime {
     port: u16,
     started: Mutex<Vec<LocalStartSpec>>,
     deleted: Mutex<Vec<String>>,
+    /// The result file is this link instead of a file.
+    #[cfg(unix)]
+    result_link: Mutex<Option<std::path::PathBuf>>,
     /// Deletes that fail before one works (a runtime that does not answer yet).
     fail_deletes: Mutex<u32>,
     running: Mutex<BTreeMap<String, bool>>,
@@ -44,7 +47,15 @@ impl LocalRuntime for FakeRuntime {
         self.started.lock().unwrap().push(spec.clone());
         // The guest writes its result into its mounted work directory.
         if let Some(work) = spec.mounts.iter().find(|m| m.guest == "/cua/job") {
-            std::fs::write(work.host.join("out.json"), b"{\"ok\":true}").unwrap();
+            let out = work.host.join("out.json");
+            #[cfg(unix)]
+            if let Some(to) = &*self.result_link.lock().unwrap() {
+                std::os::unix::fs::symlink(to, out).unwrap();
+            } else {
+                std::fs::write(out, b"{\"ok\":true}").unwrap();
+            }
+            #[cfg(not(unix))]
+            std::fs::write(out, b"{\"ok\":true}").unwrap();
         }
         self.running.lock().unwrap().insert(spec.name.clone(), true);
         Ok(LocalInstance {
@@ -118,12 +129,26 @@ struct Fixture {
 
 /// A spare machine in direct mode (no relay account), providing Spaces.
 async fn fixture() -> Fixture {
+    fixture_with(false).await
+}
+
+/// The public registries: the image [`spec`] names, and one that asks for a
+/// login.
+fn public_registry() -> cua_image::testing::FakeRegistry {
+    let mut reg = cua_image::testing::FakeRegistry::default();
+    reg.index(PUBLIC_IMAGE, &["amd64", "arm64"], false, None);
+    reg.refuse.insert(PRIVATE_IMAGE.into(), "unauthorized");
+    reg
+}
+
+async fn fixture_with(dedicated: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join(".cua");
     let driver = dir.path().join("cua-spacesd");
     std::fs::write(&driver, b"#!/bin/sh\n").unwrap();
     let mut opts = SetupOptions::direct("127.0.0.1:0".parse().unwrap()).profile(HostProfile::Spare);
     opts.driver_bin = Some(driver);
+    opts.dedicated = dedicated;
     Host::new(&home)
         .with_service_manager(Arc::new(FakeServiceManager::default()))
         .setup(opts, &cua_host::NoAccount)
@@ -134,6 +159,8 @@ async fn fixture() -> Fixture {
         port: env.addr.port(),
         started: Mutex::default(),
         deleted: Mutex::default(),
+        #[cfg(unix)]
+        result_link: Mutex::default(),
         fail_deletes: Mutex::default(),
         running: Mutex::default(),
         exits: Mutex::default(),
@@ -148,7 +175,7 @@ async fn fixture() -> Fixture {
         )
         .build();
     Fixture {
-        server: HostSpacesServer::new(spaces.clone()),
+        server: HostSpacesServer::with_registry(spaces.clone(), Arc::new(public_registry())),
         spaces,
         _dir: dir,
         home,
@@ -157,11 +184,14 @@ async fn fixture() -> Fixture {
     }
 }
 
+const PUBLIC_IMAGE: &str = "ghcr.io/trycua/linux:24.04-slim";
+const PRIVATE_IMAGE: &str = "ghcr.io/acme/private:1";
+
 fn spec(id: &str, argv: &[&str]) -> pb::HostJobSpec {
     pb::HostJobSpec {
         job_id: id.into(),
         attempt: 1,
-        image: "ghcr.io/trycua/linux:24.04-slim".into(),
+        image: PUBLIC_IMAGE.into(),
         kind: "container".into(),
         argv: argv.iter().map(|s| s.to_string()).collect(),
         millicpus: 500,
@@ -244,10 +274,24 @@ async fn a_job_runs_once_in_a_fresh_space_that_is_deleted() {
         [
             ("/cua/job", false),
             ("/cua/data", false),
-            ("/cua/cache", false),
+            ("/cua/cache/uv", false),
+            ("/cua/cache/python", false),
+            ("/cua/cache/hf", false),
             ("/cua/tools", true)
         ]
     );
+    // What a job may write to is never the host's repo cache, in it or
+    // around it, nor the directory the caches are in.
+    let trusted = cua_sandbox_core::repo_cache::RepoCache::root_in(&f.home);
+    for m in started.iter().flat_map(|s| &s.mounts) {
+        let h = &m.host;
+        assert!(
+            !h.starts_with(&trusted) && !trusted.starts_with(h),
+            "{}",
+            h.display()
+        );
+        assert!(!f.home.join("job-cache").starts_with(h), "{}", h.display());
+    }
     // A Space with mounts never comes from a warm pool.
     assert_eq!(first.warm, Some(false));
     let bad = ended(&jobs, "c1-2").await;
@@ -494,4 +538,324 @@ async fn a_dedicated_host_offers_its_own_space() {
     let acks = jobs.run_batch(vec![auto], "test").await;
     assert_eq!(acks[0].outcome, "accepted", "{acks:?}");
     assert_eq!(jobs.get("a-1").unwrap().kind, "machine");
+}
+
+fn editor(account: &str) -> HostCaller {
+    HostCaller {
+        account: account.into(),
+        role: "shared".into(),
+        via: "relay".into(),
+        ..Default::default()
+    }
+}
+
+async fn run_as(f: &Fixture, who: &HostCaller, jobs: Vec<pb::HostJobSpec>) -> Vec<pb::HostJobAck> {
+    let req = pb::RunHostJobsRequest {
+        jobs,
+        scheduler: "test".into(),
+    };
+    f.server.run_jobs(who, req).await.unwrap().acks
+}
+
+async fn get_as(f: &Fixture, who: &HostCaller, id: &str) -> cua_spaces::Result<pb::HostJob> {
+    let req = pb::GetHostJobRequest {
+        job_id: id.into(),
+        ..Default::default()
+    };
+    f.server.get_job(who, &req).await.map(|r| r.job.unwrap())
+}
+
+async fn ended_as(f: &Fixture, who: &HostCaller, id: &str) -> pb::HostJob {
+    let mut last = None;
+    for _ in 0..400 {
+        let job = get_as(f, who, id).await.unwrap();
+        if !matches!(job.state.as_str(), "pending" | "accepted" | "running") {
+            return job;
+        }
+        last = Some(job);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{id} did not end: {last:?}");
+}
+
+/// An editor's job runs from the image the public reads, by content and with
+/// nobody's login, with run data and caches of its account's own; its record
+/// is its account's only.
+#[tokio::test]
+async fn an_editors_job_gets_a_public_image_and_directories_of_its_own() {
+    let f = fixture().await;
+    seed_uv(&f.home);
+    let (owner, bob) = (HostCaller::local(), editor("bob"));
+    let mut job = spec("p-1", &["echo", "hello"]);
+    job.run_id = "train".into();
+    job.result_path = "out.json".into();
+    for who in [&owner, &bob] {
+        let acks = run_as(&f, who, vec![job.clone()]).await;
+        assert_eq!(acks[0].outcome, "accepted", "{acks:?}");
+        let end = ended_as(&f, who, "p-1").await;
+        assert_eq!(end.state, "succeeded", "{end:?}");
+        assert_eq!(end.result, b"{\"ok\":true}");
+    }
+    let started = f.rt.started.lock().unwrap().clone();
+    let [own, bobs] = started.as_slice() else {
+        panic!("{started:?}");
+    };
+    assert!(!own.image.contains("@sha256:"), "{}", own.image);
+    assert!(bobs.image.contains("@sha256:"), "{}", bobs.image);
+    let creds = bobs.registry_credentials.as_ref().expect("no login");
+    assert_eq!(creds, &cua_image::RegistryCredentials::anonymous());
+    let host = |s: &LocalStartSpec, guest: &str| {
+        let m = s.mounts.iter().find(|m| m.guest == guest).unwrap();
+        m.host.clone()
+    };
+    for guest in [
+        "/cua/job",
+        "/cua/data",
+        "/cua/cache/uv",
+        "/cua/cache/python",
+        "/cua/cache/hf",
+    ] {
+        let (a, b) = (host(own, guest), host(bobs, guest));
+        assert!(!a.starts_with(&b) && !b.starts_with(&a), "{guest}");
+    }
+}
+
+/// What would act as the owner is refused to an editor, with a reason, and
+/// starts nothing; the other jobs of the batch are answered in their places.
+#[tokio::test]
+async fn an_editor_is_refused_the_owners_images_services_mesh_and_computer() {
+    let f = fixture_with(true).await;
+    seed_uv(&f.home);
+    let bob = editor("bob");
+    let with = |id: &str, edit: &dyn Fn(&mut pb::HostJobSpec)| {
+        let mut s = spec(id, &["echo", "hi"]);
+        edit(&mut s);
+        s
+    };
+    let refused = [
+        with("r-1", &|s| s.kind = "machine".into()),
+        with("r-2", &|s| s.kind = " MACHINE ".into()),
+        with("r-3", &|s| s.services = vec!["compat:x".into()]),
+        with("r-4", &|s| s.image = "/var/images/mine.qcow2".into()),
+        with("r-5", &|s| s.image = "checkpoint:mine".into()),
+        with("r-6", &|s| {
+            s.env.insert("CUA_RANK".into(), "0".into());
+            s.env.insert("CUA_PEERS".into(), "a:1,b:1".into());
+        }),
+    ];
+    let mut batch = refused.to_vec();
+    // On a dedicated host too, no kind means a Space of the job's own.
+    batch.insert(1, with("ok", &|s| s.kind = String::new()));
+    let ids: Vec<String> = batch.iter().map(|s| s.job_id.clone()).collect();
+    let acks = run_as(&f, &bob, batch).await;
+    let got: Vec<String> = acks.iter().map(|a| a.job_id.clone()).collect();
+    assert_eq!(got, ids);
+    for a in &acks {
+        let want = if a.job_id == "ok" {
+            "accepted"
+        } else {
+            "rejected"
+        };
+        assert_eq!(a.outcome, want, "{a:?}");
+        assert!(want == "accepted" || !a.reason.is_empty());
+    }
+    let end = ended_as(&f, &bob, "ok").await;
+    assert_eq!(end.state, "succeeded", "{end:?}");
+    assert!(end.space.starts_with("local:cj-"), "{end:?}");
+    // One the public cannot read is refused when it is looked up.
+    let acks = run_as(
+        &f,
+        &bob,
+        vec![with("p", &|s| s.image = PRIVATE_IMAGE.into())],
+    )
+    .await;
+    assert_eq!(acks[0].outcome, "accepted", "{acks:?}");
+    let end = ended_as(&f, &bob, "p").await;
+    assert_eq!(end.state, "error");
+    assert!(
+        end.error.contains("images anyone can pull"),
+        "{}",
+        end.error
+    );
+    assert_eq!(f.rt.started.lock().unwrap().len(), 1);
+    let audit = cua_host::provided::read_audit(&f.home.join("host"), 100);
+    assert!(
+        audit
+            .recent
+            .iter()
+            .any(|e| e.action == "refused" && e.who == "(bob)"),
+        "refusals are audited"
+    );
+}
+
+/// The Space an editor's job says it comes from is on that account's own
+/// computer: naming one of this host's joins nothing here.
+#[tokio::test]
+async fn an_editors_job_never_joins_the_tree_of_a_space_here() {
+    let f = fixture().await;
+    seed_uv(&f.home);
+    let mut job = spec("p-1", &["sleep", "120000"]);
+    job.timeout_secs = 300;
+    let owner = HostCaller::local();
+    assert_eq!(
+        run_as(&f, &owner, vec![job.clone()]).await[0].outcome,
+        "accepted"
+    );
+    let info = async |n: usize| {
+        for _ in 0..400 {
+            let all = f.spaces.list().unwrap();
+            if all.len() == n {
+                return all;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no {n} Spaces: {:?}", f.spaces.list());
+    };
+    let owners = info(1).await[0].id.clone();
+    job.job_id = "p-2".into();
+    let open = serde_json::to_string(&cua_spaces::network::NetworkSettings::internet()).unwrap();
+    job.env.insert("CUA_PARENT_SPACE".into(), owners.clone());
+    job.env.insert("CUA_PARENT_NETWORK".into(), open);
+    assert_eq!(
+        run_as(&f, &editor("bob"), vec![job]).await[0].outcome,
+        "accepted"
+    );
+    let all = info(2).await;
+    let bobs = all.iter().find(|i| i.id != owners).unwrap();
+    let meta = f.spaces.registry().meta(&bobs.id).unwrap();
+    assert_eq!(meta.parent, None);
+    for (who, id) in [(owner, "p-1"), (editor("bob"), "p-2")] {
+        let req = pb::CancelHostJobRequest {
+            job_id: id.into(),
+            ..Default::default()
+        };
+        f.server.cancel_job(&who, &req).await.unwrap();
+        assert_eq!(ended_as(&f, &who, id).await.state, "canceled");
+    }
+}
+
+/// Reading, listing and canceling reach the caller's own jobs only, with the
+/// same ids on every account; who may not run jobs may not look either.
+#[tokio::test]
+async fn each_account_reads_lists_and_cancels_only_its_own_jobs() {
+    let f = fixture().await;
+    seed_uv(&f.home);
+    let (owner, bob, carol) = (HostCaller::local(), editor("bob"), editor("carol"));
+    let mut job = spec("p-1", &["sleep", "120000"]);
+    job.timeout_secs = 300;
+    assert_eq!(run_as(&f, &owner, vec![job]).await[0].outcome, "accepted");
+    let cancel = |who: HostCaller, id: &str| {
+        let req = pb::CancelHostJobRequest {
+            job_id: id.into(),
+            attempt: 9,
+            ..Default::default()
+        };
+        let server = f.server.clone();
+        async move { server.cancel_job(&who, &req).await }
+    };
+    let list = |who: HostCaller| {
+        let server = f.server.clone();
+        async move {
+            let req = pb::ListHostJobsRequest::default();
+            server.list_jobs(&who, &req).await
+        }
+    };
+    for who in [&bob, &carol] {
+        assert_eq!(get_as(&f, who, "p-1").await.unwrap_err().tag(), "not_found");
+        for id in ["local/p-1", "../local/p-1"] {
+            assert_eq!(get_as(&f, who, id).await.unwrap_err().tag(), "not_found");
+        }
+        assert!(list(who.clone()).await.unwrap().jobs.is_empty());
+    }
+    cancel(bob.clone(), "p-1").await.unwrap();
+    cancel(bob.clone(), "local/p-1").await.unwrap();
+    assert!(list(carol.clone()).await.unwrap().jobs.is_empty());
+    let own = get_as(&f, &owner, "p-1").await.unwrap();
+    assert!(
+        own.finished_at_ms == 0 && own.state != "canceled",
+        "{own:?}"
+    );
+    assert_eq!(cancel(bob, "").await.unwrap_err().tag(), "invalid_argument");
+
+    let viewer = HostCaller {
+        role: "viewer".into(),
+        ..editor("eve")
+    };
+    let mut nobody = vec![viewer];
+    nobody.extend(["", " ", "local", "local/x", "a\nb"].map(editor));
+    nobody.push(editor(&"x".repeat(200)));
+    for who in &nobody {
+        let req = pb::RunHostJobsRequest::default();
+        let denied = [
+            f.server.run_jobs(who, req).await.err(),
+            get_as(&f, who, "p-1").await.err(),
+            list(who.clone()).await.err(),
+            cancel(who.clone(), "p-1").await.err(),
+        ];
+        for e in denied {
+            assert_eq!(e.expect("refused").tag(), "permission_denied", "{who:?}");
+        }
+    }
+    cancel(owner.clone(), "p-1").await.unwrap();
+    assert_eq!(ended_as(&f, &owner, "p-1").await.state, "canceled");
+}
+
+/// The owner's limits for the Spaces of others hold for their jobs, whose
+/// use shows in the host's own count; the owner's jobs are not limited.
+#[tokio::test]
+async fn an_editors_jobs_count_against_the_owners_limits() {
+    let f = fixture().await;
+    seed_uv(&f.home);
+    Host::new(&f.home)
+        .with_service_manager(Arc::new(FakeServiceManager::default()))
+        .configure(HostSettingsChange {
+            max_spaces: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let bob = editor("bob");
+    let long = |id: &str| {
+        let mut s = spec(id, &["sleep", "120000"]);
+        s.timeout_secs = 300;
+        s
+    };
+    let acks = run_as(&f, &bob, vec![long("p-1"), long("p-2")]).await;
+    assert_eq!(acks[0].outcome, "accepted", "{acks:?}");
+    assert_eq!(acks[1].outcome, "rejected", "{acks:?}");
+    assert!(
+        acks[1].reason.contains("owner limits"),
+        "{}",
+        acks[1].reason
+    );
+    let owner = HostCaller::local();
+    let acks = run_as(&f, &owner, vec![long("p-1")]).await;
+    assert_eq!(acks[0].outcome, "accepted", "{acks:?}");
+    for who in [&bob, &owner] {
+        let req = pb::CancelHostJobRequest {
+            job_id: "p-1".into(),
+            ..Default::default()
+        };
+        f.server.cancel_job(who, &req).await.unwrap();
+        ended_as(&f, who, "p-1").await;
+    }
+}
+
+/// A result file that is a link says so and shows nothing of the host.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_result_that_is_a_link_is_not_read() {
+    let f = fixture().await;
+    seed_uv(&f.home);
+    let kept = f.home.join("kept");
+    std::fs::write(&kept, b"the owner's").unwrap();
+    *f.rt.result_link.lock().unwrap() = Some(kept);
+    let bob = editor("bob");
+    let mut job = spec("p-1", &["echo", "hi"]);
+    job.result_path = "out.json".into();
+    assert_eq!(run_as(&f, &bob, vec![job]).await[0].outcome, "accepted");
+    let end = ended_as(&f, &bob, "p-1").await;
+    assert!(end.result.is_empty(), "{end:?}");
+    let said = format!("{end:?}");
+    assert!(!said.contains(&f.home.display().to_string()), "{said}");
 }

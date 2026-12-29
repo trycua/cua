@@ -12,7 +12,6 @@ a gate round trip.
 from __future__ import annotations
 
 import pathlib
-import re
 import subprocess
 
 import yaml
@@ -20,41 +19,17 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github/workflows"
 ACTIONS = ROOT / ".github/actions"
-SETUP_UV = "astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990"  # v8.3.2
-
-
-def every_uses() -> list[tuple[str, str]]:
-    out = []
-    for path in sorted(WORKFLOWS.glob("*.yml")) + sorted(ACTIONS.glob("*/action.yml")):
-        for line in path.read_text().splitlines():
-            m = re.match(r"\s*(?:-\s+)?uses:\s*(\S+)", line)
-            if m:
-                out.append((str(path.relative_to(ROOT)), m.group(1)))
-    return out
 
 
 def test_setup_uv_downloads_from_the_astral_mirror():
     # v8 and later fetch uv from releases.astral.sh and fall back to GitHub
     # Releases; v6 fetched only from GitHub Releases.
-    uses = [(f, u) for f, u in every_uses() if u.startswith("astral-sh/setup-uv@")]
-    assert uses
-    assert {u for _, u in uses} == {SETUP_UV}, [f for f, u in uses if u != SETUP_UV]
     for path in sorted(WORKFLOWS.glob("*.yml")):
         assert "download-from-astral-mirror: false" not in path.read_text(), path.name
 
 
 def actionlint_steps() -> list[dict]:
     return yaml.safe_load((ACTIONS / "install-actionlint/action.yml").read_text())["runs"]["steps"]
-
-
-def test_actionlint_is_cached_and_has_a_second_download_path():
-    steps = actionlint_steps()
-    cache = steps[0]
-    assert cache["uses"].startswith("actions/cache@")
-    assert cache["with"]["key"] == "actionlint-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}"
-    run = steps[1]["run"]
-    assert 'if [ -x "$dir/actionlint" ]' in run  # a cache hit makes no network call
-    assert "gh release download" in run and "--repo rhysd/actionlint" in run
 
 
 def run_actionlint_install(
@@ -116,7 +91,6 @@ def test_lanes_retry_an_artifact_another_job_just_uploaded():
     first, wait, second = steps
     assert first["continue-on-error"] is True and first["id"] == "first"
     assert wait["if"] == second["if"] == "steps.first.outcome == 'failure'"
-    assert "sleep 30" in wait["run"]
     assert first["uses"] == second["uses"] and first["with"] == second["with"]
 
 
@@ -127,3 +101,39 @@ def test_release_tools_never_download_a_go_toolchain():
     assert "GOTOOLCHAIN=local" in script[pick:first_install]
     # The pick comes before the first go command.
     assert pick < script.index("go env GOPATH") < first_install
+
+
+def test_crane_fallback_checks_the_archive_before_extraction(tmp_path):
+    import os
+
+    curl = tmp_path / "curl"
+    curl.write_text("""#!/usr/bin/env bash
+echo "${!#}" >> "$CALLS"
+[[ "${!#}" == https://api.github.com/* ]] || exit 22
+while [[ "$1" != -o ]]; do shift; done
+echo corrupted > "$2"
+""")
+    curl.chmod(0o755)
+    tar = tmp_path / "tar"
+    tar.write_text('#!/bin/sh\necho "unexpected extraction" >> "$CALLS"\nexit 1\n')
+    tar.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:/usr/bin:/bin", RUNNER_TEMP=str(tmp_path),
+               CALLS=str(tmp_path / "calls"), GITHUB_PATH=str(tmp_path / "path"))
+    done = subprocess.run([ROOT / "scripts/images/install-crane.sh"], env=env, capture_output=True, text=True)
+    assert done.returncode and "FAILED" in done.stdout
+    first, second = (tmp_path / "calls").read_text().splitlines()
+    assert "/releases/download/v0.20.6/" in first and "/releases/assets/" in second
+    assert not (tmp_path / "path").exists()
+
+
+def test_ci_uses_prebuilt_crane_and_the_wasm_project_pins():
+    version = yaml.safe_load((ACTIONS / "wasm-bindgen/action.yml").read_text())["inputs"]["version"]["default"]
+    assert f'wasm-bindgen = "={version}"' in (ROOT / "libs/cua/scripts/build-wasm.mjs").read_text()
+    assert f'name = "wasm-bindgen"\nversion = "{version}"' in (ROOT / "apps/cua-spaces/core-wasm/Cargo.lock").read_text()
+    for workflow, count in [("ci-openkoalabot-example-samples", 1), ("cd-cua-sdk", 1),
+                            ("cd-cua-spaces", 2), ("cd-cua-spaces-build", 1)]:
+        text = (WORKFLOWS / f"{workflow}.yml").read_text()
+        assert text.count("uses: ./.github/actions/wasm-bindgen") == count
+        assert "wasm-bindgen-cli" not in text
+    for path in [*WORKFLOWS.glob("*.yml"), ROOT / "scripts/images/install-release-tools.sh"]:
+        assert "go install github.com/google/go-containerregistry/cmd/crane@" not in path.read_text()

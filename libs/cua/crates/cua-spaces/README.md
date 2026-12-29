@@ -33,7 +33,7 @@ let spaces = Spaces::builder()
 | `spaces.create(SpaceCreate{image, on, kind, runtime, name, reuse, wait, ..})` | A new sandbox registered as a Space, where `on` says (`None`: `default.on`, `CUA_DEFAULT_ON`, else local). Placement is validated once (`InvalidPlacement` lists the valid values); `on="cloud"` fails with the "Cua Cloud has ended" error. `reuse` returns a reachable registered Space in the same location first. |
 | `spaces.delete(s)` | Deletes the Space's sandbox and forgets it. A Space added by address is only forgotten. |
 | `spaces.space(s) -> Space` | A cached, connected handle. |
-| `spaces.hotspot_start / hotspot_stop / hotspot_statuses` | Hotspots kept alive by this process. |
+| `spaces.hotspot_start / hotspot_stop / hotspot_statuses` | Hotspots kept alive by this process. Unless given a dialer, each new connection passes the Space's saved network rules as they are then; rules that can't be read, or are gone, refuse it. |
 | `spaces.relay_machines()` | The signed-in account's machines on the relay (`cua host setup` registers them), each a `relay:<id>` Space. |
 
 A `Space` checks the spacesd feature each primitive needs

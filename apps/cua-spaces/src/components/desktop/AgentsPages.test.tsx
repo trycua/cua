@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { createAgentsBridgeOver } from "../../native/persistent";
@@ -195,6 +195,108 @@ describe("AgentsPage", () => {
   });
 });
 
+/** Two agents whose homes and routines answer when the test says so. */
+function twoAgents() {
+  const waiting = new Map<string, { answer: () => void; fail: (why: string) => void }>();
+  const calls: string[] = [];
+  const agent = (name: string) => ({ name, harness: "hermes", space: `local:${name}`, saved_ms: NOW });
+  const call = async (tool: string, args: Record<string, unknown> = {}) => {
+    const who = String(args.agent ?? args.name ?? "");
+    calls.push(`${tool} ${String(args.id ?? args.path ?? who)}`);
+    switch (tool) {
+      case "persistent_agent_list":
+        return { agents: [agent("ada"), agent("bob")] };
+      case "volume_ls":
+        return { entries: [{ path: `${args.path}notes.md`, name: "notes.md", folder: false, size: 1 }] };
+      case "routine_list":
+        await new Promise<void>((resolve, reject) =>
+          waiting.set(who, { answer: resolve, fail: (why) => reject(new Error(why)) }),
+        );
+        return { routines: [{ id: `R-${who}`, title: `${who}'s routine`, label: "Daily", isEnabled: true }] };
+      case "agent_pause":
+        await new Promise<void>((resolve, reject) =>
+          waiting.set("pause", { answer: resolve, fail: (why) => reject(new Error(why)) }),
+        );
+        return {};
+      case "computer_access_list":
+        return { grants: [], audit: [] };
+      default:
+        return {};
+    }
+  };
+  const settle = async (who: string, how: "answer" | "fail" = "answer") => {
+    await waitFor(() => expect(waiting.has(who)).toBe(true));
+    const w = waiting.get(who)!;
+    waiting.delete(who);
+    await act(async () => (how === "answer" ? w.answer() : w.fail(`${who} failed`)));
+  };
+  return { calls, settle, waiting, bridge: createAgentsBridgeOver(call) };
+}
+
+describe("AgentsPage, switching agents", () => {
+  const open = async (bridge: ReturnType<typeof twoAgents>["bridge"]) => {
+    render(<AgentsPage bridge={bridge} thisMachine={null} now={() => NOW} />);
+    await screen.findByRole("button", { name: "ada" });
+  };
+  const pick = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+  it.each(["answer", "fail"] as const)("lands on the last one picked when the first load ends (%s)", async (how) => {
+    const { bridge, calls, settle } = twoAgents();
+    await open(bridge);
+    pick("ada");
+    pick("bob");
+    fireEvent.click(screen.getByRole("tab", { name: "Routines" }));
+    expect(screen.getByRole("heading", { name: "bob" })).toBeInTheDocument();
+    await settle("ada", how);
+    // Ada's answer never shows under Bob's name, nor does an empty claim.
+    expect(screen.queryByText("ada's routine")).toBeNull();
+    expect(screen.queryByText("No routines.")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await settle("bob");
+    expect(await screen.findByText("bob's routine")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(calls).toContain("routine_remove R-bob"));
+    expect(calls).not.toContain("routine_remove R-ada");
+  });
+
+  it("hides the loaded agent's data as soon as another is picked", async () => {
+    const { bridge, settle } = twoAgents();
+    await open(bridge);
+    pick("ada");
+    await settle("ada");
+    expect(await screen.findByRole("button", { name: "notes.md" })).toBeInTheDocument();
+    pick("bob");
+    expect(screen.queryByRole("button", { name: "notes.md" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Routines" }));
+    expect(screen.queryByText("ada's routine")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+    await settle("bob");
+    expect(await screen.findByText("bob's routine")).toBeInTheDocument();
+  });
+
+  it.each(["answer", "fail"] as const)("loads an agent picked while a change runs (%s)", async (how) => {
+    const { bridge, settle } = twoAgents();
+    await open(bridge);
+    fireEvent.click(screen.getAllByRole("button", { name: "Pause" })[0]!);
+    pick("bob");
+    await settle("pause", how);
+    await settle("bob");
+    expect(await screen.findByRole("button", { name: "notes.md" })).toBeInTheDocument();
+    if (how === "fail") expect(await screen.findByRole("alert")).toHaveTextContent("pause failed");
+  });
+
+  it("loads once when the first agent is picked again", async () => {
+    const { bridge, calls, settle } = twoAgents();
+    await open(bridge);
+    pick("ada");
+    pick("bob");
+    pick("ada");
+    await settle("ada");
+    expect(await screen.findByRole("button", { name: "notes.md" })).toBeInTheDocument();
+    expect(calls.filter((c) => c.startsWith("routine_list"))).toEqual(["routine_list ada"]);
+  });
+});
+
 describe("DrivePage", () => {
   it("shows status, not files, and approves a request", async () => {
     const { calls, bridge } = fakeDaemon();
@@ -219,7 +321,6 @@ describe("DrivePage sync", () => {
     });
     render(<DrivePage bridge={bridge} now={() => NOW} />);
     const open = await screen.findByRole("button", { name: "Open in Finder" });
-    expect(open.className).toContain("dw-btn-primary");
     expect(screen.getByText("In Finder at /Volumes/Cua Volume")).toBeTruthy();
     fireEvent.click(open);
     await waitFor(() => expect(revealed).toEqual(["/Volumes/Cua Volume"]));

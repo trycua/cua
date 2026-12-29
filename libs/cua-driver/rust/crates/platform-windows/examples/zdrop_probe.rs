@@ -14,7 +14,7 @@
 //!
 //! Two actuators are compared against the SAME background target:
 //!   - control: SendInput with a brief SetForegroundWindow swap (the existing
-//!     flash path in `input/mouse.rs::send_click_synthesized`).
+//!     flash path in `input/mouse.rs::click`).
 //!   - inject : Track A — pointer/touch injection (InitializeTouchInjection +
 //!     InjectTouchInput), which RE showed has no foreground precondition
 //!     (NtUserInjectMouseInput gates only on per-process injection-enable, not

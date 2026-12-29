@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import threading
+import types
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -158,6 +159,73 @@ def test_shims_keep_host_safe_and_fail_late(fixture_root):
     # A library probing an optional dependency still gets ImportError.
     with pytest.raises(ImportError):
         __import__("easyocr_not_installed_anywhere")
+
+
+def _hide(monkeypatch, *names):
+    """Make ``names`` look uninstalled (PyPDF2 is not a dependency; skip if it is)."""
+    for n in [n for n in sys.modules if n.split(".")[0] in names]:
+        monkeypatch.delitem(sys.modules, n)
+    for n in names:
+        if n == "PyPDF2":
+            if importlib.util.find_spec(n) is not None:
+                pytest.skip("PyPDF2 is installed in this environment")
+        else:
+            monkeypatch.setitem(sys.modules, n, None)  # import raises ImportError
+
+
+def test_pypdf2_resolves_to_pypdf_during_desktop_env_import(monkeypatch):
+    """Upstream vscode.py does ``import PyPDF2`` at module top level."""
+    pypdf = pytest.importorskip("pypdf")
+    mod = _load_main()
+    _hide(monkeypatch, "PyPDF2")
+    with mod.upstream._shims():
+        import PyPDF2  # noqa: F401  (what desktop_env.evaluators.metrics.vscode does)
+
+        assert PyPDF2 is pypdf
+        assert PyPDF2.PdfReader is pypdf.PdfReader
+    assert "PyPDF2" not in sys.modules  # no leak outside the import window
+    assert sys.modules["pypdf"] is pypdf
+
+
+def test_pypdf2_alias_reads_a_real_pdf(monkeypatch):
+    pypdf = pytest.importorskip("pypdf")
+    from io import BytesIO
+
+    mod = _load_main()
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    buf = BytesIO()
+    writer.write(buf)
+    _hide(monkeypatch, "PyPDF2")
+    with mod.upstream._shims():
+        import PyPDF2
+
+        reader = PyPDF2.PdfReader(BytesIO(buf.getvalue()))  # as upstream compare_pdf_content
+    assert len(reader.pages) == 1 and reader.pages[0].extract_text() == ""
+
+
+def test_real_pypdf2_is_left_alone(monkeypatch):
+    mod = _load_main()
+    fake = types.ModuleType("PyPDF2")
+    monkeypatch.setitem(sys.modules, "PyPDF2", fake)
+    with mod.upstream._shims():
+        assert sys.modules["PyPDF2"] is fake
+    assert sys.modules["PyPDF2"] is fake
+
+
+def test_pypdf2_without_pypdf_fails_late_with_clear_error(monkeypatch):
+    mod = _load_main()
+    _hide(monkeypatch, "PyPDF2", "pypdf")
+    with mod.upstream._shims() as back:
+        ns = {"__name__": "desktop_env.evaluators.metrics.vscode"}  # shims apply to desktop_env only
+        exec("import PyPDF2", ns)  # shimmed, so desktop_env still imports
+        PyPDF2 = ns["PyPDF2"]
+        assert "PyPDF2" in back.made
+        with pytest.raises(mod.upstream.OSWorldDependencyError) as exc:
+            PyPDF2.PdfReader(b"")
+    msg = str(exc.value)
+    assert "pypdf" in msg and "cua-bench[osworld]" in msg
+    assert "PyPDF2" not in sys.modules
 
 
 def test_setup_oracle_and_evaluate(fixture_root, guest):

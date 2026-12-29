@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import base64
 from hashlib import sha256
 import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 
@@ -894,20 +896,6 @@ def test_release_stream_is_candidate_only_and_driver_remains_excluded() -> None:
     path = "libs/cua-driver/rust/crates/cua-perception"
     assert config["packages"][path]["skip-github-release"] is True
     assert config["packages"][path]["component"] == "cua-perception"
-    assert config["packages"][path]["version-file"] == "VERSION"
-    assert config["packages"][path]["changelog-path"] == "CHANGELOG.md"
-    assert config["packages"][path]["extra-files"] == [
-        {
-            "type": "toml",
-            "path": "Cargo.toml",
-            "jsonpath": "$.package.version",
-        },
-        {
-            "type": "json",
-            "path": "tests/fixtures/parse-response.json",
-            "jsonpath": "$.result.identity.extension.version",
-        }
-    ]
     assert "include-paths" not in config["packages"][path]
     assert manifest[path] == (ROOT / path / "VERSION").read_text().strip()
     assert registry["components"]["cua-perception"]["releasePleasePath"] == path
@@ -915,12 +903,6 @@ def test_release_stream_is_candidate_only_and_driver_remains_excluded() -> None:
     assert (
         "libs/cua-driver/rust/crates/cua-perception"
         in registry["components"]["cua-driver-rs"]["changeDetectionExcludePaths"]
-    )
-    assert registry["components"]["cua-perception"]["versionAuthorityFile"] == (
-        "libs/cua-driver/rust/crates/cua-perception/VERSION"
-    )
-    assert registry["components"]["cua-perception"]["changelog"] == (
-        "libs/cua-driver/rust/crates/cua-perception/CHANGELOG.md"
     )
     assert not (CONTROL / "VERSION").exists()
     assert not (CONTROL / "CHANGELOG.md").exists()
@@ -932,17 +914,11 @@ def test_workflows_are_valid_and_candidate_workflow_cannot_publish() -> None:
     for path in (candidate_path, ci_path):
         assert isinstance(yaml.safe_load(path.read_text()), dict)
     candidate = candidate_path.read_text()
-    assert "actions/upload-artifact" in candidate and "actions/download-artifact" in candidate
     assert "github_release.py" not in candidate and "gh release" not in candidate
     assert "contents: write" not in candidate
-    assert "STAGING-cua-perception-candidate" in candidate
     assert "crypto.verify(null, payloadBytes, publicKey, signature)" in candidate
     assert "PERCEPTION_ED25519_PRIVATE_KEY_BASE64" in candidate
     assert "openssl genpkey" not in candidate
-    assert "verify-checksums" in candidate
-    assert "bind-source" in candidate and "--executed-evidence" in candidate
-    assert "refs/cua-reviewed/source" in candidate
-    assert "macos:aarch64-apple-darwin" in candidate
     assert "macos-15-intel" not in candidate
     parsed = yaml.safe_load(candidate)
     assert "PRIVATE_KEY_BASE64" not in json.dumps(parsed["jobs"]["package"])
@@ -950,7 +926,7 @@ def test_workflows_are_valid_and_candidate_workflow_cannot_publish() -> None:
     assert parsed["jobs"]["sign"]["environment"] == "cua-perception-candidate-signing"
 
 
-def test_trust_root_and_rfc8032_vector_match_extension_manager_contract() -> None:
+def test_trust_root_and_rfc8032_vector_match_the_driver_installer() -> None:
     trust = json.loads((CONTROL / "trust-root.json").read_text())
     vector = json.loads((CONTROL / "ed25519-test-vector.json").read_text())
     Draft202012Validator(json.loads((CONTROL / "trust-root.schema.json").read_text())).validate(
@@ -958,6 +934,12 @@ def test_trust_root_and_rfc8032_vector_match_extension_manager_contract() -> Non
     )
     assert trust["activeKeyId"] == "cua-extension-ed25519-2026-09"
     assert trust["keys"][0]["publicKeyBase64"] == "6S31PpMbieaGirpl5r3sNRlsV1ufOPyw6It0oxmNkoo="
+    installer = (
+        ROOT / "libs/cua-driver/rust/crates/cua-driver/src/perception_install.rs"
+    ).read_text()
+    pinned = installer.split("const PUBLISHER_KEY: [u8; 32] = [", 1)[1].split("];", 1)[0]
+    pinned_key = bytes(int(byte, 16) for byte in re.findall(r"0x([0-9a-f]{2})", pinned))
+    assert base64.b64encode(pinned_key).decode() == trust["keys"][0]["publicKeyBase64"]
     assert trust["rotation"]["privateKeysStoredInRepository"] is False
     assert trust["keys"][0]["validFromUnix"] == 1790208000
     assert trust["keys"][0]["validUntilUnix"] == 2082758400

@@ -131,7 +131,7 @@ export function makeModel(o: EnvironmentOptions): Environment {
     checklistPath: path.join(path.dirname(settingsPath), "checklist.json"),
     checklistSeedPath: platform === "darwin" ? path.join(swiftSupportDir(env.HOME || os.homedir()), "checklist.json") : null,
     hostOs: platform === "win32" ? native.AppSpaceOs.Windows : platform === "linux" ? native.AppSpaceOs.Linux : native.AppSpaceOs.Macos,
-    windowsRuntime: platform === "win32" ? new WindowsRuntime(nodeWindowsSystem(), path.join(os.tmpdir(), "cua-spaces")) : null,
+    windowsRuntime: platform === "win32" ? new WindowsRuntime(nodeWindowsSystem()) : null,
     linuxRuntime: platform === "linux" && o.relaunch ? new LinuxRuntime(nodeLinuxSystem(o.relaunch, env), env) : null,
     about: thisComputer(o.version, platform),
   });

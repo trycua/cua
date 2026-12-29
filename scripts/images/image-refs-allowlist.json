@@ -74,31 +74,6 @@
         "libs/cua-bench/tasks/winarena_adapter/infra/Dockerfile-CUA-Windows"
       ]
     },
-    "docker.io/trycua/cua-xfce:latest": {
-      "reason": "legacy Docker Hub XFCE image (TAG SAFETY: never re-published); replaced by ghcr.io/trycua/linux",
-      "paths": [
-        "libs/cua-bench/scripts/GUIDE.md",
-        "libs/python/cua-sandbox/cua_sandbox/registry/ref.py",
-        "libs/typescript/playground/src/constants/sandboxPresets.ts",
-        "libs/xfce/README.md",
-        "scripts/images/docs-image-refs-baseline.json",
-        "tests/test_image_builder.py"
-      ]
-    },
-    "docker.io/trycua/cua-xfce:v2": {
-      "reason": "legacy Docker Hub XFCE image (TAG SAFETY: never re-published); replaced by ghcr.io/trycua/linux",
-      "paths": [
-        "libs/python/cua-sandbox/tests/test_oci.py"
-      ]
-    },
-    "docker.io/trycua/cuabot:latest": {
-      "reason": "cuabot's own Docker Hub image (a separate product, not a sandbox image)",
-      "paths": [
-        "libs/cuabot/src/cuabot.tsx",
-        "libs/cuabot/src/cuabotd.ts",
-        "libs/cuabot/src/utils.ts"
-      ]
-    },
     "docker.io/trycua/macos-tahoe:latest-oci": {
       "reason": "Lume examples of Docker Hub macOS refs (registry parsing), not a published sandbox image",
       "paths": [
@@ -153,13 +128,6 @@
         "libs/cua-bench/tasks/winarena_adapter/infra/Dockerfile-CUA-Windows",
         "libs/cua-bench/tasks/winarena_adapter/infra/Dockerfile-WinArena-Base",
         "libs/qemu-docker/windows/Dockerfile"
-      ]
-    },
-    "docker.io/trycua/xfce-cua:latest": {
-      "reason": "legacy Docker Hub XFCE image (TAG SAFETY: never re-published); replaced by ghcr.io/trycua/linux",
-      "paths": [
-        "libs/xfce-cua/README.md",
-        "scripts/images/docs-image-refs-baseline.json"
       ]
     },
     "ghcr.io/trycua/bench-demo:1.0-20260923-abcdef1": {
@@ -246,13 +214,6 @@
       "reason": "cua-relay service image in its k8s deploy manifest (a service, not a sandbox image)",
       "paths": [
         "libs/cua-spacesd/crates/cua-relay/deploy/relay.k8s.yaml"
-      ]
-    },
-    "ghcr.io/trycua/cua-xfce:latest": {
-      "reason": "legacy XFCE image of the local-registry VM integration tests",
-      "paths": [
-        "tests/integration/sandbox_cli/test_linux_local_registry_vm.py",
-        "tests/integration/sandbox_sdk/test_linux_local_registry_vm.py"
       ]
     },
     "ghcr.io/trycua/example:1.0": {
@@ -500,7 +461,6 @@
       "paths": [
         ".github/workflows/cd-image-linux.yml",
         "docs/public/img/SOURCES.md",
-        "docs/scripts/tests/test_openai_agents_example.py",
         "libs/cua/bench/streaming/results/baseline-macos-arm64.json",
         "libs/cua/bench/streaming/results/baseline-macos-arm64.md",
         "libs/cua/crates/cua-cli/src/image_build.rs",

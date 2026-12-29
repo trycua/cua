@@ -40,6 +40,8 @@ export function reasonWords(reason: string): string {
       return "A Space in another tree";
     case "tree:tcp-only":
       return "Its tree, over UDP (VM Spaces talk over TCP only)";
+    case "platform:flow-limit":
+      return "Too many connections open at once";
     case "platform:loopback":
     case "default:host-loopback":
       return "This computer's localhost";

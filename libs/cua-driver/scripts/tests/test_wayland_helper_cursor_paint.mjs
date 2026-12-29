@@ -103,7 +103,8 @@ globalThis.helperMocks = {
   },
   Shell: { Screenshot: class {} },
   St: { DrawingArea: Actor, Label: Actor, BoxLayout: Actor },
-  Clutter: { ActorAlign: { CENTER: 0 }, AnimationMode: { EASE_OUT_CUBIC: 0 } },
+  Clutter: { ActorAlign: { CENTER: 0 }, AnimationMode: { EASE_OUT_CUBIC: 0 }, ModifierType: {} },
+  Meta: { WindowType: {} },
   Cogl: {},
   cairo: {
     ImageSurface: class { finish() {} },
@@ -128,6 +129,7 @@ export async function load(url, context, next) {
     if (name.endsWith('/extension.js')) source = 'export class Extension {}';
     else if (name.includes('/config.js')) source = 'export const PACKAGE_VERSION = "46"';
     else if (name.endsWith('/main.js')) source = 'export const layoutManager = globalThis.helperMocks.Main.layoutManager';
+    else if (name.endsWith('/keyboardManager.js')) source = 'export const getKeyboardManager = undefined';
     else source = 'export default globalThis.helperMocks[' + JSON.stringify(name.replace('gi://', '')) + ']';
     return { format: 'module', source, shortCircuit: true };
   }

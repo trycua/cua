@@ -478,8 +478,17 @@ def run_checks(evidence: Path, boot_timeout: float) -> None:
     def spacesd_mcp():
         tools = cua("sb", "mcp", NAME, "env", "tools", timeout=120)
         assert "click" in tools, tools[:400]
-        size = cua("sb", "mcp", NAME, "env", "call", "get_screen_size", "{}", timeout=120)
-        return f"{len(tools.splitlines())} tool lines; get_screen_size: {size.strip()[:120]}"
+        size = cua(
+            "sb",
+            "mcp",
+            NAME,
+            "env",
+            "call",
+            "get_desktop_state",
+            '{"metadata_only":"display"}',
+            timeout=120,
+        )
+        return f"{len(tools.splitlines())} tool lines; get_desktop_state: {size.strip()[:120]}"
 
     check("cua-driver MCP via cua-spacesd /mcp", spacesd_mcp)
 

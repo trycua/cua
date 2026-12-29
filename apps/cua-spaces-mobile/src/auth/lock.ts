@@ -21,24 +21,25 @@ export const VIEWER_FRESH_MS = 5 * 60_000;
 export function needsUnlock(opts: { required: boolean; unlockedAt: number | null; now: number; maxAgeMs?: number }): boolean {
   if (!opts.required) return false;
   if (opts.unlockedAt === null) return true;
-  return opts.maxAgeMs !== undefined && opts.now - opts.unlockedAt > opts.maxAgeMs;
+  const age = opts.now - opts.unlockedAt;
+  // A clock set back would make an old unlock look like a new one, so an unlock from the future does not count.
+  return opts.maxAgeMs !== undefined && (age < 0 || age > opts.maxAgeMs);
 }
 
-/** Whether this phone can ask at all (Face ID, Touch ID or a passcode is set). */
+/** Whether this phone can ask at all (Face ID, Touch ID or a passcode is set). Rejects when the system does not say. */
 export async function lockAvailable(): Promise<boolean> {
-  try {
-    return (await LocalAuthentication.getEnrolledLevelAsync()) !== LocalAuthentication.SecurityLevel.NONE;
-  } catch {
-    return false;
-  }
+  return (await LocalAuthentication.getEnrolledLevelAsync()) !== LocalAuthentication.SecurityLevel.NONE;
 }
 
 export type UnlockResult = "unlocked" | "cancelled" | "unavailable";
 
-/** The system prompt. "unavailable": nothing can be asked on this phone, so the lock lets it through. */
+/**
+ * The system prompt. "unavailable": the system said there is nothing to ask with, so the lock lets it through. Not
+ * getting an answer is not that: the lock stays shut and can be tried again.
+ */
 export async function askUnlock(reason: string): Promise<UnlockResult> {
-  if (!(await lockAvailable())) return "unavailable";
   try {
+    if (!(await lockAvailable())) return "unavailable";
     const r = await LocalAuthentication.authenticateAsync({ promptMessage: reason, cancelLabel: "Cancel", fallbackLabel: "Use passcode" });
     return r.success ? "unlocked" : "cancelled";
   } catch {
@@ -77,7 +78,9 @@ export const useLock = create<LockState>((set, get) => ({
   left: (now) => set({ leftAt: now }),
   returned(now) {
     const { leftAt } = get();
-    set({ leftAt: null, ...(leftAt !== null && now - leftAt > RELOCK_AFTER_MS ? { unlockedAt: null } : {}) });
+    const away = leftAt === null ? 0 : now - leftAt;
+    // Back "before" it left: the clock was changed meanwhile, so how long it was away is not known.
+    set({ leftAt: null, ...(away < 0 || away > RELOCK_AFTER_MS ? { unlockedAt: null } : {}) });
   },
   lock: () => set({ unlockedAt: null }),
 }));

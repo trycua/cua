@@ -332,7 +332,10 @@ impl TerminalEmulator {
             }
             0x49 => {
                 // I — CHT
-                for _ in 0..self.parameter(0, 1).max(0) {
+                // Every tab moves at least one column or stays put, so more
+                // of them than columns change nothing.
+                let count = self.parameter(0, 1).max(0) as usize;
+                for _ in 0..count.min(columns) {
                     self.tab();
                 }
             }
@@ -384,7 +387,7 @@ impl TerminalEmulator {
                 let blank = self.blank_cell();
                 let row = self.screen.cursor_row;
                 let from = self.screen.cursor_column;
-                let through = from as i64 + count - 1;
+                let through = (from as i64 - 1).saturating_add(count);
                 self.screen.clear_row(row, from, through, &blank);
             }
             0x5a => {
@@ -488,17 +491,16 @@ impl TerminalEmulator {
             if self.saved_primary.is_some() {
                 return;
             }
-            self.saved_primary = Some(self.screen.clone());
             self.saved_cursor = Some(SavedCursor {
                 row: self.screen.cursor_row,
                 column: self.screen.cursor_column,
                 attributes: self.attributes,
             });
-            let blank = self.blank_cell();
-            self.screen.fill_all(&blank);
-            self.screen.cursor_row = 0;
-            self.screen.cursor_column = 0;
-            self.screen.is_alternate_screen = true;
+            let mut alternate = ScreenBuffer::new(self.screen.columns, self.screen.rows);
+            alternate.fill_all(&self.blank_cell());
+            alternate.cursor_visible = self.screen.cursor_visible;
+            alternate.is_alternate_screen = true;
+            self.saved_primary = Some(std::mem::replace(&mut self.screen, alternate));
         } else {
             let Some(mut primary) = self.saved_primary.take() else {
                 return;
@@ -639,9 +641,7 @@ impl TerminalEmulator {
             // A combining mark belongs to the cell that was just written.
             let target = self.screen.cursor_column.saturating_sub(1);
             let row = self.screen.cursor_row;
-            let mut cell = self.screen.get(row, target);
-            cell.character.push_str(&character);
-            self.screen.set(row, target, cell);
+            self.screen.append(row, target, &character);
             return;
         }
         if self.screen.cursor_column + width > self.screen.columns {
@@ -649,7 +649,8 @@ impl TerminalEmulator {
                 self.screen.cursor_column = 0;
                 self.line_feed();
             } else {
-                self.screen.cursor_column = self.screen.columns - width;
+                // A one-column screen has no room for a wide character.
+                self.screen.cursor_column = self.screen.columns.saturating_sub(width);
             }
         }
         let row = self.screen.cursor_row;
@@ -716,7 +717,7 @@ impl TerminalEmulator {
     }
 
     fn back_tab(&mut self, count: usize) {
-        for _ in 0..count.max(1) {
+        for _ in 0..count.clamp(1, self.screen.columns) {
             let previous = self
                 .tab_stops
                 .iter()
@@ -773,15 +774,8 @@ impl TerminalEmulator {
         if n == 0 {
             return;
         }
-        let mut column = columns as i64 - 1;
-        while column >= (start + n) as i64 {
-            let moved = self.screen.get(row, column as usize - n);
-            self.screen.set(row, column as usize, moved);
-            column -= 1;
-        }
         let blank = self.blank_cell();
-        self.screen
-            .clear_row(row, start, (start + n - 1) as i64, &blank);
+        self.screen.insert_cells(row, start, n, &blank);
     }
 
     fn delete_characters(&mut self, count: usize) {
@@ -792,13 +786,8 @@ impl TerminalEmulator {
         if n == 0 {
             return;
         }
-        for column in start..(columns - n) {
-            let moved = self.screen.get(row, column + n);
-            self.screen.set(row, column, moved);
-        }
         let blank = self.blank_cell();
-        self.screen
-            .clear_row(row, columns - n, columns as i64 - 1, &blank);
+        self.screen.delete_cells(row, start, n, &blank);
     }
 
     fn reset(&mut self) {

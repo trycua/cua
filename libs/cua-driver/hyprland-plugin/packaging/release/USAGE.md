@@ -133,8 +133,9 @@ After editing the configuration, run `hyprctl reload`, then inspect
 `hyprctl -j cua:status` again. A runtime keyword or Lua evaluation without a
 configuration reload does not reconcile the input sockets. Check the status's
 protocol, capabilities, socket paths, and compositor identity. A loaded module
-alone does not prove input availability. Start the matching Driver with
-`CUA_DRIVER_RS_ENABLE_WAYLAND=1`; its production input protocol is v3 by default.
+alone does not prove input availability. Start the matching Driver without
+`CUA_DRIVER_RS_ENABLE_WAYLAND=0`, which turns off its native Wayland backend;
+its production input protocol is v3 by default.
 
 The input path admits any native Wayland window whose app bound the agent seats
 (GTK 3 and 4 and Qt 6 do; Chromium and Electron do not). Each background input lane publishes

@@ -144,10 +144,17 @@ if (durable) {
   } catch {}
 }
 
-const secretValues = [
-  ...Object.values(secrets),
-  ...(cfg.secretEnv ?? []).map((n) => process.env[n]),
-].filter((v) => typeof v === "string" && v.length >= 8);
+// Longest first, so a secret that starts another never leaves its rest behind.
+const longestFirst = (a) => [...new Set(a)].sort((x, y) => y.length - x.length);
+const secretValues = longestFirst(
+  [...Object.values(secrets), ...(cfg.secretEnv ?? []).map((n) => process.env[n])].filter(
+    (v) => typeof v === "string" && v.length >= 8,
+  ),
+);
+// The same as they read inside a JSON line: a key file (quotes, line breaks)
+// is escaped there, and twice when an error's data was already JSON text.
+const jsonInner = (s) => JSON.stringify(s).slice(1, -1);
+const secretJson = longestFirst(secretValues.flatMap((v) => [jsonInner(v), jsonInner(jsonInner(v))]));
 
 // ---- the epoch fence -----------------------------------------------------------
 
@@ -250,7 +257,7 @@ function appendJournal(file, line, sync) {
   checkFence();
   const fd = fs.openSync(J(file), "a", 0o600);
   try {
-    fs.writeSync(fd, line + "\n");
+    fs.appendFileSync(fd, line + "\n");
     if (sync) fs.fsyncSync(fd);
     return fs.fstatSync(fd).size;
   } finally {
@@ -271,11 +278,34 @@ function readLines(file) {
   for (const l of text.split("\n")) {
     if (!l) continue;
     try {
-      out.push(JSON.parse(l));
-    } catch {} // a torn last line
+      const v = JSON.parse(l);
+      if (v && typeof v === "object") out.push(v);
+    } catch {} // a line cut by a crash
   }
   return out;
 }
+
+// A crash or a full disk can leave the last line unfinished. End it, or the
+// next record would be joined to it and lost with it (in tools.jsonl, the
+// intent that keeps a tool call from running twice).
+function endTornLine(file) {
+  let fd;
+  try {
+    fd = fs.openSync(J(file), "r");
+  } catch {
+    return;
+  }
+  const last = Buffer.alloc(1);
+  try {
+    const { size } = fs.fstatSync(fd);
+    if (size === 0 || fs.readSync(fd, last, 0, 1, size - 1) !== 1) return;
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (last[0] !== 10) appendJournal(file, "", Boolean(durable));
+}
+endTornLine("events.jsonl");
+if (durable) endTornLine("tools.jsonl");
 
 let seq = 0;
 {
@@ -303,11 +333,13 @@ const state = {
   ...(durable ? { epoch: durable.epoch, degraded: false, agentRestarts: 0 } : {}),
 };
 
-function redact(s) {
+function redact(s, values = secretValues) {
   let out = s;
-  for (const v of secretValues) out = out.split(v).join("[redacted]");
+  for (const v of values) out = out.split(v).join("[redacted]");
   return out;
 }
+// A record's JSON line.
+const redactLine = (line) => redact(line, secretJson);
 
 // A journal line stays small. A tool that reads an image returns it as base64 (hundreds of
 // KB, twice in one event); a command can print megabytes. The transcript keeps what the
@@ -335,7 +367,7 @@ const SYNC_EVENTS = new Set(["turn_started", "turn_ended", "session", "run_exite
 function emit(type, fields = {}) {
   checkFence();
   seq += 1;
-  const line = redact(
+  const line = redactLine(
     JSON.stringify({ seq, ts: Date.now(), turn: state.turn, ...(durable ? { epoch: durable.epoch } : {}), type, ...shrink(fields) }),
   );
   appendJournal("events.jsonl", line, Boolean(durable) && SYNC_EVENTS.has(type));
@@ -468,7 +500,7 @@ for (const r of readLines("tools.jsonl")) {
 function ledger(kind, toolCallId, fields = {}) {
   lseq += 1;
   const rec = { seq: lseq, ts: Date.now(), epoch: durable.epoch, turn: state.turn, kind, toolCallId, ...fields };
-  const end = appendJournal("tools.jsonl", redact(JSON.stringify(rec)), true);
+  const end = appendJournal("tools.jsonl", redactLine(JSON.stringify(rec)), true);
   applyRecord(rec);
   return { rec, end };
 }
@@ -736,7 +768,7 @@ async function checkKey(spec) {
 }
 const keyCheck = checkKey(cfg.keyCheck).catch(() => null);
 
-const agentLog = fs.openSync(P("agent.log"), "a");
+const agentLog = fs.openSync(P("agent.log"), "a", 0o600);
 const logStart = fs.fstatSync(agentLog).size;
 
 // Node reports a missing working folder, a missing program and a missing
@@ -885,12 +917,31 @@ function finish(code, why, message = null) {
   const failed = code !== 0;
   emit("run_exited", { code, reason: why, resumable: Boolean(state.sessionId && state.loadSession) });
   save({ status: failed ? "failed" : "exited", error: failed ? redact(message ?? why) : null, exitCode: code });
-  try {
-    child?.kill("SIGTERM");
-  } catch {}
   const exit = () => process.exit(code);
-  setTimeout(exit, 1200).unref();
-  endAgentSessions().finally(() => setTimeout(exit, 300).unref());
+  setTimeout(exit, AGENT_STOP_MS + 1200).unref();
+  Promise.allSettled([stopAgent(), endAgentSessions()]).finally(() => setTimeout(exit, 300).unref());
+}
+
+// Ends the agent process: asked to first, killed when it does not go, so a
+// finished run never leaves an agent (with its credentials) running.
+const AGENT_STOP_MS = 3000;
+function stopAgent() {
+  const c = child;
+  if (!c?.pid || c.exitCode !== null || c.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      try {
+        c.kill("SIGKILL");
+      } catch {}
+    }, AGENT_STOP_MS);
+    c.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try {
+      c.kill("SIGTERM");
+    } catch {}
+  });
 }
 // A stopped durable runner is a crash to the re-driver (it never reports
 // "done" because something killed it).
@@ -985,7 +1036,8 @@ function makeClient(myGen) {
     .client({ name: "cua-agent-runner" })
     .onRequest(acp.methods.client.session.requestPermission, (ctx) => answerPermission(ctx.params))
     .onNotification(acp.methods.client.session.update, (ctx) => {
-      // History replayed by session/load is already in events.jsonl.
+      // History replayed by session/load (or Hermes's session/resume) is
+      // already in events.jsonl. Drop it before text chunks are buffered.
       if (!replaying && myGen === gen) onUpdate(ctx.params.update);
     });
 }
@@ -1164,12 +1216,12 @@ async function drive(a) {
     };
     let degraded = false;
     if (wantSession && loadSession) {
+      replaying = true;
       try {
         let res;
         if (canResume) {
           res = await requestStartup(acp.methods.agent.session.resume, { sessionId: wantSession, ...request }, "session resume");
         } else {
-          replaying = true;
           res = await requestStartup(acp.methods.agent.session.load, { sessionId: wantSession, ...request }, "session load");
         }
         sessionId = wantSession;

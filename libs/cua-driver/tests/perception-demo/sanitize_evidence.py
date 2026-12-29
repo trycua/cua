@@ -108,21 +108,13 @@ def probe_recording(path: Path) -> dict:
 
 
 def load_extension_status(path: Path) -> dict:
-    value = load_json(path, "Driver extension status")
-    if (
-        value.get("id") != "cua-perception"
-        or value.get("installed") is not True
-        or value.get("healthy") is not True
-        or value.get("trust") != "review-only-publisher-verified"
-    ):
-        raise ValueError("Driver did not report a healthy review-only publisher-verified perception extension")
-    for field in ("active_version", "publisher_id", "publisher_key_id"):
-        if not isinstance(value.get(field), str) or not SAFE_ID.fullmatch(value[field]):
-            raise ValueError(f"Driver extension status contains an invalid {field}")
-    if type(value.get("catalog_version")) is not int or value["catalog_version"] <= 0:
-        raise ValueError("Driver extension status contains an invalid catalog_version")
-    if type(value.get("protocol_version")) is not int or value["protocol_version"] <= 0:
-        raise ValueError("Driver extension status contains an invalid protocol_version")
+    value = load_json(path, "Driver bundle status")
+    if value.get("installed") is not True:
+        raise ValueError("Driver did not report an installed perception bundle")
+    if not isinstance(value.get("version"), str) or not SAFE_ID.fullmatch(value["version"]):
+        raise ValueError("Driver bundle status contains an invalid version")
+    if not isinstance(value.get("archive_sha256"), str) or not SHA64.fullmatch(value["archive_sha256"]):
+        raise ValueError("Driver bundle status contains an invalid archive_sha256")
     return value
 
 
@@ -263,9 +255,9 @@ def load_candidate_measurements(path: Path) -> dict:
         set(value) != expected
         or value["review_only"] is not True
         or value["signature_algorithm"] != "ed25519"
-        or value["key_id"] != "review-only-build-override"
+        or value["key_id"] != "review-only-ephemeral"
         or value["publisher_id"] != "cua-review-only"
-        or value["review_driver_build_profile"] != "debug-review-trust-root"
+        or value["review_driver_build_profile"] != "debug"
     ):
         raise ValueError("candidate measurements do not match the signed artifact contract")
     for field in (
@@ -408,13 +400,11 @@ def build_manifest(
     }[platform]
     if measurements["target"] != expected_target:
         raise ValueError("candidate measurements do not match the measured platform")
-    if (
-        status["publisher_id"] != measurements["publisher_id"]
-        or status["publisher_key_id"] != measurements["key_id"]
-    ):
-        raise ValueError("Driver status does not match candidate publisher identity")
-    if status["active_version"] != measurements["extension_version"] or status.get("protocol_version") != measurements["protocol_version"]:
-        raise ValueError("Driver status does not match sealed extension version or protocol")
+    # The review workflow verified the signed catalog over these archive bytes.
+    if status["archive_sha256"] != measurements["archive_sha256"]:
+        raise ValueError("Driver did not install the signed candidate archive")
+    if status["version"] != measurements["extension_version"]:
+        raise ValueError("Driver status does not match the sealed extension version")
     if chooser_mode == "live" and chooser["model"] is None:
         raise ValueError("live chooser did not return its model identity")
     raw = load_json(raw_evidence, "raw evidence", 8 * 1024 * 1024)
@@ -423,7 +413,7 @@ def build_manifest(
         "observation", "fixture_oracle", "extension_status", "parser", "chooser",
         "host_validated_regions", "resolved_action", "verification", "timeline", "recording",
     }
-    if set(raw) != expected_raw_keys or raw.get("schema") != "cua-visual-perception-demo-raw/v2":
+    if set(raw) != expected_raw_keys or raw.get("schema") != "cua-visual-perception-demo-raw/v3":
         raise ValueError("raw evidence does not match the closed live demo contract")
     if (
         raw["source_sha"] != source_sha
@@ -600,7 +590,7 @@ def build_manifest(
         f"{captures['acted']}\0{captures['fresh']}".encode()
     ).hexdigest()
     return {
-        "schema": "cua-visual-perception-demo-evidence/v3",
+        "schema": "cua-visual-perception-demo-evidence/v4",
         "platform": platform,
         "raw_evidence_sha256": sha256_file(raw_evidence),
         "fixture": {
@@ -626,12 +616,10 @@ def build_manifest(
                 },
             },
             "perception": {
-                "extension_id": status["id"],
-                "extension_version": status["active_version"],
-                "trust": status["trust"],
-                "publisher_id": status["publisher_id"],
-                "publisher_key_id": status["publisher_key_id"],
-                "catalog_version": status["catalog_version"],
+                "extension_id": "cua-perception",
+                "extension_version": status["version"],
+                "publisher_id": measurements["publisher_id"],
+                "publisher_key_id": measurements["key_id"],
                 "signature_algorithm": measurements["signature_algorithm"],
                 "signed_extension_archive_sha256": measurements["archive_sha256"],
                 "signing_key_sha256": measurements["public_key_sha256"],

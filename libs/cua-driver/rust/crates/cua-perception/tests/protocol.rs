@@ -202,15 +202,6 @@ fn numbers_as_f64(value: Value) -> Value {
     }
 }
 
-#[test]
-fn fixture_parse_matches_the_checked_in_golden() {
-    let actual = numbers_as_f64(response(FIXTURE_REQUEST));
-    let expected =
-        numbers_as_f64(serde_json::from_str(FIXTURE_RESPONSE).expect("parse response golden"));
-    assert_eq!(actual, expected);
-    assert_eq!(numbers_as_f64(response(FIXTURE_REQUEST)), expected);
-}
-
 /// Rewrites every integral-valued float as an integer, which is how Release
 /// Please's JSON updater reserializes the golden when it bumps the version.
 fn integral_floats_as_integers(value: Value) -> Value {

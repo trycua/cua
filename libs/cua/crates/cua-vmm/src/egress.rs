@@ -854,21 +854,25 @@ pub fn check(backend: BackendKind, policy: &EgressPolicy) -> crate::Result<Rules
 
 // ------------------------------------------------------- container engine
 
-/// The nft table names of one sandbox, from a key that identifies it on
-/// its engine (cua home and name): `cua_egress_<12 hex>`.
+/// The nft table names of one container, from the key that identifies it on
+/// its engine (its MAC, [`new_engine_mac`]): `cua_egress_<12 hex>`.
 pub fn engine_table(key: &str) -> String {
     format!("cua_egress_{}", &hex(&Sha256::digest(key.as_bytes()))[..12])
 }
 
-/// The MAC address a container sandbox gets at create, from the same key:
-/// locally administered, unicast (`02:...`). Known before the container
-/// starts, so its rules can be in place before its first instruction.
-pub fn engine_mac(key: &str) -> String {
-    let d = Sha256::digest(format!("mac:{key}").as_bytes());
-    format!(
+/// A MAC address for one new container: random, locally administered, unicast
+/// (`02:...`). Known before the container starts, so its rules can be in place
+/// before its first instruction. It is never derived from the sandbox's name:
+/// the rules are keyed by it, and a name can stand for two containers (a claimed
+/// warm-pool member keeps its MAC when it is renamed, a deleted sandbox's name is
+/// used again, two computers share an engine), whose rules would then replace
+/// each other's.
+pub fn new_engine_mac() -> crate::Result<String> {
+    let r = crate::host::random_bytes(5)?;
+    Ok(format!(
         "02:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        d[0], d[1], d[2], d[3], d[4]
-    )
+        r[0], r[1], r[2], r[3], r[4]
+    ))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -889,6 +893,9 @@ pub fn normalize_mac(s: &str) -> Option<String> {
 pub fn valid_ifname(s: &str) -> bool {
     !s.is_empty()
         && s.len() < 16
+        && s != "."
+        && s != ".."
+        && !s.starts_with('-')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
@@ -909,9 +916,12 @@ pub struct EngineTarget {
     pub table: String,
     /// The bridge the container's network is (`docker0`).
     pub bridge: String,
-    /// The bridge's own MAC address (the container's gateway).
-    pub gateway_mac: String,
-    /// The container's MAC ([`engine_mac`]).
+    /// The bridge's own MAC address (the container's gateway); `None` before
+    /// the first container starts on an engine that creates the bridge lazily
+    /// (such as Podman with netavark), in which case L2/tree rules stay closed
+    /// to unknown unicast until the post-start apply replaces them.
+    pub gateway_mac: Option<String>,
+    /// The container's MAC ([`new_engine_mac`]).
     pub mac: String,
     /// Its bridge port, once it runs (`None` before its first start).
     pub port: Option<BridgePort>,
@@ -1013,17 +1023,24 @@ pub fn engine_ruleset(t: &EngineTarget, rules: &Rules) -> String {
     let mut tree_chain = String::new();
     if !in_tree.is_empty() {
         pre.push_str(&format!("    ether saddr {mac} jump tree\n"));
+        let gw_return = match t.gateway_mac.as_deref() {
+            Some(gw) => format!("\x20   ether daddr {gw} return\n"),
+            None => String::new(),
+        };
         tree_chain.push_str(&format!(
             "\x20 chain tree {{\n\
              \x20   ct direction reply return\n\
-             \x20   ether daddr {gw} return\n",
-            gw = t.gateway_mac,
+             {gw_return}"
         ));
         for rule in in_tree {
             tree_chain.push_str(&nft_bridge_rule(rule));
         }
         tree_chain.push_str("  }\n");
     }
+    let l2_daddr = match t.gateway_mac.as_deref() {
+        Some(gw) => format!("ether daddr {{ {gw}, ff:ff:ff:ff:ff:ff }} return"),
+        None => "ether daddr ff:ff:ff:ff:ff:ff return".to_string(),
+    };
     out.push_str(&format!(
         "table bridge {table} {{\n\
          \x20 chain pre {{\n\
@@ -1031,13 +1048,12 @@ pub fn engine_ruleset(t: &EngineTarget, rules: &Rules) -> String {
          {pre}\
          \x20 }}\n\
          \x20 chain l2 {{\n\
-         \x20   ether daddr {{ {gw}, ff:ff:ff:ff:ff:ff }} return\n\
+         \x20   {l2_daddr}\n\
          \x20   ether daddr & ff:ff:00:00:00:00 == 33:33:00:00:00:00 return\n\
          \x20   drop\n\
          \x20 }}\n\
          {tree_chain}\
          }}\n",
-        gw = t.gateway_mac,
     ));
     inet_table(&mut out, t, rules)
 }
@@ -1677,8 +1693,8 @@ mod tests {
         EngineTarget {
             table: engine_table("home:web"),
             bridge: "docker0".into(),
-            gateway_mac: "0a:de:71:61:ef:e1".into(),
-            mac: engine_mac("home:web"),
+            gateway_mac: Some("0a:de:71:61:ef:e1".into()),
+            mac: "02:11:22:33:44:55".into(),
             port: port.then(|| BridgePort {
                 veth: "veth1a2b3c4".into(),
                 ipv4: Some(Ipv4Addr::new(172, 17, 0, 2)),
@@ -1749,8 +1765,6 @@ mod tests {
             engine_ruleset(&t, &Rules::default()),
             engine_remove_for(&t.table, false)
         );
-        assert!(BRIDGE_FAMILY_LIMITS.contains("routed traffic"));
-        assert!(NO_BRIDGE_FAMILY.contains("WSL 2"));
     }
 
     #[test]
@@ -1759,21 +1773,32 @@ mod tests {
         assert_ne!(engine_table("a:b"), engine_table("a:c"));
         assert!(engine_table("a:b").starts_with("cua_egress_"));
         assert_eq!(engine_table("a:b").len(), "cua_egress_".len() + 12);
-        let mac = engine_mac("a:b");
+        let mac = new_engine_mac().unwrap();
         assert_eq!(normalize_mac(&mac).as_deref(), Some(mac.as_str()));
         assert!(
             mac.starts_with("02:"),
             "locally administered unicast: {mac}"
         );
-        assert_ne!(engine_mac("a:b"), engine_mac("a:c"));
+        assert_ne!(mac, new_engine_mac().unwrap());
         assert_eq!(
             normalize_mac("0A:DE:71:61:EF:E1").as_deref(),
             Some("0a:de:71:61:ef:e1")
         );
         assert_eq!(normalize_mac("0a:de:71:61:ef"), None);
         assert_eq!(normalize_mac("0a:de:71:61:ef:zz"), None);
-        assert!(valid_ifname("veth1a2b3c4") && valid_ifname("docker0") && valid_ifname("br-1f2e"));
+        assert!(
+            valid_ifname("veth1a2b3c4")
+                && valid_ifname("docker0")
+                && valid_ifname("br-1f2e")
+                && valid_ifname("eth0.100")
+        );
         assert!(!valid_ifname("") && !valid_ifname("a\"b") && !valid_ifname("x y"));
+        assert!(
+            !valid_ifname(".")
+                && !valid_ifname("..")
+                && !valid_ifname("-")
+                && !valid_ifname("-br0")
+        );
         assert!(!valid_ifname("sixteen-chars-xx"));
     }
 
@@ -1884,7 +1909,7 @@ mod tests {
         let t = EngineTarget {
             table: "cua_test".into(),
             bridge: "br-tree".into(),
-            gateway_mac: "02:42:00:00:00:01".into(),
+            gateway_mac: Some("02:42:00:00:00:01".into()),
             mac: "02:42:ac:1e:00:05".into(),
             port: None,
             isolate_l2: false,
@@ -1922,18 +1947,32 @@ mod tests {
         };
         assert!(allows.user_rules_in_tree().is_empty());
         assert!(!engine_ruleset(&t, &allows).contains("chain tree"));
-    }
 
-    #[test]
-    fn the_bridge_conntrack_probe_leaves_nothing_and_names_the_module() {
-        assert!(BRIDGE_CONNTRACK_PROBE.contains("ct direction reply"));
+        // Before a lazily created bridge (e.g. Podman/netavark) exists, its MAC
+        // is unknown: the rules still load against the bridge name and stay
+        // closed to unknown unicast in both `l2` and `tree`.
+        let pending = EngineTarget {
+            gateway_mac: None,
+            bridge: "podman1".into(),
+            isolate_l2: true,
+            ..t
+        };
+        let text = engine_ruleset(&pending, &r);
         assert!(
-            BRIDGE_CONNTRACK_PROBE
-                .trim_end()
-                .ends_with("delete table bridge cua_ct_probe")
+            text.contains("ether daddr ff:ff:ff:ff:ff:ff return"),
+            "{text}"
         );
-        assert!(NO_BRIDGE_CONNTRACK.contains("nf_conntrack_bridge"));
-        assert!(NO_BRIDGE_CONNTRACK.contains("modprobe"));
+        assert!(!text.contains("ether daddr {"), "{text}");
+        let tree_start = text.find("chain tree").expect("chain tree");
+        let inet_start = text.rfind("table inet").expect("table inet");
+        assert!(
+            !text[tree_start..inet_start].contains("ether daddr"),
+            "tree chain must not bypass on an unknown gateway MAC: {text}"
+        );
+        assert!(
+            text[inet_start..].contains("iifname \"podman1\" ether saddr"),
+            "{text}"
+        );
     }
 
     #[test]

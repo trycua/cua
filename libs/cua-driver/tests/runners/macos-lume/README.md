@@ -177,12 +177,6 @@ security unlock-keychain "$SIGNING_KEYCHAIN"
 export CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN="$SIGNING_KEYCHAIN"
 ```
 
-Keep the login Keychain in the search list. Computer History adds its key to
-the default login Keychain and reads it back through the search list, so a list
-with only the signing keychain fails the history gate with
-`history_key_unavailable`. The acceptance runner refuses such a list before it
-builds.
-
 The first strict local install creates and imports the self-signed identity,
 then stops without replacing the app if the new certificate is not usable yet.
 Run it once, then open Keychain Access in the VM display, select the
@@ -220,7 +214,7 @@ for the life of the seed:
 security find-certificate \
   -c 'CuaDriver Local Signing (cua-driver-rs)' -Z "$SIGNING_KEYCHAIN"
 codesign -d -r- /Applications/CuaDriverLocal.app 2>&1 \
-  | grep 'certificate leaf'
+  | grep -E 'certificate (leaf|root)'
 ```
 
 Recreating the certificate changes the app identity and invalidates inherited
@@ -292,7 +286,7 @@ the second is intentionally prompt-capable and must be run by the human:
   and (.direct_capture_verification.verified_at | endswith("Z"))
   and .direct_capture_verification.bundle_id == "com.trycua.driver.local"
 '
-codesign -d -r- /Applications/CuaDriverLocal.app 2>&1 | grep 'certificate leaf'
+codesign -d -r- /Applications/CuaDriverLocal.app 2>&1 | grep -E 'certificate (leaf|root)'
 csrutil status
 ```
 
@@ -407,11 +401,8 @@ libs/cua-driver/scripts/sync-vm-worktree.sh push "lume@${VM_IP}" '~/cua'
 
 Open Terminal in the VM display and run the single guest entrypoint. Do not run
 it over SSH: GUI fixtures must inherit the logged-in console session. The
-runner asks for the dedicated keychain password and then the console user's
-login Keychain password after each worker boot. The explicit second unlock is
-required because a fresh public image can leave the login Keychain locked even
-after automatic GUI login. Use the same local VM credential for both prompts,
-and do not put it in the repository, image, logs, or artifacts.
+runner asks for the dedicated signing keychain password after each worker boot.
+Keep it out of the repository, image, logs, and artifacts.
 
 ```bash
 cd ~/cua

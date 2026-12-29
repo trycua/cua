@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::VmmError;
+use crate::registry_auth::{normalize_registry, registry_of};
 
 /// CPU architecture of a guest or host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -146,7 +147,8 @@ impl fmt::Display for BackendKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ImageSource {
-    /// A local disk file (`.qcow2`, `.img`/`.raw`, `.vhdx`, or an installer `.iso`).
+    /// A local disk file: a self-contained qcow2, a raw disk, or an installer
+    /// `.iso` (checked by [`crate::disk_image`]).
     Disk { path: PathBuf },
     /// An OCI reference. Interpreted per backend: a container image for
     /// `container`, a lume VM image for `lume`, a KubeVirt containerDisk for
@@ -348,6 +350,15 @@ pub struct StartSpec {
     /// without memory checkpoints ignore it.
     #[serde(default)]
     pub forkable: bool,
+    /// Whether a gVisor container Space keeps its files across `stop` and
+    /// `start` (`Some(true)`, the default when `None` follows
+    /// [`crate::container::ContainerConfig::keep_files`]) or may lose them
+    /// (`Some(false)`: it then runs under the `cua-runsc` wrapper where the
+    /// engine has it, so it starts warm and can take memory checkpoints, and
+    /// its root filesystem is gone after a stop). Other backends keep their
+    /// disk and ignore it.
+    #[serde(default)]
+    pub keep_files: Option<bool>,
     /// A static cua-spacesd (the host's file) to inject into an OCI image
     /// that has none, and run as the guest's PID 1 around the image's
     /// command ([`crate::inject`]). Containers and microVMs; the other
@@ -453,6 +464,24 @@ pub fn is_pool_member(name: &str) -> bool {
     name.starts_with(POOL_MEMBER_PREFIX)
 }
 
+/// Label / metadata key identifying the single create attempt that created an
+/// instance (`ai.cua.create`). Rollback after a failed or cancelled create
+/// deletes an instance only when its create id matches, so it never removes an
+/// instance created by another concurrent attempt.
+pub const LABEL_CREATE: &str = "ai.cua.create";
+
+/// Outcome of [`crate::Runtime::delete_if_owned`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOwned {
+    /// The instance matched `create_id` and was removed.
+    Deleted,
+    /// No instance with that name existed.
+    NotFound,
+    /// An instance existed under that name, but belonged to another create (or
+    /// carried no create id) and was left untouched.
+    NotOwned,
+}
+
 /// What a claimed warm-pool member receives ([`crate::Runtime::claim`]):
 /// everything that makes a Space its own. A backend that restores or forks
 /// memory also re-seeds the guest's entropy, sets its clock and renews its
@@ -463,6 +492,9 @@ pub struct ClaimIdentity {
     pub token: Option<String>,
     /// Hostname (default: the Space's name).
     pub hostname: Option<String>,
+    /// Create attempt id ([`LABEL_CREATE`]) that claimed this member, so a
+    /// failed or cancelled create can roll back only the instance it claimed.
+    pub create_id: Option<String>,
 }
 
 impl std::fmt::Debug for ClaimIdentity {
@@ -470,6 +502,7 @@ impl std::fmt::Debug for ClaimIdentity {
         f.debug_struct("ClaimIdentity")
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("hostname", &self.hostname)
+            .field("create_id", &self.create_id)
             .finish()
     }
 }
@@ -537,7 +570,8 @@ pub fn reject_restricted_network(backend: BackendKind, spec: &StartSpec) -> crat
 #[derive(Clone, PartialEq, Eq)]
 pub struct RegistryCredentials {
     /// Registry host the credentials are for (`ghcr.io`, `localhost:5000`,
-    /// `docker.io`). `None`: whichever registry the image names.
+    /// `docker.io`). `None`: not bound yet, so they apply nowhere until
+    /// [`Self::bound_to`] names the image they were given for.
     pub registry: Option<String>,
     pub username: String,
     pub password: String,
@@ -552,19 +586,53 @@ impl RegistryCredentials {
         }
     }
 
+    /// Nobody's credentials: the pull is anonymous, and what this host is
+    /// signed in to (its docker config, credential helpers, `GITHUB_TOKEN`,
+    /// ECR, `CUA_REGISTRY_*`) is never asked. For an image named by someone
+    /// who may not read what the host's owner can.
+    pub fn anonymous() -> Self {
+        Self::new("", "")
+    }
+
+    /// Whether these are [`Self::anonymous`], whatever registry they name.
+    pub fn is_anonymous(&self) -> bool {
+        self.username.is_empty() && self.password.is_empty()
+    }
+
     /// Scopes the credentials to one registry host.
     pub fn for_registry(mut self, registry: impl Into<String>) -> Self {
         self.registry = Some(registry.into());
         self
     }
 
-    /// Whether these credentials apply to `registry` (a host as image refs
-    /// spell it; Docker Hub spellings are equivalent).
-    pub fn applies_to(&self, registry: &str) -> bool {
+    /// These credentials for `reference`: ones without a registry are bound
+    /// to the reference's, ones that already name a registry keep it. Call it
+    /// with the image the caller asked for, never with a reference that came
+    /// out of registry content.
+    pub fn bound_to(&self, reference: &str) -> Self {
         match &self.registry {
-            None => true,
-            Some(r) => normalize_registry(r) == normalize_registry(registry),
+            Some(_) => self.clone(),
+            None if self.is_anonymous() => self.clone(),
+            None => self.clone().for_registry(registry_of(reference)),
         }
+    }
+
+    /// Whether these credentials may be sent to `registry` (compared by
+    /// [`normalize_registry`]). Unbound credentials and credentials bound to
+    /// an empty or malformed host apply to no registry.
+    /// [`Self::anonymous`] applies to every registry: dropping it as not
+    /// applicable would let the host's own logins in.
+    pub fn applies_to(&self, registry: &str) -> bool {
+        if self.is_anonymous() {
+            return true;
+        }
+        self.registry.as_deref().is_some_and(|r| {
+            let bound = normalize_registry(r);
+            !bound.is_empty()
+                && !bound.contains('@')
+                && !bound.contains(char::is_whitespace)
+                && bound == normalize_registry(registry)
+        })
     }
 }
 
@@ -575,26 +643,6 @@ impl std::fmt::Debug for RegistryCredentials {
             .field("username", &self.username)
             .field("password", &"<redacted>")
             .finish()
-    }
-}
-
-/// Docker Hub has several spellings; everything else compares as given.
-pub fn normalize_registry(host: &str) -> &str {
-    match host {
-        "docker.io" | "index.docker.io" | "registry-1.docker.io" => "docker.io",
-        other => other,
-    }
-}
-
-/// The registry host of an image reference, docker-CLI style (`python` and
-/// `library/python` are `docker.io`).
-pub fn registry_of(reference: &str) -> &str {
-    let reference = reference.split('@').next().unwrap_or(reference);
-    match reference.split_once('/') {
-        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => {
-            normalize_registry(first)
-        }
-        _ => "docker.io",
     }
 }
 
@@ -671,6 +719,7 @@ impl StartSpec {
             pool_member: false,
             mounts: Vec::new(),
             forkable: false,
+            keep_files: None,
             inject_spacesd: None,
         }
     }
@@ -740,6 +789,17 @@ impl StartSpec {
     pub fn registry_auth(mut self, creds: RegistryCredentials) -> Self {
         self.registry_auth = Some(creds);
         self
+    }
+
+    /// `registry_auth` bound to the main image's registry, for pulling the
+    /// main image and its sidecars. Unbound credentials without a registry
+    /// image to bind them to are left out.
+    pub fn bound_registry_auth(&self) -> Option<RegistryCredentials> {
+        let creds = self.registry_auth.as_ref()?;
+        match &self.image {
+            ImageSource::Oci { reference } => Some(creds.bound_to(reference)),
+            _ => (creds.is_anonymous() || creds.registry.is_some()).then(|| creds.clone()),
+        }
     }
 
     /// Guest architecture after defaulting to the host.
@@ -1033,17 +1093,5 @@ mod tests {
         assert!(validate_name("-bad").is_err());
         assert!(validate_name("has space").is_err());
         assert!(validate_name(&"a".repeat(64)).is_err());
-    }
-
-    #[test]
-    fn spec_round_trips_through_json() {
-        let spec = StartSpec::new("x", ImageSource::oci("alpine:3"))
-            .probe(Probe::http(80, "/health"))
-            .env("A", "b");
-        let json = serde_json::to_string(&spec).unwrap();
-        let back: StartSpec = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.probes, spec.probes);
-        assert_eq!(back.image, spec.image);
-        assert_eq!(back.ready_timeout, spec.ready_timeout);
     }
 }

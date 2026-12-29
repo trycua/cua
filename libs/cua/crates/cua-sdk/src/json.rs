@@ -113,6 +113,7 @@ pub const JSON_UNARY_METHODS: &[&str] = &[
     "/cua.env.v1.AccessibilityService/GetTree",
     "/cua.env.v1.AccessibilityService/Find",
     "/cua.env.v1.AccessibilityService/Act",
+    "/cua.env.v1.AgentRunsService/ListAgentRuns",
     "/cua.env.v1.ComputerService/Screenshot",
     "/cua.env.v1.ComputerService/Pointer",
     "/cua.env.v1.ComputerService/Keyboard",
@@ -122,6 +123,7 @@ pub const JSON_UNARY_METHODS: &[&str] = &[
     "/cua.env.v1.ComputerService/ListDisplays",
     "/cua.env.v1.DriverService/ListTools",
     "/cua.env.v1.DriverService/CallTool",
+    "/cua.env.v1.DriverService/CallSealedTool",
     "/cua.env.v1.FilesystemService/Stat",
     "/cua.env.v1.FilesystemService/ListDir",
     "/cua.env.v1.FilesystemService/MakeDir",
@@ -425,6 +427,14 @@ pub(crate) async fn call_unary<C: Channel>(ch: C, path: &str, json: &str) -> Res
             )
             .await
         }
+        "/cua.env.v1.DriverService/CallSealedTool" => {
+            unary::<C, pb::CallSealedToolRequest, pb::CallSealedToolResponse>(
+                ch,
+                "/cua.env.v1.DriverService/CallSealedTool",
+                json,
+            )
+            .await
+        }
         "/cua.env.v1.FilesystemService/Stat" => {
             unary::<C, pb::StatRequest, pb::StatResponse>(
                 ch,
@@ -525,6 +535,14 @@ pub(crate) async fn call_unary<C: Channel>(ch: C, path: &str, json: &str) -> Res
             unary::<C, pb::CreateSignedUrlRequest, pb::CreateSignedUrlResponse>(
                 ch,
                 "/cua.env.v1.FilesystemService/CreateSignedUrl",
+                json,
+            )
+            .await
+        }
+        "/cua.env.v1.AgentRunsService/ListAgentRuns" => {
+            unary::<C, pb::ListAgentRunsRequest, pb::ListAgentRunsResponse>(
+                ch,
+                "/cua.env.v1.AgentRunsService/ListAgentRuns",
                 json,
             )
             .await

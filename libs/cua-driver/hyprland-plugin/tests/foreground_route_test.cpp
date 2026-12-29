@@ -40,34 +40,46 @@ int main() {
     check(foreground_key_modifier_failure({0, 0, num, 1}, num, caps) == ForegroundFailureReason::keyboard_group);
     check(foreground_key_modifier_failure({0, 0, 0, 0}, num, caps) == ForegroundFailureReason::none);
 
-    // Exhaust every guard combination against the original admission predicates.
-    for (unsigned bits = 0; bits < 1024; ++bits) {
+    // Exhaust every guard combination across activation and dispatch flags.
+    for (unsigned bits = 0; bits < 2048; ++bits) {
         const ForegroundGuard candidate{
             .exact_root = bool(bits & 1), .primary_binding = bool(bits & 2),
             .peer_conflict = bool(bits & 4), .physical_keys = bool(bits & 8),
             .physical_buttons = bool(bits & 16), .grab = bool(bits & 32),
             .dnd = bool(bits & 64), .constraint = bool(bits & 128),
-            .exact_keyboard_focus = bool(bits & 256), .exact_pointer_focus = bool(bits & 512),
+            .own_constraint = bool(bits & 256),
+            .exact_keyboard_focus = bool(bits & 512), .exact_pointer_focus = bool(bits & 1024),
         };
-        const bool activate = candidate.exact_root && candidate.primary_binding && !candidate.peer_conflict &&
-            !candidate.physical_keys && !candidate.physical_buttons && !candidate.grab && !candidate.dnd && !candidate.constraint;
-        check(candidate.can_activate() == activate);
-        check(candidate.can_dispatch(false) == (activate && candidate.exact_keyboard_focus));
-        check(candidate.can_dispatch(true) == (activate && candidate.exact_keyboard_focus && candidate.exact_pointer_focus));
-        const auto expected = !candidate.exact_root ? ForegroundFailureReason::exact_root :
-            !candidate.primary_binding ? ForegroundFailureReason::primary_binding :
-            candidate.peer_conflict ? ForegroundFailureReason::peer_conflict :
-            candidate.physical_keys ? ForegroundFailureReason::physical_keys :
-            candidate.physical_buttons ? ForegroundFailureReason::physical_buttons :
-            candidate.grab ? ForegroundFailureReason::grab : candidate.dnd ? ForegroundFailureReason::dnd :
-            candidate.constraint ? ForegroundFailureReason::constraint : ForegroundFailureReason::none;
-        check(candidate.activation_failure() == expected);
-        for (const bool needs_pointer : {false, true}) {
-            const auto dispatch = expected != ForegroundFailureReason::none ? expected :
-                !candidate.exact_keyboard_focus ? ForegroundFailureReason::keyboard_focus :
-                needs_pointer && !candidate.exact_pointer_focus ? ForegroundFailureReason::pointer_focus : ForegroundFailureReason::none;
-            check(candidate.dispatch_failure(needs_pointer) == dispatch);
+        const auto expected_for = [&](bool allow_own_constraint) {
+            return !candidate.exact_root ? ForegroundFailureReason::exact_root :
+                !candidate.primary_binding ? ForegroundFailureReason::primary_binding :
+                candidate.peer_conflict ? ForegroundFailureReason::peer_conflict :
+                candidate.physical_keys ? ForegroundFailureReason::physical_keys :
+                candidate.physical_buttons ? ForegroundFailureReason::physical_buttons :
+                candidate.grab ? ForegroundFailureReason::grab : candidate.dnd ? ForegroundFailureReason::dnd :
+                candidate.constraint && !(allow_own_constraint && candidate.own_constraint && candidate.exact_keyboard_focus) ?
+                    ForegroundFailureReason::constraint : ForegroundFailureReason::none;
+        };
+        for (const bool allow_own : {false, true}) {
+            const auto expected = expected_for(allow_own);
+            check(candidate.activation_failure(allow_own) == expected);
+            check(candidate.can_activate(allow_own) == (expected == ForegroundFailureReason::none));
+            for (const bool needs_pointer : {false, true}) {
+                const auto activation = expected_for(!needs_pointer && allow_own);
+                const auto dispatch = activation != ForegroundFailureReason::none ? activation :
+                    !candidate.exact_keyboard_focus ? ForegroundFailureReason::keyboard_focus :
+                    needs_pointer && !candidate.exact_pointer_focus ? ForegroundFailureReason::pointer_focus : ForegroundFailureReason::none;
+                check(candidate.dispatch_failure(needs_pointer, allow_own) == dispatch);
+                check(candidate.can_dispatch(needs_pointer, allow_own) == (dispatch == ForegroundFailureReason::none));
+            }
         }
+        // Default arguments keep the fail-closed pointer-and-constraint contract.
+        check(candidate.activation_failure() == candidate.activation_failure(false));
+        check(candidate.can_activate() == candidate.can_activate(false));
+        check(candidate.dispatch_failure() == candidate.dispatch_failure(true, false));
+        check(candidate.can_dispatch() == candidate.can_dispatch(true, false));
+        check(candidate.dispatch_failure(false) == candidate.dispatch_failure(false, false));
+        check(candidate.can_dispatch(false) == candidate.can_dispatch(false, false));
     }
     struct Resource {
         bool valid = true;
@@ -175,4 +187,27 @@ int main() {
     guard.exact_keyboard_focus = false;
     check(!guard.can_dispatch());
     check(!guard.can_dispatch(false));
+
+    // Omitting own_constraint (legacy aggregate initialization) fails closed.
+    ForegroundGuard own{.exact_root = true, .constraint = true, .exact_keyboard_focus = true,
+                        .exact_pointer_focus = true};
+    check(!own.own_constraint);
+    check(own.activation_failure(true) == ForegroundFailureReason::constraint);
+    check(own.dispatch_failure(false, true) == ForegroundFailureReason::constraint);
+    // Owning the constraint with exact keyboard focus permits keyboard-only
+    // calls (even without exact root pointer focus, e.g. subsurface locks),
+    // while pointer calls and allow_own_constraint=false (ACTIVATE) stay refused.
+    own.own_constraint = true;
+    own.exact_pointer_focus = false;
+    check(own.activation_failure(false) == ForegroundFailureReason::constraint);
+    check(own.activation_failure(true) == ForegroundFailureReason::none);
+    check(own.dispatch_failure(false, false) == ForegroundFailureReason::constraint);
+    check(own.dispatch_failure(false, true) == ForegroundFailureReason::none);
+    check(own.dispatch_failure(true, true) == ForegroundFailureReason::constraint);
+    own.exact_pointer_focus = true;
+    check(own.dispatch_failure(true, true) == ForegroundFailureReason::constraint);
+    // Losing keyboard focus refuses with constraint, never allowing activation.
+    own.exact_keyboard_focus = false;
+    check(own.activation_failure(true) == ForegroundFailureReason::constraint);
+    check(own.dispatch_failure(false, true) == ForegroundFailureReason::constraint);
 }

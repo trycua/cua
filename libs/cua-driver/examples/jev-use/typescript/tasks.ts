@@ -19,7 +19,7 @@
  */
 import type { BrowserSnapshot, VisualDelivery, VisualObservation, VisualRegion } from './core.js';
 import {
-  BrowserSemanticSource,
+  FixturePageSource,
   immutableCandidate,
   VisualRegionSource,
   type Candidate,
@@ -62,7 +62,7 @@ export type TaskParameter = Readonly<{
  */
 export type TaskSources = Readonly<{
   /** Present for browser tasks. */
-  page?: BrowserSemanticSource;
+  page?: FixturePageSource;
   visual?: VisualRegionSource;
   visualPath: boolean;
   /** Present for native tasks (RFC #4268). */
@@ -71,7 +71,7 @@ export type TaskSources = Readonly<{
   foregroundIds?: ReadonlySet<string>;
 }>;
 
-export function requirePage(sources: TaskSources): BrowserSemanticSource {
+export function requirePage(sources: TaskSources): FixturePageSource {
   if (!sources.page) throw new Error('this task needs a browser page source');
   return sources.page;
 }
@@ -80,7 +80,12 @@ export function requirePage(sources: TaskSources): BrowserSemanticSource {
  * One runner history item. `performed` marks a dispatched, successful native
  * action; it stays in the runner and is never sent to a provider.
  */
-export type HistoryEntry = Readonly<{ step: number; selected_id: string; outcome: string; performed?: true }>;
+export type HistoryEntry = Readonly<{
+  step: number;
+  selected_id: string;
+  outcome: string;
+  performed?: true;
+}>;
 
 /** The interface the runner uses for every task. */
 export interface Task {
@@ -110,11 +115,7 @@ export const DEFAULT_MAX_STEPS = 4;
 export const FIELD_NAME = 'verification value';
 export const SUBMIT_NAME = 'Submit';
 export const SUBMIT_IDS: ReadonlySet<string> = new Set(['submit-form', 'submit-form-foreground']);
-export const FIXTURE_ACTION_KINDS: ReadonlySet<string> = new Set([
-  'browser_type',
-  'browser_click',
-  'click',
-]);
+export const FIXTURE_ACTION_KINDS: ReadonlySet<string> = new Set(['browser_cdp', 'click']);
 
 export type SubmitButtonState =
   | 'available'
@@ -187,7 +188,8 @@ function reservedCandidates(): Candidate[] {
     }),
     immutableCandidate({
       id: 'abstain',
-      description: 'Stop without acting if none of the proposed actions is safe for the observed state.',
+      description:
+        'Stop without acting if none of the proposed actions is safe for the observed state.',
       tool: null,
       arguments: {},
     }),
@@ -226,8 +228,8 @@ export class FixtureFormTask implements Task {
   }
 
   /**
-   * Build the closed candidate set for one decision. Page-structure refs always
-   * win. The capture-bound visual Submit is offered only when no Submit ref
+   * Build the closed candidate set for one decision. Page controls always
+   * win. The capture-bound visual Submit is offered only when no Submit button
    * exists. A visual source with foreground delivery yields a distinct
    * submit-form-foreground candidate after Driver refused background delivery;
    * the chooser must pick it explicitly.
@@ -289,7 +291,7 @@ export class FixtureFormTask implements Task {
    * Summarize the form for the decision model without revealing the token. The
    * raw field value never leaves the runner.
    *
-   * submit_button is 'available' for a clickable page-structure ref. When the
+   * submit_button is 'available' for a clickable page button. When the
    * page structure has none and the capture-bound visual path is enabled
    * (visualPath), it is 'visual_only' if this observation holds a unique
    * validated visual Submit region, 'visual_check_pending' if no visual regions
@@ -346,7 +348,7 @@ export function fixtureSources(
   visualPath = false
 ): TaskSources {
   return {
-    page: new BrowserSemanticSource(snapshot),
+    page: new FixturePageSource(snapshot),
     visual: visual ? new VisualRegionSource(visual, visualDelivery, captureBoundClick) : undefined,
     visualPath,
   };

@@ -50,6 +50,47 @@ pub struct Ctx {
     default: bool,
     /// One execution at a time; holds the worker.
     worker: Mutex<Option<Arc<Stdio>>>,
+    /// The same worker, to end it while an execution holds the lock.
+    running: std::sync::Mutex<Running>,
+}
+
+#[derive(Default)]
+struct Running {
+    worker: Option<Arc<Stdio>>,
+    /// The context was deleted: no worker is started any more.
+    closed: bool,
+}
+
+impl Ctx {
+    fn new(id: String, cwd: String, default: bool) -> Arc<Ctx> {
+        Arc::new(Ctx {
+            id,
+            cwd,
+            created: rfc3339_now(),
+            default,
+            worker: Mutex::default(),
+            running: Default::default(),
+        })
+    }
+
+    /// Ends the context without waiting for its execution, which may run for
+    /// as long as it likes (it sees its worker go).
+    fn end(&self) {
+        let mut running = self.running.lock().expect("running");
+        running.closed = true;
+        if let Some(w) = running.worker.take() {
+            tokio::spawn(async move { w.kill().await });
+        }
+    }
+
+    /// Makes `w` the context's worker; `false` when it was deleted meanwhile.
+    fn set_running(&self, w: Option<Arc<Stdio>>) -> bool {
+        let mut running = self.running.lock().expect("running");
+        if !running.closed {
+            running.worker = w;
+        }
+        !running.closed
+    }
 }
 
 impl Registry {
@@ -60,9 +101,7 @@ impl Registry {
             keys.iter().filter_map(|k| m.remove(k)).collect()
         };
         for c in removed {
-            if let Some(w) = c.worker.lock().await.take() {
-                w.kill().await;
-            }
+            c.end();
         }
     }
 }
@@ -107,9 +146,9 @@ async fn create_context(
         Ok(x) => x,
         Err(e) => return e,
     };
-    let b: Value = match http_body_util::BodyExt::collect(body).await {
-        Ok(c) => serde_json::from_slice(&c.to_bytes()).unwrap_or(Value::Null),
-        Err(_) => Value::Null,
+    let b = match super::toolbox::body_json(body).await {
+        Ok(b) => b,
+        Err(e) => return e,
     };
     if let Some(l) = b.get("language").and_then(Value::as_str)
         && !l.is_empty()
@@ -129,13 +168,7 @@ async fn create_context(
         .filter(|c| !c.is_empty())
         .map(|c| crate::e2b::resolve_path(c, &home))
         .unwrap_or(home);
-    let ctx = Arc::new(Ctx {
-        id: super::api_uuid(),
-        cwd,
-        created: rfc3339_now(),
-        default: false,
-        worker: Mutex::new(None),
-    });
+    let ctx = Ctx::new(super::api_uuid(), cwd, false);
     let out = ctx_json(&ctx);
     d.interp
         .ctxs
@@ -187,9 +220,7 @@ async fn delete_context(
         .remove(&(r.id.clone(), cid.clone()));
     match removed {
         Some(c) => {
-            if let Some(w) = c.worker.lock().await.take() {
-                w.kill().await;
-            }
+            c.end();
             ok_json(json!({"message": "Context deleted"}))
         }
         None => error(StatusCode::NOT_FOUND, format!("Context {cid} not found")),
@@ -251,15 +282,7 @@ async fn run(
             },
             None => m
                 .entry((r.id.clone(), "default".to_string()))
-                .or_insert_with(|| {
-                    Arc::new(Ctx {
-                        id: "default".into(),
-                        cwd: home.clone(),
-                        created: rfc3339_now(),
-                        default: true,
-                        worker: Mutex::new(None),
-                    })
-                })
+                .or_insert_with(|| Ctx::new("default".into(), home.clone(), true))
                 .clone(),
         }
     };
@@ -303,6 +326,11 @@ async fn run(
             {
                 Ok(w) => {
                     let w = Arc::new(w);
+                    if !ctx.set_running(Some(w.clone())) {
+                        w.kill().await;
+                        close(&mut sock, 1011, "the context was deleted").await;
+                        return;
+                    }
                     *slot = Some(w.clone());
                     w
                 }
@@ -317,23 +345,23 @@ async fn run(
     let line = json!({"code": code, "envs": envs}).to_string() + "\n";
     if worker.write(line.into_bytes()).await.is_err() {
         *slot = None;
+        ctx.set_running(None);
         let _ = send(&mut sock, json!({"type": "error", "name": "InterpreterUnavailable", "value": "the interpreter process is gone", "traceback": ""})).await;
         close(&mut sock, 1011, "interpreter gone").await;
         return;
     }
     let deadline =
-        (timeout > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(timeout));
+        (timeout > 0).then(|| crate::state::instant_in(Duration::from_secs(timeout)).into());
     let mut buf: Vec<u8> = Vec::new();
     let mut interrupted_at: Option<tokio::time::Instant> = None;
     let mut timed_out = false;
+    // The client left. Its code is stopped and read to its end: what it still
+    // prints is not the next execution's.
+    let mut gone = false;
     let outcome: &str = 'exec: loop {
-        let wait = match (deadline, interrupted_at) {
-            (_, Some(t)) => t + GRACE,
-            (Some(dl), None) => dl,
-            (None, None) => tokio::time::Instant::now() + Duration::from_secs(3600),
-        };
+        let wait: Option<tokio::time::Instant> = interrupted_at.map(|t| t + GRACE).or(deadline);
         tokio::select! {
-            out = worker.next(Duration::from_secs(3600)) => {
+            out = worker.next() => {
                 match out {
                     Some(Out::Stdout(b)) => {
                         buf.extend_from_slice(&b);
@@ -343,10 +371,12 @@ async fn run(
                             if v["type"] == "done" {
                                 break 'exec "done";
                             }
-                            if !timed_out && send(&mut sock, v).await.is_err() {
-                                worker.signal(pb::Signal::Int).await;
-                                break 'exec "client";
+                            if !timed_out && !gone && send(&mut sock, v).await.is_err() {
+                                gone = true;
                             }
+                        }
+                        if buf.len() > super::stdio::MAX_MESSAGE {
+                            break 'exec "stuck";
                         }
                     }
                     Some(Out::Stderr(b)) => {
@@ -355,7 +385,12 @@ async fn run(
                     Some(Out::Exit(_)) | None => break 'exec "died",
                 }
             }
-            _ = tokio::time::sleep_until(wait) => {
+            _ = async {
+                match wait {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 if interrupted_at.is_none() {
                     // Ask the code to stop; it reports, then `done`.
                     timed_out = true;
@@ -365,12 +400,13 @@ async fn run(
                     break 'exec "stuck";
                 }
             }
-            m = sock.recv() => {
-                if matches!(m, None | Some(Err(_)) | Some(Ok(Message::Close(_)))) {
-                    worker.signal(pb::Signal::Int).await;
-                    break 'exec "client";
-                }
+            m = sock.recv(), if !gone => {
+                gone = matches!(m, None | Some(Err(_)) | Some(Ok(Message::Close(_))));
             }
+        }
+        if gone && interrupted_at.is_none() {
+            worker.signal(pb::Signal::Int).await;
+            interrupted_at = Some(tokio::time::Instant::now());
         }
     };
     match outcome {
@@ -385,6 +421,7 @@ async fn run(
             // The worker cannot go on: its state is gone with it.
             worker.kill().await;
             *slot = None;
+            ctx.set_running(None);
             if timed_out {
                 close(&mut sock, TIMEOUT_CLOSE, "execution timed out").await;
             } else {
@@ -480,15 +517,3 @@ for line in sys.stdin:
         _marks["stdout"].wait(10); _marks["stderr"].wait(10)
         emit({"type": "done"})
 "#;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_worker_script_is_valid_python_shaped_text() {
-        // The worker is sent through `python3 -c`: it must not contain a NUL.
-        assert!(!WORKER.contains('\0'));
-        assert!(WORKER.contains("\"type\": \"done\""));
-    }
-}

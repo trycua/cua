@@ -44,7 +44,9 @@ jobs:
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
       # Keep in sync with libs/cua-driver/rust/rust-toolchain.toml; the action
       # exports RUSTUP_TOOLCHAIN, which outranks the toolchain file.
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
@@ -52,22 +54,18 @@ jobs:
       - name: Test Valgrind runner shutdown
         run: python3 -m unittest -v scripts/ci/linux/test_run_valgrind_e2e.py
       - name: Install Linux build and Memcheck dependencies
-        run: |
-          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
-            sudo sed -i 's#http://azure.archive.ubuntu.com/ubuntu#https://archive.ubuntu.com/ubuntu#g' /etc/apt/apt-mirrors.txt
-          fi
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
-            valgrind xvfb xauth dbus-x11 clang pkg-config libdbus-1-dev \
-            libpipewire-0.3-dev libspa-0.2-dev libei-dev libxkbcommon-dev \
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            valgrind xvfb xauth dbus-x11 clang pkg-config libdbus-1-dev
+            libpipewire-0.3-dev libspa-0.2-dev libei-dev libxkbcommon-dev
             libx11-dev libxi-dev libxtst-dev libxext-dev
       - name: Build cua-driver
         working-directory: libs/cua-driver/rust
-        run: cargo build --locked -p cua-driver --features cua-driver/portal-input
+        run: cargo build --locked -p cua-driver --features cua-driver/portal-input,cua-driver/portal-capture
       - name: Run server E2E under Memcheck
         env:
           CUA_DRIVER_RS_TELEMETRY_ENABLED: "false"
-          CUA_DRIVER_RS_UPDATE_CHECK: "false"
           NO_AT_BRIDGE: "1"
           CUA_VALGRIND_ARTIFACT_DIR: ${{ runner.temp }}/cua-driver-valgrind
         run: dbus-run-session -- xvfb-run -a uv run --script scripts/ci/linux/run-valgrind-e2e.py libs/cua-driver/rust/target/debug/cua-driver

@@ -33,7 +33,8 @@ forks:
   every tag `name:tag` is a record of its own pointing at the snapshot of one
   build, so `create(template="name:tag")` resolves it like any template. Every
   build also moves the `default` tag, which is what plain `name` means.
-  A snapshot is deleted when no tag points at its build any more.
+  A snapshot is deleted when no tag points at its build any more, after the
+  records that no longer name it are saved.
 
 Builds run in the process that started them: `get_build_status` follows
 builds of this process.
@@ -43,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import os
 import posixpath
 import secrets
@@ -51,7 +53,7 @@ import tarfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
 
 from e2b._backend import get_backend, vm_size
 from e2b.exceptions import BuildException, FileUploadException, TemplateException
@@ -65,6 +67,10 @@ from e2b.template.types import (
     TemplateTagInfo,
     TemplateType,
 )
+
+logger = logging.getLogger("e2b")
+
+T = TypeVar("T")
 
 PROFILE = "/etc/profile.d/cua-e2b-template.sh"
 READY_TIMEOUT_S = 300
@@ -105,7 +111,7 @@ class BuildClient:
     """Stands where e2b passes its authenticated API client. There is no
     remote API here; the connection options are kept for reference."""
 
-    api_params: Dict[str, Any] = field(default_factory=dict)
+    api_params: Dict[str, Any] = field(default_factory=dict, repr=False)  # holds the API key
     _follow_redirects: bool = True
     _proxy: Any = None
 
@@ -136,6 +142,7 @@ class _Build:
         self.build_id = build_id
         self.tags = tags
         self.resources = resources
+        self.files: Dict[str, bytes] = {}  # its COPY archives, by files hash, until it ran
         self.status = TemplateBuildStatus.WAITING
         self.entries: List[LogEntry] = []
         self.reason: Optional[BuildStatusReason] = None
@@ -146,7 +153,7 @@ class _Build:
 
 
 _BUILDS: Dict[str, _Build] = {}
-_UPLOADS: Dict[str, bytes] = {}
+_UPLOADS: Dict[str, bytes] = {}  # by upload URL, until the build they are for starts
 
 
 # ── names, tags and records ────────────────────────────────────────────────
@@ -168,8 +175,9 @@ def _key(base: str, tag: str) -> str:
     return base if tag == DEFAULT_TAG else f"{base}:{tag}"
 
 
-def _root(base: str) -> Optional[dict]:
-    rec = get_backend().template(base)
+def _parse_root(rec: Optional[dict]) -> Optional[dict]:
+    """The template in a record; `None` without one, also when only the
+    snapshots of a deleted template are left in it."""
     if not rec:
         return None
     if rec.get("builds") is None:
@@ -181,49 +189,88 @@ def _root(base: str) -> Optional[dict]:
             "builds": {"legacy": {"snapshot": rec["snapshot"], "created_at": _now()}},
             "tags": {DEFAULT_TAG: {"build_id": "legacy", "created_at": _now()}},
         }
-    return rec
+    return rec if rec["tags"] else None
 
 
-async def _put(key: str, record: Optional[dict]) -> None:
-    """`None` removes the record (the snapshot it names stays)."""
-    await get_backend().save_template(key, record)
+def _root(base: str) -> Optional[dict]:
+    return _parse_root(get_backend().template(base))
 
 
-async def _write_root(base: str, root: dict) -> None:
-    """Saves the record of `base` and one record per tag, so that every
-    `name:tag` resolves to its build's snapshot."""
-    builds = root["builds"]
-    tags = root["tags"]
-    default = tags.get(DEFAULT_TAG)
-    if default is not None:
-        root["snapshot"] = builds[default["build_id"]]["snapshot"]
-    root["kind"] = "snapshot"
-    root["template_id"] = base
-    await _put(base, root)
-    for tag, info in tags.items():
-        await _put(
-            f"{base}:{tag}",
-            {
+def _edit_root(base: str, change: Callable[[dict], T]) -> T:
+    """Changes the tags and builds of `base` and saves its record and one
+    record per tag (so that every `name:tag` resolves to its build's snapshot)
+    in one step, with no other build of any process in between.
+
+    The snapshots of builds no tag points at any more are still there
+    afterwards, listed as `superseded` in the saved record: `_sweep` deletes
+    them, now or, after a crash, on the next change of the template."""
+
+    def edit(records: dict) -> T:
+        rec = records.get(base)
+        root = _parse_root(rec)
+        if root is None:
+            root = {"builds": {}, "tags": {}, "superseded": (rec or {}).get("superseded", [])}
+        before = set(root["tags"])
+        result = change(root)
+        builds, tags = root["builds"], root["tags"]
+        used = {t["build_id"] for t in tags.values()}
+        dropped = [builds.pop(b)["snapshot"] for b in list(builds) if b not in used]
+        root["superseded"] = [*root.get("superseded", []), *dropped]
+        root["kind"] = "snapshot" if tags else "deleted"
+        root["template_id"] = base
+        if DEFAULT_TAG in tags:
+            root["snapshot"] = builds[tags[DEFAULT_TAG]["build_id"]]["snapshot"]
+        elif not tags:
+            root.pop("snapshot", None)
+        records[base] = root
+        for tag in before - set(tags):
+            records.pop(f"{base}:{tag}", None)
+        for tag, info in tags.items():
+            records[f"{base}:{tag}"] = {
                 "kind": "snapshot",
                 "snapshot": builds[info["build_id"]]["snapshot"],
                 "template_id": base,
                 "tag": tag,
                 "build_id": info["build_id"],
-            },
-        )
+            }
+        return result
+
+    return get_backend().edit_templates(edit)
 
 
-async def _collect(base: str, root: dict) -> None:
-    """Deletes the snapshots of builds that no tag points at."""
+async def _delete_snapshot(snapshot: str) -> bool:
+    """Whether the snapshot is gone."""
     from e2b.sandbox_async.main import AsyncSandbox
 
-    used = {t["build_id"] for t in root["tags"].values()}
-    for build_id in [b for b in root["builds"] if b not in used]:
-        snap = root["builds"].pop(build_id)["snapshot"]
-        try:
-            await AsyncSandbox.delete_snapshot(snap)
-        except Exception:  # noqa: BLE001 - already gone
-            pass
+    try:
+        await AsyncSandbox.delete_snapshot(snapshot)
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("cua-e2b: could not delete the snapshot %s: %s", snapshot, e)
+        return False
+
+
+async def _sweep(base: str) -> None:
+    """Deletes the superseded snapshots of `base`. One that cannot be deleted
+    stays listed; the template itself is saved and fine, so nothing is raised."""
+    gone: set = set()
+
+    def forget(records: dict) -> None:
+        rec = records.get(base)
+        if rec is None:
+            return
+        rec["superseded"] = [s for s in rec.get("superseded", []) if s not in gone]
+        if not rec["superseded"] and not rec["tags"]:
+            del records[base]
+
+    try:
+        listed = (get_backend().template(base) or {}).get("superseded")
+        if not listed:
+            return
+        gone.update([s for s in listed if await _delete_snapshot(s)])
+        get_backend().edit_templates(forget)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("cua-e2b: could not update the record of template %s: %s", base, e)
 
 
 def _not_found(what: str) -> TemplateException:
@@ -285,7 +332,13 @@ async def request_build(
 
 async def get_file_upload_link(client: BuildClient, template_id: str, files_hash: str):
     # Nothing is cached between builds, so a file is never "present".
-    return FileUploadInfo(present=False, url=f"{UPLOAD_SCHEME}{template_id}/{files_hash}")
+    # Each link is its own: two builds may upload the same files at once.
+    url = f"{_upload_prefix(template_id, files_hash)}{secrets.token_hex(8)}"
+    return FileUploadInfo(present=False, url=url)
+
+
+def _upload_prefix(template_id: str, files_hash: str) -> str:
+    return f"{UPLOAD_SCHEME}{template_id}/{files_hash}/"
 
 
 async def store_upload(url: str, data: bytes) -> None:
@@ -297,6 +350,27 @@ async def store_upload(url: str, data: bytes) -> None:
     _UPLOADS[url] = data
 
 
+def discard_uploads(urls: Iterable[Optional[str]]) -> None:
+    """Drops the files of a build that will not start."""
+    for url in urls:
+        _UPLOADS.pop(url or "", None)
+
+
+def _claim_uploads(template_id: str, template: TemplateType) -> Dict[str, bytes]:
+    """Takes the archives of a build's COPY steps, one upload per step: the
+    same files uploaded for another build stay for that one."""
+    files: Dict[str, bytes] = {}
+    for step in template["steps"]:
+        files_hash = step.get("filesHash")
+        if files_hash is None:
+            continue
+        prefix = _upload_prefix(template_id, files_hash)
+        url = next((u for u in _UPLOADS if u.startswith(prefix)), None)
+        if url is not None:
+            files[files_hash] = _UPLOADS.pop(url)
+    return files
+
+
 async def trigger_build(
     client: BuildClient, template_id: str, build_id: str, template: TemplateType
 ) -> None:
@@ -305,7 +379,10 @@ async def trigger_build(
         err = BuildException(f"404: build {build_id!r} of template {template_id!r} not found")
         raise err
     build.status = TemplateBuildStatus.BUILDING
+    build.files = _claim_uploads(template_id, template)
     build.task = asyncio.ensure_future(_run(build, template))
+    # also when the task is cancelled before it runs at all
+    build.task.add_done_callback(lambda _: build.files.clear())
 
 
 def build_status(
@@ -334,37 +411,49 @@ def alias_exists(alias: str) -> bool:
 
 
 async def assign_tags(client: BuildClient, target_name: str, tags: List[str]) -> TemplateTagInfo:
-    base, root = _root_or_404(target_name)
-    _, target_tag = split_name(target_name)
-    source = root["tags"].get(target_tag)
-    if source is None:
-        raise _not_found(f"template {target_name!r}")
-    if not tags:
-        raise TemplateException("400: at least one tag is required")
-    for t in tags:
-        if not t or "/" in t or ":" in t:
-            raise TemplateException(f"400: invalid tag {t!r}: a tag is one word without ':' or '/'")
-    for t in dict.fromkeys(tags):
-        root["tags"][t] = {"build_id": source["build_id"], "created_at": _now()}
-    await _collect(base, root)
-    await _write_root(base, root)
-    return TemplateTagInfo(build_id=source["build_id"], tags=list(dict.fromkeys(tags)))
+    base, target_tag = split_name(target_name)
+
+    def assign(root: dict) -> str:
+        if not root["tags"]:
+            raise _not_found(f"template {base!r}")
+        source = root["tags"].get(target_tag)
+        if source is None:
+            raise _not_found(f"template {target_name!r}")
+        if not tags:
+            raise TemplateException("400: at least one tag is required")
+        for t in tags:
+            if not t or "/" in t or ":" in t:
+                raise TemplateException(
+                    f"400: invalid tag {t!r}: a tag is one word without ':' or '/'"
+                )
+        for t in dict.fromkeys(tags):
+            root["tags"][t] = {"build_id": source["build_id"], "created_at": _now()}
+        return source["build_id"]
+
+    build_id = _edit_root(base, assign)
+    await _sweep(base)
+    return TemplateTagInfo(build_id=build_id, tags=list(dict.fromkeys(tags)))
 
 
 async def remove_tags(client: BuildClient, name: str, tags: List[str]) -> None:
-    base, root = _root_or_404(name)
-    for t in tags:
-        if t == DEFAULT_TAG:
-            raise TemplateException(
-                f"400: the {DEFAULT_TAG!r} tag of {base!r} cannot be removed; delete the template"
-            )
-        if t not in root["tags"]:
-            raise _not_found(f"tag {t!r} of template {base!r}")
-    for t in tags:
-        root["tags"].pop(t, None)
-        await _put(f"{base}:{t}", None)
-    await _collect(base, root)
-    await _write_root(base, root)
+    base, _ = split_name(name)
+
+    def remove(root: dict) -> None:
+        if not root["tags"]:
+            raise _not_found(f"template {base!r}")
+        for t in tags:
+            if t == DEFAULT_TAG:
+                raise TemplateException(
+                    f"400: the {DEFAULT_TAG!r} tag of {base!r} cannot be removed; "
+                    "delete the template"
+                )
+            if t not in root["tags"]:
+                raise _not_found(f"tag {t!r} of template {base!r}")
+        for t in tags:
+            root["tags"].pop(t, None)
+
+    _edit_root(base, remove)
+    await _sweep(base)
 
 
 def get_template_tags(client: BuildClient, template_id_or_name: str) -> List[TemplateTag]:
@@ -383,25 +472,18 @@ def get_template_tags(client: BuildClient, template_id_or_name: str) -> List[Tem
 async def delete_template(name: str) -> bool:
     """Deletes a template with all its tags and builds, or one tag
     (`name:tag`). `False`: there was none."""
-    from e2b.sandbox_async.main import AsyncSandbox
-
     base, tag = split_name(name)
     root = _root(base)
     if root is None:
+        await _sweep(base)  # what an earlier delete could not remove
         return False
     if ":" in name and tag != DEFAULT_TAG:
         if tag not in root["tags"]:
             return False
         await remove_tags(BuildClient(), name, [tag])
         return True
-    for t in list(root["tags"]):
-        await _put(f"{base}:{t}", None)
-    for build in root["builds"].values():
-        try:
-            await AsyncSandbox.delete_snapshot(build["snapshot"])
-        except Exception:  # noqa: BLE001 - already gone
-            pass
-    await _put(base, None)
+    _edit_root(base, lambda root: root["tags"].clear())
+    await _sweep(base)
     return True
 
 
@@ -449,13 +531,12 @@ def _archive_placements(
     return out
 
 
-async def _copy_step(sb, step: dict, template_id: str, user: Optional[str], log) -> None:
+async def _copy_step(sb, step: dict, files: Dict[str, bytes], user: Optional[str], log) -> None:
     args = step["args"]
     src, dest = args[0], args[1]
     owner = (args[2] if len(args) > 2 and args[2] else None) or user
     mode = int(args[3], 8) if len(args) > 3 and args[3] else None
-    url = f"{UPLOAD_SCHEME}{template_id}/{step.get('filesHash')}"
-    data = _UPLOADS.get(url)
+    data = files.get(step.get("filesHash") or "")
     if data is None:
         raise FileUploadException(f"the files of COPY {src!r} were not uploaded")
     roots = []
@@ -547,7 +628,7 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
                         on_stderr=lambda o: log("info", o),
                     )
                 elif kind == InstructionType.COPY:
-                    await _copy_step(sb, step, build.template_id, user, log)
+                    await _copy_step(sb, step, build.files, user, log)
             except _StepFailed:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -600,22 +681,35 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
         except Exception as e:  # noqa: BLE001
             raise _StepFailed(f"could not save the template: {e}", "finalize") from e
     finally:
-        await sb.kill()
+        # Neither a saved template nor the error of a step is undone by this. The
+        # builder's lifetime ends it otherwise.
+        try:
+            await sb.kill()
+        except Exception as e:  # noqa: BLE001
+            log("warn", f"could not delete the builder VM {sb.sandbox_id}: {e}")
     return snapshot
 
 
 async def _run(build: _Build, spec: TemplateType) -> None:
     log = build.log
     try:
-        snapshot = await _vm_build(build, spec, log)
-        base = build.template_id
-        root = _root(base) or {"builds": {}, "tags": {}}
-        created = _now()
-        root["builds"][build.build_id] = {"snapshot": snapshot, "created_at": created}
-        for tag in dict.fromkeys([*build.tags, DEFAULT_TAG]):
-            root["tags"][tag] = {"build_id": build.build_id, "created_at": created}
-        await _collect(base, root)
-        await _write_root(base, root)
+        try:
+            snapshot = await _vm_build(build, spec, log)
+        finally:
+            build.files.clear()
+
+        def add(root: dict) -> None:
+            created = _now()
+            root["builds"][build.build_id] = {"snapshot": snapshot, "created_at": created}
+            for tag in dict.fromkeys([*build.tags, DEFAULT_TAG]):
+                root["tags"][tag] = {"build_id": build.build_id, "created_at": created}
+
+        try:
+            _edit_root(build.template_id, add)
+        except Exception:
+            await _delete_snapshot(snapshot)  # no record names it
+            raise
+        await _sweep(build.template_id)
     except _StepFailed as e:
         _fail(build, str(e), e.step)
     except Exception as e:  # noqa: BLE001

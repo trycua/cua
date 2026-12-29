@@ -25,7 +25,7 @@ Confirm that:
 Release Please maps `fix` to a patch and `feat` to a minor. A breaking marker
 uses the configured pre-1.0 policy. Non-releasing types such as `docs`, `test`,
 `chore`, and `ci` do not create a component release entry. See the release-title policy in
-[`AGENTS.md`](../AGENTS.md#pull-request-titles-and-component-releases).
+[CONTRIBUTING.md](../.github/CONTRIBUTING.md#agent-assisted-contributions).
 
 Never move, replace, or delete a release tag. If tagged product code is wrong,
 fix it in a new pull request and release a new version.
@@ -102,8 +102,13 @@ END_COMMIT_OVERRIDE
 
 ## 3. Merge the component release pull request
 
-Merge only the component that is ready to ship. Perform the same fresh checks
-immediately before merging.
+For Cua Driver, follow [the daily release window and hold procedure](release-hold.md).
+Auto-merge waits for a verified metadata-only PR and a full green desktop gate
+on `main`. The required queue check verifies the actual queued changes and
+the current base again. If the gate fails, rerun a flake or fix the break on
+`main` while the PR is open.
+
+For Lume, repeat the checks above immediately before merging the release PR.
 
 ```bash
 gh pr merge "$PR" --repo trycua/cua --squash
@@ -128,10 +133,8 @@ gh release view "$TAG" --repo trycua/cua \
 
 ## 4. Publish Cua Driver
 
-Cua Driver uses a two-stage path. The tag push first builds and verifies an
-immutable candidate. It does not publish the draft.
-
-Find and watch the tag-triggered candidate run:
+The tag push builds and publishes the verified draft automatically. Find the
+tag run and inspect the release attribution preflight summary.
 
 ```bash
 gh run list --repo trycua/cua \
@@ -139,33 +142,40 @@ gh run list --repo trycua/cua \
 gh run watch "$RUN_ID" --repo trycua/cua --exit-status
 ```
 
-Require the attribution preflight, platform builds, Windows x64 and ARM64 native
-package tests, archive contract, and packaged MCP discovery to pass.
+The preflight links the [full desktop gate](../scripts/ci/README.md#automatic-release-gate)
+when the tag's first parent has a current certification and the release
+changed only verified metadata. Otherwise the run must pass the full desktop
+matrix on the tag. A rebuild of an existing draft follows the same rule.
 
-Before publication, account for the canonical desktop E2E evidence described in
-[`libs/cua-driver/docs/test-harnesses-guide.md`](../libs/cua-driver/docs/test-harnesses-guide.md).
-Certify the exact executable candidate. If the Release Please merge changed only
-generated version metadata, carry forward unaffected evidence from the certified
-product commit and record the final diff. Rerun every lane affected by executable,
-harness, generated-contract, or environment changes.
+Publication also requires attribution, staging smoke, platform builds, Windows
+x64 and ARM64 native package tests, archive contract, packaged MCP discovery,
+macOS notarization and Windows Authenticode checks. Only after the published
+signatures and installers pass does CD open the installer update PR.
 
-Once the candidate and required desktop evidence pass, dispatch the explicit
-publish run from current `main`. The workflow checks out source from the immutable
-tag while using current release-control helpers.
+**A successful CD run with a skipped `release` job can still be waiting on staging.**
+The request job posts a pending `staging-smoke/cua-driver` status on the exact
+tag commit before dispatching to `trycua/cloud`. After the candidate checks,
+`Driver staging decision` reads the latest status once. If still pending, it
+leaves the draft unpublished and frees the runner.
 
-```bash
-gh workflow run cd-rust-cua-driver.yml --repo trycua/cua --ref main \
-  -f version="$VERSION" -f notarize=true -f publish=true
+The cloud bot's success resumes the original staging job and its dependents.
+The same run keeps its verified archives, signature checks and desktop evidence.
+CD checks the tag commit, compares the downloaded candidate bytes with the
+verified set, and rechecks the exact status ID and cloud SHA-256 digest before
+publication. A new request on the same SHA supersedes the previous one.
 
-gh run list --repo trycua/cua \
-  --workflow cd-rust-cua-driver.yml --event workflow_dispatch --limit 5
-gh run watch "$PUBLISH_RUN_ID" --repo trycua/cua --exit-status
-```
+After two hours of deferred publication, automatic resumption stops. The next
+hourly `Release: Pipeline guard` raises a timeout and links the original attempt.
+Check the cloud run and its status on the tag SHA. If needed, run
+`spaces-staging-smoke.yml` in `trycua/cloud` with `component=cua-driver` and
+that SHA. Once green, rerun **Driver staging decision** on the linked CD run.
+Missing or changed archives require a new verified draft rebuild. An emergency
+manual status still needs the full `sha256:<64 lowercase hex digits>` followed
+by a reason. The posting repository admin must personally rerun the gate.
+No status older than 14 days is accepted.
 
-The successful publish run uploads the release assets, publishes the verified
-draft, and advances the baked installer version on `main`. It also triggers
-`CD: Cua Driver SDK packages`, which publishes the Python wheels, TypeScript SDK,
-and platform-native npm packages from the same tag.
+After publication, `CD: Cua Driver SDK packages` publishes the Python wheels,
+TypeScript SDK and platform-native npm packages from the same tag.
 
 Watch the SDK publisher before calling the component shipped:
 
@@ -177,10 +187,8 @@ gh run view "$SDK_RUN_ID" --repo trycua/cua --json jobs,status,conclusion
 gh run watch "$SDK_RUN_ID" --repo trycua/cua --exit-status
 ```
 
-The candidate completion also starts this workflow, but its `get-version` job
-sets `should_publish=false` and skips publication. Select the later SDK run
-chained from the explicit publish dispatch. Require its wheel and npm build and
-publish jobs, not merely the candidate-triggered no-op run, to succeed.
+Check that the SDK run selected the published version and its wheel and
+npm build and publish jobs succeeded.
 
 ## 5. Publish Lume
 

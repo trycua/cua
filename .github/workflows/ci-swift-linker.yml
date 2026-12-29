@@ -35,8 +35,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: swift-linker-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: swift-linker-${{ github.ref }}
+  # Only superseded pull request runs are cancelled. Let the running main build
+  # finish and save its rust-cache while newer pushes coalesce to the latest commit.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_NET_RETRY: "10"
@@ -60,7 +62,16 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+      # Cache compilation only. The probe links the shipping profile in a
+      # fresh target directory with linker diagnostics enabled.
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: macos-swift-linker
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Verify native linker output
         env:
           TMPDIR: ${{ runner.temp }}/

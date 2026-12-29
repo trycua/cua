@@ -5,13 +5,16 @@
 """
 Demo 3: OSWorld desktop on local QEMU with the Cua Driver MCP.
 Boots an OSWorld disk, screenshots it through the OSWorld control server, then
-drives it over the cua-driver MCP endpoint baked into the image.
+drives it over the cua-driver MCP endpoint baked into the image. That endpoint
+needs the bearer token the VM made at boot.
 
 Usage:
     OSWORLD_QCOW2=/path/to/overlay.qcow2 uv run examples/python/3_osworld_local.py
 
 See docs/content/docs/cua-bench/guides/benchmarks.mdx (OSWorld-Verified).
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
@@ -28,6 +31,7 @@ sys.stdout.reconfigure(encoding="utf-8")  # tool results contain emoji; keep Win
 
 QCOW2 = os.environ.get("OSWORLD_QCOW2", str(Path.home() / "osworld-cua" / "osworld-cua.qcow2"))
 MCP_PORT = 3000
+MCP_TOKEN_FILE = "/run/cua-driver-mcp/token"  # written by osworld-image/start-cua-mcp.sh
 
 image = (
     Image.from_file(QCOW2, os_type="linux", agent_type="osworld")
@@ -38,22 +42,39 @@ image = (
 )
 
 
+async def read_mcp_token(sb: Sandbox) -> str:
+    """Read this VM's MCP bearer token through the sandbox's shell."""
+    r = await sb.shell.run(
+        f"for _ in $(seq 60); do [ -s {MCP_TOKEN_FILE} ] && break; sleep 1; done; cat {MCP_TOKEN_FILE}",
+        timeout=90,
+    )
+    token = r.stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise RuntimeError(
+            f"no MCP token in {MCP_TOKEN_FILE}: rebuild the disk with "
+            "examples/python/osworld-image/build-osworld-cua.sh"
+        )
+    return token
+
+
 class Mcp:
     """Minimal MCP Streamable-HTTP client over the sandbox's port-3000 service."""
 
-    def __init__(self, sb: Sandbox):
-        self.sb, self.session, self.next_id = sb, None, 1
+    def __init__(self, sb: Sandbox, token: str):
+        self.sb, self.token, self.session, self.next_id = sb, token, None, 1
 
     async def _post(self, payload: dict) -> httpx.Response:
         headers = {
+            "authorization": f"Bearer {self.token}",
             "content-type": "application/json",
             "accept": "application/json, text/event-stream",
         }
         if self.session:
             headers["mcp-session-id"] = self.session
-        # Bare-metal QEMU forwards exposed guest ports to localhost.
+        # Bare-metal QEMU forwards exposed guest ports to 127.0.0.1 only.
         host_port = self.sb.exposed_ports[MCP_PORT]
-        async with httpx.AsyncClient(timeout=120) as c:
+        # trust_env=False: never hand the token to an HTTP_PROXY.
+        async with httpx.AsyncClient(timeout=120, trust_env=False) as c:
             return await c.post(f"http://127.0.0.1:{host_port}/mcp", headers=headers, json=payload)
 
     async def call(self, method: str, params: dict | None = None) -> dict:
@@ -93,7 +114,7 @@ async def main() -> None:
         print("saved osworld.png")
 
         # 2. cua-driver MCP (:3000/mcp) baked into the image.
-        mcp = Mcp(sb)
+        mcp = Mcp(sb, await read_mcp_token(sb))
         info = await mcp.call(
             "initialize",
             {
@@ -107,7 +128,7 @@ async def main() -> None:
         tools = [t["name"] for t in (await mcp.call("tools/list"))["tools"]]
         print(f"mcp tools: {len(tools)} e.g. {tools[:8]}")
         await mcp.tool("start_session", session="osworld-tutorial")
-        print("screen size via MCP:", await mcp.tool("get_screen_size"))
+        print("screen size via MCP:", await mcp.tool("get_desktop_state", metadata_only="display"))
         print("apps via MCP:", (await mcp.tool("list_apps"))[:300])
         launched = await mcp.tool("launch_app", name="gnome-calculator", session="osworld-tutorial")
         print("launch_app:", launched[:300])

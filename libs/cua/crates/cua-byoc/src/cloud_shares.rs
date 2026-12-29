@@ -51,8 +51,8 @@ pub struct HostOpened {
     pub ip: String,
     /// The share slot (the public port; the Space's spacesd serves it).
     pub slot: u16,
-    /// The firewall rule.
-    pub rule: String,
+    /// The firewall rules.
+    pub rules: Vec<String>,
 }
 
 /// What a sweep removed.
@@ -224,7 +224,7 @@ impl CloudShares {
             provider: m.provider,
             ip,
             slot,
-            rule: rec.rule,
+            rules: rec.rules,
         })
     }
 

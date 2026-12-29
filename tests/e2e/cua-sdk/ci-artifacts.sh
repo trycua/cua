@@ -8,9 +8,9 @@
 #       DIR/cua-e2e-build-<name>.tar.zst
 #         sdk         the release library staged for Python and Node (+ node_modules)
 #         cli         the debug cua CLI and the TypeScript + wasm browser builds
-#         fixtures    cua-test-fixtures and the static cua-spacesd the suite
-#                     injects into plain images
-#         rust-tests  the prebuilt Rust test binaries
+#         fixtures    cua-test-fixtures
+#         rust-tests  the prebuilt Rust test binaries and the static
+#                     cua-spacesd the suite injects into plain images
 #         images      the reference images, as one `docker save`
 #   ci-artifacts.sh prepare DIR
 #       a shard's setup: gVisor, the archives of DIR unpacked, the images
@@ -39,9 +39,9 @@ pack() {
         cli)
             pack_paths cli "$out" libs/cua/target/debug/cua libs/cua/typescript/dist libs/cua/typescript/browser ;;
         fixtures)
-            pack_paths fixtures "$out" libs/cua/target/debug/cua-test-fixtures "$STATIC_SPACESD" ;;
+            pack_paths fixtures "$out" libs/cua/target/debug/cua-test-fixtures ;;
         rust-tests)
-            pack_paths rust-tests "$out" tests/e2e/cua-sdk/rust/prebuilt ;;
+            pack_paths rust-tests "$out" tests/e2e/cua-sdk/rust/prebuilt "$STATIC_SPACESD" ;;
         images)
             local refs
             refs="$(docker image ls --format '{{.Repository}}:{{.Tag}}' | grep '^cua-e2e-local/' || true)"

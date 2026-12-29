@@ -22,6 +22,7 @@ use std::time::Duration;
 use cua_spacesd_client::{Command, ProcessEvent, ProcessRef, Replay, SpacesdClient, pb};
 use tokio_util::sync::CancellationToken;
 
+use crate::beneath;
 use crate::jobdir::{self, BARRIER, CONTROL, HEARTBEAT, JobDirs, has_barrier, run_of};
 use crate::model::JobSpec;
 use crate::node::ExecEnd;
@@ -34,7 +35,7 @@ pub struct GuestPaths {
     pub work: String,
     /// The run's data directory.
     pub data: String,
-    /// The caches (`uv/`, `python/`, `hf/` in it).
+    /// The caches ([`GuestPaths::tool_caches`] in it).
     pub cache: String,
     /// The directory with `uv` (first on `PATH`).
     pub tools: String,
@@ -58,6 +59,17 @@ impl GuestPaths {
             path: path.into(),
             python_installs: None,
         }
+    }
+
+    /// The directories in [`GuestPaths::cache`] that [`member_env`] points
+    /// the member's tools at (each one of [`jobdir::TOOL_CACHES`]).
+    pub fn tool_caches(&self) -> [&'static str; 3] {
+        let python = if self.python_installs.is_some() {
+            "python-downloads"
+        } else {
+            "python"
+        };
+        ["uv", python, "hf"]
     }
 }
 
@@ -219,7 +231,67 @@ const SCROLLBACK_BYTES: u64 = 128 * 1024 * 1024;
 /// How many times a lost output stream is re-attached to before the Space
 /// is called gone, and the longest wait between tries.
 const RECOVER_ATTEMPTS: u32 = 8;
-const RECOVER_MAX_WAIT: Duration = Duration::from_secs(15);
+const RECOVER_MAX_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(15)
+};
+
+/// How long a signal to the member's command is tried for (its Space may have
+/// stopped answering).
+const SIGNAL_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a running member's data is marked as in use (the sweep removes
+/// what was not used for days).
+const TOUCH_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(3600)
+};
+
+/// Signals the member's whole command, found by its tag: for a command whose
+/// output is no longer followed. Tried again for [`SIGNAL_WAIT`] while the
+/// Space does not answer.
+async fn signal_unfollowed(client: &SpacesdClient, space: &str, signal: pb::Signal) {
+    let tries = async {
+        loop {
+            match client
+                .signal_group(ProcessRef::Tag(tag_of(space)), signal)
+                .await
+            {
+                Ok(()) | Err(cua_spacesd_client::Error::ProcessNotFound(_)) => return,
+                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+    };
+    if tokio::time::timeout(SIGNAL_WAIT, tries).await.is_err() {
+        tracing::warn!(space, ?signal, "a member's command could not be signalled");
+    }
+}
+
+/// Ends a command that was told to stop and is no longer followed: it has
+/// until `kill_at` to go by itself, then it is killed, with whatever it left
+/// running.
+async fn end_unfollowed(client: &SpacesdClient, space: &str, kill_at: tokio::time::Instant) {
+    let tag = tag_of(space);
+    let gone = async {
+        loop {
+            if let Ok(all) = client.list_processes(false).await
+                && all.iter().all(|p| p.tag != tag)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let _ = tokio::time::timeout_at(kill_at, gone).await;
+    signal_unfollowed(client, space, pb::Signal::Kill).await;
+}
+
+/// Signals the command `handle` follows, for at most [`SIGNAL_WAIT`].
+async fn signal(handle: &cua_spacesd_client::ProcessHandle, signal: pb::Signal) {
+    let _ = tokio::time::timeout(SIGNAL_WAIT, handle.signal_group(signal)).await;
+}
 
 /// A member's output log, written by its own task so that a slow disk never
 /// stops the async worker that reads the command's output: the worker only
@@ -231,7 +303,7 @@ struct LogWriter {
 
 impl LogWriter {
     fn open(path: &std::path::Path) -> std::io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
+        let file = jobdir::private_file()
             .create(true)
             .append(true)
             .open(path)?;
@@ -303,10 +375,11 @@ async fn reattach(
                 _ = cancel.cancelled() => return Err(None),
             }
         }
-        match client
-            .attach(ProcessRef::Tag(tag_of(space)), Replay::FromOffset(offset))
-            .await
-        {
+        let attached = tokio::select! {
+            a = client.attach(ProcessRef::Tag(tag_of(space)), Replay::FromOffset(offset)) => a,
+            _ = cancel.cancelled() => return Err(None),
+        };
+        match attached {
             Ok(h) => return Ok(h),
             // The Space answered and the process is not there: it is gone
             // (restarted, or its record aged out), nothing to follow.
@@ -355,7 +428,7 @@ async fn run_following(
         Err(e) => return ExecEnd::Error(format!("the command did not start: {e}")),
     };
     let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(30);
-    let mut touch_at = tokio::time::Instant::now() + Duration::from_secs(3600);
+    let mut touch_at = tokio::time::Instant::now() + TOUCH_EVERY;
     let mut stopping: Option<(ExecEnd, tokio::time::Instant)> = None;
     // Re-attaches since the last output (a stream that keeps dying without
     // delivering anything is given up on).
@@ -366,29 +439,27 @@ async fn run_following(
         let event = tokio::select! {
             e = handle.next_event() => e,
             _ = cancel.cancelled(), if stopping.is_none() => {
-                let _ = handle.signal_group(pb::Signal::Term).await;
+                signal(&handle, pb::Signal::Term).await;
                 stopping = Some((ExecEnd::Canceled, tokio::time::Instant::now() + jobdir::KILL_GRACE));
                 continue;
             }
             _ = tokio::time::sleep_until(deadline), if stopping.is_none() => {
                 log.write(format!("cua: the job ran out of time ({} s); stopping it\n", job.timeout_secs).as_bytes()).await;
-                let _ = handle.signal_group(pb::Signal::Term).await;
+                signal(&handle, pb::Signal::Term).await;
                 stopping = Some((ExecEnd::TimedOut, tokio::time::Instant::now() + jobdir::KILL_GRACE));
                 continue;
             }
             _ = sleep_until_opt(stopping.as_ref().map(|s| s.1)) => {
-                let _ = handle.signal_group(pb::Signal::Kill).await;
+                signal(&handle, pb::Signal::Kill).await;
                 // The Space's spacesd says when it is gone; do not wait
                 // forever for a machine that stopped answering.
                 let _ = tokio::time::timeout(Duration::from_secs(10), handle.next_event()).await;
                 return stopping.map(|s| s.0).unwrap_or(ExecEnd::Canceled);
             }
-            _ = tokio::time::sleep(Duration::from_secs(600)) => {
-                if tokio::time::Instant::now() >= touch_at {
-                    // A long run keeps its data from the sweep.
-                    cmd.dirs.touch_run(job);
-                    touch_at = tokio::time::Instant::now() + Duration::from_secs(3600);
-                }
+            _ = tokio::time::sleep_until(touch_at) => {
+                // A long run keeps its data from the sweep.
+                cmd.dirs.touch_run(job);
+                touch_at = tokio::time::Instant::now() + TOUCH_EVERY;
                 continue;
             }
         };
@@ -415,11 +486,11 @@ async fn run_following(
             Ok(Some(ProcessEvent::Exit(status))) => {
                 if let Some((end, _)) = stopping {
                     // Stopped by us: its own exit is not how it ended.
-                    let _ = handle.signal_group(pb::Signal::Kill).await;
+                    signal(&handle, pb::Signal::Kill).await;
                     return end;
                 }
                 // Whatever the command left running in its group goes too.
-                let _ = handle.signal_group(pb::Signal::Kill).await;
+                signal(&handle, pb::Signal::Kill).await;
                 if status.timed_out {
                     log.write(
                         format!("cua: the job ran out of time ({} s)\n", job.timeout_secs)
@@ -442,12 +513,16 @@ async fn run_following(
                 return ExecEnd::Exited(128 + status.signal.map_or(9, |s| s as i32));
             }
             Ok(None) => {
+                signal_unfollowed(cmd.client, space, pb::Signal::Kill).await;
                 return stopping.map(|s| s.0).unwrap_or_else(|| {
                     ExecEnd::Error("the command's output ended without an exit".into())
                 });
             }
             Err(e) => {
-                if let Some((end, _)) = stopping {
+                if let Some((end, kill_at)) = stopping {
+                    // Told to stop, no longer followed: it has the rest of
+                    // its grace, then it goes.
+                    end_unfollowed(cmd.client, space, kill_at).await;
                     return end;
                 }
                 // The stream could not be resumed (the client already
@@ -455,6 +530,8 @@ async fn run_following(
                 // again and read the rest from where it left off.
                 recoveries += 1;
                 if recoveries > RECOVER_ATTEMPTS {
+                    // The job runs again elsewhere: this one must not go on.
+                    signal_unfollowed(cmd.client, space, pb::Signal::Kill).await;
                     return ExecEnd::Error(format!("lost the command: {e}"));
                 }
                 match reattach(cmd.client, space, handle.output_offset(), cancel, &e).await {
@@ -463,8 +540,18 @@ async fn run_following(
                         handle = h;
                         noted_dropped = 0;
                     }
-                    Err(None) => return ExecEnd::Canceled,
-                    Err(Some(why)) => return ExecEnd::Error(format!("lost the command: {why}")),
+                    Err(None) => {
+                        // Canceled while nothing followed it: it still gets
+                        // its grace, then it goes.
+                        let kill_at = tokio::time::Instant::now() + jobdir::KILL_GRACE;
+                        signal_unfollowed(cmd.client, space, pb::Signal::Term).await;
+                        end_unfollowed(cmd.client, space, kill_at).await;
+                        return ExecEnd::Canceled;
+                    }
+                    Err(Some(why)) => {
+                        signal_unfollowed(cmd.client, space, pb::Signal::Kill).await;
+                        return ExecEnd::Error(format!("lost the command: {why}"));
+                    }
                 }
             }
         }
@@ -486,16 +573,22 @@ pub fn note_routes(dirs: &JobDirs, job: &JobSpec, routed: &RoutedPeers) {
 }
 
 /// The member's result file (its tail, at most `max_output_bytes`), read
-/// on the host from its work directory.
+/// on the host from its work directory: a regular file in it, never what a
+/// link the member made names.
 pub fn read_result(dirs: &JobDirs, job: &JobSpec) -> Result<Vec<u8>, String> {
-    let p = dirs
-        .work_dir(&job.job_id, job.attempt)
-        .join(&job.result_path);
-    match std::fs::read(&p) {
-        Ok(bytes) => {
-            let keep = job.max_output_bytes as usize;
-            Ok(bytes[bytes.len().saturating_sub(keep)..].to_vec())
-        }
+    let work = dirs.work_dir(&job.job_id, job.attempt);
+    let keep = u64::from(job.max_output_bytes);
+    let read = || {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut file = beneath::open_file(&work, &job.result_path)?;
+        let size = file.metadata()?.len();
+        file.seek(SeekFrom::Start(size.saturating_sub(keep)))?;
+        let mut tail = Vec::new();
+        file.take(keep).read_to_end(&mut tail)?;
+        std::io::Result::Ok(tail)
+    };
+    match read() {
+        Ok(tail) => Ok(tail),
         // A gang's result is rank 0's: another rank need not write one.
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
@@ -562,6 +655,46 @@ mod tests {
         assert_eq!(read_result(&dirs, &job).unwrap(), b"r");
     }
 
+    /// A result is a file of the job's own work directory, and only its tail
+    /// is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_result_is_never_read_from_outside_the_work_directory() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let dirs = JobDirs::new(home.path());
+        let mut job = JobSpec {
+            job_id: "j".into(),
+            attempt: 1,
+            argv: vec!["true".into()],
+            max_output_bytes: 4,
+            ..Default::default()
+        };
+        dirs.prepare(&job, false).unwrap();
+        let kept = home.path().join("kept");
+        std::fs::write(&kept, b"not the job's").unwrap();
+        let work = dirs.work_dir("j", 1);
+        symlink(&kept, work.join("link")).unwrap();
+        symlink(home.path(), work.join("dir")).unwrap();
+        let absolute = kept.display().to_string();
+        for path in [
+            &absolute,
+            "../../../kept",
+            "a/../../../../kept",
+            "link",
+            "dir/kept",
+            ".",
+        ] {
+            job.result_path = path.into();
+            let got = read_result(&dirs, &job);
+            assert!(got.is_err(), "{path}: {got:?}");
+        }
+        std::fs::create_dir(work.join("out")).unwrap();
+        std::fs::write(work.join("out/r"), b"head-tail").unwrap();
+        job.result_path = "out/r".into();
+        assert_eq!(read_result(&dirs, &job).unwrap(), b"tail");
+    }
+
     /// The stream is cut while the command runs; by the time the member
     /// looks again the command has exited. Its real exit and all of its
     /// output are reported, not an infrastructure error (which would run the
@@ -622,6 +755,137 @@ mod tests {
         let want: String = (0..20).map(|i| format!("tick {i}\n")).collect();
         assert_eq!(log, want, "every byte once, none lost");
         assert!(proxy.cuts.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    /// A client that leaves recovery to the member, through `proxy`.
+    async fn impatient(url: &str) -> SpacesdClient {
+        use cua_spacesd_client::{ConnectOptions, RetryPolicy};
+        SpacesdClient::connect(ConnectOptions::parse(url).unwrap().retry(RetryPolicy {
+            max_attempts: 1,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(10),
+        }))
+        .await
+        .unwrap()
+    }
+
+    fn ticking(ticks: u32) -> JobSpec {
+        JobSpec {
+            job_id: "j".into(),
+            attempt: 1,
+            argv: vec!["ticker".into(), ticks.to_string(), "50".into()],
+            timeout_secs: 60,
+            max_output_bytes: 1024,
+            ..Default::default()
+        }
+    }
+
+    /// Runs `job` through a proxy that `during` disturbs. Returns how it
+    /// ended and the signals its process got.
+    async fn run_disturbed<F: std::future::Future<Output = ()>>(
+        job: &JobSpec,
+        dirs: &JobDirs,
+        cancel: &CancellationToken,
+        during: impl FnOnce(std::sync::Arc<cua_spacesd_client::testing::FaultProxy>) -> F,
+    ) -> (ExecEnd, Vec<i32>) {
+        use cua_spacesd_client::testing::{FaultProxy, MockAuth, MockServer};
+        let server = MockServer::start(MockAuth::default()).await;
+        let proxy = std::sync::Arc::new(FaultProxy::start(server.addr).await);
+        let client = impatient(&format!("http://{}", proxy.addr)).await;
+        dirs.prepare(job, false).unwrap();
+        let run = run(
+            MemberCommand {
+                client: &client,
+                job,
+                dirs,
+                env: BTreeMap::new(),
+                cwd: "/".into(),
+                user: None,
+                open_files: false,
+                as_root: false,
+            },
+            "space-x",
+            cancel,
+        );
+        let (end, ()) = tokio::join!(run, during(proxy));
+        let signals = server.state.signals().into_iter().map(|s| s.1).collect();
+        (end, signals)
+    }
+
+    /// Canceled while its output stream is lost: the command is stopped, not
+    /// only forgotten (it would go on beside the job's next attempt).
+    #[tokio::test]
+    async fn a_cancel_while_the_stream_is_lost_still_stops_the_command() {
+        use cua_spacesd_client::testing::Fault;
+        let home = tempfile::tempdir().unwrap();
+        let dirs = JobDirs::new(home.path());
+        let cancel = CancellationToken::new();
+        let (end, signals) = run_disturbed(&ticking(400), &dirs, &cancel, |proxy| {
+            let cancel = cancel.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                proxy.set(Fault::Reset);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                cancel.cancel();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                proxy.set(Fault::Pass);
+            }
+        })
+        .await;
+        assert_eq!(end, ExecEnd::Canceled);
+        assert!(signals.contains(&(pb::Signal::Term as i32)), "{signals:?}");
+        assert!(signals.contains(&(pb::Signal::Kill as i32)), "{signals:?}");
+    }
+
+    /// A member given up on (the job runs again) does not keep running.
+    #[tokio::test]
+    async fn a_command_given_up_on_is_killed() {
+        use cua_spacesd_client::testing::Fault;
+        let home = tempfile::tempdir().unwrap();
+        let dirs = JobDirs::new(home.path());
+        let cancel = CancellationToken::new();
+        let (end, signals) = run_disturbed(&ticking(400), &dirs, &cancel, |proxy| async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            proxy.set(Fault::Reset);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            proxy.set(Fault::Pass);
+        })
+        .await;
+        assert!(
+            matches!(&end, ExecEnd::Error(e) if e.contains("lost the command")),
+            "{end:?}"
+        );
+        assert!(signals.contains(&(pb::Signal::Kill as i32)), "{signals:?}");
+    }
+
+    /// A job that keeps printing keeps its run's data from the sweep too.
+    #[tokio::test]
+    async fn a_job_that_keeps_printing_keeps_its_data() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = JobDirs::new(home.path());
+        let job = ticking(40);
+        let used = home.path().join("job-used");
+        let old = std::time::SystemTime::now() - Duration::from_secs(8 * 86400);
+        let (end, _) = run_disturbed(&job, &dirs, &CancellationToken::new(), |_| async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for e in std::fs::read_dir(&used).unwrap() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(e.unwrap().path())
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+        })
+        .await;
+        assert_eq!(end, ExecEnd::Exited(0));
+        for e in std::fs::read_dir(&used).unwrap() {
+            let at = e.unwrap().metadata().unwrap().modified().unwrap();
+            assert!(
+                at > old + Duration::from_secs(86400),
+                "never marked as used"
+            );
+        }
     }
 
     /// A process that really is gone (the Space restarted) is the only
@@ -739,7 +1003,20 @@ mod tests {
             "/private/tmp/cua/cache/python-downloads"
         );
         assert_eq!(env["CUA_PEERS"], "10.0.0.1:47010,10.0.0.2:47010");
+        // The caches a member's Space gets are the ones its tools use.
+        for (g, env) in [
+            (&guest, member_env(&job, &guest, "container", None)),
+            (&mac, env),
+        ] {
+            let used: std::collections::BTreeSet<&str> = env
+                .values()
+                .filter_map(|v| v.strip_prefix(&format!("{}/", g.cache)))
+                .collect();
+            assert_eq!(used, g.tool_caches().into_iter().collect());
+            assert!(used.iter().all(|c| jobdir::TOOL_CACHES.contains(c)));
+        }
     }
+
     #[test]
     fn a_windows_member_joins_its_path_with_a_semicolon_and_the_others_with_a_colon() {
         assert_eq!(path_separator(r"C:\cua\tools"), ';');

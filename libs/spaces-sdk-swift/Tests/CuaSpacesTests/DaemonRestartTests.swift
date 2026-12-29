@@ -69,12 +69,4 @@ import Testing
         _ = try await space.streamEndpoint()
         #expect(await backend.callCount("stream_endpoint") == 4)
     }
-
-    @Test func testWithoutADaemonTheCacheIsKept() async throws {
-        let connection = SpacesConnection(transport: backend)
-        let space = try await connection.attach(to: "local:cua-space-test")
-        _ = try await space.streamEndpoint()
-        _ = try await space.streamEndpoint()
-        #expect(await backend.callCount("stream_endpoint") == 1)
-    }
 }

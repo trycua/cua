@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Cua AI, Inc.
 
 # Builds the macOS .pkg (productbuild) that installs Cua Spaces.app into
-# /Applications and links /usr/local/bin/cua to the CLI bundled inside it.
+# /Applications and links /usr/local/bin/cua-spaces to the CLI bundled inside it.
 # Meant for MDM; the .dmg stays the interactive download.
 #
 #   scripts/build-pkg.sh --app "path/Cua Spaces.app" --version 0.2.0 \

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tempfile = "3"
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -16,9 +17,6 @@ image = { workspace = true }
 async-trait = "0.1"
 uuid = { workspace = true }
 time = { workspace = true }
-# Insertion-ordered map for the keyed per-session cursor render collection.
-# IndexMap gives deterministic iteration order = stable cursor z-order frame
-# to frame (a plain HashMap would flicker overlapping cursors).
 cua-driver-core = { path = "../cua-driver-core" }
 cua-driver-contract = { path = "../cua-driver-contract" }
 cursor-overlay = { path = "../cursor-overlay" }
@@ -65,20 +63,14 @@ objc2-quartz-core = { version = "0.2", features = ["CALayer"] }
 # Screen Recording TCC prompt that subprocess capture would otherwise trip.
 screencapturekit = { version = "8.0.1", features = ["macos_15_0"] }
 security-framework = { version = "3.7.0", default-features = false, features = ["OSX_10_15"] }
-zeroize = { workspace = true }
-getrandom = { workspace = true }
 
-# tiny-skia for cursor rendering
-tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
-
-# WebSocket CDP client (used by browser/cdp_client.rs for the page tool)
-tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
-futures-util = "0.3"
 
 [dev-dependencies]
-tempfile = "3"
-cua-cursor-motion = { path = "../cua-cursor-motion" }
 
 [[test]]
 name = "embedded_menu_restore"
+harness = false
+
+[[test]]
+name = "ax_observer_main_runloop"
 harness = false

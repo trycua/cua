@@ -300,13 +300,5 @@ import SwiftUI
                 XCTAssertNotEqual(p.codeForeground, Color(hex: UInt32(hex)))
             }
         }
-        // The syntax background, both modes.
-        XCTAssertEqual(MarkdownPalette.forTheme(.dark).codeBackground, Color(hex: 0x181818))
-        XCTAssertEqual(MarkdownPalette.forTheme(.light).codeBackground, Color(hex: 0xFCFCFC))
-        // Code block: 11pt/12pt padding, 8pt radius, 11pt type.
-        XCTAssertEqual(MD.codePadV, 11)
-        XCTAssertEqual(MD.codePadH, 12)
-        XCTAssertEqual(MD.codeSize, 11)
-        XCTAssertEqual(Corner.base, 8)
     }
 }

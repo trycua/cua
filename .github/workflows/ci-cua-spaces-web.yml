@@ -65,8 +65,8 @@ jobs:
     name: build app core wasm
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Install Rust and the wasm32 target
@@ -81,7 +81,7 @@ jobs:
       - name: Build
         working-directory: apps/cua-spaces-web
         run: node scripts/build-core-wasm.mjs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: core-wasm
           path: apps/cua-spaces-web/src/bridge/core/wasm
@@ -100,11 +100,11 @@ jobs:
     name: Electron shell typecheck and build (web app not installed)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
@@ -124,9 +124,9 @@ jobs:
     env:
       CORE_WASM_PREBUILT: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download the prebuilt app core wasm
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: core-wasm
           path: apps/cua-spaces-web/src/bridge/core/wasm
@@ -135,7 +135,7 @@ jobs:
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           # pnpm's store, keyed on both lockfiles (pnpm is installed above).
@@ -145,9 +145,9 @@ jobs:
             apps/cua-spaces-desktop/pnpm-lock.yaml
       - name: Install (web UI, Electron shell)
         run: |
-          (cd apps/cua-spaces-web && pnpm install --ignore-workspace --frozen-lockfile)
-          # Its own pnpm-workspace.yaml (allowBuilds: Electron's download); with
-          # --ignore-workspace pnpm skips it and fails on electron-winstaller.
+          (cd apps/cua-spaces-web && pnpm install --frozen-lockfile)
+          # Its own pnpm-workspace.yaml (allowBuilds: Electron's download); a
+          # plain install reads it, so electron-winstaller stays a skipped build.
           (cd apps/cua-spaces-desktop && pnpm install --frozen-lockfile)
       # The Electron shell's tests load `electron`, which would download its binary there, once.
       - uses: ./.github/actions/install-electron
@@ -195,9 +195,9 @@ jobs:
         host: [browser, electron]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download the prebuilt app core wasm
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: core-wasm
           path: apps/cua-spaces-web/src/bridge/core/wasm
@@ -206,7 +206,7 @@ jobs:
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           # pnpm's store, keyed on both lockfiles (pnpm is installed above).
@@ -216,9 +216,9 @@ jobs:
             apps/cua-spaces-desktop/pnpm-lock.yaml
       - name: Install
         run: |
-          (cd apps/cua-spaces-web && pnpm install --ignore-workspace --frozen-lockfile)
-          # Its own pnpm-workspace.yaml (allowBuilds: Electron's download); with
-          # --ignore-workspace pnpm skips it and fails on electron-winstaller.
+          (cd apps/cua-spaces-web && pnpm install --frozen-lockfile)
+          # Its own pnpm-workspace.yaml (allowBuilds: Electron's download); a
+          # plain install reads it, so electron-winstaller stays a skipped build.
           (cd apps/cua-spaces-desktop && pnpm install --frozen-lockfile)
       - uses: ./.github/actions/install-electron
         if: matrix.host == 'electron'
@@ -237,13 +237,17 @@ jobs:
         if: matrix.host == 'browser'
         working-directory: apps/cua-spaces-web
         run: pnpm perf --shift
+      - name: Install Electron desktop dependencies
+        if: matrix.host == 'electron'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: xvfb libnss3 libgbm1 libasound2t64
       - name: Parity flows and the bridge on the Electron shell (demo mode)
         if: matrix.host == 'electron'
         working-directory: apps/cua-spaces-web
         env:
           FLAKY_RESULTS_OUT: ${{ runner.temp }}/flaky-playwright/parity.json
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb libnss3 libgbm1 libasound2t64
           "$GITHUB_WORKSPACE/.github/scripts/flaky/flaky.sh" run --suite spaces-web-parity-electron --format playwright --results "$FLAKY_RESULTS_OUT" -- xvfb-run -a pnpm parity:electron
       - uses: ./.github/actions/flaky-upload
         if: always()
@@ -252,7 +256,7 @@ jobs:
       # The parity table (parity-summary) and, for a failure, its traces.
       - name: Upload the Playwright results
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cua-spaces-web-parity-${{ matrix.host }}
           path: apps/cua-spaces-web/test-results/

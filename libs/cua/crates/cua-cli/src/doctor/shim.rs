@@ -325,7 +325,9 @@ impl Shim {
                 serde_json::from_str(&text).map_err(|e| e.to_string())?
             }
             Target::Mcp(_) => {
-                let r = self.mcp_tool("get_screen_size", json!({})).await?;
+                let r = self
+                    .mcp_tool("get_desktop_state", json!({"metadata_only":"display"}))
+                    .await?;
                 r.get("structuredContent")
                     .cloned()
                     .or_else(|| {

@@ -59,13 +59,14 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cua-byoc
+          shared-key: libs-cua-contrib
       - name: Format
         run: cargo fmt -p cua-byoc -- --check
       - name: Clippy

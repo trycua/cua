@@ -24,8 +24,7 @@ Parameters:
     AllowedPattern: "^[A-Za-z0-9_-]{6,64}$"
   IssuerHost:
     Type: String
-    Default: oidc.cua.ai
-    Description: Cua's token issuer (change only for a self-hosted issuer)
+    Description: Your self-hosted OIDC token issuer host (for example oidc.example)
     AllowedPattern: "^[a-z0-9.-]+(:[0-9]+)?$"
 
 Resources:

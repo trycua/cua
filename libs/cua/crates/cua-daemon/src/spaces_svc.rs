@@ -91,9 +91,22 @@ pub(crate) mod imp {
             spaces.fill_records(&mut r);
             let [mut r] = r;
             r.children = spaces.children_on(&r.id);
+            // Its sharing and durable name come from the listing (the relay
+            // directory), which a stored record does not carry.
+            if let Ok(info) = spaces.find(id).await {
+                if r.sharing.is_none() {
+                    r.sharing = info.sharing.as_ref().map(Into::into);
+                }
+                if r.durable.is_empty() && !info.durable.is_empty() {
+                    r.durable = info.durable.clone();
+                    r.name = info.durable;
+                }
+            }
             return Ok(r);
         }
-        Ok(info_record(&spaces.find(id).await.map_err(Error::from)?))
+        let mut r = info_record(&spaces.find(id).await.map_err(Error::from)?);
+        r.children = spaces.children_on(&r.id);
+        Ok(r)
     }
 
     /// A relay machine (or any listed Space) as a SpaceService record.
@@ -112,7 +125,12 @@ pub(crate) mod imp {
             kind: info.kind.clone(),
             arch: info.arch.clone(),
             services: info.services.clone(),
-            added_at: None,
+            added_at: (info.added_at.is_some() && info.created_at_unix > 0).then(|| {
+                cua_proto::wkt::Timestamp {
+                    seconds: i64::try_from(info.created_at_unix).unwrap_or(0),
+                    nanos: 0,
+                }
+            }),
             host: info.host.clone(),
             host_name: info.host_name.clone(),
             power: info.power.clone(),
@@ -227,6 +245,8 @@ pub(crate) mod imp {
             mounts: Vec::new(),
             headless: r.headless,
             forkable: r.forkable,
+            keep_files: cua_sandbox_core::parse_files(&r.files)
+                .map_err(tonic::Status::invalid_argument)?,
             volumes: r.volumes.into_iter().map(Into::into).collect(),
             network: cua_sandbox_core::NetworkMode::parse(&r.network)
                 .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?,
@@ -252,6 +272,9 @@ pub(crate) mod imp {
             widen: r.widen,
             // Opting out travels as the `cua.relay=off` label.
             relay: None,
+            // Only a host create for another account sets these.
+            create_new: false,
+            public_image: false,
         })
     }
 
@@ -431,7 +454,6 @@ pub(crate) mod imp {
                 s.stop_reason = self.spaces().stop_reason_of(&s.id);
             }
             self.spaces().fill_records(&mut spaces);
-            mark_children(self.spaces(), &mut spaces);
             // Plus the signed-in account's relay machines: refreshed, or
             // (`known_now`) as far as they answered, never holding up this
             // machine's own Spaces.
@@ -451,10 +473,23 @@ pub(crate) mod imp {
                     // A Space this computer provides shows its name on the
                     // relay (renamed from another device).
                     s.display_name = info.display_name;
-                } else if info.provider == cua_spaces::Provider::Relay {
+                    // What only the listing knows about a stored Space: who it
+                    // is shared with, and its durable name.
+                    if s.sharing.is_none() {
+                        s.sharing = info.sharing.as_ref().map(Into::into);
+                    }
+                    if s.durable.is_empty() && !info.durable.is_empty() {
+                        s.durable = info.durable.clone();
+                        s.name = info.durable;
+                    }
+                } else if matches!(
+                    info.provider,
+                    cua_spaces::Provider::Relay | cua_spaces::Provider::Local
+                ) {
                     spaces.push(info_record(&info));
                 }
             }
+            mark_children(self.spaces(), &mut spaces);
             ok(pb::ListSpacesResponse {
                 spaces,
                 incomplete: progress.incomplete,
@@ -1214,10 +1249,7 @@ pub(crate) mod imp {
                 "stream.open"
             );
             let id = space.id().to_string();
-            let (base, token) = {
-                let info = self.0.info.lock().unwrap();
-                (info.loopback_url.clone(), info.loopback_token.clone())
-            };
+            let base = self.0.info.lock().unwrap().loopback_url.clone();
             if base.is_empty() {
                 return Err(st(Error::Unsupported(
                     "the Space env passthrough needs the daemon's loopback listener".into(),
@@ -1227,22 +1259,27 @@ pub(crate) mod imp {
             let services = space
                 .declared_services()
                 .iter()
-                .map(|(name, svc)| pb::SpaceServiceEndpoint {
-                    name: name.clone(),
-                    url: format!(
-                        "{base}/v1/spaces/{key}/svc/{}",
-                        passthrough::encode_segment(name)
-                    ),
-                    mcp_path: svc.mcp_path.clone(),
+                .map(|(name, svc)| {
+                    let mount =
+                        format!("/v1/spaces/{key}/svc/{}", passthrough::encode_segment(name));
+                    pb::SpaceServiceEndpoint {
+                        name: name.clone(),
+                        url: format!("{base}{mount}"),
+                        mcp_path: svc.mcp_path.clone(),
+                        token: self.rt().grant_service(&mount, &id),
+                    }
                 })
                 .collect();
+            let (env_url, token) = if space.has_spacesd() {
+                let mount = format!("/v1/spaces/{key}/env");
+                let token = self.rt().grant_service(&mount, &id);
+                (format!("{base}{mount}"), token)
+            } else {
+                Default::default()
+            };
             ok(pb::ConnectSpaceResponse {
                 space: Some(record(self.spaces(), &id).await.map_err(st)?),
-                env_url: if space.has_spacesd() {
-                    format!("{base}/v1/spaces/{key}/env")
-                } else {
-                    String::new()
-                },
+                env_url,
                 token,
                 capabilities: space.capabilities().encode_to_vec(),
                 services,

@@ -265,7 +265,7 @@
         "hermetic",
         "container"
       ],
-      "checks": "a fresh-agent session through the host `cua mcp` server only (official MCP Python SDK, no LLM): hermetic: images_list returns the published catalog with browser_tools, sandbox_create takes browser, teleport_browser_session exists; container: images_list -> sandbox_create {browser: true} on linux -> read, fill (browser_type), check and submit (browser_click) a form served in the sandbox -> tab screenshot -> sandbox_delete"
+      "checks": "a fresh-agent session through the host `cua mcp` server only (official MCP Python SDK, no LLM): hermetic: images_list returns the published catalog with browser_tools, sandbox_create takes browser, teleport_browser_session exists; container: images_list -> sandbox_create {browser: true} on linux -> browser_cdp (Page.navigate, Runtime.evaluate, Input.insertText) to read, fill and submit the sandbox form -> Page.captureScreenshot -> sandbox_delete"
     },
     {
       "id": "share-a-link",
@@ -278,7 +278,7 @@
       "lanes": [
         "hermetic"
       ],
-      "checks": "a real daemon that is a relay host (relay + host spacesd stood in by fixtures/share_relay.py): share a file and a port (private: owner 200, nobody 401, another account 403), check the link, stop by name, public folder link with ttl, stop_all from a second client, bad input errors, dead port check.ok=false"
+      "checks": "a real daemon that is a relay host (relay + host spacesd stood in by fixtures/share_relay.py): share a file and a port (private: owner 200, nobody 401, another account 403), check the link, stop by name, public link refused without the user's confirmation, folder link with ttl, stop_all from a second client, bad input errors, dead port check.ok=false"
     },
     {
       "id": "cloud-ended",

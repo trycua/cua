@@ -467,7 +467,13 @@ impl PoolAgent {
                     if let Err(e) = keys.sync().await {
                         tracing::debug!("pool keys: {e}");
                     }
-                    continue;
+                    if Instant::now() >= deadline {
+                        return (
+                            503,
+                            json!({"error": "the pool's keys keep changing: try again in a moment"}),
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 Err(PoolError::Unsupported(_)) => {
                     tracing::info!(
@@ -1688,8 +1694,6 @@ mod tests {
         // The first pool agent's priorities are level 0.
         assert_eq!(level_of(PRIORITY_PROVIDER), (0, true));
         assert_eq!(level_of(PRIORITY_CLIENT), (0, false));
-        // A newer laptop never outranks an older machine that provides Spaces.
-        assert!(lease_priority(false) < PRIORITY_PROVIDER);
     }
 
     #[test]

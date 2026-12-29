@@ -5,6 +5,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -71,6 +72,41 @@ def test_quick_signoff_allows_the_build_tier_left_to_ci(monkeypatch):
     rc, posted = _run_signoff(ci, monkeypatch, _state("quick", deferred=["sdk-bindings"]))
     assert rc == 0 and posted
     assert any("1 build check(s) left to CI" in part for part in posted[0])
+
+
+def test_standalone_signoff_reuses_only_a_matching_unfiltered_run(tmp_path, monkeypatch):
+    ci = load_bin_ci()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ci, "use_pnpm_shim", lambda: None)
+    monkeypatch.setattr(ci, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(ci, "pnpm_pin_problems", lambda: [])
+    monkeypatch.setattr(ci, "find_base", lambda ref: ("base", "main"))
+    monkeypatch.setattr(ci, "git", lambda *args: "a" * 40 if args[0] == "rev-parse" else "")
+    monkeypatch.setattr(ci, "changed_files", lambda base: ["a.rs"])
+    monkeypatch.setattr(ci, "Context", lambda args: SimpleNamespace(args=args, notes=[]))
+    plans = []
+    monkeypatch.setattr(ci, "build_plan", lambda changes, ctx: plans.append(ctx.args.quick) or [])
+    reused = []
+    monkeypatch.setattr(ci, "signoff", lambda state: reused.append(state["mode"]) or 0)
+    results = [ci.Result(ci.Check("spdx", "t", "true"), "pass")]
+    for mode in ("quick", "affected", "full"):
+        ci.save_state(results, mode, 1, base="base")
+        assert ci.main(["--signoff"]) == 0
+    assert reused == ["quick", "affected", "full"]
+    assert not plans
+    reused.clear()
+    for base in ("older", None):  # a different comparison base or a filtered run
+        ci.save_state(results, "quick", 1, base=base)
+        assert ci.main(["--signoff"]) == 0
+    ci.save_state(results, "quick", 1, base="base")
+    monkeypatch.setattr(ci, "git", lambda *args: "b" * 40 if args[0] == "rev-parse" else "")
+    assert ci.main(["--signoff"]) == 0  # newer commit
+    ci.save_state(results, "quick", 1, base="base")
+    monkeypatch.setattr(ci, "worktree_clean", lambda: False)
+    assert ci.main(["--signoff"]) == 0
+    assert ci.main(["--only", "spdx", "--signoff"]) == 2
+    assert not reused
+    assert plans == [True] * 4
 
 
 def test_signoff_still_refuses_a_check_skipped_for_a_missing_tool(monkeypatch):

@@ -46,6 +46,7 @@ struct TelemetryCaptureTests {
         let backend = FixtureSpacesBackend()
         let model = AppModel(backend: backend, keyvault: KeyvaultModel(client: nil), onboarding: onboarding,
                              settingsPath: settings, telemetry: telemetry)
+            .withTestDeadline()
         let bridge = WebUIBridge(model: model, allowedOrigins: [])
 
         /// The page's `telemetry.track`.

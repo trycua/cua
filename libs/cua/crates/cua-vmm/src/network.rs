@@ -230,7 +230,8 @@ impl EgressVia {
             return Ok(Some(EgressVia::Socks5(w.to_string())));
         }
         Err(PolicyError(format!(
-            "exit {w:?}: internet, this-computer, space:<name> or socks5://host:port"
+            "exit {:?}: internet, this-computer, space:<name> or socks5://host:port",
+            without_login(w)
         )))
     }
 
@@ -272,9 +273,25 @@ pub struct Socks5Target {
     pub remote_dns: bool,
 }
 
+/// `url` as an error may show it: without the user and password in it.
+fn without_login(url: &str) -> String {
+    let Some((before, host)) = url.rsplit_once('@') else {
+        return url.to_string();
+    };
+    match before.split_once("://") {
+        Some((scheme, _)) => format!("{scheme}://***@{host}"),
+        None => format!("***@{host}"),
+    }
+}
+
 /// Parses `socks5://[user:pass@]host:port`.
 pub fn socks5_target(url: &str) -> Result<Socks5Target, PolicyError> {
-    let bad = || PolicyError(format!("{url:?}: socks5://[user:pass@]host:port"));
+    let bad = || {
+        PolicyError(format!(
+            "{:?}: socks5://[user:pass@]host:port",
+            without_login(url)
+        ))
+    };
     let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
     let remote_dns = match scheme.to_ascii_lowercase().as_str() {
         "socks5" => false,
@@ -1112,9 +1129,6 @@ pub fn compile_mode(
     for n in nets(&METADATA) {
         r.push(Rule::net(n, false, Reason::PlatformMetadata));
     }
-    for n in &ctx.other_trees {
-        r.push(Rule::net(*n, false, Reason::PlatformOtherTree));
-    }
     let host: Vec<IpAddr> = dedup(ctx.host_aliases.iter().chain(&ctx.host_addrs).copied());
     if !ctx.daemon_ports.is_empty() {
         for ip in &host {
@@ -1163,6 +1177,14 @@ pub fn compile_mode(
         }
         // Every address of the enforcing host, whatever it is.
         r.push(Rule::host_local(false, Reason::DefaultHost));
+    }
+    // 3b. Other trees' Spaces. After the host: an engine's default bridge is
+    //     a tree's subnet whose gateway is the host's own alias (the managed
+    //     Windows runtime's 10.230.0.1), so the host's rules above decide
+    //     that address, and everything else in the subnet is blocked here,
+    //     still ahead of the user's lists.
+    for n in &ctx.other_trees {
+        r.push(Rule::net(*n, false, Reason::PlatformOtherTree));
     }
     // 4. The user's lists: an explicit deny beats the tree's own allow.
     r.extend(user.rules);

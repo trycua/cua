@@ -20,6 +20,7 @@ const PROTOS: &[&str] = &[
     "cua/env/v1/system.proto",
     "cua/env/v1/diagnose.proto",
     "cua/env/v1/process.proto",
+    "cua/env/v1/agent_runs.proto",
     "cua/env/v1/filesystem.proto",
     "cua/env/v1/computer.proto",
     "cua/env/v1/windows.proto",

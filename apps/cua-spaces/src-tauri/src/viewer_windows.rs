@@ -23,6 +23,7 @@ use tauri::{
 };
 
 use crate::commands::AppState;
+use crate::media_csp;
 use crate::webview_data::IsolateWebview as _;
 
 #[cfg(target_os = "macos")]
@@ -33,7 +34,7 @@ const PIP_HEIGHT: f64 = 200.0;
 const PIP_MARGIN: f64 = 24.0;
 
 /// The teleport picker is a single, fixed-label window.
-const TELEPORT_PICKER_LABEL: &str = "teleport-picker";
+pub(crate) const TELEPORT_PICKER_LABEL: &str = "teleport-picker";
 const TELEPORT_PICKER_WIDTH: f64 = 720.0;
 const TELEPORT_PICKER_HEIGHT: f64 = 500.0;
 
@@ -181,6 +182,13 @@ impl SpaceScreenshots {
         map.insert(space_id.to_string(), (data_url, ts));
     }
 
+    fn forget(&self, space_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(space_id);
+    }
+
     fn latest(&self, space_id: &str) -> Option<String> {
         self.0
             .lock()
@@ -190,10 +198,94 @@ impl SpaceScreenshots {
     }
 }
 
-/// window label -> in-flight transfer overlay (item B). Shared behind an `Arc`
-/// so the streaming `teleport_push` reader can hold a handle while it forwards
-/// upload progress from a blocking thread.
-pub type TransferMap = Mutex<HashMap<String, TransferOverlay>>;
+/// The transfer overlays by window label (item B). Each transfer has an id,
+/// and only the one a window still shows may change its overlay: a teleport
+/// the user cancelled, or replaced with another, runs on in the background
+/// and must not bring its overlay back or end its successor's.
+#[derive(Default)]
+pub struct Transfers {
+    last_id: u64,
+    shown: HashMap<String, (u64, TransferOverlay)>,
+}
+
+impl Transfers {
+    /// Shows a new transfer; an empty `app_name` keeps the shown one's.
+    /// Returns its id and the name.
+    fn begin(&mut self, label: &str, app_name: &str) -> (u64, String) {
+        let app_name = if app_name.is_empty() {
+            self.overlay(label).map(|o| o.app_name).unwrap_or_default()
+        } else {
+            app_name.to_string()
+        };
+        self.last_id += 1;
+        let overlay = TransferOverlay {
+            phase: "active".to_string(),
+            app_name: app_name.clone(),
+            message: None,
+            sent_bytes: None,
+            total_bytes: None,
+        };
+        self.shown
+            .insert(label.to_string(), (self.last_id, overlay));
+        (self.last_id, app_name)
+    }
+
+    /// Starts a failed transfer over. `None` when none failed: it runs again
+    /// already, or was dismissed.
+    fn retry(&mut self, label: &str) -> Option<(u64, String)> {
+        let failed = self.overlay(label).is_some_and(|o| o.phase == "error");
+        failed.then(|| self.begin(label, ""))
+    }
+
+    /// Records progress; whether `id` is still shown.
+    fn progress(&mut self, label: &str, id: u64, sent: u64, total: u64) -> bool {
+        match self.shown.get_mut(label) {
+            Some((shown, overlay)) if *shown == id => {
+                overlay.sent_bytes = Some(sent);
+                overlay.total_bytes = Some(total);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends a transfer (`id` `None`: whichever is shown): `error` stays on
+    /// the overlay, success removes it. Whether it was still shown.
+    fn finish(&mut self, label: &str, id: Option<u64>, error: Option<&str>) -> bool {
+        let Some((shown, overlay)) = self.shown.get_mut(label) else {
+            return false;
+        };
+        if id.is_some_and(|id| id != *shown) {
+            return false;
+        }
+        match error {
+            Some(message) => {
+                overlay.phase = "error".to_string();
+                overlay.message = Some(message.to_string());
+            }
+            None => {
+                self.shown.remove(label);
+            }
+        }
+        true
+    }
+
+    fn overlay(&self, label: &str) -> Option<TransferOverlay> {
+        self.shown.get(label).map(|(_, overlay)| overlay.clone())
+    }
+
+    fn any_active(&self) -> bool {
+        self.shown.values().any(|(_, o)| o.phase == "active")
+    }
+}
+
+/// Shared behind an `Arc` so a running teleport can hold a handle while it
+/// forwards upload progress.
+pub type TransferMap = Mutex<Transfers>;
+
+fn lock_transfers(transfers: &TransferMap) -> std::sync::MutexGuard<'_, Transfers> {
+    transfers.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 #[derive(Default)]
 pub struct TransferState(pub std::sync::Arc<TransferMap>);
@@ -206,17 +298,25 @@ pub struct LastPush {
     pub app_id: String,
     pub scope: String,
     pub include: Vec<String>,
-    /// The app's display name (for the overlay heading on a Retry).
-    pub app_name: String,
     /// Whether the consent sheet acknowledged sensitive items.
     pub acknowledge_sensitive: bool,
 }
 
 /// Space id -> the last push's params. Written by `teleport_push` when a push
 /// begins; read by `retry_space_transfer` to re-run it, and cleared by
-/// `cancel_space_transfer`.
+/// `cancel_space_transfer` and by `teleport_run`, whose failure must not
+/// offer to run an earlier app's push again.
 #[derive(Default)]
 pub struct LastPushState(pub Mutex<HashMap<String, LastPush>>);
+
+impl LastPushState {
+    pub(crate) fn forget(&self, space_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(space_id);
+    }
+}
 
 /// A local app pre-selected for teleport (the AX window-drag / `.app`-drop
 /// shortcut). When present the picker skips its window grid and opens straight
@@ -371,49 +471,47 @@ pub fn close_spaces_list(app: AppHandle, state: State<'_, SpacesListState>) -> R
     Ok(())
 }
 
-/// Window labels must stay within Tauri's allowed alphabet.
-pub(crate) fn sanitize_label(value: &str) -> String {
-    let mut label: String = value
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if label.is_empty() {
-        label.push('x');
+/// `value` as one segment of a window label. ASCII letters and digits stand
+/// for themselves and every other byte is `_` plus two hex digits, so the
+/// result is valid in a Tauri label and different values never share one:
+/// equal labels would focus, and send input to, the wrong Space's window.
+/// `-` is escaped too, which leaves it free to separate segments.
+fn label_segment(value: &str) -> String {
+    let mut segment = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            segment.push(char::from(byte));
+        } else {
+            segment.push_str(&format!("_{byte:02x}"));
+        }
     }
-    label
+    segment
 }
 
 pub(crate) fn space_window_label(space_id: &str) -> String {
-    format!("space-{}", sanitize_label(space_id))
+    format!("space-{}", label_segment(space_id))
 }
 
 pub(crate) fn pip_window_label(space_id: &str) -> String {
-    format!("pip-{}", sanitize_label(space_id))
+    format!("pip-{}", label_segment(space_id))
 }
 
 pub(crate) fn window_stream_label(space_id: &str) -> String {
-    format!("win-{}", sanitize_label(space_id))
+    format!("win-{}", label_segment(space_id))
 }
 
 /// Label for a DEDICATED per-remote-window stream window: one OS window per
 /// remote window, distinct from the shared multi-window `win-*` client.
 ///
-/// `instance` 1 is the primary window and keeps the historical, un-suffixed
-/// label (so existing callers, the MCP control path and any persisted config
-/// keep addressing the same window). Instances above 1 are the shift-click
-/// REPLICAS and get a `-sN` suffix, which is what lets a second OS window exist
-/// for the same remote target — each webview then opens its own rcdp session.
+/// `instance` 1 is the primary window and has no suffix. Instances above 1 are
+/// the shift-click REPLICAS and get a `-sN` suffix, which is what lets a second
+/// OS window exist for the same remote target: each webview then opens its own
+/// rcdp session.
 pub(crate) fn winone_window_label_at(space_id: &str, window_id: &str, instance: u8) -> String {
     let base = format!(
         "winone-{}-{}",
-        sanitize_label(space_id),
-        sanitize_label(window_id)
+        label_segment(space_id),
+        label_segment(window_id)
     );
     if instance <= 1 {
         base
@@ -476,6 +574,46 @@ pub(crate) fn fit_stream_size(width: f64, height: f64, max_w: f64, max_h: f64) -
     (w, h)
 }
 
+/// Serialises looking for a window and creating it when it is missing. Two
+/// opens of one Space (a double click, the MCP and the user) would otherwise
+/// both find none, and the second would fail on the label or pick the same
+/// replica slot.
+///
+/// `build()` waits for the main thread, so never take this there. Every
+/// command that opens a window is `async` and runs on a worker; a synchronous
+/// one also deadlocks WebView2 on Windows
+/// (`window_opening_tests::no_synchronous_command_creates_a_window`).
+static OPENING: Mutex<()> = Mutex::new(());
+
+fn opening() -> std::sync::MutexGuard<'static, ()> {
+    OPENING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Brings an open window forward.
+fn focus_window(window: &WebviewWindow) -> Result<(), String> {
+    let _ = window.show();
+    let _ = window.unminimize();
+    window.set_focus().map_err(|e| e.to_string())
+}
+
+/// Stores `config` for the window `create` makes, which reads it as it loads;
+/// forgets it when there is no window after all.
+fn create_configured<T>(
+    configs: &ViewerConfigs,
+    label: &str,
+    config: ViewerConfig,
+    create: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    store_config(configs, label, config);
+    create().inspect_err(|_| {
+        configs
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(label);
+    })
+}
+
 fn store_config(state: &ViewerConfigs, label: &str, config: ViewerConfig) {
     state
         .0
@@ -502,12 +640,7 @@ pub fn viewer_config(
     // Enrich with the shared caches at read time so the viewer paints a blurred
     // recent frame (D) and knows about an in-flight transfer (B) on mount.
     config.last_screenshot = screenshots.latest(&config.space.id);
-    config.transfer = transfers
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get(&label)
-        .cloned();
+    config.transfer = lock_transfers(&transfers.0).overlay(&label);
     Ok(config)
 }
 
@@ -627,11 +760,12 @@ fn center_picker(app: &AppHandle, window: &WebviewWindow) {
 /// click path (per-tile Teleport button, `.app` drop) and the AX window-drag
 /// shortcut (when `request.app` is set the picker jumps straight to consent).
 #[tauri::command]
-pub fn open_teleport_picker(
+pub async fn open_teleport_picker(
     app: AppHandle,
     state: State<'_, TeleportPickerState>,
     request: TeleportPickerRequest,
 ) -> Result<(), String> {
+    let _opening = opening();
     // Record the target before the page loads / re-reads it.
     if let Ok(mut current) = state.0.lock() {
         *current = Some(request.clone());
@@ -687,7 +821,7 @@ pub fn close_teleport_picker(
 
 /// Open (or focus) the full desktop window for one Space.
 #[tauri::command]
-pub fn open_space_window(
+pub async fn open_space_window(
     app: AppHandle,
     state: State<'_, ViewerConfigs>,
     space: SpaceWindowRequest,
@@ -696,23 +830,29 @@ pub fn open_space_window(
 }
 
 /// Command-free core so the loopback control server (MCP-driven) can also open a
-/// Space viewer, not just the front-end.
+/// Space viewer, not just the front-end. Never call it on the main thread.
 pub fn open_space_window_impl(
     app: &AppHandle,
     configs: &ViewerConfigs,
     space: SpaceWindowRequest,
 ) -> Result<(), String> {
     let label = space_window_label(&space.id);
-    if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        existing.set_focus().map_err(|e| e.to_string())?;
-        return Ok(());
+    let _opening = opening();
+    match app.get_webview_window(&label) {
+        Some(existing) => focus_window(&existing),
+        None => build_space_window(app, configs, &label, &space),
     }
+}
 
-    store_config(configs, &label, ViewerConfig::new("space", space.clone()));
-    build_space_window(app, &label, &space)?;
-    Ok(())
+/// Starts a window that plays a Space's streams. Only these windows may open
+/// WebSockets (`media_csp`), to the address of the Space they show.
+fn stream_window_builder<'a>(
+    app: &'a AppHandle,
+    label: &str,
+) -> tauri::WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    tauri::WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .isolated(app)
+        .on_web_resource_request(|_, response| media_csp::allow_media_sockets(response))
 }
 
 /// Create and configure a Space desktop window (shared by `open_space_window`
@@ -723,25 +863,27 @@ pub fn open_space_window_impl(
 /// the stream reports its size.
 fn build_space_window(
     app: &AppHandle,
+    configs: &ViewerConfigs,
     label: &str,
     space: &SpaceWindowRequest,
-) -> Result<WebviewWindow, String> {
-    let window = tauri::WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
-        .title(format!("{} - Cua Space", space.name))
-        .inner_size(1280.0, 800.0)
-        .min_inner_size(480.0, 320.0)
-        .resizable(true)
-        .center()
-        .isolated(app)
-        .build()
-        .map_err(|e| e.to_string())?;
+) -> Result<(), String> {
+    let config = ViewerConfig::new("space", space.clone());
+    let window = create_configured(configs, label, config, || {
+        stream_window_builder(app, label)
+            .title(format!("{} - Cua Space", space.name))
+            .inner_size(1280.0, 800.0)
+            .min_inner_size(480.0, 320.0)
+            .resizable(true)
+            .center()
+            .build()
+            .map_err(|e| e.to_string())
+    })?;
 
     #[cfg(target_os = "macos")]
     on_main_thread_configure(&window, configure_space_ns_window);
 
     let _ = window.show();
-    window.set_focus().map_err(|e| e.to_string())?;
-    Ok(window)
+    window.set_focus().map_err(|e| e.to_string())
 }
 
 /// Toggle per-window streaming for a Space.
@@ -752,7 +894,7 @@ fn build_space_window(
 /// session per window (`open_space_stream`), each rendered as its own
 /// framed panel. Disabling closes the window and forgets its config.
 #[tauri::command]
-pub fn set_window_stream(
+pub async fn set_window_stream(
     app: AppHandle,
     state: State<'_, ViewerConfigs>,
     space: SpaceWindowRequest,
@@ -782,22 +924,20 @@ fn open_window_stream(
     space: &SpaceWindowRequest,
 ) -> Result<(), String> {
     let label = window_stream_label(&space.id);
+    let _opening = opening();
     if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        existing.set_focus().map_err(|e| e.to_string())?;
-        return Ok(());
+        return focus_window(&existing);
     }
 
-    store_config(state, &label, ViewerConfig::new("windows", space.clone()));
-    let window =
-        tauri::WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+    let config = ViewerConfig::new("windows", space.clone());
+    let window = create_configured(state, &label, config, || {
+        stream_window_builder(app, &label)
             .title(format!("{} — Windows", space.name))
             .inner_size(1200.0, 800.0)
             .resizable(true)
-            .isolated(app)
             .build()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    })?;
 
     let _ = window.show();
     window.set_focus().map_err(|e| e.to_string())?;
@@ -861,6 +1001,28 @@ pub async fn open_winone_impl(
     replica: bool,
     media: Option<(String, String)>,
 ) -> Result<(), String> {
+    // If a Space desktop view is currently in native fullscreen (its own macOS
+    // Space), step back to the desktop Space first (⌃←) so a new stream window
+    // opens on the normal desktop instead of trapped inside the fullscreen
+    // Space. The fullscreen Space stays alive in Mission Control. See
+    // `space_switch`. Before `opening`, which is not held while waiting.
+    #[cfg(target_os = "macos")]
+    {
+        let opens_one = replica
+            || app
+                .get_webview_window(&winone_window_label_at(&space.id, window_id, 1))
+                .is_none();
+        if opens_one
+            && app.webview_windows().iter().any(|(other, window)| {
+                other.starts_with("space-") && window.is_fullscreen().unwrap_or(false)
+            })
+        {
+            crate::space_switch::switch_to_user_desktop_space();
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        }
+    }
+
+    let _opening = opening();
     // Which instance slot this call opens.
     //
     // Plain activation ALWAYS means instance 1: click a row twice and you focus
@@ -888,23 +1050,7 @@ pub async fn open_winone_impl(
 
     let label = winone_window_label_at(&space.id, window_id, instance);
     if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        existing.set_focus().map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-
-    // If a Space desktop view is currently in native fullscreen (its own macOS
-    // Space), step back to the desktop Space first (⌃←) so this stream window
-    // opens on the normal desktop instead of trapped inside the fullscreen
-    // Space. The fullscreen Space stays alive in Mission Control. See
-    // `space_switch`.
-    #[cfg(target_os = "macos")]
-    if app.webview_windows().iter().any(|(other, window)| {
-        other.starts_with("space-") && window.is_fullscreen().unwrap_or(false)
-    }) {
-        crate::space_switch::switch_to_user_desktop_space();
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        return focus_window(&existing);
     }
 
     let target = TargetWindow {
@@ -916,11 +1062,7 @@ pub async fn open_winone_impl(
         media_url: media.as_ref().map(|(url, _)| url.clone()),
         media_session_id: media.map(|(_, id)| id),
     };
-    store_config(
-        viewers,
-        &label,
-        ViewerConfig::new_single("windows", space, target),
-    );
+    let config = ViewerConfig::new_single("windows", space, target);
 
     // Standard decorations: the OS titlebar/resize is the window's frame. The
     // inner size is a placeholder the single-mode viewer resizes once the remote
@@ -930,8 +1072,8 @@ pub async fn open_winone_impl(
     // The viewer appends its live rcdp session id once the session opens (see
     // WindowStream's `single` title), which is the on-screen proof that the two
     // windows really are two participants.
-    let window =
-        tauri::WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+    let window = create_configured(viewers, &label, config, || {
+        stream_window_builder(app, &label)
             .title(if instance > 1 {
                 format!("{app_name} — {title} (stream {instance})")
             } else {
@@ -939,9 +1081,9 @@ pub async fn open_winone_impl(
             })
             .inner_size(960.0, 600.0)
             .resizable(true)
-            .isolated(app)
             .build()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    })?;
 
     // Make it a normal, movable, standalone window rather than one trapped in
     // the Space's fullscreen macOS Space (see `configure_winone_ns_window`).
@@ -981,9 +1123,38 @@ pub fn resize_stream_window(window: WebviewWindow, width: f64, height: f64) -> R
         .map_err(|e| e.to_string())
 }
 
+/// Whether `label` is a dedicated stream window's ([`winone_window_label_at`]).
+fn is_dedicated_stream_label(label: &str) -> bool {
+    label.starts_with("winone-")
+}
+
+/// Refuses a caller that is not a dedicated stream window. The two commands
+/// below take no label: they act on the window that called and no other.
+fn own_stream_window(label: &str) -> Result<(), String> {
+    if is_dedicated_stream_label(label) {
+        Ok(())
+    } else {
+        Err(format!("{label} is not a window stream"))
+    }
+}
+
+/// Closes the calling stream window: its remote window went away.
+#[tauri::command]
+pub fn close_own_stream_window(window: WebviewWindow) -> Result<(), String> {
+    own_stream_window(window.label())?;
+    window.close().map_err(|e| e.to_string())
+}
+
+/// Titles the calling stream window (its live media session id is appended).
+#[tauri::command]
+pub fn set_own_stream_window_title(window: WebviewWindow, title: String) -> Result<(), String> {
+    own_stream_window(window.label())?;
+    window.set_title(&title).map_err(|e| e.to_string())
+}
+
 /// Pin a small view-only mirror of one Space in the bottom-right corner.
 #[tauri::command]
-pub fn pin_space_pip(
+pub async fn pin_space_pip(
     app: AppHandle,
     state: State<'_, ViewerConfigs>,
     space: SpaceWindowRequest,
@@ -992,21 +1163,23 @@ pub fn pin_space_pip(
 }
 
 /// Command-free core so the loopback control server (MCP-driven) can pin a Space
-/// as picture-in-picture, not just the front-end.
+/// as picture-in-picture, not just the front-end. Never call it on the main
+/// thread.
 pub fn pin_space_pip_impl(
     app: &AppHandle,
     configs: &ViewerConfigs,
     space: SpaceWindowRequest,
 ) -> Result<(), String> {
     let label = pip_window_label(&space.id);
+    let _opening = opening();
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.show();
         return Ok(());
     }
 
-    store_config(configs, &label, ViewerConfig::new("pip", space.clone()));
-    let window =
-        tauri::WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+    let config = ViewerConfig::new("pip", space.clone());
+    let window = create_configured(configs, &label, config, || {
+        stream_window_builder(app, &label)
             .title(space.name.clone())
             .inner_size(PIP_WIDTH, PIP_HEIGHT)
             .decorations(true)
@@ -1015,9 +1188,9 @@ pub fn pin_space_pip_impl(
             .visible_on_all_workspaces(true)
             .skip_taskbar(true)
             .shadow(true)
-            .isolated(app)
             .build()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    })?;
 
     // Bottom-right corner of the window's monitor (fall back to primary).
     if let Ok(Some(monitor)) = window
@@ -1264,6 +1437,21 @@ pub(crate) fn close_space_windows(app: &AppHandle, space_id: &str) {
     let _ = app.emit(STREAM_PANELS_CHANGED, ());
 }
 
+/// Forgets what was kept about a Space that was deleted or removed, so a new
+/// one with the same id (`local:<name>`) does not show the old one's screen or
+/// transfer, nor repeat its teleport.
+pub(crate) fn forget_space(app: &AppHandle, space_id: &str) {
+    if let Some(screenshots) = app.try_state::<SpaceScreenshots>() {
+        screenshots.forget(space_id);
+    }
+    if let Some(last) = app.try_state::<LastPushState>() {
+        last.forget(space_id);
+    }
+    if let Some(transfers) = app.try_state::<TransferState>() {
+        emit_transfer_terminal(app, &transfers.0, space_id, None, None);
+    }
+}
+
 /// A Stream panel's window closed (from its own title bar or by us):
 /// forget its config and tell the webview.
 pub(crate) fn stream_panel_closed(app: &AppHandle, label: &str) {
@@ -1317,37 +1505,11 @@ pub async fn begin_space_transfer(
     transfers: State<'_, TransferState>,
     request: BeginTransferRequest,
 ) -> Result<(), String> {
-    let label = space_window_label(&request.space_id);
-    let overlay = TransferOverlay {
-        phase: "active".to_string(),
-        app_name: request.app_name.clone(),
-        message: None,
-        sent_bytes: None,
-        total_bytes: None,
-    };
     // Record the overlay first so a freshly-created window reads it from
-    // `viewer_config` on mount even if it misses the event below.
-    if let Ok(mut map) = transfers.0.lock() {
-        map.insert(label.clone(), overlay.clone());
-    }
+    // `viewer_config` on mount even if it misses the event.
+    emit_transfer_start(&app, &transfers.0, &request.space_id, &request.app_name);
     // Light up the notch's transfer indicator (indeterminate until progress).
     emit_notch_transfer(&app, true, None, None);
-
-    let signal = TransferSignalPayload {
-        status: "start",
-        app_name: Some(request.app_name.clone()),
-        message: None,
-        sent_bytes: None,
-        total_bytes: None,
-    };
-
-    if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        let _ = existing.emit("space-transfer", &signal);
-        return Ok(());
-    }
 
     let space = SpaceWindowRequest {
         id: request.space_id.clone(),
@@ -1355,16 +1517,7 @@ pub async fn begin_space_transfer(
         controller: None,
         os: None,
     };
-    store_config(&viewers, &label, ViewerConfig::new("space", space.clone()));
-    // The confirmed teleport opens the live stream fullscreen (its own macOS
-    // Space), which also keeps the notch UI from overlapping it.
-    build_space_window(&app, &label, &space)?;
-    // The window reads the active overlay from viewer_config on mount; the event
-    // is a belt-and-braces nudge for an already-loaded page.
-    if let Some(window) = app.get_webview_window(&label) {
-        let _ = window.emit("space-transfer", &signal);
-    }
-    Ok(())
+    open_space_window_impl(&app, &viewers, space)
 }
 
 #[derive(Clone, Serialize)]
@@ -1409,67 +1562,54 @@ pub(crate) fn emit_notch_transfer(
     );
 }
 
-/// Write a terminal transfer signal into the shared state map and emit a
-/// matching `space-transfer` event to the Space window. `status` is "done"
-/// (clears the overlay, back to the live stream) or "error" (marks it failed
-/// with `message`, showing Retry / Cancel). Shared by `update_space_transfer`,
-/// `cancel_space_transfer`, and `teleport_push` — which now owns the terminal
-/// signal itself, since the centered picker closes the moment the push starts.
+/// End a transfer: success clears its overlay (back to the live stream),
+/// `error` marks it failed (showing Retry / Cancel). `transfer` is the id
+/// [`emit_transfer_start`] gave, or `None` for whichever the Space shows. One
+/// that is no longer shown says nothing.
 pub(crate) fn emit_transfer_terminal(
     app: &AppHandle,
     transfers: &TransferMap,
     space_id: &str,
-    status: &str,
-    message: Option<String>,
+    transfer: Option<u64>,
+    error: Option<String>,
 ) {
     let label = space_window_label(space_id);
-    match status {
-        "error" => {
-            if let Ok(mut map) = transfers.lock() {
-                if let Some(overlay) = map.get_mut(&label) {
-                    overlay.phase = "error".to_string();
-                    overlay.message = message.clone();
-                }
-            }
+    let any_active = {
+        let mut transfers = lock_transfers(transfers);
+        if !transfers.finish(&label, transfer, error.as_deref()) {
+            return;
         }
-        // "done" (and any clear) removes the overlay entirely.
-        _ => {
-            if let Ok(mut map) = transfers.lock() {
-                map.remove(&label);
-            }
-        }
-    }
+        transfers.any_active()
+    };
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.emit(
             "space-transfer",
             &TransferSignalPayload {
-                status: if status == "error" { "error" } else { "done" },
+                status: if error.is_some() { "error" } else { "done" },
                 app_name: None,
-                message,
+                message: error,
                 sent_bytes: None,
                 total_bytes: None,
             },
         );
     }
-    // The transfer is over: clear the notch indicator.
-    emit_notch_transfer(app, false, None, None);
+    // Off, unless another Space's transfer is still running.
+    emit_notch_transfer(app, any_active, None, None);
 }
 
 /// Forward byte progress of an in-flight transfer to its Space window's
-/// overlay and the notch indicator.
+/// overlay and the notch indicator, while it is still the one shown.
 pub(crate) fn emit_transfer_progress(
     app: &AppHandle,
     transfers: &TransferMap,
     space_id: &str,
+    transfer: u64,
     sent_bytes: u64,
     total_bytes: u64,
 ) {
     let label = space_window_label(space_id);
-    if let Ok(mut map) = transfers.lock() {
-        if let Some(overlay) = map.get_mut(&label) {
-            overlay.sent_bytes = Some(sent_bytes);
-            overlay.total_bytes = Some(total_bytes);
-        }
+    if !lock_transfers(transfers).progress(&label, transfer, sent_bytes, total_bytes) {
+        return;
     }
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.emit(
@@ -1486,43 +1626,27 @@ pub(crate) fn emit_transfer_progress(
     emit_notch_transfer(app, true, Some(sent_bytes), Some(total_bytes));
 }
 
-/// Reset a Space's transfer overlay to the active phase and emit a "start"
-/// signal (clearing any prior error and stale byte counters). Used by
-/// `retry_space_transfer` before it re-runs the push. Preserves the overlay's
-/// existing app name when `app_name` is empty.
+/// Show a new transfer on a Space's overlay and return its id, which its
+/// progress and end carry. An empty `app_name` keeps the overlay's.
 pub(crate) fn emit_transfer_start(
     app: &AppHandle,
     transfers: &TransferMap,
     space_id: &str,
     app_name: &str,
-) {
-    let label = space_window_label(space_id);
-    let name = {
-        let mut map = transfers.lock().unwrap_or_else(|p| p.into_inner());
-        let existing = map.get(&label).map(|overlay| overlay.app_name.clone());
-        let name = if app_name.is_empty() {
-            existing.unwrap_or_default()
-        } else {
-            app_name.to_string()
-        };
-        map.insert(
-            label.clone(),
-            TransferOverlay {
-                phase: "active".to_string(),
-                app_name: name.clone(),
-                message: None,
-                sent_bytes: None,
-                total_bytes: None,
-            },
-        );
-        name
-    };
-    if let Some(window) = app.get_webview_window(&label) {
+) -> u64 {
+    let (id, name) = lock_transfers(transfers).begin(&space_window_label(space_id), app_name);
+    signal_transfer_start(app, space_id, name);
+    id
+}
+
+/// Tell the Space's window that a transfer started.
+fn signal_transfer_start(app: &AppHandle, space_id: &str, app_name: String) {
+    if let Some(window) = app.get_webview_window(&space_window_label(space_id)) {
         let _ = window.emit(
             "space-transfer",
             &TransferSignalPayload {
                 status: "start",
-                app_name: Some(name),
+                app_name: Some(app_name),
                 message: None,
                 sent_bytes: None,
                 total_bytes: None,
@@ -1544,7 +1668,8 @@ pub fn update_space_transfer(
 ) -> Result<(), String> {
     match status.as_str() {
         "done" | "error" => {
-            emit_transfer_terminal(&app, &transfers.0, &space_id, &status, message);
+            let error = (status == "error").then(|| message.unwrap_or_default());
+            emit_transfer_terminal(&app, &transfers.0, &space_id, None, error);
             Ok(())
         }
         other => Err(format!("unknown transfer status {other:?}")),
@@ -1563,17 +1688,24 @@ pub async fn retry_space_transfer(
     last: State<'_, LastPushState>,
     space_id: String,
 ) -> Result<(), String> {
+    // Only a failed transfer is retried, and only once: a second click finds
+    // it running.
+    let retried = lock_transfers(&transfers.0).retry(&space_window_label(&space_id));
+    let Some((transfer, app_name)) = retried else {
+        return Ok(());
+    };
     let params = last
         .0
         .lock()
-        .ok()
-        .and_then(|map| map.get(&space_id).cloned());
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&space_id)
+        .cloned();
     let Some(params) = params else {
         emit_transfer_terminal(
             &app,
             &transfers.0,
             &space_id,
-            "error",
+            Some(transfer),
             Some(
                 "This teleport can no longer be retried — start it again from the picker."
                     .to_string(),
@@ -1584,9 +1716,16 @@ pub async fn retry_space_transfer(
 
     // Back to the active overlay (clears the error + stale bytes), then re-run
     // the push in Rust; it forwards progress and emits the terminal signal.
-    emit_transfer_start(&app, &transfers.0, &space_id, &params.app_name);
-    let _ =
-        crate::commands::run_push(app, core.0.clone(), transfers.0.clone(), params, space_id).await;
+    signal_transfer_start(&app, &space_id, app_name);
+    let _ = crate::commands::run_push(
+        app,
+        core.0.clone(),
+        transfers.0.clone(),
+        transfer,
+        params,
+        space_id,
+    )
+    .await;
     Ok(())
 }
 
@@ -1601,10 +1740,8 @@ pub fn cancel_space_transfer(
     last: State<'_, LastPushState>,
     space_id: String,
 ) -> Result<(), String> {
-    if let Ok(mut map) = last.0.lock() {
-        map.remove(&space_id);
-    }
-    emit_transfer_terminal(&app, &transfers.0, &space_id, "done", None);
+    last.forget(&space_id);
+    emit_transfer_terminal(&app, &transfers.0, &space_id, None, None);
     Ok(())
 }
 
@@ -1660,9 +1797,7 @@ mod tests {
         let labels = space_window_labels(&configs, "local:a");
         assert_eq!(labels.len(), 6, "{labels:?}");
         assert!(labels.contains(&window_stream_label("local:a")));
-        assert!(!labels
-            .iter()
-            .any(|l| l.contains("local-b") || l.contains("local_b")));
+        assert!(!labels.iter().any(|l| l.contains(&label_segment("local:b"))));
         // A closed window's leftover config does not count.
         let closed = winone_window_label_at("local:a", "w-2", 1);
         let some = open_panel_rows(&configs, "local:a", |label| label != closed);
@@ -1672,53 +1807,147 @@ mod tests {
     }
 
     #[test]
-    fn labels_are_sanitized_and_prefixed() {
-        assert_eq!(
-            space_window_label("relay:ns/claim-1"),
-            "space-relay-ns-claim-1"
-        );
-        assert_eq!(pip_window_label("abc_DEF-1"), "pip-abc_DEF-1");
-        assert_eq!(
-            window_stream_label("relay:ns/claim-1"),
-            "win-relay-ns-claim-1"
-        );
-        assert_eq!(sanitize_label(""), "x");
+    fn only_a_dedicated_stream_window_closes_or_titles_itself() {
+        let space = "relay:ns/claim-1";
+        for instance in 1..=WINONE_MAX_INSTANCES {
+            let label = winone_window_label_at(space, "0x1f/2", instance);
+            assert_eq!(own_stream_window(&label), Ok(()));
+        }
+        for label in [
+            crate::PORTAL_LABEL.to_string(),
+            MAIN_LABEL.into(),
+            TELEPORT_PICKER_LABEL.into(),
+            space_window_label(space),
+            pip_window_label(space),
+            window_stream_label(space),
+            // A Space whose id spells the prefix does not pass for one.
+            space_window_label("winone-x"),
+        ] {
+            assert!(own_stream_window(&label).is_err(), "{label}");
+        }
+        // The caller is the only window either command can name.
+        let _: fn(WebviewWindow) -> Result<(), String> = close_own_stream_window;
+        let _: fn(WebviewWindow, String) -> Result<(), String> = set_own_stream_window_title;
     }
 
     #[test]
-    fn winone_labels_sanitize_both_segments() {
-        // Both the space id and the (rcdp handle) window id are sanitized, so a
-        // handle like "0x1f/2" can never break Tauri's label alphabet.
+    fn labels_are_escaped_and_prefixed() {
+        assert_eq!(
+            space_window_label("relay:ns/claim-1"),
+            "space-relay_3ans_2fclaim_2d1"
+        );
+        assert_eq!(pip_window_label("abc_DEF-1"), "pip-abc_5fDEF_2d1");
+        assert_eq!(
+            window_stream_label("relay:ns/claim-1"),
+            "win-relay_3ans_2fclaim_2d1"
+        );
         assert_eq!(
             winone_window_label("relay:ns/claim-1", "0x1f/2"),
-            "winone-relay-ns-claim-1-0x1f-2"
+            "winone-relay_3ans_2fclaim_2d1-0x1f_2f2"
         );
-        // An empty window id still yields a valid, unique-per-space label.
-        assert_eq!(winone_window_label("space", ""), "winone-space-x");
     }
 
-    /// Instance 1 MUST keep the historical label: the MCP control path, the
-    /// picker and any stored viewer config all address the primary window by it,
-    /// so suffixing it would silently orphan them.
+    /// Asserts that every label is one Tauri accepts and that none repeats.
+    fn assert_valid_and_distinct(labels: &[String]) {
+        for label in labels {
+            assert!(
+                label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "{label}"
+            );
+        }
+        let distinct: std::collections::HashSet<&String> = labels.iter().collect();
+        assert_eq!(distinct.len(), labels.len(), "{labels:?}");
+    }
+
+    #[test]
+    fn different_spaces_never_share_a_label() {
+        let long = "a".repeat(4096);
+        let ids = [
+            "a.b".to_string(),
+            "a-b".into(),
+            "a_b".into(),
+            "a:b".into(),
+            "a/b".into(),
+            "a b".into(),
+            "ab".into(),
+            "A.b".into(),
+            "a.B".into(),
+            // Ids that spell out another id's escape.
+            "a_2eb".into(),
+            "a_2db".into(),
+            "a_5fb".into(),
+            "a_5f2eb".into(),
+            String::new(),
+            "x".into(),
+            "-".into(),
+            "_".into(),
+            // Same letter, composed and decomposed.
+            "caf\u{e9}".into(),
+            "cafe\u{301}".into(),
+            "\u{7a7a}\u{9593}".into(),
+            // Long ids that differ only in their last character.
+            format!("{long}.b"),
+            format!("{long}-b"),
+            format!("{long}-c"),
+        ];
+        let labels: Vec<String> = ids
+            .iter()
+            .flat_map(|id| {
+                [
+                    space_window_label(id),
+                    pip_window_label(id),
+                    window_stream_label(id),
+                    winone_window_label_at(id, "w", 1),
+                    winone_window_label_at(id, "w", 2),
+                ]
+            })
+            .collect();
+        assert_valid_and_distinct(&labels);
+    }
+
+    /// The Space, the remote window and the replica number stay apart: moving a
+    /// character from one to the next gives another label.
+    #[test]
+    fn stream_window_labels_keep_their_parts_apart() {
+        let labels: Vec<String> = [
+            ("a-b", "c", 1),
+            ("a", "b-c", 1),
+            ("a", "b", 1),
+            ("a", "b", 2),
+            ("a", "b-s2", 1),
+            ("a-b", "s2", 1),
+            ("a", "", 1),
+            ("a", "x", 1),
+            ("", "a", 1),
+            ("a", "0x1f/2", 1),
+            ("a", "0x1f-2", 1),
+        ]
+        .into_iter()
+        .map(|(space, window, instance)| winone_window_label_at(space, window, instance))
+        .collect();
+        assert_valid_and_distinct(&labels);
+    }
+
+    /// The primary window has no suffix and a replica of it does. Equal labels
+    /// would make the second open focus the first window instead.
     #[test]
     fn primary_winone_label_is_unsuffixed_and_replicas_are_distinct() {
         assert_eq!(
-            winone_window_label_at("relay:ns/claim-1", "0x1f/2", 1),
-            winone_window_label("relay:ns/claim-1", "0x1f/2"),
+            winone_window_label_at("space", "0x1f", 1),
+            "winone-space-0x1f"
         );
-        let primary = winone_window_label_at("space", "0x1f", 1);
-        let replica = winone_window_label_at("space", "0x1f", 2);
-        assert_eq!(replica, "winone-space-0x1f-s2");
-        // Distinct labels are what let both windows exist at once; equal labels
-        // would make the second call focus the first window instead.
-        assert_ne!(primary, replica);
+        assert_eq!(
+            winone_window_label_at("space", "0x1f", 2),
+            "winone-space-0x1f-s2"
+        );
     }
 
     /// Shift-click takes the lowest free slot, and stops at the cap rather than
     /// opening an unbounded pile of rcdp sessions.
     #[test]
     fn replica_slots_fill_lowest_first_and_stop_at_the_cap() {
-        assert_eq!(WINONE_MAX_INSTANCES, 2);
         // Nothing open yet: a shift-click is just the first window.
         assert_eq!(next_free_winone_instance(&[]), Some(1));
         // The usual case: one window streaming, shift-click adds the second.
@@ -1754,5 +1983,271 @@ mod tests {
         assert!((w - 1152.0).abs() < 0.5, "w={w}");
         assert!((h - 576.0).abs() < 0.5, "h={h}");
         assert!((w / h - 2.0).abs() < 0.01, "aspect preserved");
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    fn phase(t: &Transfers, label: &str) -> Option<String> {
+        t.overlay(label).map(|o| o.phase)
+    }
+
+    #[test]
+    fn a_cancelled_transfer_does_not_bring_its_overlay_back() {
+        let mut t = Transfers::default();
+        let (id, _) = t.begin("space-a", "Slack");
+        assert!(t.progress("space-a", id, 1, 10));
+        // Cancel: the teleport itself runs on.
+        assert!(t.finish("space-a", None, None));
+        assert!(!t.progress("space-a", id, 5, 10));
+        assert!(!t.finish("space-a", Some(id), Some("failed")));
+        assert_eq!(phase(&t, "space-a"), None);
+        assert!(!t.any_active());
+    }
+
+    #[test]
+    fn a_replaced_transfer_cannot_touch_its_successor() {
+        let mut t = Transfers::default();
+        let (old, _) = t.begin("space-a", "Slack");
+        let (new, _) = t.begin("space-a", "Firefox");
+        assert!(!t.progress("space-a", old, 9, 10));
+        assert!(!t.finish("space-a", Some(old), None));
+        let shown = t.overlay("space-a").unwrap();
+        assert_eq!(
+            (shown.app_name.as_str(), shown.sent_bytes),
+            ("Firefox", None)
+        );
+        assert!(t.finish("space-a", Some(new), None));
+        assert_eq!(phase(&t, "space-a"), None);
+    }
+
+    #[test]
+    fn only_a_failed_transfer_is_retried_and_only_once() {
+        let mut t = Transfers::default();
+        assert!(t.retry("space-a").is_none());
+        let (id, _) = t.begin("space-a", "Slack");
+        assert!(t.retry("space-a").is_none(), "it is running");
+        t.finish("space-a", Some(id), Some("offline"));
+        let (again, name) = t.retry("space-a").unwrap();
+        assert_eq!(name, "Slack");
+        assert_ne!(again, id);
+        assert!(t.retry("space-a").is_none(), "a second click");
+        let shown = t.overlay("space-a").unwrap();
+        assert_eq!((shown.phase.as_str(), shown.message), ("active", None));
+    }
+
+    #[test]
+    fn the_notch_stays_lit_while_another_space_transfers() {
+        let mut t = Transfers::default();
+        let (a, _) = t.begin("space-a", "Slack");
+        let (b, _) = t.begin("space-b", "Firefox");
+        t.finish("space-a", Some(a), None);
+        assert!(t.any_active());
+        t.finish("space-b", Some(b), Some("offline"));
+        assert!(!t.any_active(), "a failed one is over");
+    }
+}
+
+#[cfg(test)]
+mod window_opening_tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    /// The top-level functions of `source`: name, whether it is a Tauri
+    /// command, whether it is `async`, and its text.
+    fn functions(source: &str) -> Vec<(String, bool, bool, String)> {
+        let lines: Vec<&str> = source.lines().collect();
+        let mut found = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let head = line
+                .strip_prefix("pub(crate) ")
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
+            let (is_async, head) = match head.strip_prefix("async ") {
+                Some(rest) => (true, rest),
+                None => (false, head),
+            };
+            let Some(rest) = head.strip_prefix("fn ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let command = lines[..i]
+                .iter()
+                .rev()
+                .take_while(|l| l.starts_with("#[") || l.starts_with("///"))
+                .any(|l| *l == "#[tauri::command]");
+            let body: Vec<&str> = lines[i..]
+                .iter()
+                .copied()
+                .take_while(|l| *l != "}")
+                .collect();
+            found.push((name, command, is_async, body.join("\n")));
+        }
+        found
+    }
+
+    fn calls(body: &str, name: &str) -> bool {
+        body.match_indices(&format!("{name}(")).any(|(at, _)| {
+            !body[..at].ends_with("fn ")
+                && !body[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+        })
+    }
+
+    /// Tauri runs a synchronous command on the main thread, where creating a
+    /// webview deadlocks on Windows (WebView2 needs the event loop the
+    /// command is holding up).
+    #[test]
+    fn no_synchronous_command_creates_a_window() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                all.extend(functions(&std::fs::read_to_string(path).unwrap()));
+            }
+        }
+        // `run` builds the configured windows during setup.
+        all.retain(|(name, ..)| name != "run");
+        let mut creators: BTreeSet<String> = BTreeSet::new();
+        loop {
+            let more: Vec<String> = all
+                .iter()
+                .filter(|(name, _, _, body)| {
+                    !creators.contains(name)
+                        && (body.contains("WebviewWindowBuilder::new(")
+                            || creators.iter().any(|c| calls(body, c)))
+                })
+                .map(|(name, ..)| name.clone())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            creators.extend(more);
+        }
+        let commands: BTreeMap<&str, bool> = all
+            .iter()
+            .filter(|(name, command, ..)| *command && creators.contains(name))
+            .map(|(name, _, is_async, _)| (name.as_str(), *is_async))
+            .collect();
+        for known in [
+            "begin_space_transfer",
+            "open_space_window",
+            "open_teleport_picker",
+            "pin_space_pip",
+            "set_window_stream",
+            "stream_remote_windows",
+        ] {
+            assert!(commands.contains_key(known), "{known}: {commands:?}");
+        }
+        let synchronous: Vec<&&str> = commands
+            .iter()
+            .filter(|(_, is_async)| !**is_async)
+            .map(|(name, _)| name)
+            .collect();
+        assert!(synchronous.is_empty(), "must be async: {synchronous:?}");
+    }
+
+    /// Every function that creates a runtime window looks for it under the
+    /// lock first.
+    #[test]
+    fn windows_are_looked_up_and_created_under_the_opening_lock() {
+        let source = include_str!("viewer_windows.rs");
+        for (name, _, _, body) in functions(source) {
+            let creates = calls(&body, "build_space_window")
+                || body.contains("WebviewWindowBuilder::new(")
+                || calls(&body, "stream_window_builder");
+            // These two only build; their callers hold the lock.
+            if !creates || ["build_space_window", "stream_window_builder"].contains(&&*name) {
+                continue;
+            }
+            let locked = body.find("let _opening = opening();");
+            // The last lookup is the one that decides.
+            let looked_up = body.rfind("app.get_webview_window(&label)");
+            let looked_up = looked_up.or_else(|| body.find("app.get_webview_window(TELEPORT"));
+            assert!(locked.is_some() && locked < looked_up, "{name}");
+        }
+    }
+
+    /// A command that ends a Space, or replaces what Retry would repeat, says
+    /// so (these need a running app, so their text is checked).
+    #[test]
+    fn commands_forget_what_no_longer_applies() {
+        let commands = functions(include_str!("commands.rs"));
+        for (command, needs) in [
+            ("delete_space", "forget_space"),
+            ("remove_space", "forget_space"),
+            ("remove_space", "close_space_windows"),
+            ("teleport_run", "last.forget"),
+        ] {
+            let (.., body) = commands.iter().find(|(name, ..)| name == command).unwrap();
+            assert!(body.contains(&format!("{needs}(")), "{command}: {needs}");
+        }
+    }
+
+    /// Two opens at once: one creates, the other finds that window.
+    #[test]
+    fn concurrent_opens_create_one_window() {
+        let open = Mutex::new(Vec::<&str>::new());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let _opening = opening();
+                    let exists = open.lock().unwrap().contains(&"space-a");
+                    if !exists {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        open.lock().unwrap().push("space-a");
+                    }
+                });
+            }
+        });
+        assert_eq!(*open.lock().unwrap(), ["space-a"]);
+    }
+
+    #[test]
+    fn a_window_that_could_not_be_created_leaves_no_config() {
+        let configs = ViewerConfigs::default();
+        let space = SpaceWindowRequest {
+            id: "local:a".into(),
+            name: "a".into(),
+            controller: None,
+            os: None,
+        };
+        let config = ViewerConfig::new("pip", space);
+        let has = || configs.0.lock().unwrap().contains_key("pip-a");
+        let failed = create_configured(&configs, "pip-a", config.clone(), || {
+            assert!(has(), "the page reads it while it loads");
+            Err::<(), _>("no webview".to_string())
+        });
+        assert_eq!(failed, Err("no webview".into()));
+        assert!(!has());
+        create_configured(&configs, "pip-a", config, || Ok(())).unwrap();
+        assert!(has());
+    }
+
+    #[test]
+    fn a_forgotten_space_leaves_no_screenshot_or_push() {
+        let screenshots = SpaceScreenshots::default();
+        screenshots.remember("local:a", "data:image/png;base64,AA==".into());
+        screenshots.remember("local:b", "data:image/png;base64,AA==".into());
+        screenshots.forget("local:a");
+        assert!(screenshots.latest("local:a").is_none());
+        assert!(screenshots.latest("local:b").is_some());
+
+        let last = LastPushState::default();
+        let push = LastPush {
+            app_id: "chrome".into(),
+            scope: "full".into(),
+            include: vec![],
+            acknowledge_sensitive: true,
+        };
+        last.0.lock().unwrap().insert("local:a".into(), push);
+        last.forget("local:a");
+        assert!(last.0.lock().unwrap().is_empty());
     }
 }

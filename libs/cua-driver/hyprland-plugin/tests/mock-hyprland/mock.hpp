@@ -16,7 +16,10 @@
 #define HYPRUTILS_VERSION "2.3.4"
 #define HYPRGRAPHICS_VERSION "3.4.5"
 #define HYPRCURSOR_VERSION "4.5.6"
+// Hyprland after 0.57.2 dropped hyprlang from version.h (hyprwm/Hyprland#16889).
+#ifndef CUA_MOCK_NO_HYPRLANG
 #define HYPRLANG_VERSION "5.6.7"
+#endif
 #define HYPRLAND_API_VERSION "0.1"
 #define APICALL extern "C"
 #define EXPORT __attribute__((visibility("default")))
@@ -26,7 +29,11 @@
 #define PLUGIN_EXIT pluginExit
 
 APICALL inline EXPORT const char* __hyprland_api_get_client_hash() {
+#ifdef CUA_MOCK_NO_HYPRLANG
+    return "mock-hyprland-hash_aq_1.2_hu_2.3_hg_3.4_hc_4.5";
+#else
     return "mock-hyprland-hash_aq_1.2_hu_2.3_hg_3.4_hc_4.5_hlg_5.6";
+#endif
 }
 
 APICALL EXPORT const char* __hyprland_api_get_hash();

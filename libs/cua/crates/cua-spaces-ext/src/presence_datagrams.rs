@@ -46,7 +46,7 @@ use cua_media_protocol::presence::{
     seq_newer,
 };
 use cua_spacesd_client::pb;
-use tokio::io::AsyncBufReadExt as _;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
 use tokio::sync::mpsc;
 
 use cua_spaces::extension::BoxFuture;
@@ -56,6 +56,9 @@ use cua_spaces::presence::{
 use cua_spaces::{Error, Result, Space};
 
 type Target = (String, Option<String>);
+
+/// The longest control line read. The longest there is lists 256 slots.
+const MAX_LINE: u64 = 256 * 1024;
 
 #[derive(Default)]
 struct Shared {
@@ -148,6 +151,25 @@ fn records_to_events(
         });
     }
     out
+}
+
+/// The next control line, `Ok(None)` at the end of the stream. The Space
+/// writes them: one longer than [`MAX_LINE`] is an error, not buffered.
+async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    reader
+        .take(MAX_LINE + 1)
+        .read_until(b'\n', &mut line)
+        .await?;
+    if line.len() as u64 > MAX_LINE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "control line too long",
+        ));
+    }
+    Ok((!line.is_empty()).then_some(line))
 }
 
 fn apply_control(shared: &mut Shared, message: PresenceControl) {
@@ -245,16 +267,15 @@ pub(crate) async fn connect_addr(
         }))
         .await
         .map_err(|e| Error::Stream(format!("presence datagrams: {e}")))?;
-        let mut lines = tokio::io::BufReader::new(recv).lines();
+        let mut lines = tokio::io::BufReader::new(recv);
         let shared = Arc::new(Mutex::new(Shared::default()));
         // The slot table comes first; nothing can be sent before it.
         loop {
-            let l = lines
-                .next_line()
+            let l = next_line(&mut lines)
                 .await
                 .map_err(|e| Error::Stream(format!("presence datagrams: {e}")))?
                 .ok_or_else(|| Error::Stream("presence datagrams: closed before slots".into()))?;
-            if let Ok(m) = serde_json::from_str::<PresenceControl>(&l) {
+            if let Ok(m) = serde_json::from_slice::<PresenceControl>(&l) {
                 let is_slots = matches!(m, PresenceControl::Slots { .. });
                 apply_control(&mut shared.lock().unwrap(), m);
                 if is_slots {
@@ -273,8 +294,8 @@ pub(crate) async fn connect_addr(
         let shared = shared.clone();
         tokio::spawn(async move {
             // Bounded by the connection: ends when the stream closes.
-            while let Ok(Some(l)) = lines.next_line().await {
-                if let Ok(m) = serde_json::from_str::<PresenceControl>(&l) {
+            while let Ok(Some(l)) = next_line(&mut lines).await {
+                if let Ok(m) = serde_json::from_slice::<PresenceControl>(&l) {
                     apply_control(&mut shared.lock().unwrap(), m);
                 }
             }
@@ -465,6 +486,36 @@ mod tests {
                 }),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_control_line_that_never_ends_is_an_error() {
+        let identity = cua_media_transport::quic::QuicIdentity::generate().unwrap();
+        let endpoint = quinn::Endpoint::server(
+            identity
+                .server_config_with_alpns(&[PRESENCE_ALPN.as_bytes()])
+                .unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let serve = tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, _recv) = conn.accept_bi().await.unwrap();
+            while send.write_all(&[b'x'; 4096]).await.is_ok() {}
+        });
+        let info = pb::PresenceDatagrams {
+            endpoint: None,
+            ticket: "tkt".into(),
+            tick: None,
+        };
+        let pin = cua_media_transport::quic::parse_sha256(&identity.certificate_sha256()).unwrap();
+        let e = connect_addr(addr, pin, &info, Duration::from_secs(3))
+            .await
+            .err()
+            .unwrap();
+        serve.abort();
+        assert!(e.to_string().contains("too long"), "{e}");
     }
 
     fn shared() -> Shared {

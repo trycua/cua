@@ -107,7 +107,7 @@ def compare_text_file(actual: str, expected: str, **options) -> float:
 import zipfile  # noqa: E402
 from difflib import SequenceMatcher  # noqa: E402
 
-import PyPDF2  # noqa: E402
+import pypdf  # noqa: E402
 
 
 def compare_pdf_content(content1, content2, text_similarity_threshold):
@@ -115,7 +115,7 @@ def compare_pdf_content(content1, content2, text_similarity_threshold):
         with open("temp.pdf", "wb") as temp_pdf:
             temp_pdf.write(content)
         with open("temp.pdf", "rb") as temp_pdf:
-            pdf_reader = PyPDF2.PdfReader(temp_pdf)
+            pdf_reader = pypdf.PdfReader(temp_pdf)
             text = ""
             for page_num in range(len(pdf_reader.pages)):
                 page = pdf_reader.pages[page_num]

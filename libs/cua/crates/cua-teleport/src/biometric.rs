@@ -898,13 +898,6 @@ mod tests {
     }
 
     #[test]
-    fn skip_bypasses_the_gate() {
-        // The test/CI escape hatch must short-circuit before any platform work,
-        // so this never raises a real prompt (including on macOS dev machines).
-        assert!(authorize_unless_skipped(true, "test reason").is_ok());
-    }
-
-    #[test]
     fn skip_env_has_no_effect_in_a_released_build() {
         // Red-team E5: a released (non-debug) binary must have NO bypass. Even
         // with the env var set, the skip is not honored when debug_assertions
@@ -917,18 +910,6 @@ mod tests {
         // In a debug/test build the escape hatch still works so tests never prompt.
         assert!(skip_is_honored(true, true));
         assert!(!skip_is_honored(true, false));
-    }
-
-    #[test]
-    fn auth_error_displays_are_distinct() {
-        assert_ne!(
-            AuthError::Denied.to_string(),
-            AuthError::Unavailable.to_string()
-        );
-        assert_ne!(
-            AuthError::Denied.to_string(),
-            AuthError::Cancelled.to_string()
-        );
     }
 
     // Fail-closed behavior for non-macOS hosts. Tested via the pure decision

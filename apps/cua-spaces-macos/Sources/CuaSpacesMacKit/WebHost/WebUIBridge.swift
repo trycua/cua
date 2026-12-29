@@ -241,13 +241,19 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
         static func unsupported(_ message: String) -> Failure { Failure(code: "unsupported", message: message) }
     }
 
+    /// Whether `message` comes from the page itself: its main frame, at an
+    /// allowed origin. Every message handler of the window asks this.
+    func accepts(_ message: WKScriptMessage) -> Bool {
+        let origin = message.frameInfo.securityOrigin
+        let originKey = "\(origin.protocol)://\(origin.host)\(origin.port == 0 ? "" : ":\(origin.port)")"
+        return message.frameInfo.isMainFrame && allowedOrigins.contains(originKey)
+    }
+
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
         let request = message.body as? [String: Any] ?? [:]
         let id = request["id"] as? String ?? (request["id"].map { "\($0)" } ?? "")
-        let origin = message.frameInfo.securityOrigin
-        let originKey = "\(origin.protocol)://\(origin.host)\(origin.port == 0 ? "" : ":\(origin.port)")"
-        guard message.frameInfo.isMainFrame, allowedOrigins.contains(originKey) else {
+        guard accepts(message) else {
             replyHandler(Self.reply(id: id, error: Failure(code: "forbidden", message: "origin not allowed")), nil)
             return
         }
@@ -357,7 +363,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             let clipboard = args["clipboard"] as? String, volume = args["volume"] as? String
             // An agent home's grants (CUA-2630): the file this machine's daemon reads.
             let grants = HomeGrants.parse(args["home"])
-            if let grants { try HomeGrants.write(home: HomeGrants.cuaHome(), space: space, grants) }
+            if let grants { try await HomeGrants.save(home: HomeGrants.cuaHome(), space: space, grants) }
             if grants != nil && clipboard == nil && volume == nil { return [String: Any]() }
             try await model.backend.setAccess(id: space, clipboard: clipboard, volume: volume)
             return [String: Any]()
@@ -786,10 +792,12 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             return Self.createOptions(env: model.knownNewSpaceEnv(), macosVmsRunning: nil, pending: true)
         }
         let env = await model.newSpaceEnv()
-        return Self.createOptions(env: env, macosVmsRunning: model.runningMacosVms, pending: false)
+        return Self.createOptions(env: env, macosVmsRunning: model.runningMacosVms, pending: false,
+                                  hostsError: model.hostsError)
     }
 
-    static func createOptions(env: AppWizardEnv, macosVmsRunning: Int?, pending: Bool) -> [String: Any] {
+    static func createOptions(env: AppWizardEnv, macosVmsRunning: Int?, pending: Bool,
+                              hostsError: String? = nil) -> [String: Any] {
         var out: [String: Any] = [
             "local": [
                 "available": env.localAvailable,
@@ -805,6 +813,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             "macosVmsRunning": macosVmsRunning.map { NSNumber(value: $0) } ?? NSNull(),
         ]
         if pending { out["pending"] = true }
+        if let hostsError { out["hostsError"] = hostsError }
         return out
     }
 

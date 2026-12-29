@@ -27,6 +27,11 @@ pub enum Frame {
     },
 }
 
+/// The longest host an `OPEN` may name: what a SOCKS5 request can carry.
+const MAX_HOST_LEN: usize = 255;
+/// How much of an `OPEN_ERR` reason is kept.
+const MAX_REASON_LEN: usize = 1024;
+
 const OP_OPEN: u8 = 1;
 const OP_OPEN_OK: u8 = 2;
 const OP_OPEN_ERR: u8 = 3;
@@ -78,18 +83,28 @@ impl Frame {
                     return Err("OPEN missing port");
                 }
                 let port = u16::from_be_bytes([payload[0], payload[1]]);
-                let host = std::str::from_utf8(&payload[2..])
-                    .map_err(|_| "OPEN host is not utf8")?
-                    .to_string();
+                let host = &payload[2..];
                 if host.is_empty() {
                     return Err("OPEN host is empty");
                 }
-                Ok(Frame::Open { stream, host, port })
+                if host.len() > MAX_HOST_LEN {
+                    return Err("OPEN host is too long");
+                }
+                let host = std::str::from_utf8(host).map_err(|_| "OPEN host is not utf8")?;
+                if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    return Err("OPEN host is malformed");
+                }
+                Ok(Frame::Open {
+                    stream,
+                    host: host.to_string(),
+                    port,
+                })
             }
             OP_OPEN_OK => Ok(Frame::OpenOk { stream }),
             OP_OPEN_ERR => Ok(Frame::OpenErr {
                 stream,
-                reason: String::from_utf8_lossy(payload).into_owned(),
+                reason: String::from_utf8_lossy(&payload[..payload.len().min(MAX_REASON_LEN)])
+                    .into_owned(),
             }),
             OP_DATA => Ok(Frame::Data {
                 stream,
@@ -97,6 +112,15 @@ impl Frame {
             }),
             OP_CLOSE => Ok(Frame::Close { stream }),
             _ => Err("unknown frame op"),
+        }
+    }
+
+    /// The stream of an `OPEN` whatever its payload, so that one
+    /// [`Self::decode`] rejects can still be answered.
+    pub(crate) fn open_stream(buf: &[u8]) -> Option<u32> {
+        match *buf {
+            [OP_OPEN, a, b, c, d, ..] => Some(u32::from_be_bytes([a, b, c, d])),
+            _ => None,
         }
     }
 }
@@ -134,5 +158,44 @@ mod tests {
         assert!(Frame::decode(&[]).is_err());
         assert!(Frame::decode(&[OP_OPEN, 0, 0, 0, 1]).is_err());
         assert!(Frame::decode(&[200, 0, 0, 0, 1]).is_err());
+    }
+
+    fn open(host: &[u8]) -> Result<Frame, &'static str> {
+        let mut message = vec![OP_OPEN, 0, 0, 0, 7, 0, 80];
+        message.extend_from_slice(host);
+        assert_eq!(Frame::open_stream(&message), Some(7));
+        Frame::decode(&message)
+    }
+
+    #[test]
+    fn rejects_hosts_that_cannot_be_one() {
+        for bad in [
+            &b""[..],
+            b"\xff\xfe",
+            b"a\0b",
+            b"a\r\nb",
+            b"a b",
+            &[b'a'; MAX_HOST_LEN + 1],
+        ] {
+            assert!(open(bad).is_err(), "{bad:?}");
+        }
+        for good in [
+            &b"example.com."[..],
+            b"::ffff:127.0.0.1",
+            b"fs",
+            &[b'a'; MAX_HOST_LEN],
+        ] {
+            assert!(open(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_a_bounded_reason() {
+        let mut message = vec![OP_OPEN_ERR, 0, 0, 0, 1];
+        message.resize(1 << 20, b'x');
+        let Ok(Frame::OpenErr { reason, .. }) = Frame::decode(&message) else {
+            panic!("an OPEN_ERR");
+        };
+        assert_eq!(reason.len(), MAX_REASON_LEN);
     }
 }

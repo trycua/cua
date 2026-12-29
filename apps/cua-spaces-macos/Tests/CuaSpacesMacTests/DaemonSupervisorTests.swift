@@ -167,6 +167,21 @@ import Testing
         }
     }
 
+    /// Copies `/bin/sleep` and ad-hoc re-signs it so macOS executes the copy
+    /// from its temporary bundle path (keeping `proc_pidpath` inside the fake
+    /// bundle) instead of rejecting the copied platform binary's signature.
+    func copySleepBinary(to path: String) throws {
+        try FileManager.default.copyItem(atPath: "/bin/sleep", toPath: path)
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["-f", "-s", "-", path]
+        sign.standardOutput = FileHandle.nullDevice
+        sign.standardError = FileHandle.nullDevice
+        try sign.run()
+        sign.waitUntilExit()
+        #expect(sign.terminationStatus == 0)
+    }
+
     /// A fake app bundle (symlinks resolved, as a process's executable
     /// path is) whose `cua` keeps one daemon in `home`: `daemon start`
     /// starts its `cuad` (a copy of `/bin/sleep`) unless one runs, `daemon
@@ -179,7 +194,7 @@ import Testing
             .appendingPathComponent("cua-supervisor-\(UUID().uuidString)/Cua Spaces.app/Contents/MacOS")
         try FileManager.default.createDirectory(at: macos, withIntermediateDirectories: true)
         let daemon = macos.appendingPathComponent("cuad").path
-        try FileManager.default.copyItem(atPath: "/bin/sleep", toPath: daemon)
+        try copySleepBinary(to: daemon)
         let file = home.appendingPathComponent("daemon.json").path
         let cua = macos.appendingPathComponent("cua").path
         try #"""
@@ -277,5 +292,318 @@ import Testing
         #expect(DaemonSupervisor.backoff(5) == .seconds(32))
         #expect(DaemonSupervisor.backoff(6) == .seconds(60))
         #expect(DaemonSupervisor.backoff(40) == .seconds(60))
+    }
+
+    /// Concurrent callers (for example the supervision loop and a stale-list
+    /// reconnect) share one in-flight `cua daemon start` instead of launching
+    /// overlapping children.
+    @Test func concurrentStartsCoalesceIntoOneProcess() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("cua-home-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let log = home.appendingPathComponent("starts.log").path
+        let cua = try fakeCua(#"""
+            echo "run $$" >> '\#(log)'
+            sleep 0.4
+            echo "cua daemon started (pid 123)"
+            """#)
+        let supervisor = try #require(DaemonSupervisor(bundledCua: cua))
+        supervisor.homeOverride = home
+
+        let group = DispatchGroup()
+        let outLock = NSLock()
+        var results: [String?] = []
+        for _ in 0..<3 {
+            group.enter()
+            DispatchQueue.global().async {
+                let r = supervisor.start(timeout: 10)
+                outLock.withLock { results.append(r) }
+                group.leave()
+            }
+        }
+        #expect(group.wait(timeout: .now() + 15) == .success)
+        #expect(results == [nil, nil, nil])
+        let lines = try String(contentsOfFile: log, encoding: .utf8).split(separator: "\n")
+        #expect(lines.count == 1, "expected 1 launch, got \(lines.count)")
+    }
+
+    /// While the watched daemon process is still alive (merely slow or
+    /// `SIGSTOP`ped), `supervise` must not launch `cua daemon start`; once it
+    /// actually exits, `supervise` restarts it promptly.
+    @Test func superviseDoesNotStartWhileDaemonIsAliveAndStalled() async throws {
+        let supervisor = try #require(DaemonSupervisor(bundledCua: "/bin/sh"))
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        proc.arguments = ["60"]
+        try proc.run()
+        let pid = proc.processIdentifier
+        defer {
+            _ = kill(pid, SIGCONT)
+            if proc.isRunning { proc.terminate() }
+        }
+        final class State: @unchecked Sendable {
+            let lock = NSLock()
+            var up = false
+            var probes = 0
+            var starts = 0
+            var watched: Int32?
+        }
+        let state = State()
+        let task = supervisor.supervise(
+            interval: .milliseconds(20),
+            isUp: {
+                state.lock.withLock {
+                    state.probes += 1
+                    return state.up
+                }
+            },
+            report: { _ in },
+            start: {
+                state.lock.withLock { state.starts += 1 }
+                return nil
+            },
+            daemonPid: { proc.isRunning ? pid : nil },
+            watching: { p in state.lock.withLock { state.watched = p } })
+        defer { task.cancel() }
+
+        for _ in 0..<200 where state.lock.withLock({ state.watched }) != pid {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Freeze the daemon and wait through the first failed probe.
+        #expect(kill(pid, SIGSTOP) == 0)
+        for _ in 0..<200 where state.lock.withLock({ state.probes }) == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(state.lock.withLock { state.starts } == 0, "must not launch while daemon is alive")
+
+        // Resume and kill it: exit wakes supervision and triggers one start.
+        _ = kill(pid, SIGCONT)
+        proc.terminate()
+        proc.waitUntilExit()
+        for _ in 0..<500 where state.lock.withLock({ state.starts }) == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(state.lock.withLock { state.starts } >= 1)
+    }
+
+    @Test func stopAndTimedOutRunEscalateToSigkill() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("cua-home-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let pidFile = home.appendingPathComponent("launcher.pid").path
+        let cua = try fakeCua(#"""
+            trap '' TERM
+            echo "$$" > '\#(pidFile)'
+            while :; do sleep 1; done
+            """#)
+        let supervisor = try #require(DaemonSupervisor(bundledCua: cua))
+        supervisor.homeOverride = home
+        let err = supervisor.start(timeout: 1.5)
+        #expect(err == "`cua daemon start` did not finish in 1 s")
+        let pidText = try String(contentsOfFile: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let pid = try #require(Int32(pidText))
+        #expect(!DaemonSupervisor.isAlive(pid), "timed-out launcher ignoring SIGTERM must be killed")
+    }
+
+    /// Even if `cua daemon stop` deletes `daemon.json` while this bundle's
+    /// daemon is still alive (or stalled), `restart()` still kills the old pid
+    /// it snapshotted before starting a new daemon.
+    @Test func restartKillsOwnDaemonEvenIfDaemonJsonIsRemovedBeforeExit() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("cua-home-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let tmp = try #require(realpath(FileManager.default.temporaryDirectory.path, nil))
+        defer { free(tmp) }
+        let macos = URL(fileURLWithPath: String(cString: tmp))
+            .appendingPathComponent("cua-supervisor-\(UUID().uuidString)/Cua Spaces.app/Contents/MacOS")
+        try FileManager.default.createDirectory(at: macos, withIntermediateDirectories: true)
+        let daemon = macos.appendingPathComponent("cuad").path
+        try copySleepBinary(to: daemon)
+        let file = home.appendingPathComponent("daemon.json").path
+        let cua = macos.appendingPathComponent("cua").path
+        try #"""
+            #!/bin/sh
+            f='\#(file)'
+            case "$1 $2" in
+            "daemon stop") rm -f "$f"; exit 0 ;;
+            "daemon start")
+              '\#(daemon)' 30 >/dev/null 2>&1 &
+              echo "{\"pid\":$!}" > "$f"
+              echo "cua daemon started (pid $!)" ;;
+            esac
+            """#.write(toFile: cua, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cua)
+        let supervisor = try #require(DaemonSupervisor(bundledCua: cua))
+        supervisor.homeOverride = home
+
+        let old = Process()
+        old.executableURL = URL(fileURLWithPath: daemon)
+        old.arguments = ["30"]
+        try old.run()
+        defer { if old.isRunning { old.terminate() } }
+        let oldPid = old.processIdentifier
+        try Data(#"{"pid":\#(oldPid)}"#.utf8).write(to: URL(fileURLWithPath: file))
+        #expect(supervisor.hasLiveOwnDaemon())
+
+        #expect(supervisor.restart(timeout: 15) == nil)
+        #expect(!DaemonSupervisor.isAlive(oldPid), "old own daemon must be stopped")
+        old.waitUntilExit()
+        let now = try #require(DaemonSupervisor.runningPid(cuaHome: home))
+        defer { _ = DaemonSupervisor.stop(pid: now, verify: { supervisor.isOwn(pid: UInt32($0)) }) }
+        #expect(now != oldPid)
+        #expect(DaemonSupervisor.isAlive(now))
+    }
+
+    @Test func stopRefusesInvalidPidsAndFailedPredicate() throws {
+        var predicateCalls = 0
+        for bad: Int32 in [-1, 0, 1, getpid()] {
+            #expect(!DaemonSupervisor.stop(pid: bad, grace: 0.1) { _ in
+                predicateCalls += 1
+                return true
+            })
+        }
+        #expect(predicateCalls == 0, "predicate must not run for invalid/self pids")
+
+        // Failed predicate before SIGTERM leaves the process untouched.
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["30"]
+        try sleeper.run()
+        defer { if sleeper.isRunning { sleeper.terminate(); sleeper.waitUntilExit() } }
+        let sleepPid = sleeper.processIdentifier
+        #expect(!DaemonSupervisor.stop(pid: sleepPid, grace: 0.2) { _ in false })
+        #expect(DaemonSupervisor.isAlive(sleepPid))
+
+        // Predicate passing before SIGTERM but failing before SIGKILL aborts
+        // escalation so a recycled/changed process is never SIGKILLed.
+        let stubborn = Process()
+        stubborn.executableURL = URL(fileURLWithPath: "/bin/sh")
+        stubborn.arguments = ["-c", "trap '' TERM; while :; do sleep 1; done"]
+        try stubborn.run()
+        let stubbornPid = stubborn.processIdentifier
+        defer {
+            _ = DaemonSupervisor.stop(pid: stubbornPid, grace: 1) { _ in true }
+            stubborn.waitUntilExit()
+        }
+        Thread.sleep(forTimeInterval: 0.15)
+        var calls = 0
+        let stopped = DaemonSupervisor.stop(pid: stubbornPid, grace: 0.25) { _ in
+            calls += 1
+            return calls == 1
+        }
+        #expect(!stopped)
+        #expect(calls == 2, "must re-check predicate before both SIGTERM and SIGKILL")
+        #expect(DaemonSupervisor.isAlive(stubbornPid))
+    }
+
+    @Test func jsonPidParsingRejectsOverflowBoolFloatAndInit() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("cua-json-pid-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let disc = home.appendingPathComponent("daemon.json")
+
+        for bad in [
+            #"{"pid":0}"#,
+            #"{"pid":1}"#,
+            #"{"pid":-5}"#,
+            #"{"pid":2147483648}"#,
+            #"{"pid":4294967297}"#,
+            #"{"pid":9223372036854775808}"#,
+            #"{"pid":18446744073709551618}"#,
+            #"{"pid":true}"#,
+            #"{"pid":false}"#,
+            #"{"pid":42.5}"#,
+            #"{"pid":42.0}"#,
+            #"{"pid":"42"}"#,
+        ] {
+            try Data(bad.utf8).write(to: disc)
+            #expect(DaemonSupervisor.runningPid(cuaHome: home) == nil, "should reject \(bad)")
+            #expect(DaemonSupervisor.daemonPids(cuaHome: home).isEmpty, "should reject \(bad)")
+        }
+
+        try Data(#"{"pid":2}"#.utf8).write(to: disc)
+        #expect(DaemonSupervisor.runningPid(cuaHome: home) == 2)
+        try Data(#"{"pid":2147483647}"#.utf8).write(to: disc)
+        #expect(DaemonSupervisor.runningPid(cuaHome: home) == Int32.max)
+        #expect(DaemonSupervisor.daemonPids(cuaHome: home) == [Int32.max])
+
+        try "1\n".write(to: home.appendingPathComponent("daemon.starting"), atomically: true, encoding: .utf8)
+        #expect(DaemonSupervisor.daemonPids(cuaHome: home) == [Int32.max])
+        try "1\n".write(to: home.appendingPathComponent("daemon.lock"), atomically: true, encoding: .utf8)
+        #expect(DaemonSupervisor.lockedPid(cuaHome: home) == nil)
+        try "4242\n".write(to: home.appendingPathComponent("daemon.lock"), atomically: true, encoding: .utf8)
+        #expect(DaemonSupervisor.lockedPid(cuaHome: home) == 4242)
+    }
+
+    @Test func superviseAdoptsLiveOwnDaemonOnFailuresInsteadOfRestarting() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("cua-adopt-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let bundle = try lifecycleBundle(home: home)
+        let supervisor = try #require(DaemonSupervisor(bundledCua: bundle.cua))
+        supervisor.homeOverride = home
+        let mine = getpid()
+        supervisor.responsiblePid = { _ in mine }
+
+        let daemon = Process()
+        daemon.executableURL = URL(fileURLWithPath: bundle.daemon)
+        daemon.arguments = ["60"]
+        try daemon.run()
+        let daemonPid = daemon.processIdentifier
+        defer {
+            if daemon.isRunning { daemon.terminate() }
+            daemon.waitUntilExit()
+        }
+        #expect(supervisor.isOwn(pid: UInt32(daemonPid)))
+
+        final class State: @unchecked Sendable {
+            let lock = NSLock()
+            var exposePid = false
+            var up = false
+            var starts = 0
+            var reconnects = 0
+            var watched: [Int32] = []
+        }
+        let state = State()
+        let task = supervisor.supervise(
+            interval: .milliseconds(20),
+            isUp: { state.lock.withLock { state.up } },
+            report: { _ in },
+            restarted: {
+                state.lock.withLock {
+                    state.reconnects += 1
+                    state.up = true
+                }
+            },
+            start: {
+                // First failure leaves `failures = 1` and `watchedPid = nil`,
+                // while this app's own daemon is now live and recorded.
+                let first = state.lock.withLock { () -> Bool in
+                    state.starts += 1
+                    state.exposePid = true
+                    return state.starts == 1
+                }
+                if first {
+                    try? Data(#"{"pid":\#(daemonPid)}"#.utf8)
+                        .write(to: home.appendingPathComponent("daemon.json"))
+                    return "still starting"
+                }
+                return nil
+            },
+            watching: { pid in state.lock.withLock { state.watched.append(pid) } })
+        defer { task.cancel() }
+
+        // Wait for the backoff(1) = 2 s tick to adopt and watch `daemonPid`.
+        for _ in 0..<600 where state.lock.withLock({ !state.watched.contains(daemonPid) }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        for _ in 0..<200 where state.lock.withLock({ state.reconnects == 0 }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let snap = state.lock.withLock { (state.starts, state.reconnects, state.watched) }
+        #expect(snap.0 == 1, "must adopt live own daemon instead of calling start again (got \(snap.0))")
+        #expect(snap.1 >= 1, "must reconnect when adopting live own daemon")
+        #expect(snap.2.contains(daemonPid))
     }
 }

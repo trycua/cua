@@ -30,7 +30,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::vfs::{
-    Attr, FLUSH_DEADLINE, FsOps, OP_DEADLINE, errno, error_from_errno, libc_errno, not_answering,
+    Attr, FLUSH_DEADLINE, FsOps, OP_DEADLINE, RenameMode, errno, error_from_errno, libc_errno,
+    not_answering,
 };
 use crate::{Error, Result};
 
@@ -39,6 +40,11 @@ use crate::{Error, Result};
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 /// Requests a server works on at once per connection.
 const CONCURRENCY: usize = 64;
+
+/// A rename that must not replace. An operation of its own, not a field of
+/// `rename`: a host that does not know it answers EINVAL, where an unknown
+/// field would be ignored and the file replaced.
+const RENAME_NO_REPLACE: &str = "rename_no_replace";
 
 /// One operation.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,7 +157,13 @@ async fn answer(fs: &dyn FsOps, q: &Request, data: Vec<u8>) -> (Reply, Vec<u8>) 
             "unlink" => fs.unlink(q.parent, &q.name).await?,
             "rmdir" => fs.rmdir(q.parent, &q.name).await?,
             "rename" => {
-                fs.rename(q.parent, &q.name, q.to_parent, &q.to_name)
+                let mode = RenameMode::Replace;
+                fs.rename(q.parent, &q.name, q.to_parent, &q.to_name, mode)
+                    .await?
+            }
+            RENAME_NO_REPLACE => {
+                let mode = RenameMode::NoReplace;
+                fs.rename(q.parent, &q.name, q.to_parent, &q.to_name, mode)
                     .await?
             }
             "flush" => fs.flush_ino(q.ino).await?,
@@ -300,6 +312,12 @@ impl RemoteFs {
         q.id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(q.id, tx);
+        // Closed since the check above: whoever wakes the callers may have
+        // been through already.
+        if self.is_closed() {
+            self.pending.lock().unwrap().remove(&q.id);
+            return Err(Error::Backend("the volume's host went away".into()));
+        }
         let json = serde_json::to_vec(&q)?;
         {
             let mut w = self.writer.lock().await;
@@ -452,14 +470,24 @@ impl FsOps for RemoteFs {
         .await
         .map(|_| ())
     }
-    async fn rename(&self, from_dir: u64, from: &str, to_dir: u64, to: &str) -> Result<()> {
+    async fn rename(
+        &self,
+        from_dir: u64,
+        from: &str,
+        to_dir: u64,
+        to: &str,
+        mode: RenameMode,
+    ) -> Result<()> {
         self.call(
             Request {
                 parent: from_dir,
                 name: from.into(),
                 to_parent: to_dir,
                 to_name: to.into(),
-                ..req("rename")
+                ..req(match mode {
+                    RenameMode::Replace => "rename",
+                    RenameMode::NoReplace => RENAME_NO_REPLACE,
+                })
             },
             &[],
         )
@@ -578,7 +606,9 @@ impl FsOps for WriteBack {
         self.inner.read(ino, offset, len).await
     }
     async fn write(&self, ino: u64, offset: u64, data: &[u8]) -> Result<Attr> {
-        let end = offset + data.len() as u64;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Error::Invalid(format!("a write at {offset}")))?;
         let acknowledged = Attr {
             ino,
             is_dir: false,
@@ -635,9 +665,16 @@ impl FsOps for WriteBack {
         self.drain_all().await?;
         self.inner.rmdir(parent, name).await
     }
-    async fn rename(&self, from_dir: u64, from: &str, to_dir: u64, to: &str) -> Result<()> {
+    async fn rename(
+        &self,
+        from_dir: u64,
+        from: &str,
+        to_dir: u64,
+        to: &str,
+        mode: RenameMode,
+    ) -> Result<()> {
         self.drain_all().await?;
-        self.inner.rename(from_dir, from, to_dir, to).await
+        self.inner.rename(from_dir, from, to_dir, to, mode).await
     }
     async fn flush_ino(&self, ino: u64) -> Result<()> {
         self.drain(ino).await?;
@@ -783,8 +820,8 @@ mod tests {
         async fn rmdir(&self, parent: u64, name: &str) -> Result<()> {
             self.0.rmdir(parent, name).await
         }
-        async fn rename(&self, a: u64, b: &str, c: u64, d: &str) -> Result<()> {
-            self.0.rename(a, b, c, d).await
+        async fn rename(&self, a: u64, b: &str, c: u64, d: &str, m: RenameMode) -> Result<()> {
+            self.0.rename(a, b, c, d, m).await
         }
         async fn flush_ino(&self, ino: u64) -> Result<()> {
             self.0.flush_ino(ino).await
@@ -792,6 +829,35 @@ mod tests {
         async fn flush_all(&self) -> Result<()> {
             self.0.flush_all().await
         }
+    }
+
+    #[tokio::test]
+    async fn a_guests_rename_keeps_its_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive::open_local(dir.path());
+        let vfs = Vfs::new(&drive, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        let (host, guest) = tokio::io::duplex(1 << 20);
+        tokio::spawn(serve(host, vfs.clone() as Arc<dyn FsOps>));
+        let fs = WriteBack::new(RemoteFs::new(guest));
+        let public = fs.lookup(ROOT, "public").await.unwrap().ino;
+        for name in ["a", "b"] {
+            let f = fs.create(public, name).await.unwrap();
+            fs.write(f.ino, 0, name.as_bytes()).await.unwrap();
+        }
+        let e = fs
+            .rename(public, "a", public, "b", RenameMode::NoReplace)
+            .await
+            .unwrap_err();
+        assert_eq!(errno(&e), libc_errno::EEXIST);
+        let read = async || {
+            let b = fs.lookup(public, "b").await.unwrap().ino;
+            fs.read(b, 0, 10).await.unwrap().0
+        };
+        assert_eq!(read().await, b"b");
+        fs.rename(public, "a", public, "b", RenameMode::Replace)
+            .await
+            .unwrap();
+        assert_eq!(read().await, b"a");
     }
 
     #[tokio::test]
@@ -911,7 +977,7 @@ mod tests {
         async fn rmdir(&self, _: u64, _: &str) -> Result<()> {
             std::future::pending().await
         }
-        async fn rename(&self, _: u64, _: &str, _: u64, _: &str) -> Result<()> {
+        async fn rename(&self, _: u64, _: &str, _: u64, _: &str, _: RenameMode) -> Result<()> {
             std::future::pending().await
         }
         async fn flush_ino(&self, _: u64) -> Result<()> {

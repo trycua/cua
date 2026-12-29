@@ -306,6 +306,19 @@ pub async fn cursor(b: &dyn Backend, prefix: &str) -> Result<Cursor> {
     })
 }
 
+/// `line` as text of the same length, whatever is in it: where the next line
+/// starts depends on it.
+fn text_of(line: Vec<u8>) -> String {
+    String::from_utf8(line).unwrap_or_else(|e| {
+        let mut text = String::with_capacity(e.as_bytes().len());
+        for chunk in e.as_bytes().utf8_chunks() {
+            text.push_str(chunk.valid());
+            text.extend(chunk.invalid().iter().map(|_| '?'));
+        }
+        text
+    })
+}
+
 /// Ships `batch` as the next chunk of `epoch` (create-only) and advances
 /// `cur`. Refused below the fence, for an epoch older than the cursor's,
 /// and for a line that is not where the cursor says the file ends (within
@@ -369,7 +382,7 @@ pub async fn ship(
         let rec = ChunkRecord {
             f: line.file,
             off: Some(line.off),
-            l: String::from_utf8_lossy(&line.bytes).into_owned(),
+            l: text_of(line.bytes),
         };
         serde_json::to_writer(&mut recs, &rec)?;
         recs.push(b'\n');
@@ -536,6 +549,34 @@ mod tests {
             off += l.len() as u64;
         }
         out
+    }
+
+    /// A tool printed bytes that are not text: the lines after it are still
+    /// where the journal says.
+    #[tokio::test]
+    async fn a_line_that_is_not_text_loses_nothing_after_it() {
+        let (_d, b) = backend();
+        let p = "spaces/x/sessions/s/";
+        let odd = b"{\"out\":\"\xff\xfe \xc3\xa9\"}".to_vec();
+        let next = odd.len() as u64 + 1;
+        let batch = Batch {
+            lines: vec![
+                Line {
+                    file: LINE_FILES[0].into(),
+                    off: 0,
+                    bytes: odd,
+                },
+                line(LINE_FILES[0], next, "{\"out\":\"after\"}"),
+            ],
+            ..Default::default()
+        };
+        ship(&b, p, 1, &mut Cursor::default(), batch).await.unwrap();
+        let r = restore(&b, p).await.unwrap();
+        assert_eq!(r.dropped, 0);
+        assert_eq!(
+            String::from_utf8_lossy(&r.files[LINE_FILES[0]]),
+            "{\"out\":\"?? \u{e9}\"}\n{\"out\":\"after\"}\n"
+        );
     }
 
     #[test]

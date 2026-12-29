@@ -31,10 +31,9 @@ agent SDK.
 ```ts
 import {
   CuaDriver,
-  CursorReducedMotion,
   EndSessionInput,
   GetDesktopStateInput,
-  SetAgentCursorThemeInput,
+  SetAgentCursorInput,
   StartSessionInput,
 } from "@trycua/cua-driver"
 
@@ -46,12 +45,8 @@ await driver.startSession(
 )
 
 try {
-  await driver.setAgentCursorTheme(
-    SetAgentCursorThemeInput.new({
-      session: "demo",
-      themeId: "cua.default",
-      reducedMotion: CursorReducedMotion.Auto,
-    }),
+  await driver.setAgentCursor(
+    SetAgentCursorInput.new({ session: "demo", enabled: true }),
   )
   const desktop = await driver.getDesktopState(
     GetDesktopStateInput.new({ session: "demo" }),
@@ -79,12 +74,9 @@ end, or five minutes of inactivity. Use a named session when application code
 needs to configure or inspect that run explicitly.
 
 The agent cursor is session-owned and initializes on the first cursor-bearing
-action, including `moveCursor`. Its default theme and custom dotLottie
-authoring workflow are documented in
-[`docs/cursor-themes.md`](../docs/cursor-themes.md). Custom source is compiled
-and installed with the local CLI; SDK and MCP tools select only an installed
-theme ID. The built-in cursor shows the sanitized public session name in a
-badge below the pointer.
+action, including `hover`. Each session has its own
+color, and the sanitized public session name shows in a badge below the pointer
+while several cursors are on screen.
 
 ## Typed native-window migration
 

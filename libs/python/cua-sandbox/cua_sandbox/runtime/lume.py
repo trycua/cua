@@ -9,19 +9,25 @@ delivery talk to ``lume serve`` directly. The guest daemon is cua-spacesd.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
+import math
 import os
+import plistlib
+import shlex
 import sys
-from typing import TYPE_CHECKING, Optional
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 import httpx
+from cua_sandbox._guest_commands import check_env, private_guest_path
 from cua_sandbox.image import Image
 
 if TYPE_CHECKING:
     pass
 from cua_sandbox.runtime.base import RuntimeInfo
 from cua_sandbox.runtime.images import LUME_API_PORT, LUME_PROVIDER_PORT
-from cua_sandbox.runtime.native import NativeRuntime
+from cua_sandbox.runtime.native import NativeRuntime, is_native_state
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +52,34 @@ _SPACESD_AGENT_SH = (
 )
 
 
+async def _set_agent_env(executor: Any, variables: Iterable[tuple[str, str]]) -> None:
+    """Set ``variables`` in the launch agent of cua-spacesd, for its next start.
+
+    They are merged from an uploaded plist: PlistBuddy would parse a value on its
+    command line, and every process in the guest could read it there.
+    """
+    from cua_sandbox.builder.build import _require_success
+
+    values = dict(check_env(variables))
+    path = private_guest_path(".plist")
+    content = base64.b64encode(plistlib.dumps(values, fmt=plistlib.FMT_BINARY)).decode()
+    what = "Setting the environment variables of cua-spacesd"
+    _require_success(await executor.write_file(path, content, permissions=0o600), what)
+    # Merge keeps existing keys, so the old ones are deleted first.
+    _require_success(
+        await executor.run_command(
+            _SPACESD_AGENT_SH + f"""T={path}; trap 'rm -f "$T"' EXIT; B=/usr/libexec/PlistBuddy
+[ -f "$P" ] || {{ echo "cua-spacesd has no launch agent" >&2; exit 1; }}
+"$B" -c "Add :EnvironmentVariables dict" "$P" >/dev/null 2>&1
+for K in {" ".join(values)}; do
+    "$B" -c "Delete :EnvironmentVariables:$K" "$P" >/dev/null 2>&1
+done
+"$B" -c "Merge $T :EnvironmentVariables" "$P" && chmod 600 "$P\""""
+        ),
+        what,
+    )
+
+
 def _lume_path() -> str | None:
     """Return the path to the lume binary, or None if not found."""
     # Check PATH first
@@ -57,6 +91,32 @@ def _lume_path() -> str | None:
     local_bin = os.path.expanduser("~/.local/bin/lume")
     if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
         return local_bin
+    return None
+
+
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
+
+
+def _api_token(host: str) -> str | None:
+    """The token ``lume serve`` at *host* requires, or None if there is none.
+
+    ``LUME_API_TOKEN``, else the ``server.token`` file Lume keeps in its home.
+    The file holds this Mac's token, so it is used for loopback hosts only.
+    """
+    token = os.environ.get("LUME_API_TOKEN", "").strip()
+    if token:
+        return token
+    if host not in _LOOPBACK_HOSTS:
+        return None
+    lume_home = os.environ.get("LUME_HOME", "")
+    for home in ([lume_home] if lume_home.strip() else []) + ["~/.lume"]:
+        try:
+            with open(os.path.join(os.path.expanduser(home), "server.token")) as f:
+                token = f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if token:
+            return token
     return None
 
 
@@ -73,6 +133,46 @@ def _resp_detail(resp: "httpx.Response") -> str:
         return str(resp.json())
     except Exception:
         return resp.text
+
+
+def _is_stopped(status: Optional[str]) -> bool:
+    return status in ("stopped", "stop", "suspended")
+
+
+def _has_run_overrides(opts: dict) -> bool:
+    """Whether *opts* asks ``_run_vm`` for settings beyond SDK resume defaults."""
+    for key, value in opts.items():
+        if key == "no_display" and value is True:
+            continue
+        if key == "shared_directories" and not value:
+            continue
+        return True
+    return False
+
+
+def _parse_created_at(vm: dict) -> Optional[float]:
+    """Extract a positive Unix-epoch creation timestamp (seconds) from a Lume VM dict."""
+    raw = vm.get("created_at")
+    if raw is None:
+        raw = vm.get("createdAt")
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+        return value if math.isfinite(value) and value > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        value = dt.timestamp()
+        return value if math.isfinite(value) and value > 0 else None
+    return None
 
 
 def _has_lume() -> bool:
@@ -104,6 +204,32 @@ class LumeRuntime(NativeRuntime):
     def _lume_url(self) -> str:
         return f"http://{self.lume_host}:{self.lume_port}"
 
+    def _client(self, timeout: float) -> httpx.AsyncClient:
+        """An HTTP client that sends Lume's API token with every request."""
+        token = _api_token(self.lume_host)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        # A proxy from the environment would receive the token for this Mac's Lume.
+        return httpx.AsyncClient(
+            timeout=timeout, headers=headers, trust_env=self.lume_host not in _LOOPBACK_HOSTS
+        )
+
+    def _is_local_lume(self) -> bool:
+        """Whether this runtime targets the local default Lume server."""
+        return self.lume_host in ("localhost", "127.0.0.1") and self.lume_port == LUME_PROVIDER_PORT
+
+    def _is_sdk_managed(self, name: str) -> bool:
+        """Whether *name* is a local Lume sandbox recorded by the cua SDK."""
+        if not self._is_local_lume():
+            return False
+        from cua_sandbox import sandbox_state
+
+        state = sandbox_state.load(name)
+        return (
+            state is not None
+            and is_native_state(state)
+            and state.get("runtime_type") == self.runtime_type
+        )
+
     def _os(self, image: Image) -> str:
         return image.os_type or "macos"
 
@@ -118,7 +244,7 @@ class LumeRuntime(NativeRuntime):
 
     async def _run_vm(self, name: str, lume_url: str, opts: dict) -> None:
         """POST /lume/vms/{name}/run and raise on failure."""
-        async with httpx.AsyncClient(timeout=120) as client:
+        async with self._client(timeout=120) as client:
             run_resp = await client.post(
                 f"{lume_url}/lume/vms/{name}/run",
                 json={
@@ -149,7 +275,7 @@ class LumeRuntime(NativeRuntime):
         from cua_sandbox.runtime.base import CheckpointInfo
 
         lume_url = f"http://{self.lume_host}:{self.lume_port}"
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with self._client(timeout=30) as client:
             resp = await client.get(f"{lume_url}/lume/vms/{base_name}")
         if resp.status_code == 200:
             vm = resp.json()
@@ -159,7 +285,12 @@ class LumeRuntime(NativeRuntime):
                 )
             if vm.get("status") in ("stopped", "suspended"):
                 logger.info(f"Base VM '{base_name}' already exists (stopped) — skipping pull")
-                return CheckpointInfo(name=base_name, runtime_type="lume", created_at=time.time())
+                created_at = _parse_created_at(vm)
+                return CheckpointInfo(
+                    name=base_name,
+                    runtime_type="lume",
+                    created_at=created_at if created_at is not None else 0.0,
+                )
 
         oci_ref = _macos_ref(image)
         logger.info(f"Pulling base image '{oci_ref}' → '{base_name}' (first time only)...")
@@ -173,7 +304,12 @@ class LumeRuntime(NativeRuntime):
                 "organization": parts[1],
             }
         await self._pull_vm(base_name, lume_url, pull_payload)
-        return CheckpointInfo(name=base_name, runtime_type="lume", created_at=time.time())
+        created_at = await self._fetch_created_at(base_name, lume_url)
+        return CheckpointInfo(
+            name=base_name,
+            runtime_type="lume",
+            created_at=created_at if created_at is not None else time.time(),
+        )
 
     async def fork(self, base_name: str, new_name: str, **opts) -> None:
         """Clone a stopped VM *base_name* → *new_name* via APFS clonefile (instant).
@@ -183,7 +319,7 @@ class LumeRuntime(NativeRuntime):
         """
         lume_url = f"http://{self.lume_host}:{self.lume_port}"
         logger.info(f"Cloning base VM '{base_name}' → '{new_name}'")
-        async with httpx.AsyncClient(timeout=60) as client:
+        async with self._client(timeout=60) as client:
             resp = await client.post(
                 f"{lume_url}/lume/vms/clone",
                 json={"name": base_name, "newName": new_name},
@@ -197,14 +333,88 @@ class LumeRuntime(NativeRuntime):
             raise RuntimeError(f"Lume clone '{base_name}' → '{new_name}' failed: {detail}")
         logger.info(f"Cloned '{base_name}' → '{new_name}' successfully")
 
+    async def _vm_status(self, name: str, lume_url: str) -> Optional[str]:
+        """The VM's Lume status, or None when Lume has no such VM."""
+        async with self._client(timeout=30) as client:
+            resp = await client.get(f"{lume_url}/lume/vms/{name}")
+        if resp.status_code < 400:
+            return str(resp.json().get("status") or "").lower()
+        detail = _resp_detail(resp)
+        # Lume reports a missing VM as an error message, not always as a 404.
+        if resp.status_code == 404 or "not found" in detail.lower():
+            return None
+        raise RuntimeError(f"Lume could not read VM '{name}': {detail}")
+
+    async def _wait_for_stop(self, name: str, lume_url: str, *, failure: str = "") -> None:
+        """Wait until Lume reports *name* stopped and still present."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._STOP_SETTLE_TIMEOUT
+        while True:
+            status = await self._vm_status(name, lume_url)
+            if status is None:
+                raise RuntimeError(f"Lume VM '{name}' no longer exists after stopping it")
+            if _is_stopped(status):
+                return
+            if loop.time() >= deadline:
+                reason = f": {failure}" if failure else ""
+                raise RuntimeError(f"Lume VM '{name}' did not stop (status {status!r}){reason}")
+            await asyncio.sleep(self._STOP_POLL_INTERVAL)
+
+    async def _stop_vm(self, name: str, lume_url: str) -> None:
+        """Stop the VM and return once Lume reports it stopped. Never deletes it."""
+        failure = ""
+        try:
+            async with self._client(timeout=self._STOP_TIMEOUT) as client:
+                resp = await client.post(f"{lume_url}/lume/vms/{name}/stop", json={})
+            if resp.status_code >= 400:
+                failure = _resp_detail(resp)
+        except httpx.TransportError as exc:
+            # Lume can drop the connection of a stop it carries out.
+            failure = str(exc) or type(exc).__name__
+        await self._wait_for_stop(name, lume_url, failure=failure)
+
+    async def _restart_vm(self, name: str, lume_url: str, opts: dict, *, recorded: bool) -> None:
+        """Boot *name* again after a checkpoint, unless it is still running.
+
+        SDK-managed local VMs resume through the SDK so they keep their setup
+        share (the cua-spacesd token), published ports and network settings.
+        Default-equivalent options (``no_display=True`` and empty
+        ``shared_directories``) still use SDK resume; non-default run options
+        (such as ``no_display=False`` or non-empty ``shared_directories``) call
+        ``lume serve`` directly without the SDK setup share, published ports or
+        network gateway.
+        """
+        if not _is_stopped(await self._vm_status(name, lume_url)):
+            return
+        if recorded and not _has_run_overrides(opts):
+            # The SDK boots it as start() did: with its setup share (the
+            # cua-spacesd token) and its published ports.
+            await self.resume(None, name)
+        else:
+            await self._run_vm(name, lume_url, opts)
+        if self._is_local_lume():
+            await self._deliver_vnc_config(name, lume_url)
+
+    # `lume serve` answers a stop within its own shutdown budget.
+    _STOP_TIMEOUT = 120.0
+    # How long the VM may take to be reported stopped after that answer.
+    _STOP_SETTLE_TIMEOUT = 15.0
+    _STOP_POLL_INTERVAL = 0.5
+
     # Prefix used to distinguish checkpoint VMs from ordinary sandboxes
     _CHECKPOINT_PREFIX = "cua-ckpt-"
 
     async def checkpoint(self, name: str, checkpoint_name: str, **opts):  # -> CheckpointInfo
         """Stop *name*, clone it into a checkpoint, then restart *name*.
 
-        Stops, clones and restarts, so clones are always taken from a clean
-        stopped state.
+        Stops, clones and restarts, so clones are always taken from a stopped
+        VM. *name* is never deleted, ephemeral or not. Raises ``RuntimeError``
+        without cloning when *name* does not exist or cannot be stopped.
+
+        Local SDK-managed VMs are suspended and resumed through the SDK so they
+        keep their setup share, published ports and network settings, unless
+        ``opts`` passes non-default run options (anything other than
+        ``no_display=True`` and an empty ``shared_directories``).
         """
         import time
 
@@ -218,42 +428,69 @@ class LumeRuntime(NativeRuntime):
         ) and not checkpoint_name.startswith("cua-base-"):
             checkpoint_name = f"{self._CHECKPOINT_PREFIX}{checkpoint_name}"
 
-        # Determine whether the source VM is running so we can restart it after
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.get(f"{lume_url}/lume/vms/{name}")
-            vm = resp.json() if resp.status_code == 200 else {}
-        was_running = vm.get("status") == "running"
-
-        if was_running:
-            logger.info(f"Stopping '{name}' before checkpoint clone")
-            await self.stop(name)
-
-        try:
-            await self.fork(name, checkpoint_name)
-        finally:
-            if was_running:
+        status = await self._vm_status(name, lume_url)
+        if status is None:
+            raise RuntimeError(f"Cannot checkpoint '{name}': Lume has no such VM")
+        if status == "running":
+            recorded = self._is_sdk_managed(name)
+            use_sdk = recorded and not _has_run_overrides(opts)
+            try:
+                logger.info(f"Stopping '{name}' before checkpoint clone")
+                if use_sdk:
+                    # Suspend via the SDK while running so its state file,
+                    # network gateway and cached handle stay in sync.
+                    await self.suspend(name)
+                    await self._wait_for_stop(name, lume_url)
+                else:
+                    await self._stop_vm(name, lume_url)
+                await self.fork(name, checkpoint_name)
+            finally:
                 logger.info(f"Restarting '{name}' after checkpoint clone")
-                await self._run_vm(name, lume_url, opts)
+                await self._restart_vm(name, lume_url, opts, recorded=recorded)
+        elif _is_stopped(status):
+            await self.fork(name, checkpoint_name)
+        else:
+            raise RuntimeError(f"Cannot checkpoint '{name}' while its status is {status!r}")
 
+        created_at = await self._fetch_created_at(checkpoint_name, lume_url)
         return CheckpointInfo(
             name=checkpoint_name,
             runtime_type="lume",
-            created_at=time.time(),
+            created_at=created_at if created_at is not None else time.time(),
             metadata={"source": name},
         )
 
+    async def _fetch_created_at(self, name: str, lume_url: str) -> Optional[float]:
+        """Read a VM's creation timestamp from Lume, or None if unavailable."""
+        try:
+            async with self._client(timeout=10) as client:
+                resp = await client.get(f"{lume_url}/lume/vms/{name}")
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    return _parse_created_at(data)
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.debug(f"Could not read createdAt for '{name}': {exc}")
+        return None
+
     async def list_checkpoints(self):  # -> list[CheckpointInfo]
         """Return VMs that are checkpoints (cua-base-* or cua-ckpt-* prefix)."""
-        import time
-
         from cua_sandbox.runtime.base import CheckpointInfo
 
         vms = await self.list()
-        return [
-            CheckpointInfo(name=v["name"], runtime_type="lume", created_at=time.time())
-            for v in vms
-            if v["name"].startswith("cua-base-") or v["name"].startswith(self._CHECKPOINT_PREFIX)
-        ]
+        checkpoints = []
+        for v in vms:
+            name = v["name"]
+            if name.startswith("cua-base-") or name.startswith(self._CHECKPOINT_PREFIX):
+                created_at = _parse_created_at(v)
+                checkpoints.append(
+                    CheckpointInfo(
+                        name=name,
+                        runtime_type="lume",
+                        created_at=created_at if created_at is not None else 0.0,
+                    )
+                )
+        return checkpoints
 
     async def delete_checkpoint(self, checkpoint_name: str) -> None:
         """Delete a checkpoint VM. Only operates on cua-base-* / cua-ckpt-* names."""
@@ -274,7 +511,7 @@ class LumeRuntime(NativeRuntime):
         Tries /lume/pull/start (async with progress polling) first, falls back
         to the synchronous /lume/pull for older lume versions.
         """
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with self._client(timeout=30) as client:
             try:
                 start_resp = await self._pull_start_with_retry(lume_url, pull_payload)
             except (httpx.ReadError, httpx.RemoteProtocolError):
@@ -387,7 +624,7 @@ class LumeRuntime(NativeRuntime):
         for attempt in range(retries):
             if attempt > 0:
                 await asyncio.sleep(1)
-            async with httpx.AsyncClient(timeout=30) as pull_client:
+            async with self._client(timeout=30) as pull_client:
                 resp = await pull_client.post(
                     f"{lume_url}/lume/pull/start",
                     json=payload,
@@ -415,27 +652,15 @@ class LumeRuntime(NativeRuntime):
         executor = await LayerExecutor.for_sandbox(
             info.native, os_type=image.os_type, ready_timeout=self.env_ready_timeout
         )
-        if env_items and image.os_type != "windows":
-            if image.os_type == "macos":
-                # macOS: the guest daemon (cua-spacesd) runs under launchd
-                # with an explicit EnvironmentVariables dict in its plist.
-                # launchctl setenv is ignored by such services, so we must add
-                # vars to the plist directly via PlistBuddy, then reload it.
-                import re as _re
+        if env_items:
+            from cua_sandbox.builder.build import _apply_env
 
-                for k, v in env_items:
-                    # Validate key: must be a safe identifier (alphanumeric + _)
-                    if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
-                        raise ValueError(f"Unsafe env var name: {k!r}")
-                    # Escape value for PlistBuddy: single-quote the shell arg,
-                    # and escape any single quotes within the value itself.
-                    safe_v = v.replace("'", "'\\''")
-                    # Use Set if key exists, Add otherwise
-                    await executor.run_command(
-                        _SPACESD_AGENT_SH
-                        + f"/usr/libexec/PlistBuddy -c 'Set :EnvironmentVariables:{k} {safe_v}' \"$P\" 2>/dev/null || "
-                        f"/usr/libexec/PlistBuddy -c 'Add :EnvironmentVariables:{k} string {safe_v}' \"$P\""
-                    )
+            await _apply_env(executor, image)
+            if image.os_type == "macos":
+                # The guest daemon (cua-spacesd) runs under launchd with an
+                # explicit EnvironmentVariables dict in its plist and ignores
+                # launchctl setenv, so the variables go into the plist too.
+                await _set_agent_env(executor, env_items)
                 # Reload via lume ssh from the host — bootout from inside the
                 # guest would kill the daemon that is executing this command.
                 lume_bin = _lume_path() or "lume"
@@ -457,24 +682,6 @@ class LumeRuntime(NativeRuntime):
                 executor = await LayerExecutor.for_sandbox(
                     info.native, os_type=image.os_type, ready_timeout=self.env_ready_timeout
                 )
-            else:
-                import re as _re
-                import shlex as _shlex
-
-                sudo = "sudo"
-                # Validate all keys up front
-                for k, _ in env_items:
-                    if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
-                        raise ValueError(f"Unsafe env var name: {k!r}")
-                await executor.run_command(
-                    f"printf '#!/bin/sh\\n' | {sudo} tee /etc/profile.d/cua-env.sh > /dev/null"
-                )
-                for k, v in env_items:
-                    quoted_v = _shlex.quote(v)
-                    await executor.run_command(
-                        f"printf 'export {k}=%s\\n' {quoted_v} "
-                        f"| {sudo} tee -a /etc/profile.d/cua-env.sh > /dev/null"
-                    )
         for src, dst in file_items:
             await executor.execute_layers([{"type": "copy", "src": src, "dst": dst}])
         if image._layers:
@@ -490,7 +697,7 @@ class LumeRuntime(NativeRuntime):
         cua-spacesd captures the display natively and needs no VNC config.
         """
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with self._client(timeout=10) as client:
                 resp = await client.get(f"{lume_url}/lume/vms/{name}")
                 data = resp.json()
                 vnc_url = data.get("vncUrl") or data.get("vnc_url")
@@ -503,7 +710,7 @@ class LumeRuntime(NativeRuntime):
                 if not m:
                     return
                 password, port = m.group(1), m.group(2)
-            vnc_env = f"VNC_PORT={port}\\nVNC_PASSWORD={password}"
+            vnc_env = shlex.quote(f"VNC_PORT={port}\nVNC_PASSWORD={password}")
             # Write vnc.env and kill websockify so supervisord revives it with
             # the new config.  launchctl/supervisorctl restarts are unreliable
             # from a non-GUI SSH session, so pkill is more reliable.
@@ -512,19 +719,25 @@ class LumeRuntime(NativeRuntime):
                 "ssh",
                 name,
                 "--",
-                f"printf '{vnc_env}' > ~/.vnc.env && "
+                f"printf %s {vnc_env} > ~/.vnc.env && "
                 "pkill -f 'python.*websockify' 2>/dev/null || true",
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(proc.wait(), timeout=30)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=30)
+            except BaseException:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                raise
             logger.info(f"Delivered VNC config to '{name}' (port {port})")
         except Exception as exc:
             logger.debug(f"VNC config delivery skipped for '{name}': {exc}")
 
     async def _wait_for_ip(self, name: str, lume_url: str, timeout: float = 300) -> str:
         deadline = asyncio.get_event_loop().time() + timeout
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with self._client(timeout=10) as client:
             while asyncio.get_event_loop().time() < deadline:
                 resp = await client.get(f"{lume_url}/lume/vms/{name}")
                 data = resp.json()
@@ -541,7 +754,7 @@ class LumeRuntime(NativeRuntime):
         """List all Lume VMs."""
         lume_url = f"http://{self.lume_host}:{self.lume_port}"
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with self._client(timeout=10) as client:
                 resp = await client.get(f"{lume_url}/lume/vms")
                 vms = resp.json()
                 if isinstance(vms, dict):
@@ -564,6 +777,7 @@ class LumeRuntime(NativeRuntime):
                     "runtime_type": "lume",
                     "os_type": "macos",
                     "ip_address": vm.get("ip_address") or vm.get("ipAddress"),
+                    "created_at": _parse_created_at(vm),
                 }
             )
         return result

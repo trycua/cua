@@ -155,6 +155,7 @@ function SpaceDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dropped, space?.id]);
   const thisMachine = machines.find((m) => m.current);
+  const thisMachineServiceStopped = Boolean(thisMachine?.serviceStopped);
   const hostArch = thisMachine?.arch ?? null;
   // As this device sees it: a machine on the relay greyed out while this
   // device is not enrolled.
@@ -390,8 +391,14 @@ function SpaceDetailPage() {
         <span className="text-xs">{pending}</span>
       ) : space.id === "this-mac" ? (
         <StateLabel
-          state={isUnsharedDesktop(space) ? "stopped" : "running"}
-          word={isUnsharedDesktop(space) ? t("computers.row.not_sharing") : t("computers.tile.sharing")}
+          state={isUnsharedDesktop(space) || thisMachineServiceStopped ? "stopped" : "running"}
+          word={
+            thisMachineServiceStopped
+              ? t("computers.row.service_stopped")
+              : isUnsharedDesktop(space)
+                ? t("computers.row.not_sharing")
+                : t("computers.tile.sharing")
+          }
         />
       ) : (
         <StateLabel state={state} space={space} />
@@ -543,7 +550,8 @@ function SpaceDetailPage() {
       <>
         <ThisMacCall
           spaceName={space.name}
-          shared={!isUnsharedDesktop(space)}
+          shared={!isUnsharedDesktop(space) && !thisMachineServiceStopped}
+          serviceStopped={thisMachineServiceStopped}
           live={thread}
           identity={session?.signedIn ? (session.account.identity ?? null) : null}
           facts={detail.facts}

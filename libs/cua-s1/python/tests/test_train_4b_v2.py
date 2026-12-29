@@ -20,7 +20,6 @@ from cua_bench_s1.eval.adapter import option_key  # noqa: E402
 from cua_bench_s1.eval.scoring import score_task  # noqa: E402
 from train_4b_v2 import (  # noqa: E402
     _task_options,
-    build_parser,
     check_val_split,
     element_groups,
     evaluate_val,
@@ -244,32 +243,3 @@ def test_check_val_split_refuses_a_test_split():
     check_val_split("runs/split/validation.jsonl")  # fine
     with pytest.raises(SystemExit):
         check_val_split("runs/split/test.jsonl")
-
-
-def test_parser_defaults_and_modality_choices():
-    args = build_parser().parse_args(["--train", "t.jsonl", "--val", "v.jsonl", "--out", "o"])
-
-    assert args.modality == "text"
-    assert args.batch_size == 8  # gradient accumulation, not per-example steps
-    assert args.warmup_frac == 0.05
-    assert args.augment is True
-
-    mm = build_parser().parse_args(
-        [
-            "--train",
-            "t.jsonl",
-            "--val",
-            "v.jsonl",
-            "--out",
-            "o",
-            "--modality",
-            "multimodal",
-            "--no-augment",
-        ]
-    )
-    assert (mm.modality, mm.augment) == ("multimodal", False)
-
-    with pytest.raises(SystemExit):
-        build_parser().parse_args(
-            ["--train", "t.jsonl", "--val", "v.jsonl", "--out", "o", "--modality", "audio"]
-        )

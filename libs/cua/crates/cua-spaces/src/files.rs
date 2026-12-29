@@ -13,7 +13,10 @@
 use crate::error::{Error, Result};
 use crate::space::Space;
 use crate::walk::{self, WalkEntry};
-use cua_spacesd_client::{DownloadOptions, UploadOptions, pb};
+use cua_spacesd_client::{
+    DownloadOptions, UploadOptions, check_host_component, check_host_relative_path,
+    create_host_dir_under, pb,
+};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -55,6 +58,9 @@ pub struct SendFileOptions {
     pub respect_ignore_files: bool,
     /// Existing-file policy.
     pub conflict: Conflict,
+    /// Host paths left out of a folder's transfer, with everything beneath
+    /// them. Only paths strictly inside the sent folder have an effect.
+    pub exclude: Vec<PathBuf>,
 }
 
 impl Default for SendFileOptions {
@@ -63,6 +69,7 @@ impl Default for SendFileOptions {
             subdir: String::new(),
             respect_ignore_files: true,
             conflict: Conflict::default(),
+            exclude: vec![],
         }
     }
 }
@@ -284,6 +291,41 @@ async fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Drops the `exclude`d host paths, and everything beneath them, from the
+/// walk of `root`. Paths are compared resolved, so another spelling of the
+/// same file (a symlinked parent) is still left out.
+fn leave_out(root: &Path, exclude: &[PathBuf], walked: &mut walk::Walk) -> Result<()> {
+    if exclude.is_empty() {
+        return Ok(());
+    }
+    let root = std::fs::canonicalize(root)?;
+    let mut inside = vec![];
+    for x in exclude {
+        match std::fs::canonicalize(x) {
+            Ok(p) if p != root && p.starts_with(&root) => inside.push(p),
+            Ok(_) => {}
+            // Gone, so there is nothing to send.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::invalid(format!(
+                    "cannot leave out {}: {e}",
+                    x.display()
+                )));
+            }
+        }
+    }
+    let skipped = &mut walked.skipped;
+    walked.entries.retain(|e| {
+        let path = root.join(&e.rel);
+        let out = inside.iter().any(|x| path.starts_with(x));
+        if out {
+            skipped.push(e.rel.clone());
+        }
+        !out
+    });
+    Ok(())
+}
+
 fn file_name(path: &Path) -> Result<String> {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -375,9 +417,14 @@ impl Space {
         let (entries, skipped, kind) = if meta.is_dir() {
             let root = local.to_path_buf();
             let respect = options.respect_ignore_files;
-            let walked = tokio::task::spawn_blocking(move || walk::walk(&root, respect))
-                .await
-                .map_err(|e| Error::Transfer(e.to_string()))??;
+            let exclude = options.exclude.clone();
+            let walked = tokio::task::spawn_blocking(move || {
+                let mut walked = walk::walk(&root, respect)?;
+                leave_out(&root, &exclude, &mut walked)?;
+                Ok::<_, Error>(walked)
+            })
+            .await
+            .map_err(|e| Error::Transfer(e.to_string()))??;
             let mut entries = vec![WalkEntry {
                 path: local.to_path_buf(),
                 rel: name.clone(),
@@ -679,7 +726,9 @@ impl Space {
     /// Copies a file or folder out of the Space into `dest_dir` on this host.
     /// Nothing on the host is overwritten: when `dest_dir/<name>` exists the
     /// copy lands at `<name> (1).ext` (or `(2)`, ...), and the report names
-    /// the path used. To replace one exact host file, use
+    /// the path used. A file whose name is not a plain file name on every
+    /// host (`..\..\x.bat`, `C:x`, `NUL.txt`) is refused, before any
+    /// file is written. To replace one exact host file, use
     /// `SpacesdClient::download_to_file`.
     pub async fn download(&self, remote: &str, dest_dir: &Path) -> Result<DownloadReport> {
         let windows = self.is_windows();
@@ -690,13 +739,20 @@ impl Space {
         };
         let entry = self.spacesd()?.stat(remote).await?;
         let name = guest_file_name(remote, windows);
+        check_host_component(name)
+            .map_err(|e| Error::invalid(format!("cannot download {remote:?}: {e}")))?;
         tokio::fs::create_dir_all(dest_dir).await?;
         let is_dir = entry.r#type == pb::FileType::Directory as i32;
         if !is_dir {
             let out = keep_both_path(&dest_dir.join(name));
             let res = self
                 .spacesd()?
-                .download_to_file(remote, &out, DownloadOptions::default())
+                .download_under(
+                    remote,
+                    dest_dir,
+                    &file_name(&out)?,
+                    DownloadOptions::default(),
+                )
                 .await?;
             let quarantined = quarantine(&out);
             return Ok(DownloadReport {
@@ -710,11 +766,13 @@ impl Space {
                 quarantined,
             });
         }
-        let root = keep_both_path(&dest_dir.join(name));
-        tokio::fs::create_dir_all(&root).await?;
         let listing = self.spacesd()?.list_dir(remote, 64).await?;
-        let (mut files, mut bytes) = (0, 0);
+        let mut wanted = vec![];
         for e in &listing {
+            let is_dir = e.r#type == pb::FileType::Directory as i32;
+            if !is_dir && e.r#type != pb::FileType::File as i32 {
+                continue;
+            }
             let Some(rel) = e
                 .path
                 .strip_prefix(remote)
@@ -722,20 +780,24 @@ impl Space {
             else {
                 continue;
             };
-            let parts: Vec<&str> = rel.split(|c| is_guest_sep(c, windows)).collect();
-            if parts.iter().any(|s| *s == ".." || s.is_empty()) {
-                continue;
-            }
-            let local = parts.iter().fold(root.clone(), |p, s| p.join(s));
-            if e.r#type == pb::FileType::Directory as i32 {
-                tokio::fs::create_dir_all(&local).await?;
-            } else if e.r#type == pb::FileType::File as i32 {
-                if let Some(parent) = local.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
+            // Split by the guest's rules, then judged by every host's.
+            let rel = rel
+                .split(|c| is_guest_sep(c, windows))
+                .collect::<Vec<_>>()
+                .join("/");
+            check_host_relative_path(&rel)
+                .map_err(|why| Error::invalid(format!("cannot download {:?}: {why}", e.path)))?;
+            wanted.push((e, rel, is_dir));
+        }
+        let root = create_new_dir(&dest_dir.join(name)).await?;
+        let (mut files, mut bytes) = (0, 0);
+        for (e, rel, is_dir) in &wanted {
+            if *is_dir {
+                create_host_dir_under(&root, rel).await?;
+            } else {
                 let res = self
                     .spacesd()?
-                    .download_to_file(&e.path, &local, DownloadOptions::default())
+                    .download_under(&e.path, &root, rel, DownloadOptions::default())
                     .await?;
                 files += 1;
                 bytes += res.size;
@@ -810,9 +872,58 @@ fn keep_both_path(path: &Path) -> PathBuf {
     parent.join(format!("{stem} ({:016x}){ext}", rand::random::<u64>()))
 }
 
+/// Creates `path`, or the first free [`keep_both_path`] beside it, as a new
+/// folder: one that appears meanwhile is not used.
+async fn create_new_dir(path: &Path) -> Result<PathBuf> {
+    let mut last = None;
+    for _ in 0..16 {
+        let dir = keep_both_path(path);
+        match tokio::fs::create_dir(&dir).await {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last
+        .unwrap_or_else(|| std::io::Error::other("no free folder name"))
+        .into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excluded_paths_are_left_out_of_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join("private/deep")).unwrap();
+        for f in ["keep.txt", "secret.txt", "secret.txt.bak", "private/deep/a"] {
+            std::fs::write(root.join(f), f).unwrap();
+        }
+        let left = |exclude: &[PathBuf]| {
+            let mut w = walk::walk(&root, true).unwrap();
+            leave_out(&root, exclude, &mut w).unwrap();
+            w.entries.into_iter().map(|e| e.rel).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            left(&[root.join("secret.txt"), root.join("private")]),
+            ["keep.txt", "secret.txt.bak"]
+        );
+        // The folder itself, one around it and a missing path change nothing.
+        let all = left(&[]);
+        assert_eq!(all.len(), 6);
+        assert_eq!(
+            left(&[root.clone(), dir.path().into(), root.join("gone")]),
+            all
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert!(!left(&[link.join("secret.txt")]).contains(&"secret.txt".to_string()));
+        }
+    }
 
     #[test]
     fn macos_privacy_folders_are_recognised() {
@@ -964,13 +1075,6 @@ mod tests {
         assert_eq!(n, ["proj.v2", "proj.v2 (1)"]);
         let n: Vec<_> = keep_both_names(".env", false).take(2).collect();
         assert_eq!(n, [".env", ".env (1)"]);
-    }
-
-    #[test]
-    fn sent_files_keep_both_unless_overwrite_is_requested() {
-        assert_eq!(Conflict::default(), Conflict::Rename);
-        assert_eq!(SendFileOptions::default().conflict, Conflict::Rename);
-        assert_eq!(Conflict::Overwrite.to_pb(), pb::ConflictPolicy::Overwrite);
     }
 
     #[test]

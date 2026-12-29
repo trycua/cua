@@ -31,6 +31,10 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 /// oversize audio packets are far smaller).
 pub const MAX_STREAM_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Reliable-stream messages read ahead of the consumer. Past this the stream
+/// is left unread, so QUIC flow control holds the sender back.
+const MAX_READ_AHEAD_MESSAGES: usize = 16;
+
 /// Write one length-delimited message.
 pub async fn write_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -51,10 +55,8 @@ pub async fn write_message<W: AsyncWrite + Unpin>(
 pub async fn read_message<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let length = match reader.read_u32().await {
-        Ok(length) => length as usize,
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(length) = crate::read_length(reader).await? else {
+        return Ok(None);
     };
     if length > MAX_STREAM_MESSAGE_BYTES {
         return Err(std::io::Error::new(
@@ -202,7 +204,7 @@ pub struct MediaQuic {
     _endpoint: quinn::Endpoint,
     connection: quinn::Connection,
     send: quinn::SendStream,
-    reliable: tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+    reliable: tokio::sync::mpsc::Receiver<Option<Vec<u8>>>,
     reassembler: crate::VideoDatagramReassembler,
     pending: VecDeque<Vec<u8>>,
 }
@@ -251,12 +253,12 @@ impl MediaQuic {
         write_message(&mut send, ticket.as_bytes())
             .await
             .map_err(|error| error.to_string())?;
-        let (sender, reliable) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, reliable) = tokio::sync::mpsc::channel(MAX_READ_AHEAD_MESSAGES);
         tokio::spawn(async move {
             loop {
                 let message = read_message(&mut receive).await.ok().flatten();
                 let end = message.is_none();
-                if sender.send(message).is_err() || end {
+                if sender.send(message).await.is_err() || end {
                     return;
                 }
             }
@@ -343,6 +345,14 @@ impl MediaQuic {
             }
             _ => None,
         }
+    }
+}
+
+/// The reader task holds the receive stream, which keeps the connection (and
+/// its keep-alives) running until something closes it.
+impl Drop for MediaQuic {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -440,5 +450,78 @@ mod tests {
         assert_eq!(parse_sha256(&pin).unwrap().len(), 32);
         assert!(parse_sha256("abc").is_none());
         assert!(parse_sha256(&"zz".repeat(32)).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_message_cut_inside_its_length_is_not_a_clean_end() {
+        let mut cut: &[u8] = &[0, 0, 1];
+        assert_eq!(
+            read_message(&mut cut).await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    /// A loopback listener and one attached client.
+    async fn attached() -> (quinn::Connection, quinn::SendStream, MediaQuic) {
+        let identity = QuicIdentity::generate().unwrap();
+        let endpoint = quinn::Endpoint::server(
+            identity.server_config().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let port = endpoint.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let (send, mut receive) = connection.accept_bi().await.unwrap();
+            read_message(&mut receive).await.unwrap().unwrap();
+            (connection, send)
+        });
+        let client = MediaQuic::connect(
+            "127.0.0.1",
+            port,
+            &identity.certificate_sha256(),
+            "ticket",
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let (connection, send) = server.await.unwrap();
+        (connection, send, client)
+    }
+
+    #[tokio::test]
+    async fn dropping_the_client_ends_the_connection() {
+        let (connection, _send, client) = attached().await;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), connection.closed())
+            .await
+            .expect("a dropped client must not keep the connection alive");
+    }
+
+    #[tokio::test]
+    async fn an_unread_reliable_stream_pushes_back_on_the_server() {
+        const MESSAGES: usize = 100;
+        let (_connection, mut send, mut client) = attached().await;
+        let mut message = vec![b' '; 1024 * 1024];
+        message[0] = b'{';
+        let writer = tokio::spawn(async move {
+            for _ in 0..MESSAGES {
+                write_message(&mut send, &message).await.unwrap();
+            }
+            send
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !writer.is_finished(),
+            "the client buffered 100 MiB nobody asked for"
+        );
+        for _ in 0..MESSAGES {
+            let item = tokio::time::timeout(Duration::from_secs(10), client.next())
+                .await
+                .expect("reading resumes the stream")
+                .unwrap();
+            assert!(matches!(item, QuicItem::Text(text) if text.len() == 1024 * 1024));
+        }
+        writer.await.unwrap();
     }
 }

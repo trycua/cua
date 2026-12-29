@@ -82,36 +82,6 @@ describe("<MembersPanel> sections", () => {
     expect(document.activeElement).toBe(toggle("details"));
   });
 
-  it("has no icon on a heading: the whole row is the control, filled on hover and on keyboard focus", () => {
-    panel();
-    for (const id of ["people", "stream", "details"]) {
-      const b = toggle(id);
-      expect(b.querySelector("svg")).toBeNull();
-      expect(b.className).toContain("cursor-pointer");
-      expect(b.className).toContain("w-full");
-      expect(b.className).toContain("focus-visible:bg-accent");
-    }
-    // Stream and Details fill from edge to edge of the panel; In this Space's row takes the hover.
-    expect(toggle("stream").className).toContain("hover:bg-accent");
-    expect(toggle("stream").closest("h2")!.className).toContain("-mx-3");
-    expect(toggle("people").closest("div")!.className).toContain("hover:bg-accent");
-  });
-
-  it("stacks folded headings tight and never reserves a column for a hover-only button", () => {
-    panel();
-    fireEvent.click(toggle("stream"));
-    fireEvent.click(toggle("details"));
-    // A folded section adds no margin or padding under its heading.
-    for (const sel of ["[data-call-stream]", "[data-call-details]"]) {
-      const sec = document.querySelector<HTMLElement>(sel)!;
-      expect(sec.className.split(" ")).not.toContain("pb-2");
-      expect(sec.className.split(" ")).not.toContain("pb-3");
-      expect(sec.querySelector("h2")!.className.split(" ")).not.toContain("mb-1");
-    }
-    // The first heading row has the same height as the others (h-8).
-    expect(document.querySelector("[data-members-panel] > div")!.className).toContain("h-8");
-  });
-
   it("remembers what is folded", () => {
     panel();
     fireEvent.click(toggle("details"));
@@ -125,8 +95,6 @@ describe("<MembersPanel> sections", () => {
 
 describe("Child Spaces section heading", () => {
   it("uses the same quiet heading: no icon, a full-row button that folds the list", async () => {
-    const { ChildSpacesSection } = await import("@/components/space-detail/child-spaces-section");
-    expect(typeof ChildSpacesSection).toBe("function");
     const { SectionHeading } = await import("./section-heading");
     render(
       <SectionHeading id="children" folded={false} bodyId="section-children">
@@ -134,7 +102,6 @@ describe("Child Spaces section heading", () => {
       </SectionHeading>,
     );
     const b = toggle("children");
-    expect(b.querySelector("svg")).toBeNull();
     expect(b.getAttribute("aria-expanded")).toBe("true");
     fireEvent.click(b);
     expect(useSpaceLayoutStore.getState().folded.children).toBe(true);

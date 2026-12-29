@@ -8,11 +8,11 @@ on:
       - "libs/cua-driver/rust/Cargo.toml"
       - "libs/cua-driver/rust/Cargo.lock"
       - "libs/cua-driver/rust/crates/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver-live/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
       - "libs/cua-driver/rust/crates/cua-driver-testkit/**"
       - "libs/cua-driver/rust/crates/cua-driver-e2e/**"
-      - "libs/cua-driver/rust/crates/cua-cursor-motion/**"
       - "libs/cua-driver/rust/crates/cursor-overlay/**"
       - "libs/cua-driver/rust/crates/platform-windows/**"
       - "libs/cua-driver/rust/crates/cua-driver-uia/**"
@@ -26,11 +26,11 @@ on:
       - "libs/cua-driver/rust/Cargo.toml"
       - "libs/cua-driver/rust/Cargo.lock"
       - "libs/cua-driver/rust/crates/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver-live/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
       - "libs/cua-driver/rust/crates/cua-driver-testkit/**"
       - "libs/cua-driver/rust/crates/cua-driver-e2e/**"
-      - "libs/cua-driver/rust/crates/cua-cursor-motion/**"
       - "libs/cua-driver/rust/crates/cursor-overlay/**"
       - "libs/cua-driver/rust/crates/platform-windows/**"
       - "libs/cua-driver/rust/crates/cua-driver-uia/**"
@@ -89,11 +89,15 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.proxy_idle_seconds > 1 && 90 || 60 }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: windows-unit
+          # All three shards compile the same targets before splitting tests.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - name: Record Windows runner session
         id: runner-session
         shell: pwsh
@@ -105,7 +109,7 @@ jobs:
         working-directory: libs/cua-driver/rust
         # Compile every Rust target without executing desktop-dependent integration
         # tests; interactive behavior belongs in e2e-rust-windows.yml.
-        run: cargo test -p cua-driver -p cua-driver-e2e -p cua-driver-core -p cua-driver-sdk -p cua-driver-testkit -p cursor-overlay -p cursor-theme-cli -p platform-windows -p cua-driver-uia --all-targets --no-run --locked
+        run: cargo test -p cua-driver -p cua-driver-live -p cua-driver-e2e -p cua-driver-core -p cua-driver-sdk -p cua-driver-testkit -p cursor-overlay -p platform-windows -p cua-driver-uia --all-targets --no-run --locked
       - name: Run complete desktop-independent core tests
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
@@ -120,27 +124,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "driver state isolation tests failed with exit $LASTEXITCODE" }
           cargo test -p cua-driver --test permission_policy_startup_test --locked
           if ($LASTEXITCODE -ne 0) { throw "startup authorization contract tests failed with exit $LASTEXITCODE" }
-      - name: Run extension manager security regressions
+      - name: Run perception install and CLI tests
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
         run: |
-          $tests = @(
-            "extension_manager::tests::hardens_a_precreated_extension_root_with_a_broad_acl",
-            "extension_manager::tests::acl_hardening_reopens_directory_and_file_handles",
-            "extension_manager::tests::recursive_acl_hardening_removes_package_access_from_staged_tree",
-            "extension_manager::tests::recursive_acl_hardening_reasserts_root_after_descendant_walk",
-            "extension_manager::tests::staged_install_verification_survives_acl_drift_during_recursive_hardening",
-            "extension_manager::tests::post_hook_acl_grant_is_removed_before_staged_version_is_placed",
-            "extension_manager::tests::health_hook_acl_grant_is_removed_before_status_returns_healthy",
-            "extension_manager::tests::acl_identity_check_rejects_a_different_object",
-            "extension_manager::tests::rejects_windows_junctions_and_broad_acl_entries"
-          )
-          foreach ($test in $tests) {
-            cargo test -p cua-driver --bin cua-driver $test --locked -- --exact
-            if ($LASTEXITCODE -ne 0) { throw "Extension manager security regression $test failed with exit $LASTEXITCODE" }
-          }
+          cargo test -p cua-driver --bin cua-driver perception --locked
+          if ($LASTEXITCODE -ne 0) { throw "perception install tests failed with exit $LASTEXITCODE" }
+          cargo test -p cua-driver --test perception_cli_test --locked
+          if ($LASTEXITCODE -ne 0) { throw "perception CLI tests failed with exit $LASTEXITCODE" }
       # Run the whole inline suite so new platform-windows test modules cannot
-      # be silently left out by a hand-maintained module filter list.
+      # be silently left out by a hand-maintained module filter list. Also run
+      # `mta_lifetime` in its own test binary so it observes an unpinned MTA first.
       - name: Run platform-windows unit tests
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
@@ -148,19 +142,31 @@ jobs:
           # The hosted runner's clipboard is disposable; opt in to the native
           # clipboard round trip that would clobber a developer's clipboard.
           CUA_TEST_ALLOW_CLIPBOARD: "1"
-        run: cargo test --locked -p platform-windows --lib
+        run: cargo test --locked -p platform-windows --lib --test mta_lifetime
       - name: Prove list_windows does not wait on a hung window
         if: matrix.shard == 1 && steps.runner-session.outputs.session_id != '0'
         working-directory: libs/cua-driver/rust
         run: cargo test --locked -p platform-windows --lib win32::windows::hung_window_tests::list_windows_does_not_wait_on_a_hung_window -- --ignored --exact --nocapture
+      - name: Prove desktop video frames span every monitor with the pointer
+        if: matrix.shard == 1 && steps.runner-session.outputs.session_id != '0'
+        working-directory: libs/cua-driver/rust
+        run: cargo test --locked -p platform-windows --lib capture::video_frame_tests::live_video_frame_spans_every_monitor_and_shows_the_pointer -- --ignored --exact --nocapture
+      - name: Prove UIA health probe ignores hung hidden windows
+        if: matrix.shard == 1 && steps.runner-session.outputs.session_id != '0'
+        working-directory: libs/cua-driver/rust
+        run: cargo test --locked -p platform-windows --lib uia::windows_enum::tests::probe_ignores_hung_hidden_top_level_windows -- --ignored --exact --nocapture
       - name: Prove foreground text reaches a target that was busy when activated
         if: matrix.shard == 1 && steps.runner-session.outputs.session_id != '0'
         working-directory: libs/cua-driver/rust
         run: cargo test --locked -p platform-windows --lib input::keyboard::busy_target_activation_tests -- --ignored --nocapture --test-threads=1
-      - name: Run MCP proxy lifecycle regressions
+      - name: Prove punctuation chords resolve on real keyboard layouts
+        if: matrix.shard == 1 && steps.runner-session.outputs.session_id != '0'
+        working-directory: libs/cua-driver/rust
+        run: cargo test --locked -p platform-windows --lib input::keyboard::punctuation_chord_layout_tests -- --ignored --nocapture --test-threads=1
+      - name: Run MCP live surface and relay tests
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust
-        run: "cargo test -p cua-driver --bin cua-driver proxy::tests:: --locked"
+        run: cargo test -p cua-driver-live --locked
       # The whole binary suite, so a new test module there is never left out.
       - name: Run cua-driver binary unit tests
         if: matrix.shard == 1
@@ -190,14 +196,7 @@ jobs:
       - name: Run cross-platform cursor renderer unit tests
         if: matrix.shard == 2
         working-directory: libs/cua-driver/rust
-        run: |
-          cargo test -p cursor-overlay --lib --locked
-          if ($LASTEXITCODE -ne 0) { throw "cursor renderer tests failed with exit $LASTEXITCODE" }
-          cargo test -p cursor-theme-cli --locked
-          if ($LASTEXITCODE -ne 0) { throw "cursor theme compiler tests failed with exit $LASTEXITCODE" }
-      - name: Validate Windows Computer History uninstall ordering
-        if: matrix.shard == 3
-        run: .\libs\cua-driver\scripts\tests\uninstall-windows-history-regression.ps1
+        run: cargo test -p cursor-overlay --lib --locked
       - name: Run autostart registration and self-elevation tests
         if: matrix.shard == 2
         # The elevation tests drive the shipped PowerShell against a stubbed
@@ -231,7 +230,7 @@ jobs:
         run: |
           cargo test -p cua-driver --bin cua-driver --locked | Tee-Object -Variable unitLog
           if ($LASTEXITCODE -ne 0) { throw "cua-driver unit tests failed with exit $LASTEXITCODE" }
-          if (-not ($unitLog -match 'pipe_shutdown_tests::shutdown_drains_open_connections_and_releases_proxy_sessions \.\.\. ok')) { throw "cua-driver unit tests did not run the pipe shutdown drain test" }
+          if (-not ($unitLog -match 'pipe_shutdown_tests::shutdown_drains_open_control_connections \.\.\. ok')) { throw "cua-driver unit tests did not run the pipe shutdown drain test" }
       - name: Run transport-independent authorization and SDK tests
         if: matrix.shard == 3
         working-directory: libs/cua-driver/rust
@@ -288,8 +287,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy
       - uses: ./.github/actions/rust-cache
         with:

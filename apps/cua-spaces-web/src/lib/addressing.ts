@@ -18,6 +18,7 @@
 
 import { create } from "zustand";
 
+import { accountStore } from "./account-storage";
 import { addLeadingMention, EVERYONE, mentionedHandles } from "./mentions";
 
 /** What the page keeps about a Space's addressee. */
@@ -94,37 +95,27 @@ export function resolveAddressing(i: ResolveInput): { text: string; addressee: A
 
 /* ---- Kept per Space ------------------------------------------------------------------- */
 
-const KEY = "cua.thread.addressing";
-const load = (): Record<string, AddressState> => {
-  try {
-    const raw = globalThis.localStorage?.getItem(KEY);
-    const all = raw ? (JSON.parse(raw) as Record<string, Partial<AddressState>>) : {};
-    return Object.fromEntries(
-      Object.entries(all).map(([id, s]) => [
-        id,
-        {
-          pinned: Array.isArray(s.pinned) ? s.pinned.filter((h) => typeof h === "string") : [],
-          last: typeof s.last === "string" ? s.last : null,
-          off: s.off === true,
-          told: s.told === true,
-        },
-      ]),
-    );
-  } catch {
-    return {};
-  }
-};
+type BySpace = Record<string, AddressState>;
 
-export const useAddressing = create<{ bySpace: Record<string, AddressState> }>(() => ({ bySpace: load() }));
-useAddressing.subscribe((s) => {
-  try {
-    globalThis.localStorage?.setItem(KEY, JSON.stringify(s.bySpace));
-  } catch {
-    // Not kept past this session.
-  }
-});
+const store = accountStore<BySpace>("cua.thread.addressing", (stored) =>
+  Object.fromEntries(
+    Object.entries((stored ?? {}) as Record<string, Partial<AddressState>>).map(([id, s]) => [
+      id,
+      {
+        pinned: Array.isArray(s.pinned) ? s.pinned.filter((h) => typeof h === "string") : [],
+        last: typeof s.last === "string" ? s.last : null,
+        off: s.off === true,
+        told: s.told === true,
+      },
+    ]),
+  ),
+);
 
-export const setAddress = (spaceId: string, next: AddressState): void => useAddressing.setState((s) => ({ bySpace: { ...s.bySpace, [spaceId]: next } }));
+/** The account's entry, as the views read it. */
+export const useAddressing = create<{ bySpace: BySpace }>(() => ({ bySpace: store.get() }));
+store.subscribe(() => useAddressing.setState({ bySpace: store.get() }));
+
+export const setAddress = (spaceId: string, next: AddressState): void => store.update((all) => ({ ...all, [spaceId]: next }));
 
 /** Pins `handle` (a Reply), replacing whatever was pinned. */
 export function pinAgent(spaceId: string, handle: string): void {
@@ -142,5 +133,5 @@ export function unpinAgent(spaceId: string, handle: string, source: AddressSourc
 
 /** Tests start clean. */
 export function resetAddressing(): void {
-  useAddressing.setState({ bySpace: {} });
+  store.update(() => ({}));
 }

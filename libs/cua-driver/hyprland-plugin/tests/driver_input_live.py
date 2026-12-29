@@ -51,7 +51,7 @@ class MCP:
         self.process = subprocess.Popen(
             # The service must already be started with unrestricted permission
             # mode and --dangerously-bypass-approvals; the MCP proxy cannot set it.
-            [str(args.driver), "mcp", "--socket", str(args.driver_socket)],
+            [str(args.driver), "mcp", "--legacy-mcp", "--socket", str(args.driver_socket)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
             text=True, bufsize=1)
         self.counter = 0
@@ -156,7 +156,7 @@ def run(args):
         actions = [
             ("click", {"x": 200, "y": 300}),
             ("press_key", {"key": "a"}),
-            ("hotkey", {"keys": ["shift", "b"]}),
+            ("press_key", {"key": "b", "modifiers": ["shift"]}),
             ("scroll", {"x": 200, "y": 300, "direction": "down", "amount": 3}),
             ("drag", {"from_x": 200, "from_y": 300, "to_x": 350, "to_y": 320, "duration_ms": 500}),
         ]

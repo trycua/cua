@@ -1498,8 +1498,8 @@ async fn driver_passthrough_and_mcp() {
         let r = c
             .driver()
             .call_tool(CallToolRequest {
-                name: "get_screen_size".into(),
-                arguments_json: String::new(),
+                name: "get_desktop_state".into(),
+                arguments_json: r#"{"metadata_only":"display"}"#.into(),
                 timeout: None,
             })
             .await

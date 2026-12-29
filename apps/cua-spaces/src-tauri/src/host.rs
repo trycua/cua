@@ -226,14 +226,31 @@ impl OnboardingStore {
 
     /// The first run finished.
     pub fn completed(&self) -> bool {
-        self.load().completed
+        self.state().completed
     }
 
-    fn load(&self) -> StoredOnboarding {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// What is saved. Only a missing file is a first run that has not
+    /// happened; one that cannot be read or parsed is an error.
+    fn load(&self) -> Result<StoredOnboarding, String> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+            Err(e) => return Err(format!("{}: {e}", self.path.display())),
+        };
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
+    /// [`Self::load`] for display. The file is only ever written when the
+    /// first run finishes, so a damaged one still says it did: the user is
+    /// not sent through it again, and which mode they chose is unknown.
+    fn state(&self) -> StoredOnboarding {
+        self.load().unwrap_or_else(|error| {
+            tracing::warn!(%error, "the saved first run is damaged");
+            StoredOnboarding {
+                completed: true,
+                mode: None,
+            }
+        })
     }
 
     /// Settings, About, "Reset & Show": the saved first run is forgotten, so it
@@ -247,16 +264,19 @@ impl OnboardingStore {
         }
     }
 
+    /// Saves the choice, replacing the file in one step. A damaged file is
+    /// left as it is; [`Self::reset`] removes it.
     pub fn complete(&self, mode: OnboardingMode) -> Result<(), String> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
+        self.load().map_err(|e| {
+            format!("the saved first run is damaged and was left as it is (Settings, About, Reset & Show starts over): {e}")
+        })?;
         let body = serde_json::to_vec_pretty(&StoredOnboarding {
             completed: true,
             mode: Some(mode),
         })
         .map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, body).map_err(|e| format!("{}: {e}", self.path.display()))
+        cua_daemon::write_private(&self.path, &body)
+            .map_err(|e| format!("{}: {e}", self.path.display()))
     }
 }
 
@@ -369,7 +389,7 @@ impl HostCommands {
     }
 
     pub fn onboarding_state(&self) -> OnboardingState {
-        let stored = self.onboarding.load();
+        let stored = self.onboarding.state();
         OnboardingState {
             completed: stored.completed,
             mode: stored.mode,
@@ -459,7 +479,8 @@ pub fn open_settings_url(url: &str) -> Result<(), String> {
     };
     #[cfg(target_os = "windows")]
     let mut command = {
-        let mut c = std::process::Command::new("cmd");
+        let cmd = cua_spaces_app_core::installer::windows_system_program("cmd.exe")?;
+        let mut c = std::process::Command::new(cmd);
         c.args(["/C", "start", "", url]);
         c
     };
@@ -512,6 +533,65 @@ mod tests {
             parse_install_mode("# comment\nclient"),
             Some(OnboardingMode::Client)
         );
+    }
+
+    #[test]
+    fn a_damaged_first_run_file_is_reported_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OnboardingStore::in_dir(dir.path());
+        for bytes in [
+            &b""[..],
+            b"{\"completed\": tr",
+            b"\xff\xfe",
+            b"{\"completed\": true, \"mode\": \"other\"}",
+        ] {
+            std::fs::write(store.path(), bytes).unwrap();
+            assert!(store.load().is_err());
+            // It was written when the first run finished: not asked again.
+            assert!(store.completed());
+            let e = store.complete(OnboardingMode::Host).unwrap_err();
+            assert!(e.contains("onboarding.json"), "{e}");
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+        }
+        // The way out is the reset the message names.
+        store.reset().unwrap();
+        assert!(!store.completed());
+        store.complete(OnboardingMode::Host).unwrap();
+        assert_eq!(store.load().unwrap().mode, Some(OnboardingMode::Host));
+    }
+
+    #[test]
+    fn an_unreadable_first_run_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OnboardingStore::in_dir(dir.path());
+        std::fs::create_dir(store.path()).unwrap();
+        assert!(store.load().is_err());
+        assert!(store.complete(OnboardingMode::Client).is_err());
+        assert!(store.path().is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_run_file_is_replaced_whole_and_private() {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = OnboardingStore::in_dir(dir.path());
+        store.complete(OnboardingMode::Client).unwrap();
+        let old = std::fs::read(store.path()).unwrap();
+        // Replaced, not truncated: a reader of the old file still has it.
+        let mut reader = std::fs::File::open(store.path()).unwrap();
+        store.complete(OnboardingMode::Host).unwrap();
+        let mut seen = Vec::new();
+        reader.read_to_end(&mut seen).unwrap();
+        assert_eq!(seen, old);
+        assert_eq!(store.load().unwrap().mode, Some(OnboardingMode::Host));
+        let mode = std::fs::metadata(store.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

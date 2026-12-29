@@ -6,12 +6,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use cua_driver_contract::{
-    ParseVisualRegionsInput, ParseVisualRegionsOutput, ToolInput, VisualActionCoordinateSpace,
+    ParseVisualRegionsInput, ParseVisualRegionsOutput, VisualActionCoordinateSpace,
     VisualCaptureProvenance, VisualCaptureSource, VisualParseError, VisualParseErrorCode,
     VisualParseTiming, VisualParserMetadata, VisualRegion, VisualRegionBounds, VisualRegionKind,
     VisualScreenshotReference, VISUAL_REGIONS_SCHEMA,
@@ -21,99 +20,27 @@ use crate::capture_registry::{CaptureLookupError, PerceptionCapture};
 use crate::capture_runtime::{CaptureBinding, CaptureService, CaptureTarget};
 use crate::perception_client::{error, PerceptionCancellation, PerceptionClientHandle};
 use crate::protocol::ToolResult;
-use crate::tool::{Tool, ToolDef, ToolRegistry};
-use crate::tool_args::parse_typed_projection;
 
 pub type CaptureBindingResolver =
     Arc<dyn Fn(&Value) -> Result<CaptureBinding, VisualParseError> + Send + Sync + 'static>;
 
-pub fn register_perception_tool(
-    registry: &mut ToolRegistry,
-    client: impl Into<PerceptionClientHandle>,
-    resolve_binding: CaptureBindingResolver,
-) {
-    let client = client.into();
-    let shutdown_client = client.clone();
-    registry.retain_session_end_hook(crate::session::register_scoped_session_end_hook(
-        move |_| shutdown_client.shutdown_now(),
-    ));
-    registry.register(Box::new(ParseVisualRegionsTool::new(
-        registry.capture_service(),
-        client,
-        resolve_binding,
-    )));
+pub(crate) struct Perception {
+    pub client: PerceptionClientHandle,
 }
-
-struct ParseVisualRegionsTool {
-    def: ToolDef,
-    captures: Arc<CaptureService>,
-    /// Resolved per request so extension install, update, and removal take
-    /// effect on a running Driver.
-    client: PerceptionClientHandle,
-    resolve_binding: CaptureBindingResolver,
-}
-
-impl ParseVisualRegionsTool {
-    fn new(
-        captures: Arc<CaptureService>,
-        client: impl Into<PerceptionClientHandle>,
-        resolve_binding: CaptureBindingResolver,
-    ) -> Self {
-        let contract = cua_driver_contract::tool_contract(ParseVisualRegionsInput::TOOL_NAME)
-            .expect("parse_visual_regions has a canonical contract");
-        Self {
-            def: ToolDef::from_contract(&contract),
-            captures,
-            client: client.into(),
-            resolve_binding,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for ParseVisualRegionsTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
+impl Perception {
+    pub(crate) async fn list_description_note(&self) -> Option<String> {
+        // `current` re-verifies off the async executor only when the install
+        // fingerprint changed, so listing stays cheap and an install shows up
+        // on the next list without a restart.
+        (!self.client.current().await.is_available()).then(|| NOT_INSTALLED_LIST_NOTE.to_owned())
     }
 
-    async fn protected_resource_scope(
+    pub(crate) async fn invoke(
         &self,
-        _adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
-        let binding = (self.resolve_binding)(args).map_err(|error| error.message)?;
-        let capture_id = args
-            .get("capture_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "capture_id is required".to_owned())?;
-        let capture_id = self
-            .captures
-            .parse_capture_id(capture_id)
-            .map_err(|error| error.to_string())?;
-        let capture = self
-            .captures
-            .read_for_perception(capture_id, &binding)
-            .map_err(|error| error.to_string())?;
-        Ok(Some(match capture.target() {
-            CaptureTarget::Window { pid, window_id } => {
-                json!({"pid": pid, "window_id": window_id, "capture_id": capture.id().to_string()})
-            }
-            CaptureTarget::PrimaryDesktop => {
-                json!({"display": "primary", "capture_id": capture.id().to_string()})
-            }
-        }))
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let binding = match (self.resolve_binding)(&args) {
-            Ok(binding) => binding,
-            Err(error) => return tool_error(error),
-        };
-        let mut input: ParseVisualRegionsInput = match parse_typed_projection(&self.def.name, &args)
-        {
-            Ok(input) => input,
-            Err(result) => return result,
-        };
+        captures: &CaptureService,
+        binding: CaptureBinding,
+        mut input: ParseVisualRegionsInput,
+    ) -> ToolResult {
         if let Err(cause) = input.validate() {
             return tool_error(error(
                 VisualParseErrorCode::ArtifactInvalid,
@@ -122,7 +49,7 @@ impl Tool for ParseVisualRegionsTool {
                 Some(cause.to_string()),
             ));
         }
-        let capture_id = match self.captures.parse_capture_id(&input.capture_id) {
+        let capture_id = match captures.parse_capture_id(&input.capture_id) {
             Ok(id) => id,
             Err(cause) => {
                 return tool_error(error(
@@ -134,7 +61,7 @@ impl Tool for ParseVisualRegionsTool {
             }
         };
         input.capture_id = capture_id.to_string();
-        let capture = match self.captures.read_for_perception(capture_id, &binding) {
+        let capture = match captures.read_for_perception(capture_id, &binding) {
             Ok(capture) => capture,
             Err(cause) => return tool_error(map_capture_error(cause)),
         };
@@ -159,8 +86,7 @@ impl Tool for ParseVisualRegionsTool {
             Err(error) => return tool_error(error),
         };
         let structured = serde_json::to_value(&output).expect("visual output serializes");
-        ToolResult::text(format!("Parsed {} visual regions", output.regions.len()))
-            .with_structured(structured)
+        ToolResult::text(format_visual_regions_text(&output)).with_structured(structured)
     }
 }
 
@@ -420,6 +346,10 @@ fn capture_provenance(
             pid: *pid,
             window_id: *window_id,
         },
+        CaptureTarget::BrowserTab { target_id, tab_id } => VisualCaptureSource::BrowserTab {
+            target_id: target_id.clone(),
+            tab_id: tab_id.clone(),
+        },
         CaptureTarget::PrimaryDesktop => VisualCaptureSource::PrimaryDesktop {
             display_id: "primary".into(),
         },
@@ -530,6 +460,18 @@ fn validate_worker_echo(
     Ok(())
 }
 
+/// Put in front of the tool's description while the optional extension is
+/// missing, so an agent reads it before spending turns on calls that cannot
+/// succeed. The tool stays listed and callable.
+const NOT_INSTALLED_LIST_NOTE: &str = "Not available now: the optional cua-perception extension \
+     is not installed, so every call fails with not_installed. Read controls from \
+     get_window_state elements or inspect the screenshot instead.";
+
+/// Recovery detail for a capture the registry no longer holds.
+const CAPTURE_EXPIRED_DETAIL: &str = "Captures are short-lived and a newer capture can replace \
+     an older one. Call get_window_state (or get_desktop_state) again and use the new \
+     capture_id right away.";
+
 fn map_capture_error(cause: CaptureLookupError) -> VisualParseError {
     let code = match cause {
         CaptureLookupError::Unknown | CaptureLookupError::TargetMismatch => {
@@ -538,7 +480,11 @@ fn map_capture_error(cause: CaptureLookupError) -> VisualParseError {
         CaptureLookupError::Expired => VisualParseErrorCode::CaptureExpired,
         CaptureLookupError::GenerationMismatch => VisualParseErrorCode::CaptureGenerationMismatch,
     };
-    error(code, cause.to_string(), false, None)
+    let detail = match cause {
+        CaptureLookupError::Expired => Some(CAPTURE_EXPIRED_DETAIL.to_owned()),
+        other => other.session_hint().map(str::to_owned),
+    };
+    error(code, cause.to_string(), false, detail)
 }
 
 fn invalid_worker_artifact(cause: impl ToString) -> VisualParseError {
@@ -550,6 +496,58 @@ fn invalid_worker_artifact(cause: impl ToString) -> VisualParseError {
     )
 }
 
+/// Text body for `parse_visual_regions`. The count stays first so existing
+/// readers still see it, then `capture_id` and one row per region, because
+/// some MCP hosts only forward `content[].text`.
+fn format_visual_regions_text(output: &ParseVisualRegionsOutput) -> String {
+    let mut text = format!(
+        "Parsed {} visual regions capture_id={}",
+        output.regions.len(),
+        output.capture.capture_id
+    );
+    for region in &output.regions {
+        text.push('\n');
+        text.push_str(&format_region_line(region));
+    }
+    text
+}
+
+fn format_region_line(region: &VisualRegion) -> String {
+    let bounds = region.bounds;
+    let mut line = format!(
+        "- id={} kind={} bounds={},{} {}x{} confidence={}",
+        region.id,
+        region_kind_name(region.kind),
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        format_confidence(region.confidence),
+    );
+    if let Some(text) = &region.text {
+        line.push_str(" text=");
+        line.push_str(&format!("{text:?}"));
+    }
+    if let Some(label) = &region.label {
+        line.push_str(" label=");
+        line.push_str(&format!("{label:?}"));
+    }
+    line
+}
+
+fn region_kind_name(kind: VisualRegionKind) -> &'static str {
+    match kind {
+        VisualRegionKind::Text => "text",
+        VisualRegionKind::Icon => "icon",
+    }
+}
+
+fn format_confidence(confidence: f64) -> String {
+    serde_json::Number::from_f64(confidence)
+        .map(|number| number.to_string())
+        .unwrap_or_else(|| confidence.to_string())
+}
+
 fn tool_error(error: VisualParseError) -> ToolResult {
     let message = error.message.clone();
     ToolResult::error(message)
@@ -558,6 +556,37 @@ fn tool_error(error: VisualParseError) -> ToolResult {
 
 #[cfg(test)]
 mod tests {
+    use crate::wire::Wire;
+    use serde_json::json;
+    struct Fixture(Arc<CaptureService>, Perception, CaptureBindingResolver);
+    impl Fixture {
+        fn new(
+            captures: Arc<CaptureService>,
+            client: impl Into<PerceptionClientHandle>,
+            resolver: CaptureBindingResolver,
+        ) -> Self {
+            Self(
+                captures,
+                Perception {
+                    client: client.into(),
+                },
+                resolver,
+            )
+        }
+        async fn invoke(&self, args: Value) -> ToolResult {
+            let binding = match (self.2)(&args) {
+                Ok(b) => b,
+                Err(e) => return tool_error(e),
+            };
+            let input =
+                match crate::tool_args::parse_typed_projection("parse_visual_regions", &args) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+            self.1.invoke(&self.0, binding, input).await
+        }
+    }
+
     use super::*;
     use crate::capture_registry::{CaptureRegistryConfig, MonotonicClock};
     use crate::capture_runtime::{
@@ -565,9 +594,7 @@ mod tests {
         ScreenshotToActionTransform,
     };
     use crate::image_utils::encode_rgba_to_png;
-    use crate::perception_client::{
-        PerceptionClient, PerceptionClientResolver, ResolutionDeferred,
-    };
+    use crate::perception_client::{PerceptionClient, PerceptionClientResolver};
     use sha2::Digest as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -654,14 +681,20 @@ mod tests {
     async fn absent_extension_returns_stable_not_installed_error() {
         let service = Arc::new(CaptureService::default());
         let (capture_id, binding) = capture(&service);
-        let tool = ParseVisualRegionsTool::new(
+        let tool = Fixture::new(
             service,
             PerceptionClient::unavailable(),
             Arc::new(move |_| Ok(binding.clone())),
         );
         let result = tool.invoke(json!({"capture_id": capture_id})).await;
         assert_eq!(result.is_error, Some(true));
-        assert_eq!(result.structured_content.unwrap()["code"], "not_installed");
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "not_installed");
+        let detail = structured["detail"]
+            .as_str()
+            .expect("not_installed carries recovery guidance");
+        assert!(detail.contains("get_window_state"), "{detail}");
+        assert!(!detail.contains("zoom"), "{detail}");
     }
 
     #[tokio::test]
@@ -669,18 +702,20 @@ mod tests {
         let service = Arc::new(CaptureService::default());
         let (capture_id, _) = capture(&service);
         let resolve_service = service.clone();
-        let tool = ParseVisualRegionsTool::new(
+        let tool = Fixture::new(
             service,
             PerceptionClient::unavailable(),
             Arc::new(move |args| {
-                resolve_service.binding_from_args(args).map_err(|error| {
-                    crate::perception_client::error(
-                        VisualParseErrorCode::CaptureGenerationMismatch,
-                        "capture session binding is unavailable",
-                        false,
-                        Some(error.to_string()),
-                    )
-                })
+                resolve_service
+                    .session_binding(args["_session_id"].as_str())
+                    .map_err(|error| {
+                        crate::perception_client::error(
+                            VisualParseErrorCode::CaptureGenerationMismatch,
+                            "capture session binding is unavailable",
+                            false,
+                            Some(error.to_string()),
+                        )
+                    })
             }),
         );
 
@@ -719,19 +754,21 @@ mod tests {
             .unwrap();
 
         let other_binding = service.current_binding("session-b").unwrap();
-        let cross_session = ParseVisualRegionsTool::new(
+        let cross_session = Fixture::new(
             service.clone(),
             missing_worker.clone(),
             Arc::new(move |_| Ok(other_binding.clone())),
         )
         .invoke(json!({"capture_id": capture_id.clone()}))
         .await;
+        let cross_session = cross_session.structured_content.unwrap();
+        assert_eq!(cross_session["code"], "capture_generation_mismatch");
         assert_eq!(
-            cross_session.structured_content.unwrap()["code"],
-            "capture_generation_mismatch"
+            cross_session["detail"],
+            crate::capture_runtime::CAPTURE_SESSION_HINT
         );
 
-        let malformed = ParseVisualRegionsTool::new(
+        let malformed = Fixture::new(
             service.clone(),
             missing_worker.clone(),
             Arc::new({
@@ -748,7 +785,7 @@ mod tests {
 
         let id = service.parse_capture_id(&capture_id).unwrap();
         service.retire_capture(id, &binding).unwrap();
-        let retired = ParseVisualRegionsTool::new(
+        let retired = Fixture::new(
             service,
             missing_worker,
             Arc::new(move |_| Ok(binding.clone())),
@@ -758,6 +795,59 @@ mod tests {
         assert_eq!(
             retired.structured_content.unwrap()["code"],
             "capture_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_list_says_so_while_the_extension_is_missing_and_stops_when_it_is_installed() {
+        let service = Arc::new(CaptureService::default());
+        let binding = service.current_binding("session-a").unwrap();
+        let resolve: CaptureBindingResolver = Arc::new(move |_| Ok(binding.clone()));
+        let description = |client: PerceptionClient| {
+            let service = service.clone();
+            let resolve = resolve.clone();
+            async move {
+                let tool = Fixture::new(service, client, resolve);
+                let mut registry = Wire::new();
+                registry.register_perception_tool(tool.1.client);
+                registry.tools_list_live().await["tools"][0]["description"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+        {
+            let tool = Fixture::new(
+                service.clone(),
+                PerceptionClient::unavailable(),
+                resolve.clone(),
+            );
+            let mut registry = Wire::new();
+            registry.register_perception_tool(tool.1.client);
+            let static_description = registry.tools_list()["tools"][0]["description"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                !static_description.contains("Not available now"),
+                "inspection and generated docs must not depend on what is installed"
+            );
+        }
+        let missing = description(PerceptionClient::unavailable()).await;
+        assert!(
+            missing.starts_with("Not available now: the optional cua-perception extension"),
+            "{missing}"
+        );
+        let installed =
+            PerceptionClient::new(crate::perception_client::PerceptionWorkerConfig::new(
+                "/definitely/not/a/perception-worker",
+            ))
+            .unwrap();
+        let present = description(installed).await;
+        assert!(!present.contains("Not available now"), "{present}");
+        assert!(
+            missing.ends_with(&present),
+            "the original description is kept whole"
         );
     }
 
@@ -773,15 +863,15 @@ mod tests {
             format!("{:?}", self.installed.lock().unwrap())
         }
 
-        fn resolve(&self) -> Result<PerceptionClient, ResolutionDeferred> {
+        fn resolve(&self) -> PerceptionClient {
             self.resolutions.fetch_add(1, Ordering::SeqCst);
-            Ok(match self.installed.lock().unwrap().as_deref() {
+            match self.installed.lock().unwrap().as_deref() {
                 Some(executable) => PerceptionClient::new(
                     crate::perception_client::PerceptionWorkerConfig::new(executable),
                 )
                 .unwrap(),
                 None => PerceptionClient::unavailable(),
-            })
+            }
         }
     }
 
@@ -793,7 +883,7 @@ mod tests {
             installed: std::sync::Mutex::new(None),
             resolutions: AtomicU64::new(0),
         });
-        let tool = ParseVisualRegionsTool::new(
+        let tool = Fixture::new(
             service,
             PerceptionClientHandle::live(resolver.clone()),
             Arc::new(move |_| Ok(binding.clone())),
@@ -832,6 +922,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn static_listing_and_admission_skip_live_resolver() {
+        use crate::server::ToolProvider as _;
+
+        let resolver = Arc::new(SwitchableResolver {
+            installed: std::sync::Mutex::new(None),
+            resolutions: AtomicU64::new(0),
+        });
+        let mut registry = Wire::new();
+        registry.register_perception_tool(PerceptionClientHandle::live(resolver.clone()));
+
+        let static_desc = registry.tools_list()["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!static_desc.contains("Not available now"), "{static_desc}");
+        assert_eq!(
+            resolver.resolutions.load(Ordering::SeqCst),
+            0,
+            "static tools_list must not query the live perception resolver"
+        );
+
+        let admission_desc = registry.admission_inventory()["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(admission_desc, static_desc);
+        assert_eq!(
+            resolver.resolutions.load(Ordering::SeqCst),
+            0,
+            "Wire::admission_inventory must not trigger blocking live resolution"
+        );
+
+        let live_missing = registry.tools_list_live().await["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            live_missing.starts_with("Not available now:"),
+            "{live_missing}"
+        );
+        assert!(!live_missing.contains("zoom"), "{live_missing}");
+        assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 1);
+
+        let _ = registry.tools_list_live().await;
+        assert_eq!(
+            resolver.resolutions.load(Ordering::SeqCst),
+            1,
+            "repeated live listing reuses the resolved client while fingerprint matches"
+        );
+
+        *resolver.installed.lock().unwrap() = Some("/definitely/not/a/perception-worker".into());
+        let live_installed = registry.tools_list_live().await["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(live_installed, static_desc);
+        assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn expired_capture_fails_at_the_tool_boundary_before_worker_launch() {
         let clock = Arc::new(ManualClock::default());
         let config = CaptureRegistryConfig {
@@ -841,7 +991,7 @@ mod tests {
         let service = Arc::new(CaptureService::with_clock(config, clock.clone()).unwrap());
         let (capture_id, binding) = capture(&service);
         clock.0.store(10, Ordering::SeqCst);
-        let tool = ParseVisualRegionsTool::new(
+        let tool = Fixture::new(
             service,
             PerceptionClient::new(crate::perception_client::PerceptionWorkerConfig::new(
                 "/definitely/not/a/perception-worker",
@@ -850,10 +1000,9 @@ mod tests {
             Arc::new(move |_| Ok(binding.clone())),
         );
         let result = tool.invoke(json!({"capture_id": capture_id})).await;
-        assert_eq!(
-            result.structured_content.unwrap()["code"],
-            "capture_expired"
-        );
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "capture_expired");
+        assert_eq!(structured["detail"], CAPTURE_EXPIRED_DETAIL);
     }
 
     #[cfg(unix)]
@@ -916,7 +1065,7 @@ else:
         )
         .unwrap();
         let action_binding = binding.clone();
-        let tool = ParseVisualRegionsTool::new(
+        let tool = Fixture::new(
             service.clone(),
             client,
             Arc::new(move |_| Ok(binding.clone())),
@@ -928,8 +1077,22 @@ else:
             "worker mapping failed: {:?}",
             result.structured_content
         );
+        let text = match result.content.first() {
+            Some(crate::protocol::Content::Text { text, .. }) => text.clone(),
+            other => panic!("parse_visual_regions text missing: {other:?}"),
+        };
+        assert!(
+            text.starts_with(&format!(
+                "Parsed 1 visual regions capture_id={capture_id}\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("id=one kind=icon bounds=0,0 1x1 confidence=0.9 label=\"icon-class-4\""),
+            "{text}"
+        );
         let output: ParseVisualRegionsOutput =
-            serde_json::from_value(result.structured_content.unwrap()).unwrap();
+            serde_json::from_value(result.structured_content.clone().unwrap()).unwrap();
         assert_eq!(output.regions.len(), 1);
         assert_eq!(output.capture.capture_id, capture_id);
         assert_eq!(output.regions[0].label.as_deref(), Some("icon-class-4"));
@@ -964,7 +1127,7 @@ else:
             })
             .unwrap();
         assert_eq!((admitted.action_x, admitted.action_y), (0.5, 0.5));
-        assert_eq!(admitted.digest.hex(), expected);
+        assert_eq!(admitted.digest().hex(), expected);
         assert_eq!(
             service
                 .admit_action(crate::capture_runtime::CaptureActionRequest {
@@ -1166,5 +1329,103 @@ else:
             output.capture.action_coordinate_space.map_point(1.5, 1.5),
             transform.apply(1.5, 1.5)
         );
+    }
+
+    fn parsed_regions(capture_id: &str, regions: Value) -> ParseVisualRegionsOutput {
+        let digest = "11".repeat(32);
+        let input = ParseVisualRegionsInput {
+            capture_id: capture_id.into(),
+            options: Default::default(),
+        };
+        let provenance = VisualCaptureProvenance {
+            capture_id: capture_id.into(),
+            source: VisualCaptureSource::Window {
+                pid: 10,
+                window_id: 20,
+            },
+            screenshot: VisualScreenshotReference {
+                reference: format!("local-png-sha256:{digest}"),
+                width: 200,
+                height: 100,
+                mime_type: "image/png".into(),
+                sha256: Some(digest.clone()),
+            },
+            action_coordinate_space: VisualActionCoordinateSpace::ScreenshotPixels,
+            captured_at: None,
+        };
+        build_local_output(
+            &input,
+            provenance,
+            json!({
+                "capture_id": capture_id,
+                "image": {"width": 200, "height": 100, "sha256": digest},
+                "coordinate_space": "image_pixels",
+                "runtime": "fixture_only",
+                "identity": {
+                    "extension": {"id": "cua-perception", "version": "0.1.0"},
+                    "backend": "deterministic_fixture",
+                    "fixture_sha256": "22".repeat(32)
+                },
+                "regions": regions
+            }),
+            115,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn parse_text_lists_region_details_and_keeps_structured_fields() {
+        let output = parsed_regions(
+            "cap_00000001",
+            json!([
+                {
+                    "id": "vr_0",
+                    "kind": "text",
+                    "bounds": {"x": 16, "y": 14, "width": 118, "height": 28},
+                    "text": "Calculator",
+                    "label": "title",
+                    "confidence": 0.94
+                },
+                {
+                    "id": "vr_1",
+                    "kind": "icon",
+                    "bounds": {"x": 1, "y": 2, "width": 3, "height": 4},
+                    "text": "say \"hi\"\nnext",
+                    "label": "Ok",
+                    "confidence": 1.0
+                }
+            ]),
+        );
+        let text = format_visual_regions_text(&output);
+        assert_eq!(
+            text,
+            "Parsed 2 visual regions capture_id=cap_00000001\n\
+             - id=vr_0 kind=text bounds=16,14 118x28 confidence=0.94 text=\"Calculator\" label=\"title\"\n\
+             - id=vr_1 kind=icon bounds=1,2 3x4 confidence=1.0 text=\"say \\\"hi\\\"\\nnext\" label=\"Ok\""
+        );
+        let structured = serde_json::to_value(&output).unwrap();
+        assert_eq!(structured["capture"]["capture_id"], "cap_00000001");
+        assert_eq!(structured["regions"].as_array().unwrap().len(), 2);
+        assert_eq!(structured["regions"][0]["id"], "vr_0");
+        assert_eq!(structured["regions"][0]["kind"], "text");
+        assert_eq!(structured["regions"][0]["bounds"]["width"], 118);
+        assert_eq!(structured["regions"][0]["confidence"], 0.94);
+        assert_eq!(structured["regions"][0]["text"], "Calculator");
+        assert_eq!(structured["regions"][0]["label"], "title");
+        assert_eq!(structured["regions"][1]["text"], "say \"hi\"\nnext");
+        assert_eq!(structured["regions"][1]["label"], "Ok");
+    }
+
+    #[test]
+    fn parse_text_keeps_the_count_when_no_regions_were_returned() {
+        let output = parsed_regions("cap_00000001", json!([]));
+        assert_eq!(
+            format_visual_regions_text(&output),
+            "Parsed 0 visual regions capture_id=cap_00000001"
+        );
+        assert!(serde_json::to_value(&output).unwrap()["regions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 }

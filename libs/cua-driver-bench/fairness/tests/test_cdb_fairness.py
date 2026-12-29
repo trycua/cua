@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -351,7 +350,6 @@ class LoopbackSocketSanity(unittest.TestCase):
     def test_primary_ipv4_never_raises(self) -> None:
         with mock.patch.object(fx.socket, "socket", side_effect=OSError):
             self.assertIsNone(fx.primary_ipv4())
-        self.assertIsInstance(socket.AF_INET, int)
 
 
 if __name__ == "__main__":

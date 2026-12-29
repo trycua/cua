@@ -30,7 +30,9 @@
 //   exit           — NSButton terminates the app
 //   save_sheet     — opt-in (CUA_APPKIT_SAVE_SHEET=1): a button that opens an
 //                    NSSavePanel as a sheet on the main window; the label
-//                    records what the panel returned (#3351, #4392)
+//                    records what the panel returned (#3351, #4392). Also
+//                    adds Window > Record Command (ctrl+cmd+J), a menu
+//                    command that stays enabled under the sheet (#10054)
 //   jev_use_tasks  — opt-in (CUA_APPKIT_TASK_STATE=<path>): a labeled Note
 //                    field with a Save button and Small/Medium/Large radio
 //                    buttons, plus an app-owned JSON state file rewritten on
@@ -78,6 +80,8 @@ let kActivationsAID = "lbl-activations"
 let kSelectionStateAID = "lbl-selection-state"
 let kRowHelpGroupAID = "grp-row-help"
 let kRowHelpGroupStateAID = "lbl-group-state"
+let kUnlabeledActionGroupAID = "grp-unlabeled-action"
+let kUnlabeledActionStateAID = "lbl-unlabeled-action-state"
 let kContextButtonAID = "btn-context"
 let kMenuActionAID = "lbl-menu-action"
 let kPopupAID = "pop-team"
@@ -189,6 +193,28 @@ final class HelpOnlyGroupView: NSView {
     override func accessibilityActionNames() -> [NSAccessibility.Action] { [] }
 }
 
+/// A group with no name, value or help whose only action is an app's custom
+/// action: the snapshot must still publish it so the action is reachable by
+/// name or envelope (#7714).
+final class UnlabeledActionGroupView: NSView {
+    var onCustomAction: () -> Void = {}
+
+    private lazy var archiveAction = NSAccessibilityCustomAction(name: "Archive Row", handler: { [weak self] in
+        self?.onCustomAction()
+        return true
+    })
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        [archiveAction]
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+
+    override func accessibilityActionNames() -> [NSAccessibility.Action] { [] }
+}
+
 // MARK: - Controller
 
 final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuItemValidation {
@@ -202,6 +228,8 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     let clickCountLabel = NSTextField(labelWithString: "clicks=0")
     var clicks = 0
     let sliderValueLabel = NSTextField(labelWithString: "slider_value=0")
+    private var sliderStarts = 0
+    private var sliderPeak = 0
     let checkStateLabel = NSTextField(labelWithString: "agreed=false")
     let actsThenErrors = RaisingCheckbox(checkboxWithTitle: "Acts then errors", target: nil, action: nil)
     let errorsOnly = RaisingCheckbox(checkboxWithTitle: "Errors only", target: nil, action: nil)
@@ -220,6 +248,9 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     let rowHelpGroup = HelpfulGroupView()
     let rowHelpGroupStateLabel = NSTextField(labelWithString: "group_pressed=0")
     let helpOnlyGroup = HelpOnlyGroupView()
+    let unlabeledActionGroup = UnlabeledActionGroupView()
+    let unlabeledActionStateLabel = NSTextField(labelWithString: "unlabeled_custom=0")
+    var unlabeledCustomActions = 0
     var rowHelpGroupPresses = 0
     var rowCustomActions = 0
     let menuActionLabel = NSTextField(labelWithString: "menu_action=none")
@@ -228,7 +259,7 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     let scrollOffsetLabel = NSTextField(labelWithString: "scroll_offset=0")
     let accelCountLabel = NSTextField(labelWithString: "accel_fired=0")
     var accelCount = 0
-    var keyMonitor: Any?
+    var inputMonitor: Any?
     // Opt-in jev-use task controls and their app-owned state file.
     let taskStatePath = ProcessInfo.processInfo.environment[kTaskStateEnv]
     let noteField = NSTextField(string: "")
@@ -272,7 +303,6 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         window.setContentSize(contentSize)
         super.init()
         buildContent()
-        installKeyboardMonitor()
         writeTaskState()
     }
 
@@ -366,6 +396,7 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         content.addArrangedSubview(sectionLabel("slider"))
         let slider = NSSlider(value: 0, minValue: 0, maxValue: 100,
                               target: self, action: #selector(onSlider))
+        installInputMonitor(slider: slider)
         slider.setAccessibilityIdentifier(kSliderAID)
         slider.isContinuous = true
         slider.translatesAutoresizingMaskIntoConstraints = false
@@ -439,6 +470,26 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
             helpOnlyGroup.heightAnchor.constraint(equalToConstant: 28),
         ])
         content.addArrangedSubview(groupRow)
+
+        unlabeledActionGroup.setAccessibilityIdentifier(kUnlabeledActionGroupAID)
+        unlabeledActionGroup.translatesAutoresizingMaskIntoConstraints = false
+        unlabeledActionGroup.onCustomAction = { [weak self] in
+            guard let self else { return }
+            self.unlabeledCustomActions += 1
+            self.unlabeledActionStateLabel.stringValue = "unlabeled_custom=\(self.unlabeledCustomActions)"
+        }
+        unlabeledActionStateLabel.setAccessibilityIdentifier(kUnlabeledActionStateAID)
+        unlabeledActionStateLabel.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        let unlabeledRow = NSStackView()
+        unlabeledRow.orientation = .horizontal
+        unlabeledRow.spacing = 12
+        unlabeledRow.addArrangedSubview(unlabeledActionGroup)
+        unlabeledRow.addArrangedSubview(unlabeledActionStateLabel)
+        NSLayoutConstraint.activate([
+            unlabeledActionGroup.widthAnchor.constraint(equalToConstant: 28),
+            unlabeledActionGroup.heightAnchor.constraint(equalToConstant: 28),
+        ])
+        content.addArrangedSubview(unlabeledRow)
 
         // context_menu — NSButton with an attached NSMenu. Right-click opens the
         // native contextual menu; selecting an item updates menu_action=.
@@ -719,14 +770,24 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         content.addArrangedSubview(row)
     }
 
+    @objc private func saveSheetBecameKey(_ notification: Notification) {
+        saveSheetLabel.stringValue = "save_sheet=key"
+    }
+
     @objc private func onSaveSheet() {
         let panel = NSSavePanel()
         panel.directoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         panel.nameFieldStringValue = kSaveSheetDefaultName
         saveSheetLabel.stringValue = "save_sheet=open"
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(saveSheetBecameKey(_:)),
+            name: NSWindow.didBecomeKeyNotification, object: panel)
         panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            NotificationCenter.default.removeObserver(
+                self, name: NSWindow.didBecomeKeyNotification, object: panel)
             let name = panel.url?.lastPathComponent ?? ""
-            self?.saveSheetLabel.stringValue =
+            self.saveSheetLabel.stringValue =
                 response == .OK ? "save_sheet=saved name=\(name)" : "save_sheet=cancelled"
         }
     }
@@ -829,10 +890,17 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         return f
     }
 
-    private func installKeyboardMonitor() {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) {
+    private func installInputMonitor(slider: NSSlider) {
+        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) {
             [weak self] event in
             guard let self else { return event }
+            if event.type == .leftMouseDown {
+                if event.window === self.window,
+                   slider.bounds.contains(slider.convert(event.locationInWindow, from: nil)) {
+                    self.sliderStarts += 1
+                }
+                return event
+            }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let chordFlags: NSEvent.ModifierFlags = [.control, .shift]
             let key = event.charactersIgnoringModifiers?.lowercased()
@@ -849,8 +917,8 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     }
 
     deinit {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
+        if let inputMonitor {
+            NSEvent.removeMonitor(inputMonitor)
         }
     }
 
@@ -883,7 +951,9 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     }
 
     @objc private func onSlider(_ sender: NSSlider) {
-        sliderValueLabel.stringValue = "slider_value=\(Int(sender.doubleValue.rounded()))"
+        let value = Int(sender.doubleValue.rounded())
+        sliderPeak = max(sliderPeak, value)
+        sliderValueLabel.stringValue = "slider_value=\(value) peak=\(sliderPeak) starts=\(sliderStarts)"
     }
 
     @objc private func onCheckbox(_ sender: NSButton) {
@@ -932,6 +1002,10 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
 
     @objc func onArrangeLeft(_ sender: NSMenuItem) {
         menuActionLabel.stringValue = "menu_action=window_arrange_left"
+    }
+
+    @objc func onRecordCommand(_ sender: NSMenuItem) {
+        menuActionLabel.stringValue = "menu_action=window_record_command"
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -1173,6 +1247,16 @@ func installMenuBar(target: HarnessWindowController) {
     arrangeMenu.addItem(leftItem)
     arrangeItem.submenu = arrangeMenu
     windowMenu.addItem(arrangeItem)
+    if ProcessInfo.processInfo.environment[kSaveSheetEnv] == "1" {
+        let recordItem = NSMenuItem(
+            title: "Record Command",
+            action: #selector(HarnessWindowController.onRecordCommand(_:)),
+            keyEquivalent: "j"
+        )
+        recordItem.keyEquivalentModifierMask = [.command, .control]
+        recordItem.target = target
+        windowMenu.addItem(recordItem)
+    }
     windowItem.submenu = windowMenu
     main.addItem(windowItem)
     NSApp.mainMenu = main
@@ -1189,6 +1273,14 @@ final class SingleClickReceiver: NSView {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.systemGreen.cgColor
+        // Pointer movement reaches the view only through a tracking area, the
+        // way a hover-gated control learns that the pointer arrived.
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
@@ -1206,16 +1298,21 @@ final class SingleClickReceiver: NSView {
 
     func record(_ kind: String, _ event: NSEvent) {
         guard let window else { fatalError("receiver has no window") }
-        append([
+        var entry: [String: Any] = [
             "kind": kind,
             "timestamp": event.timestamp,
             "window_id": event.windowNumber,
-            "click_count": event.clickCount,
             "x": event.locationInWindow.x,
             "y": window.frame.height - event.locationInWindow.y
-        ])
+        ]
+        // clickCount raises for events that are not button presses.
+        if event.type != .mouseMoved {
+            entry["click_count"] = event.clickCount
+        }
+        append(entry)
     }
 
+    override func mouseMoved(with event: NSEvent) { record("moved", event) }
     override func mouseDown(with event: NSEvent) { record("down", event) }
     override func mouseUp(with event: NSEvent) { record("up", event) }
     override func otherMouseDown(with event: NSEvent) { record("middle_down", event) }

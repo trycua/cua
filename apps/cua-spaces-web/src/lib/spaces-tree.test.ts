@@ -247,6 +247,19 @@ describe("child Spaces in the tree", () => {
     expect(loop.roots[1]!.children.map((c) => c.name)).toEqual(["Safari check", "Build box", "Release runner", "Build A", "Build B"]);
   });
 
+  it("shows Service stopped for the current computer when its host service is down without marking local Spaces offline", () => {
+    const t = tree({
+      machines: [{ ...THIS_MAC, os: "windows", serviceStopped: true, status: "Service stopped" }, STUDIO, DILLON],
+    });
+    const here = t.roots[0]!;
+    expect(here.online).toBe(false);
+    expect(here.tone).toBe("stopped");
+    expect(here.status).toBe("Service stopped");
+    expect(here.tasks).toBe("1 running");
+    expect(here.children[0]!.status).toBe("Online");
+    expect(here.children[0]!.tasks).toBe("1 running");
+  });
+
   it("is the same tree as before when no Space has a parent", () => {
     expect(withKids({ spaces: SPACES, parents: new Map() })).toEqual(tree());
   });

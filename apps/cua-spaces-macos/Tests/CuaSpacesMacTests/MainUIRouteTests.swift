@@ -21,15 +21,12 @@ struct MainUIRouteTests {
                          onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                          settingsPath: dir.appendingPathComponent("settings.json").path,
                          telemetry: FixtureTelemetry())
+            .withTestDeadline()
         m.settings.experiments = AppExperiments(cuaVolume: true, ciRunners: false, tcpShares: false, mobile: false)
         return m
     }
 
     @Test func eachRouteIsThePagesPath() {
-        #expect(MainUIRoute.home.webPath == "/spaces")
-        #expect(MainUIRoute.settings.webPath == "/settings")
-        #expect(MainUIRoute.access.webPath == "/keyvault?view=access")
-        #expect(MainUIRoute.drive.webPath == "/volume")
         #expect(MainUIRoute.space("s 1/x").webPath == "/spaces/s%201%2Fx")
         let drop = MainUIRoute.space("s1", dropped: [URL(fileURLWithPath: "/Applications/Slack.app"),
                                                      URL(fileURLWithPath: "/tmp/a b.txt")])

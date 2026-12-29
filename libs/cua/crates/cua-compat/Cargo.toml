@@ -53,6 +53,7 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle = "2"
 tar = "0.4"
+tempfile.workspace = true
 thiserror.workspace = true
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio.workspace = true
@@ -77,7 +78,6 @@ prost-build.workspace = true
 [dev-dependencies]
 cua-chaos = { path = "../cua-chaos" }
 cua-spacesd-client = { workspace = true, features = ["testing"] }
-tempfile.workspace = true
 # Bounded property tests of the wire translation (PROPTEST_CASES caps the run).
 proptest = "1"
 # The generated Modal client, to drive the gateway over gRPC in tests/modal_wire.rs.
@@ -126,4 +126,8 @@ required-features = ["testing"]
 
 [[test]]
 name = "modal_reap"
+required-features = ["testing"]
+
+[[test]]
+name = "isolation"
 required-features = ["testing"]

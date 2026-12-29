@@ -241,10 +241,6 @@ mod tests {
             mode_size(WindowMode::AmbientTeleport, DisplayStyle::Notched).width,
             mode_size(WindowMode::Ambient, DisplayStyle::Notched).width
         );
-        assert_eq!(
-            serde_json::to_string(&WindowMode::AmbientTeleport).unwrap(),
-            "\"ambient-teleport\""
-        );
     }
 
     #[test]

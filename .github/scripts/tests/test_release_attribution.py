@@ -35,6 +35,7 @@ from release_attribution import (
     render_social,
     resolve_pull_for_commit,
     source_pull_numbers,
+    unsigned_cla_contributors,
     validate_pr_title,
 )
 
@@ -198,33 +199,6 @@ def test_release_notes_dedupe_contributors_across_roles_and_login_case():
     assert body.count("@ngnichtel") == 2
     assert body.count("@goldenfish123321") == 2
     assert "@GoldenFish123321" not in body
-
-
-def test_cua_driver_release_footer_explains_github_prerelease_label():
-    footer = (REPO_ROOT / ".github/release-notes/cua-driver-rs.md").read_text()
-    manifest = {
-        "displayName": "Cua Driver",
-        "version": "0.17.0",
-        "repository": "trycua/cua",
-        "tag": "cua-driver-rs-v0.17.0",
-        "compareUrl": (
-            "https://github.com/trycua/cua/compare/cua-driver-rs-v0.16.0...cua-driver-rs-v0.17.0"
-        ),
-        "visualRequested": False,
-        "changes": [],
-        "contributors": [],
-        "assets": [],
-    }
-
-    body = render_body(manifest, footer)
-    normalized = " ".join(body.split())
-
-    assert "Why GitHub says “Pre-release”" in body
-    assert "repository-wide “Latest” pointer" in normalized
-    assert "plain Cua Driver SemVer" in normalized
-    assert "0.17.0" not in footer
-    assert "npm and PyPI" in normalized
-    assert "`cua-driver-rs-v*` releases directly" in normalized
 
 
 def test_cross_repository_references_are_not_resolved_in_cua():
@@ -522,7 +496,6 @@ def test_manifest_is_pr_first_and_renders_deterministically(tmp_path: Path):
     alt = render_card_alt_text(manifest)
     assert alt.startswith("Cua Driver 0.8.2 release highlights:")
     assert "4 external contributors" in alt
-    assert json.dumps(manifest, sort_keys=True) == json.dumps(manifest, sort_keys=True)
 
     preflight = build_manifest(
         repo_root=tmp_path,
@@ -921,7 +894,6 @@ def test_checked_in_override_resolves_adam():
         CommitRecord("b2", "fix: y", "Co-authored-by: adam <admr0805@gmail.com>"),
     ]
     assert unresolved_coauthor_identities(commits, config) == []
-    assert config["identityOverrides"]["admr0805@gmail.com"] == "0xABAN"
 
 
 def test_pr_2805_coauthor_resolves_through_trusted_identity_override():
@@ -1293,3 +1265,111 @@ def test_changelog_addenda_accept_a_pull_request_the_tag_carries_but_the_changel
     addenda.write_text(json.dumps({"t": {"pull_requests": {"13": " "}}}))
     with pytest.raises(ReleaseError, match="needs a numeric pull request and a reason"):
         load_changelog_addenda(addenda, "t")
+
+
+def _http_error(code: int):
+    import io
+    from urllib.error import HTTPError
+
+    return HTTPError("https://api.github.com/x", code, "err", {}, io.BytesIO(b""))
+
+
+class _Response:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self, *_):
+        return b'{"ok": true}'
+
+
+def test_github_get_retries_transient_errors(monkeypatch):
+    import release_attribution as ra
+
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(1)
+        if len(calls) < 3:
+            raise _http_error(500)
+        return _Response()
+
+    monkeypatch.setattr(ra, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ra, "sleep", lambda _s: None)
+    assert GitHubClient("t").get("repos/x/y/pulls/1") == {"ok": True}
+    assert len(calls) == 3
+
+
+def test_github_get_does_not_retry_client_errors(monkeypatch):
+    import release_attribution as ra
+
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(1)
+        raise _http_error(404)
+
+    monkeypatch.setattr(ra, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ra, "sleep", lambda _s: None)
+    with pytest.raises(ReleaseError, match="404"):
+        GitHubClient("t").get("repos/x/y/pulls/1")
+    assert len(calls) == 1
+
+
+def test_github_get_gives_up_after_bounded_attempts(monkeypatch):
+    import release_attribution as ra
+
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(1)
+        raise _http_error(503)
+
+    monkeypatch.setattr(ra, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ra, "sleep", lambda _s: None)
+    with pytest.raises(ReleaseError, match="503"):
+        GitHubClient("t").get("repos/x/y/pulls/1")
+    assert len(calls) == ra.GET_ATTEMPTS
+
+
+class NoSearchGitHub:
+    """No public email matches; any source pull read is an error."""
+
+    def login_for_email(self, email):
+        return None
+
+
+def _cla_commit(email, login, message="change"):
+    return {
+        "commit": {"author": {"name": "x", "email": email}, "message": message},
+        "author": {"login": login} if login else None,
+    }
+
+
+def test_cla_coauthor_trailer_uses_the_pull_requests_own_commit_email_link():
+    email = "signer@example.com"
+    trailer = f"fix\n\nCo-authored-by: Signer <{email}>"
+    commits = [
+        _cla_commit(email, "signer"),
+        _cla_commit("lead@example.com", "lead", trailer),
+    ]
+    pull = {"number": 7, "user": {"login": "lead"}, "body": ""}
+
+    def unsigned(items, signed):
+        return unsigned_cla_contributors(
+            repository="o/r",
+            pull=pull,
+            commits=items,
+            config={},
+            signed=signed,
+            github=NoSearchGitHub(),
+        )
+
+    assert unsigned(commits, {"lead", "signer"}) == []
+    assert unsigned(commits, {"lead"}) == ["@signer has not signed the CLA; sign it on #7"]
+    # Without the linking commit the trailer is an unknown person.
+    assert unsigned(commits[1:], {"lead", "signer"}) == [
+        f"Signer <{email}> (no GitHub login) has not signed the CLA; sign it on #7"
+    ]

@@ -49,11 +49,12 @@ describe("the AppImage's Keyvault page", () => {
     message: "The process serving the Keyvault (...) is not signed by Cua",
   } as KvPage;
 
-  it("says the AppImage can't use the Keyvault and to install the .deb, not a development build", () => {
+  it("explains that a verified FUSE-mounted AppImage daemon or .deb is required, not a development build", () => {
     for (const availability of ["impostor", "not_first_party"]) {
       const p = appImagePage(page, availability);
-      expect(p.unavailableTitle).toBe("The AppImage can't use the Keyvault");
-      expect(p.message).toContain("Install the .deb");
+      expect(p.unavailableTitle).toBe("Keyvault couldn't verify this AppImage's daemon");
+      expect(p.message).toContain("FUSE-mounted AppImage");
+      expect(p.message).toContain(".deb");
       expect(`${p.unavailableTitle} ${p.message}`).not.toMatch(/development build|signed app/);
     }
   });

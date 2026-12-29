@@ -23,8 +23,13 @@ relay_token="relay-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 machine_id="e2e$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 mem=(--memory=4g --memory-swap=4g)
 
+# shellcheck source=/dev/null
+. "$repo/scripts/ci/lib/docker-sccache.sh"
+docker_sccache_args
+
 cleanup() {
   status=$?
+  docker_sccache_restore_owner
   if [ "$status" != 0 ]; then
     for c in relay machine; do
       echo "---- $c logs (tail)"; docker logs --tail 80 "$run_id-$c" 2>&1 || true
@@ -42,9 +47,11 @@ echo "== building binaries and the conformance test"
 # and rust-lld on aarch64 (scripts/ci/linux/cc-rust-lld.sh; x86_64 already
 # links with rust-lld).
 docker run --rm "${mem[@]}" -v "$repo:/repo" -v "$target_volume:/target" -v "$cargo_volume:/usr/local/cargo/registry" \
+  ${DOCKER_SCCACHE[@]+"${DOCKER_SCCACHE[@]}"} \
   -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=4 -e CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}" -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/repo/scripts/ci/linux/cc-rust-lld.sh \
-  -w /repo/libs/cua-spacesd "$image" bash -c '
+  -w /repo/libs/cua-spacesd "$image" bash -c "$(declare -f docker_sccache_stop)"'
     set -euo pipefail
+    trap docker_sccache_stop EXIT
     cargo build --locked -p cua-spacesd -p cua-relay
     test_bin=$(cargo test --locked -p cua-spacesd-server --test conformance --no-run --message-format=json \
       | python3 -c "import json,sys; print([m[\"executable\"] for m in map(json.loads, sys.stdin) if m.get(\"reason\")==\"compiler-artifact\" and m.get(\"executable\") and m[\"target\"][\"name\"]==\"conformance\"][-1])")

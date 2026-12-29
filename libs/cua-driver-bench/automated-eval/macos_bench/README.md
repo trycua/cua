@@ -76,8 +76,18 @@ evidence completeness only; it is separate from task success and from run comple
 (`DONE`). `--disk-floor-gb` sets the free-space floor for preflight and every trial
 admission (the default is unchanged and recorded in the manifest).
 
-Task descriptors name a browser; on hosts without that name, set up a shim (a
-symlink or wrapper script on `PATH`) in the environment, not in the pack.
+Task descriptors name `google-chrome`; on Linux the runner accepts
+`google-chrome`, `google-chrome-stable`, `chromium` or `chromium-browser` on
+`PATH` (or an explicit `CDB_BROWSER_BIN` override) without editing the pinned
+task pack. Chromium-family browser launches receive `--password-store=basic`,
+`--no-default-browser-check` and `--disable-gpu`, Electron launches receive
+`--password-store=basic`, and `launch/linux_session.sh` strips inherited
+`GNOME_KEYRING_*` variables and denies keyring D-Bus names on its private
+session bus so a fresh profile cannot block on a keyring prompt. The resolved
+browser and version are recorded in Linux pins (`tools/make_linux_pins.py`),
+the run manifest and trial rows. Preflight also opens each selected CDB
+browser task's window in an isolated workspace and verifies its title before a
+lane starts.
 
 When the disposable-environment flag is set on a shared host, run inside a private PID
 and mount namespace with a private `/tmp`: the runner's fixed sockets live in `/tmp`,
@@ -94,9 +104,9 @@ for pack cleanup.
 `desktop_runtime.py` owns environment allowlisting, process groups, app command
 resolution, driver launch/readiness, health parsing, doctor and screenshots.
 Doctor connects to X11 and the AT-SPI registry and checks driver capabilities and
-ffmpeg's x11grab support. Linux uses the existing `CuaRecorder` on its dedicated
-control daemon, whose backend already uses x11grab; that daemon also handles
-window placement. No separate Linux recording implementation is used.
+ffmpeg's x11grab support, which its screenshots use. Linux uses the existing
+`CuaRecorder` on its dedicated control daemon, which also handles window
+placement. No separate Linux recording implementation is used.
 
 The GTK helpers preserve BenchLab's state/event evaluator contracts. The sentinel
 observes EWMH focus/stacking/workspaces, AT-SPI focus, root pointer coordinates,

@@ -10,11 +10,6 @@
 //! Screenshot`; KDE Plasma 6 caches per requesting binary); subsequent
 //! calls in the same session are silent.
 //!
-//! ashpd is async (zbus under the hood); the rest of `wayland::screenshot_*`
-//! is sync because it's called from `tokio::task::spawn_blocking`. We build
-//! a dedicated single-threaded tokio runtime per call so the async ashpd
-//! work has somewhere to live without colliding with the caller's runtime.
-//!
 //! This module owns the portal tier's cascade policy: a refusal from a
 //! reachable portal is terminal, while an unreachable or unresponsive portal
 //! lets the display cascade continue.
@@ -26,6 +21,10 @@ use std::time::Duration;
 use ashpd::desktop::screenshot::Screenshot;
 use ashpd::desktop::ResponseError;
 use ashpd::PortalError;
+
+use super::compositor::WaylandCompositor;
+use crate::routes::Outcome;
+use cua_driver_core::image_utils::CapturedImage;
 
 /// Deadline for the whole portal Screenshot request, connection included.
 /// Much longer than [`super::portal::PROBE_TIMEOUT`] because a person may
@@ -61,26 +60,6 @@ impl From<ashpd::Error> for RequestError {
 /// on the first call per session unless they've pre-approved the
 /// requesting binary in their DE's privacy settings.
 pub fn screenshot_via_portal() -> anyhow::Result<Option<Vec<u8>>> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return std::thread::spawn(screenshot_via_portal_blocking)
-            .join()
-            .map_err(|_| anyhow::anyhow!("xdg-desktop-portal Screenshot worker panicked"))?;
-    }
-    screenshot_via_portal_blocking()
-}
-
-fn screenshot_via_portal_blocking() -> anyhow::Result<Option<Vec<u8>>> {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            return Ok(unavailable(format!(
-                "failed to build tokio runtime for ashpd: {e}"
-            )))
-        }
-    };
     let request = async {
         let connection = super::portal::fresh_session_connection()
             .await
@@ -94,7 +73,7 @@ fn screenshot_via_portal_blocking() -> anyhow::Result<Option<Vec<u8>>> {
             .response()?;
         Ok(response.uri().to_string())
     };
-    rt.block_on(request_outcome(request, SCREENSHOT_TIMEOUT))
+    crate::session_bus::run(request_outcome(request, SCREENSHOT_TIMEOUT))
 }
 
 /// Apply the portal tier's policy to one Screenshot request: bound it by
@@ -207,32 +186,23 @@ fn uri_to_path(uri_str: &str) -> Option<PathBuf> {
 /// is needed. We accept the false-positive risk in exchange for the
 /// no-consent, no-burn-dialog property.
 pub fn probe_portal() -> anyhow::Result<bool> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| anyhow::anyhow!("failed to build tokio runtime for ashpd probe: {e}"))?;
-    rt.block_on(async {
-        tokio::time::timeout(super::portal::PROBE_TIMEOUT, async {
-            // Cheapest possible probe: open a session bus and check that the
-            // portal name has an owner. We avoid Screenshot::request() because
-            // that would cache a (potentially undesired) consent grant.
-            let conn = super::portal::fresh_session_connection().await?;
-            let proxy = zbus::fdo::DBusProxy::new(&conn)
-                .await
-                .map_err(|e| anyhow::anyhow!("dbus proxy creation failed: {e}"))?;
-            let has_owner = proxy
-                .name_has_owner(
-                    "org.freedesktop.portal.Desktop"
-                        .try_into()
-                        .map_err(|e| anyhow::anyhow!("bus name parse failed: {e}"))?,
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!("name_has_owner failed: {e}"))?;
-            Ok(has_owner)
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("xdg-desktop-portal availability probe timed out"))?
-    })
+    crate::session_bus::has_owner(
+        "org.freedesktop.portal.Desktop",
+        super::portal::PROBE_TIMEOUT,
+    )
+}
+
+/// The desktop portal as a [`WaylandCompositor`]: consented screenshots only.
+pub(super) struct Adapter;
+
+impl WaylandCompositor for Adapter {
+    fn detect(&self) -> bool {
+        super::is_wayland()
+    }
+
+    fn capture_display(&self) -> Outcome<CapturedImage> {
+        Outcome::optional(screenshot_via_portal()).map(CapturedImage::Png)
+    }
 }
 
 #[cfg(test)]

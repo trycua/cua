@@ -1,7 +1,8 @@
 @echo off
 
 SET ScriptFolder=\\host.lan\Data
-SET LogFile=%ScriptFolder%\ps_script_log.txt
+:: ScriptFolder is mounted read-only, so the log stays in the guest
+SET LogFile=C:\Users\Public\ps_script_log.txt
 
 echo Running PowerShell script... > %LogFile%
 

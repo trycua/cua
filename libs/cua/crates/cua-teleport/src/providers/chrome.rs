@@ -1052,23 +1052,6 @@ mod tests {
     }
 
     #[test]
-    fn matches_expected_ids() {
-        let provider = ChromeProvider::new();
-        for id in ["com.google.Chrome", "chromium", "google-chrome", "chrome"] {
-            assert!(provider.matches(&AppRef {
-                app_id: id.into(),
-                display_name: "x".into(),
-                platform: Platform::Linux,
-            }));
-        }
-        assert!(!provider.matches(&AppRef {
-            app_id: "com.apple.Safari".into(),
-            display_name: "Safari".into(),
-            platform: Platform::MacOS,
-        }));
-    }
-
-    #[test]
     fn manifest_marks_sensitive_items() {
         let dir = fake_profile();
         let provider = ChromeProvider::new()

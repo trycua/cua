@@ -280,7 +280,10 @@ impl Space {
                 let r = match r {
                     Ok(r) => r,
                     Err(e) => {
-                        if client.is_closed() {
+                        // Anything but the server's own answer leaves the
+                        // connection in doubt (its credential ends when the
+                        // Space stops): the next call opens a new one.
+                        if !matches!(e, rmcp::ServiceError::McpError(_)) {
                             self.drop_mcp(&name).await;
                         }
                         return Err(Error::Mcp(e.to_string()));

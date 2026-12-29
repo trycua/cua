@@ -176,12 +176,13 @@ pub fn file(dir: &Path) -> PathBuf {
     dir.join("pools.json")
 }
 
-/// Every stored pool.
-pub fn load(dir: &Path) -> Vec<NamedPool> {
-    std::fs::read(file(dir))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// Every stored pool (none when there is no file).
+pub fn load(dir: &Path) -> std::io::Result<Vec<NamedPool>> {
+    match std::fs::read(file(dir)) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Stores `pools` (0600).
@@ -261,7 +262,7 @@ mod tests {
         )
         .unwrap();
         save(d.path(), std::slice::from_ref(&np)).unwrap();
-        assert_eq!(load(d.path()), vec![np]);
+        assert_eq!(load(d.path()).unwrap(), vec![np]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

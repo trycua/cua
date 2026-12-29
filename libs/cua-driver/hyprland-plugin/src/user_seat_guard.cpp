@@ -1,8 +1,8 @@
 #include "user_seat_guard.hpp"
+#include "hyprland_managers.hpp"
 
 #include "user_seat_policy.hpp"
 
-#include <src/managers/SeatManager.hpp>
 #include <src/plugins/PluginAPI.hpp>
 #include <src/protocols/XDGShell.hpp>
 #include <src/protocols/core/Compositor.hpp>
@@ -37,8 +37,8 @@ const wl_client* client_of(const SP<CWLSurfaceResource>& surface) {
 }
 
 bool user_holds(const SP<CWLSurfaceResource>& surface) {
-    return user_seat_request_allowed(client_of(surface), client_of(g_pSeatManager->m_state.keyboardFocus.lock()),
-        client_of(g_pSeatManager->m_state.pointerFocus.lock()));
+    return user_seat_request_allowed(client_of(surface), client_of(seat_manager()->m_state.keyboardFocus.lock()),
+        client_of(seat_manager()->m_state.pointerFocus.lock()));
 }
 
 // A withheld popup still maps and works, without the grab.

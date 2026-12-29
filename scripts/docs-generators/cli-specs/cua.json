@@ -9745,10 +9745,22 @@
     },
     {
      "abstract": "Record a demonstration in the HTML5 viewer (it records the screen and your input)",
-     "after_help": "Examples:\n  # Record on the sandbox dev and caption with Anthropic\n  cua skills record --sandbox dev --name export-invoice",
+     "after_help": "Examples:\n  # Record on the sandbox dev and caption with Anthropic\n  cua skills record --sandbox dev --name export-invoice\n  # Read the captioning key from a file only you can read\n  cua skills record --sandbox dev --api-key-file ~/.config/anthropic-key",
      "aliases": [],
      "arguments": [],
-     "flags": [],
+     "flags": [
+      {
+       "aliases": [],
+       "default_value": false,
+       "env": null,
+       "help": "Read the captioning provider's API key from the first line of stdin",
+       "hidden": false,
+       "name": "api-key-stdin",
+       "repeatable": false,
+       "short_name": null,
+       "takes_value": false
+      }
+     ],
      "hidden": false,
      "hidden_aliases": [],
      "name": "record",
@@ -9826,8 +9838,24 @@
        "aliases": [],
        "default_value": null,
        "env": null,
-       "help": "API key for the captioning provider",
+       "help": "Read the captioning provider's API key from this file (default: the `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` environment variable)",
        "hidden": false,
+       "is_optional": true,
+       "multiple_values": false,
+       "name": "api-key-file",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "takes_value": true,
+       "type": "path",
+       "value_name": "PATH"
+      },
+      {
+       "aliases": [],
+       "default_value": null,
+       "env": null,
+       "help": "Removed: refused with what to use instead",
+       "hidden": true,
        "is_optional": true,
        "multiple_values": false,
        "name": "api-key",
@@ -10095,7 +10123,7 @@
      "usage": "cua trajectory clean [OPTIONS]"
     },
     {
-     "abstract": "(internal) Serve a directory for the viewer",
+     "abstract": "(internal) Serve one archive to the viewer",
      "aliases": [],
      "arguments": [
       {
@@ -10103,7 +10131,7 @@
        "help": "",
        "hidden": false,
        "is_optional": false,
-       "name": "DIR",
+       "name": "ARCHIVE",
        "possible_values": [],
        "repeatable": false,
        "type": "path"
@@ -10133,7 +10161,7 @@
      ],
      "subcommand_optional": false,
      "subcommands": [],
-     "usage": "cua trajectory serve [OPTIONS] <DIR>"
+     "usage": "cua trajectory serve [OPTIONS] <ARCHIVE>"
     }
    ],
    "usage": "cua trajectory [OPTIONS] <COMMAND>"
@@ -12453,7 +12481,7 @@
    "usage": "cua daemon [OPTIONS] <COMMAND>"
   },
   {
-   "abstract": "Local runtimes (cua-vmm)",
+   "abstract": "Local sandbox runtimes",
    "aliases": [],
    "arguments": [],
    "flags": [],
@@ -13866,8 +13894,8 @@
    "subcommand_optional": false,
    "subcommands": [
     {
-     "abstract": "Set this computer up for unattended access: install cua-spacesd as a service that joins the cua.ai relay as your account (default) or serves on a direct ip:port. By default it shares this computer's desktop and, on a computer set up for the first time through the relay, provides Spaces to your devices (a host in your pool: `cua run` jobs and `--on auto` Spaces can run here, within its limits). `--share` picks what it shares: `desktop`, `spaces` (its own desktop stays private), `both` or `none`; `cua host config` changes it later. A computer set up before keeps what it provides. Running it again with the same options changes nothing (a stopped service starts again)",
-     "after_help": "Examples:\n  # Join the cua.ai relay as your account (shares this desktop and\n  # provides Spaces to your devices)\n  cua host setup\n  # Share this desktop only\n  cua host setup --share desktop\n  # A spare computer: do not share its desktop, run Spaces for your devices\n  cua host setup --share spaces --name \"Mac mini (spare)\"\n  # Add this computer with a one-time code from the Cua Spaces app\n  # (Add a computer) or `cua host pair`: no sign-in needed here\n  cua host setup --pair K7QM-4XPB-2RHD\n  # Keep this computer off the end-to-end encrypted mesh (relay HTTPS only):\n  # run setup with CUA_MESH=off in the environment\n  # Self-hosting teams: cua help advanced",
+     "abstract": "Set this computer up for unattended access: install cua-spacesd as a service that joins the cua.ai relay as your account (default) or serves on a direct ip:port. By default it shares this computer's desktop and, on a computer set up for the first time through the relay, provides Spaces to your devices (a host in your pool: `cua run` jobs and `--on auto` Spaces can run here, within its limits). `--share` picks what it shares: `desktop`, `spaces` (its own desktop stays private), `both` or `none`; `cua host config` changes it later. A computer set up before keeps its name and what it provides (pass `--name` with `--rename` to change its name). Running it again with the same options changes nothing (a stopped service starts again)",
+     "after_help": "Examples:\n  # Join the cua.ai relay as your account (shares this desktop and\n  # provides Spaces to your devices)\n  cua host setup\n  # Share this desktop only\n  cua host setup --share desktop\n  # A spare computer: run on that computer; do not share its desktop, run Spaces\n  cua host setup --share spaces --name \"Mac mini (spare)\"\n  # Rename this computer after it is already set up\n  cua host setup --name \"Mac mini (lab)\" --rename\n  # Add this computer with a one-time code from the Cua Spaces app\n  # (Add a computer) or `cua host pair`: no sign-in needed here\n  cua host setup --pair K7QM-4XPB-2RHD\n  # Keep this computer off the end-to-end encrypted mesh (relay HTTPS only):\n  # run setup with CUA_MESH=off in the environment\n  # Self-hosting teams: cua help advanced",
      "aliases": [],
      "arguments": [],
      "flags": [
@@ -13878,6 +13906,17 @@
        "help": "When sign-in is needed, use a device code to approve it in a browser on another computer. The account session is not saved",
        "hidden": false,
        "name": "remote",
+       "repeatable": false,
+       "short_name": null,
+       "takes_value": false
+      },
+      {
+       "aliases": [],
+       "default_value": false,
+       "env": null,
+       "help": "Allow `--name` to rename this computer when it is already set up with a different display name. Without it, `cua host setup` refuses to change an existing host's name so running setup on the wrong machine does not rename it",
+       "hidden": false,
+       "name": "rename",
        "repeatable": false,
        "short_name": null,
        "takes_value": false
@@ -14016,7 +14055,7 @@
        "aliases": [],
        "default_value": null,
        "env": null,
-       "help": "Display name (default: the host name)",
+       "help": "Display name for this computer in Cua Spaces (default: this computer's name, or its current name when already set up). Sets this machine's own identity on the relay, not a remote computer or a Space created elsewhere",
        "hidden": false,
        "is_optional": true,
        "multiple_values": false,
@@ -15055,6 +15094,22 @@
        "takes_value": true,
        "type": "string",
        "value_name": "RUNTIME"
+      },
+      {
+       "aliases": [],
+       "default_value": null,
+       "env": null,
+       "help": "Whether a local container Space keeps its files when it stops: `keep` (default; `/tmp` is memory and starts empty) or `discard` (it starts warm and can take memory checkpoints, and its root filesystem is gone after a stop). Other kinds keep their disk",
+       "hidden": false,
+       "is_optional": true,
+       "multiple_values": false,
+       "name": "files",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "takes_value": true,
+       "type": "string",
+       "value_name": "keep|discard"
       },
       {
        "aliases": [],
@@ -16773,8 +16828,8 @@
      "usage": "cua cloud status [OPTIONS] [PROVIDER]"
     },
     {
-     "abstract": "Connect a cloud account Spaces can be created in. Never prompts and is safe to run again: every run ends with a status, the next step and the command that verifies it. With --oidc, AWS and Google Cloud are linked without any key: Cua signs short-lived tokens that your account trusts. Azure is always linked that way. Without it, the cloud's own CLI sign-in on this device is used (Cua stores only the profile, region, project or environment names; Hetzner's API token goes to the Cua credential store)",
-     "after_help": "How it ends (every run, also with --json):\n  status   connected | needs-trust | checking | waiting-for-approval | failed\n  next     run: the exact command to run next, or\n           open: a page a person opens (paste: what they paste there)\n           why: what it is for, in plain words\n  verify   the command that confirms it: cua cloud status <cloud>\n  checks   what the check found\nExit code: 0 connected, 10 the next step is yours (run it), 11 it waits on a\nperson (send them `next`), 1 error.\n\nAWS without a stored key (for agents: follow `next` until connected):\n  1. Ask the person for a monthly budget (US dollars), the region and the\n     largest machine, then run:\n       cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16\n  2. status needs-trust: send the person `next.open` (AWS CloudShell, or the\n     CloudFormation quick-create link) and `next.paste`. It creates one\n     stack, cua-spaces: an OIDC provider and the cua-spaces role, scoped to\n     what Cua tags cua-managed=true. No keys. Ask them for the 12-digit AWS\n     account id when it shows CREATE_COMPLETE.\n  3. Run `next.run` (the same command with --account-id <ID> --check). It\n     gets a check token, exchanges it with AWS STS and dry-runs a machine.\n     Nothing is created.\n  4. status connected: done. status waiting-for-approval: an agent made the\n     link (or raised a limit), so a person approves it in the Cua Spaces\n     app; then `cua cloud status aws` says connected.\n  Verify: cua cloud status aws\n\nHetzner and Modal: the API token is sealed to your devices (only devices of\nyour account open it; Cua's servers keep ciphertext). Ask the person for a\nbudget and the token (Hetzner: Read & Write, Cloud Console, Security, API\ntokens; Modal: `modal token new`, given as <token id>:<token secret>), then:\n  cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8\n  It seals by default on a device with the account's pool keys when a\n  budget is given; --sealed insists on it, --no-sealed keeps the token on\n  this device only (as before). --sealed without a token seals the one this\n  device already has.\n  Verify: cua cloud status hetzner (its line says which devices can open it)\n\nGoogle Cloud without a stored key:\n  1. cua cloud connect gcp --oidc --project my-project --region us-central1 --budget 200 --max-size 4x16\n  2. status needs-trust: a person opens `next.open` (Google Cloud Shell with\n     Cua's trust script) and pastes `next.paste`: it creates the workload\n     identity pool cua, its provider, the role cuaSpaces and one binding. No\n     keys, no service accounts. It prints the project number. An agent on a\n     machine signed in to gcloud gets `next.run` instead (the same script).\n  3. Run `next.run` (with --project-number <N> --check): Google's STS\n     exchanges a check token and the role's permissions are checked.\n  Verify: cua cloud status gcp\n\nAzure (always without a stored key):\n  1. cua cloud connect azure --region westus2 --budget 200 --max-size 4x16\n  2. status needs-trust: a person opens `next.open` (Deploy to Azure) and\n     deploys into resource group cua-spaces: the cua-spaces managed identity\n     trusting Cua's tokens, with Virtual Machine Contributor and Network\n     Contributor on that group only. No keys. Ask for the outputs\n     subscriptionId, tenantId and clientId. An agent on a machine signed in\n     to the az CLI gets `next.run` instead.\n  3. Run `next.run` (with --subscription --tenant --client-id --check):\n     Microsoft Entra exchanges a check token, the resource group is read\n     and a machine is validated.\n  Verify: cua cloud status azure\n\nOther clouds use their own CLI sign-in on this device.\n`cua cloud trust <cloud>` prints the trust setup file (aws, gcp, azure).\nDocs for agents: https://cua.ai/docs/spaces/guides/connect-a-cloud\n\nExamples:\n  # AWS without a stored key: start, then check with the account id\n  cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16\n  cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16 --account-id 123456789012 --check\n  # Google Cloud without a stored key: start, then check with the project number\n  cua cloud connect gcp --oidc --project my-project --region us-central1 --budget 200\n  cua cloud connect gcp --oidc --project my-project --region us-central1 --budget 200 --project-number 123456789012 --check\n  # Azure: start, then check with the template's outputs\n  cua cloud connect azure --region westus2 --budget 200 --max-size 4x16\n  cua cloud connect azure --region westus2 --budget 200 --subscription 00000000-0000-0000-0000-000000000000 --tenant 11111111-1111-1111-1111-111111111111 --client-id 22222222-2222-2222-2222-222222222222 --check\n  # The cloud CLI's sign-in on this device, with the same limits\n  cua cloud connect aws --profile sandbox --region us-west-2 --budget 50 --default\n  cua cloud connect gcp --project my-project --region us-central1\n  cua cloud connect modal --environment spaces\n  # Hetzner: the project's API token on standard input, sealed to your devices\n  cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8\n  # Modal: <token id>:<token secret> on standard input, sealed to your devices\n  cua cloud connect modal --token-stdin --budget 50\n  # Seal the Hetzner token this device already has\n  cua cloud connect hetzner --sealed --budget 50\n  # Spaces there delete themselves after 4 hours (default 8; 0: never)\n  cua cloud connect aws --ttl-hours 4",
+     "abstract": "Connect a cloud account Spaces can be created in. Never prompts and is safe to run again: every run ends with a status, the next step and the command that verifies it. Uses the cloud's own local CLI sign-in on this device (Cua stores only the profile, region, project or environment names; Hetzner's API token goes to the Cua credential store)",
+     "after_help": "How it ends (every run, also with --json):\n  status   connected | failed\n  next     run: the exact command to run next, when one applies\n           why: what it is for, in plain words\n  verify   the command that confirms it: cua cloud status <cloud>\n  checks   what the check found\nExit code: 0 connected, 10 failed with a next command in `next.run`, 1 error.\n\nCua's hosted OIDC issuer (--oidc) and synced sealed tokens (--sealed) have been\nretired. Connect clouds using local credentials on this device:\n\nAWS (local AWS CLI sign-in, ~/.aws profile, SSO or assumed role):\n  cua cloud connect aws --region us-west-2 --budget 200 --max-size 4x16\n  Verify: cua cloud status aws\n\nGoogle Cloud (local gcloud CLI sign-in, `gcloud auth login`):\n  cua cloud connect gcp --project my-project --region us-central1 --budget 200 --max-size 4x16\n  Verify: cua cloud status gcp\n\nHetzner (Read & Write project API token, Cloud Console -> Security -> API tokens):\n  Pass the token on stdin (--token-stdin), via HCLOUD_TOKEN, or from the hcloud\n  CLI context. It is checked first and saved in this device's Cua credential store.\n  cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8\n  Verify: cua cloud status hetzner\n\nModal (local ~/.modal.toml sign-in from `modal token new`):\n  Do not pass --token-stdin for Modal.\n  cua cloud connect modal --budget 50\n  Verify: cua cloud status modal\n\nAzure: currently unavailable (hosted OIDC was retired and Azure CLI sign-in is\nnot supported yet).\n\nRe-running `cua cloud connect <cloud>` replaces a stale retired OIDC/sealed link\nand preserves any existing --budget and --max-size you omit. --no-sealed is kept\nas a compatibility flag (local storage is now the default).\nDocs for agents: https://cua.ai/docs/spaces/guides/connect-a-cloud\n\nExamples:\n  # AWS: local AWS CLI sign-in (~/.aws)\n  cua cloud connect aws --region us-west-2 --budget 200 --max-size 4x16\n  cua cloud connect aws --profile sandbox --region us-west-2 --budget 50 --default\n  # Google Cloud: local gcloud CLI sign-in\n  cua cloud connect gcp --project my-project --region us-central1 --budget 200 --max-size 4x16\n  # Hetzner: Read & Write project API token on stdin, stored locally\n  cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8\n  # Modal: local ~/.modal.toml sign-in\n  cua cloud connect modal --environment spaces --budget 50\n  # Spaces there delete themselves after 4 hours (default 8; 0: never)\n  cua cloud connect aws --ttl-hours 4",
      "aliases": [],
      "arguments": [
       {
@@ -16793,7 +16848,7 @@
        "aliases": [],
        "default_value": false,
        "env": null,
-       "help": "Hetzner or Modal: read the API token from stdin (Hetzner: a Read & Write project token, otherwise `HCLOUD_TOKEN`, the saved token or the hcloud CLI's context; Modal: `<token id>:<token secret>`). Once the checks pass it is sealed to your devices, or with --no-sealed saved in this device's Cua credential store (Hetzner)",
+       "help": "Hetzner: read a Read & Write project API token from stdin (otherwise `HCLOUD_TOKEN`, the saved token or the hcloud CLI's context). Saved in this device's Cua credential store once the checks pass",
        "hidden": false,
        "name": "token-stdin",
        "repeatable": false,
@@ -16815,7 +16870,7 @@
        "aliases": [],
        "default_value": false,
        "env": null,
-       "help": "Link without a stored key: Cua's issuer signs 15-minute tokens your account trusts (AWS, Google Cloud; Azure always)",
+       "help": "Retired: Cua's hosted OIDC issuer has been retired; use local CLI credentials instead",
        "hidden": false,
        "name": "oidc",
        "repeatable": false,
@@ -16826,7 +16881,7 @@
        "aliases": [],
        "default_value": false,
        "env": null,
-       "help": "Hetzner, Modal: seal the API token to your devices (the token given on stdin, else the one this device has). The default when this device has the account's pool keys and a budget is given",
+       "help": "Retired: synced sealed tokens have been retired; use local credentials instead",
        "hidden": false,
        "name": "sealed",
        "repeatable": false,
@@ -16837,7 +16892,7 @@
        "aliases": [],
        "default_value": false,
        "env": null,
-       "help": "Hetzner: keep the API token on this device only (in the Cua credential store), as before sealing",
+       "help": "Keep the token on this device only (now the default; kept for compatibility)",
        "hidden": false,
        "name": "no-sealed",
        "repeatable": false,
@@ -16960,7 +17015,7 @@
        "aliases": [],
        "default_value": null,
        "env": null,
-       "help": "The most Cua may spend there per calendar month, in US dollars. New machines are refused once it is reached; stopping and deleting always works. Needed with --oidc",
+       "help": "The most Cua may spend there per calendar month, in US dollars. New machines are refused once it is reached; stopping and deleting always works",
        "hidden": false,
        "is_optional": true,
        "multiple_values": false,
@@ -17204,7 +17259,7 @@
        "aliases": [],
        "default_value": false,
        "env": null,
-       "help": "Hetzner or Modal: read the API token from stdin (Hetzner: a Read & Write project token, otherwise `HCLOUD_TOKEN`, the saved token or the hcloud CLI's context; Modal: `<token id>:<token secret>`). Once the checks pass it is sealed to your devices, or with --no-sealed saved in this device's Cua credential store (Hetzner)",
+       "help": "Hetzner: read a Read & Write project API token from stdin (otherwise `HCLOUD_TOKEN`, the saved token or the hcloud CLI's context). Saved in this device's Cua credential store once the checks pass",
        "hidden": false,
        "name": "token-stdin",
        "repeatable": false,
@@ -17523,7 +17578,7 @@
     },
     {
      "abstract": "Add hosts in your cloud to your pool: computers made for Cua work that join by themselves (`cua cloud add aws`)",
-     "after_help": "Examples:\n  cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6\n  cua cloud add aws --list\n  cua cloud add aws --down",
+     "after_help": "Examples:\n  cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6\n  cua cloud add aws --list\n  cua cloud add aws --down --name aws-1\n  cua cloud add aws --down --all",
      "aliases": [],
      "arguments": [],
      "flags": [],
@@ -17535,7 +17590,7 @@
      "subcommands": [
       {
        "abstract": "EC2 hosts in your connected AWS account (`cua cloud connect aws`) that join your pool by themselves: Ubuntu 24.04 for CPU types, the AWS Deep Learning Base GPU image for g*/p* types. Each one is dedicated (made only for this work: jobs run in its own Space, with its GPU) and powers off (and is terminated) at its TTL",
-       "after_help": "Examples:\n  cua cloud add aws --count 2 --type c7i.large\n  cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6 --tag team=ml\n  cua cloud add aws --list\n  cua cloud add aws --down",
+       "after_help": "Examples:\n  cua cloud add aws --count 2 --type c7i.large\n  cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6 --tag team=ml\n  cua cloud add aws --list\n  cua cloud add aws --down --name aws-1\n  cua cloud add aws --down --all",
        "aliases": [],
        "arguments": [],
        "flags": [
@@ -17565,11 +17620,33 @@
          "aliases": [],
          "default_value": false,
          "env": null,
-         "help": "Terminate the hosts `cua cloud add aws` made (all, or `--name`) and remove them from your pool",
+         "help": "Terminate hosts `cua cloud add aws` made (one with `--name`, every one with `--all`) and remove them from your pool. Lists them and asks first",
          "hidden": false,
          "name": "down",
          "repeatable": false,
          "short_name": null,
+         "takes_value": false
+        },
+        {
+         "aliases": [],
+         "default_value": false,
+         "env": null,
+         "help": "With --down: every AWS host this home made",
+         "hidden": false,
+         "name": "all",
+         "repeatable": false,
+         "short_name": null,
+         "takes_value": false
+        },
+        {
+         "aliases": [],
+         "default_value": false,
+         "env": null,
+         "help": "With --down: do not ask for confirmation (needed without a terminal)",
+         "hidden": false,
+         "name": "yes",
+         "repeatable": false,
+         "short_name": "y",
          "takes_value": false
         }
        ],
@@ -17645,7 +17722,7 @@
          "aliases": [],
          "default_value": null,
          "env": null,
-         "help": "An extra `key=value` tag on every resource. Repeatable",
+         "help": "An extra `key=value` tag applied only to each EC2 instance and its root EBS volume (not the primary network interface, and not the shared pool security group, VPC, subnets, route table or internet gateway). Repeatable",
          "hidden": false,
          "is_optional": true,
          "multiple_values": false,
@@ -17932,7 +18009,7 @@
        "aliases": [],
        "default_value": null,
        "env": null,
-       "help": "A $/hour cap for this plan",
+       "help": "A $/hour cap for this plan, below the budget's",
        "hidden": false,
        "is_optional": true,
        "multiple_values": false,
@@ -18102,7 +18179,7 @@
      "usage": "cua cloud hosts [OPTIONS] <COMMAND>"
     },
     {
-     "abstract": "The elastic pool's budget: a $/hour cap, a monthly cap, the autoscale switch. Without flags, shows them and what the clouds cost now",
+     "abstract": "The elastic pool's budget: a $/hour cap, a monthly cap, the autoscale switch. Without flags, shows them and what the clouds cost now. Only a person can change them: in an agent's shell it only shows them",
      "after_help": "Examples:\n  cua cloud budget\n  cua cloud budget --max-per-hour 2 --monthly 40\n  cua cloud budget --autoscale off",
      "aliases": [],
      "arguments": [],

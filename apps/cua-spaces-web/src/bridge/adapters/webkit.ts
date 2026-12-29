@@ -75,7 +75,7 @@ import { webkitKeyvaultSetupOps } from "../ops/keyvault-setup";
 import { webkitSettingsOps } from "../ops/settings";
 import { startupFromHost, webkitStartupOps } from "../ops/startup";
 import { webkitTelemetryNoticeOps } from "../ops/telemetry";
-import { unsupportedStreamOps, type StreamTicket } from "../ops/stream";
+import { unsupportedStreamOps, type PasteClipboardResult, type StreamTicket } from "../ops/stream";
 import type { RelayUsage } from "../ops/relay-usage";
 import type { DefaultSpace, SpacesSettings } from "../ops/spaces-settings";
 import type { RiskyRequest } from "../ops/nudges";
@@ -203,26 +203,110 @@ export function toMachineRows(spaces: WkSpaces, machines: WkMachines | null, os:
     byId.set(row.id, row);
     rows.push(row);
   };
+  const isDirectHost = (space: WkSpace) =>
+    space.provider === "direct" &&
+    !space.host &&
+    space.id.startsWith("direct:") &&
+    space.id.length > "direct:".length &&
+    space.sdk?.features?.includes("host_spaces") === true;
+  // Reserve this machine and every relay machine id upfront so a direct host
+  // named "this-mac" or sharing a relay machine's id always gets a unique id
+  // regardless of roster order (mirroring `machines::page_rows`).
+  const reservedIds = new Set<string>(["this-mac"]);
+  if (hostMachineId) reservedIds.add(hostMachineId);
+  const directSpaceIds = new Set<string>();
   for (const { space } of spaces.spaces) {
-    // A machine's own desktop: `relay:<machine>` with no host above it.
-    const own = space.provider === "relay" && !space.host && space.id.startsWith("relay:") ? space.id.slice(6) : undefined;
+    if (isDirectHost(space)) {
+      directSpaceIds.add(space.id);
+    } else if (space.provider === "relay" && !space.host && space.id.startsWith("relay:")) {
+      const own = space.id.slice(6);
+      if (own && !own.includes("/") && !own.startsWith("space-")) reservedIds.add(own);
+    } else if (space.host && space.provider !== "direct" && !space.host.startsWith("direct:")) {
+      reservedIds.add(space.host);
+    }
+  }
+  const bySpaceId = new Map<string, MachineRow>();
+  const spaceIdOf = new Map<MachineRow, string>();
+  const directNameOf = new Map<MachineRow, string>();
+  const pickDirectId = (preferred: string, fallback: string, ownSpaceId?: string, existing?: MachineRow): string => {
+    const taken = (cand: string) =>
+      reservedIds.has(cand) || (directSpaceIds.has(cand) && ownSpaceId !== cand) || rows.some((r) => r !== existing && r.id === cand);
+    let id = taken(preferred) ? fallback : preferred;
+    let n = 2;
+    while (taken(id)) {
+      id = `${fallback}#${n}`;
+      n += 1;
+    }
+    return id;
+  };
+  for (const { space } of spaces.spaces) {
+    // A machine's own entry: `relay:<machine>` or a direct host advertising `host_spaces` with no host above it.
+    const directHost = isDirectHost(space);
+    const own = directHost
+      ? space.name.trim() || space.id.slice("direct:".length)
+      : space.provider === "relay" && !space.host && space.id.startsWith("relay:")
+        ? space.id.slice(6)
+        : undefined;
     // A Space registered on the relay (`space-…`) is a Space, not a machine.
-    if (own?.startsWith("space-")) continue;
-    if (own && !own.includes("/")) {
+    if (!directHost && own?.startsWith("space-")) continue;
+    if (own && (directHost || !own.includes("/"))) {
       // The list's connect probe was refused by a machine that stopped
       // sharing: it is connected (that is how it refused), not offline.
       const stopped = STOPPED_SHARING_ERROR.test(space.sdk?.error ?? "");
       const online = space.status === "running" || space.status === "local" || stopped;
-      const limits = stopped ? withNotSharing([], stoppedSharingLine(space.name)) : [];
+      const displayName = directHost ? space.name.trim() || own : space.name;
+      const limits = stopped ? withNotSharing([], stoppedSharingLine(displayName)) : [];
+      if (directHost) {
+        // Never match `self` or a relay row by name, and merge into an earlier
+        // child-created direct placeholder (keyed by `direct:<addr>` or name).
+        const known =
+          bySpaceId.get(space.id) ??
+          rows.find(
+            (r) =>
+              r.via === "direct" && !spaceIdOf.has(r) && (r.id === space.id || r.id === own || directNameOf.get(r) === space.id || directNameOf.get(r) === own),
+          );
+        const id = pickDirectId(own, space.id, space.id, known);
+        let target: MachineRow;
+        if (known && !known.current) {
+          if (known.id !== id) {
+            if (byId.get(known.id) === known) byId.delete(known.id);
+            known.id = id;
+            byId.set(id, known);
+          }
+          Object.assign(known, { name: displayName, via: "direct", os: space.os, online, limits });
+          if (space.detail) known.detail = space.detail;
+          target = known;
+        } else {
+          target = { id, name: displayName, via: "direct", online, os: space.os, detail: space.detail || undefined, limits };
+          add(target);
+        }
+        bySpaceId.set(space.id, target);
+        spaceIdOf.set(target, space.id);
+        directNameOf.set(target, own);
+        continue;
+      }
       const known = byId.get(own);
       // This computer keeps its own name and system ("This computer", Linux).
       if (known === self) continue;
-      if (known) Object.assign(known, { name: space.name, os: space.os, online, limits });
-      else add({ id: own, name: space.name, via: "relay", online, os: space.os, detail: space.detail || undefined, limits });
+      if (known && known.via === "relay") Object.assign(known, { name: displayName, via: "relay", os: space.os, online, limits });
+      else add({ id: own, name: displayName, via: "relay", online, os: space.os, detail: space.detail || undefined, limits });
       continue;
     }
-    if (!space.host || byId.has(space.host)) continue;
-    add({ id: space.host, name: space.hostName ?? space.host, via: "relay", online: true, os: "", limits: [] });
+    if (!space.host) continue;
+    const via = space.provider === "direct" || space.host.startsWith("direct:") ? "direct" : "relay";
+    const host = space.host;
+    const existing = rows.find(
+      (r) =>
+        (r.id === host && (r.via === via || (via === "relay" && r.current))) ||
+        (via === "relay" && hostMachineId !== undefined && host === hostMachineId && r.current) ||
+        (via === "direct" && (bySpaceId.get(host) === r || (r.via === "direct" && directNameOf.get(r) === host))),
+    );
+    if (existing) continue;
+    const id =
+      via === "direct" ? pickDirectId(host, host.startsWith("direct:") ? host : `direct:${host}`, host.startsWith("direct:") ? host : undefined) : host;
+    const row: MachineRow = { id, name: space.hostName ?? host, via, online: true, os: "", limits: [] };
+    add(row);
+    if (via === "direct") directNameOf.set(row, host);
   }
   for (const [id, hostname] of Object.entries(machines?.hostnames ?? {})) {
     const row = byId.get(id);
@@ -230,7 +314,7 @@ export function toMachineRows(spaces: WkSpaces, machines: WkMachines | null, os:
   }
   for (const [id, connected] of Object.entries(machines?.presence ?? {})) {
     const row = byId.get(id);
-    if (row && !row.current) row.presence = connected;
+    if (row && !row.current && row.via === "relay") row.presence = connected;
   }
   for (const d of machines?.devices?.rows ?? []) {
     rows.push({
@@ -533,7 +617,10 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
   const page: Pick<SettingsValues, "theme" | "hotkey"> = { theme: DEFAULT_SETTINGS.theme, hotkey: DEFAULT_SETTINGS.hotkey };
 
   /** `wait`: how long to wait for the answer (ms), null for as long as it
-   * takes (a create answers when the Space is ready). */
+   * takes: a create answers when the Space is ready, and a call that asks a
+   * person (Touch ID, a password, a file, an approval in the browser) when
+   * they answered. Giving up on one shows a failure while its prompt is still
+   * up, and loses the answer. */
   function request<T>(method: HostMethod, args: Record<string, unknown> = {}, wait: number | null = timeoutMs): Promise<T> {
     const message: WebkitRequest = { id: `${prefix}-${++seq}`, method, args };
     return new Promise<T>((resolve, reject) => {
@@ -716,19 +803,21 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
     "keyvault.overview": async () => toKeyvaultOverview(await request<WkKeyvault>("keyvault.get")),
     "keyvault.unlock": async ({ passphrase }) => {
       if (passphrase) throw new HostError("Cua Spaces asks for the passphrase in its own prompt", "native_only");
-      await request("keyvault.unlockVault");
+      await request("keyvault.unlockVault", {}, null);
       return null;
     },
     "keyvault.setUnattended": async ({ itemIds, unattended }) => {
-      const k = await request<WkKeyvault>(unattended ? "keyvault.unlock" : "keyvault.lock", { ids: itemIds });
+      const k = unattended
+        ? await request<WkKeyvault>("keyvault.unlock", { ids: itemIds }, null)
+        : await request<WkKeyvault>("keyvault.lock", { ids: itemIds });
       const wanted = new Set(itemIds);
       return toKeyvaultOverview(k).items.filter((i) => wanted.has(i.id));
     },
     "keyvault.setDisabled": async ({ disabled }) => {
-      await request("keyvault.setDisabled", { disabled });
+      await request("keyvault.setDisabled", { disabled }, null);
       return null;
     },
-    "keyvault.approve": async ({ requestId, items }) => snake(await request("keyvault.approve", { requestId, items: items ?? null })) as KvGrant,
+    "keyvault.approve": async ({ requestId, items }) => snake(await request("keyvault.approve", { requestId, items: items ?? null }, null)) as KvGrant,
     "keyvault.deny": async ({ requestId }) => {
       await request("keyvault.deny", { requestId });
       return null;
@@ -773,7 +862,7 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
     },
     "agents.setup": async () => list(await request("agents.setup")) as AgentSetupRow[],
     "agents.configure": async ({ agents }) => list(await request("agents.configure", { agents: agents ?? null })) as AgentSetupRow[],
-    "agents.signIn": async ({ agent }) => list(await request("agents.signIn", { agent })) as AgentSetupRow[],
+    "agents.signIn": async ({ agent }) => list(await request("agents.signIn", { agent }, null)) as AgentSetupRow[],
     "agents.status": ({ refresh }) => request<ConnectionReport>("agents.status", { refresh: refresh ?? false }),
     "agents.connect": async ({ agents, signIn, skills, mcp, driver }) =>
       // No timeout: Claude Code's sign-in waits for its one browser approval.
@@ -788,7 +877,7 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
         ...(mcp === undefined ? {} : { mcp }),
       }),
     "agents.signInStart": ({ agent }) => request<OpResult<"agents.signInStart">>("agents.signInStart", { agent }),
-    "agents.signInWait": ({ id }) => request<OpResult<"agents.signInWait">>("agents.signInWait", { id }),
+    "agents.signInWait": ({ id }) => request<OpResult<"agents.signInWait">>("agents.signInWait", { id }, null),
     "session.openExternal": async ({ url }) => {
       win.open?.(url, "_blank", "noopener");
       return null;
@@ -808,7 +897,10 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
     // Electron draws a Space's video in the page, on a ticket from the
     // host; the Mac app draws it natively.
     ...(electron
-      ? { "spaces.openStream": (target: OpArgs<"spaces.openStream">) => request<StreamTicket>("spaces.openStream", { ...target }) }
+      ? {
+          "spaces.openStream": (target: OpArgs<"spaces.openStream">) => request<StreamTicket>("spaces.openStream", { ...target }),
+          "spaces.pasteClipboard": (args: OpArgs<"spaces.pasteClipboard">) => request<PasteClipboardResult>("spaces.pasteClipboard", { ...args }),
+        }
       : unsupportedStreamOps("webkit")),
     "relay.usage": () => request<RelayUsage | null>("relay.usage"),
     "nudges.pending": () => request<RiskyRequest[]>("nudges.pending"),
@@ -819,7 +911,8 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
       return null;
     },
     "machines.checkHealth": async () => {
-      await request("machines.checkHealth");
+      // The host bounds each computer's check; how long they take together depends on how many there are.
+      await request("machines.checkHealth", {}, null);
       return null;
     },
     "machines.remove": async ({ machine, device, deleteSpaces }) => {

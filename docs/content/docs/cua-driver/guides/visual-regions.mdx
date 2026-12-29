@@ -17,8 +17,7 @@ observations, not action recommendations.
 </Callout>
 
 <Callout type="warning" title="Developer preview">
-  `cua-perception` is a separate extension, not part of the default install. Its verified catalog
-  and initial OCR/model artifact are pending release verification. Its OmniParser detector is
+  `cua-perception` is a separate extension, not part of the default install. Its OmniParser detector is
   AGPL-3.0-only and its PP-OCR models are Apache-2.0; see the [perception third-party
   notices](https://github.com/trycua/cua/blob/18259fc2ee5d37a133edd91f762057daf9d9f791/libs/cua-driver/docs/perception-third-party-notices.md).
   The default Driver stays MIT licensed and works without it.
@@ -26,22 +25,21 @@ observations, not action recommendations.
 
 ## Install the extension
 
-Inspect the catalog entry (version, hashes, licenses, provenance) before
-installing. Nothing is ever installed as a side effect: a parse on a default
-install returns `not_installed`.
+Nothing is ever installed as a side effect: a parse on a default install
+returns `not_installed`. Read the licenses above, then install it yourself
+(about 425 MB):
 
-```bash test="cli-shape" id="cua-driver-extension-install-cua-percept"
-cua-driver describe parse_visual_regions
-cua-driver extension inspect cua-perception --catalog <catalog.json>
-cua-driver extension install cua-perception --catalog <catalog.json>
-cua-driver extension status cua-perception
+```bash test="cli-shape" id="cua-driver-perception-install"
+cua-driver perception install
+cua-driver perception status
 ```
 
-Update with `cua-driver extension update cua-perception --catalog <catalog.json>`
-and remove with:
+The installer checks the publisher signature on the release and the archive's
+size and SHA-256 before it unpacks anything. `perception install <version>`
+selects another published release. Remove it with:
 
-```bash test="cli-shape" id="cua-driver-extension-remove-cua-percepti"
-cua-driver extension remove cua-perception
+```bash test="cli-shape" id="cua-driver-perception-remove"
+cua-driver perception remove
 ```
 
 ## Capture, parse, act once, reobserve
@@ -69,19 +67,21 @@ state   = get_window_state({"pid":844,"window_id":10725})
 - Reobserve after every attempt, including timeouts and refusals, and verify
   the real postcondition. `background_unavailable` does not authorize a
   foreground retry.
-- Prefer an accessibility element or browser ref when one names the same control.
+- Prefer an accessibility element or a page selector when one names the same control.
 
 | Error | Response |
 | --- | --- |
-| `not_installed` | Continue without it, or inspect and install explicitly. |
+| `not_installed` | Continue without it, or install it explicitly. |
 | `capture_not_found`, `capture_expired`, `capture_stale`, `capture_generation_mismatch` | Capture again and parse the new id. |
 | `unsupported_target`, `unsupported_platform` | Use accessibility, browser state, or your own visual reasoning. |
-| `incompatible_protocol`, `artifact_invalid` | Stop and inspect the installed version and provenance. |
+| `incompatible_protocol`, `artifact_invalid` | Stop, check `perception status`, and reinstall. |
 | `worker_*`, `timeout`, `inference_failed` | Do not act on partial results; reobserve. |
 | `invalid_frame`, `resource_limit_exceeded` | Use a native-resolution capture or narrow the request. |
 
 The worker only receives the screenshot and parse options, never input,
-accessibility, browser, or credential access.
+accessibility, browser, or credential access. On macOS and Linux a sandbox also
+blocks its network and any file outside its own bundle. On Windows only its
+memory, CPU time and process count are limited.
 
 ## Let an external chooser pick the action
 

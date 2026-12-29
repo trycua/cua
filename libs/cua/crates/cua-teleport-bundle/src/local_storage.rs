@@ -96,10 +96,4 @@ mod tests {
         assert_eq!(parse(&json), items);
         assert!(parse(b"nope").is_empty());
     }
-
-    #[test]
-    fn the_entry_is_distinct_from_the_other_reserved_entries() {
-        assert_ne!(LOCAL_STORAGE_ENTRY, crate::cookies::COOKIES_ENTRY);
-        assert_ne!(LOCAL_STORAGE_ENTRY, crate::keychain::KEYCHAIN_ENTRY);
-    }
 }

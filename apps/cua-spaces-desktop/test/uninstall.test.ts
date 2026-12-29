@@ -5,7 +5,7 @@
 // are replaced, launch at login, the app's own CLI copy and the host service
 // removed with the app, the user's data kept; and an AppImage's daemon runs from a copy, so
 // it does not keep the AppImage mounted.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -209,6 +209,55 @@ describe("an AppImage's daemon", () => {
     expect(next).not.toBe(copy);
     expect(readFileSync(next, "utf8")).toBe("build two, longer");
     expect(existsSync(path.dirname(copy))).toBe(false);
+  });
+
+  it("replaces a tampered same-size copy or symlink and keeps the daemon directory 0700", () => {
+    const dir = scratch();
+    const mount = path.join(dir, "mount");
+    mkdirSync(mount);
+    const bundled = path.join(mount, "cua");
+    writeFileSync(bundled, "build one");
+    const daemons = path.join(dir, "daemon");
+
+    const copy = appImageCua(bundled, daemons, "0.7.2");
+    expect(statSync(daemons).mode & 0o777).toBe(0o700);
+    expect(statSync(path.dirname(copy)).mode & 0o777).toBe(0o700);
+
+    // Tamper with the exact same byte length and loosen the directory mode.
+    writeFileSync(copy, "EVIL! ONE");
+    chmodSync(path.dirname(copy), 0o755);
+    expect(appImageCua(bundled, daemons, "0.7.2")).toBe(copy);
+    expect(readFileSync(copy, "utf8")).toBe("build one");
+    expect(statSync(path.dirname(copy)).mode & 0o777).toBe(0o700);
+
+    // Replace the copy with a symlink to a same-size decoy: the symlink is
+    // replaced atomically without modifying the decoy target.
+    const decoy = path.join(dir, "decoy");
+    writeFileSync(decoy, "DECOY ONE");
+    rmSync(copy);
+    symlinkSync(decoy, copy);
+    expect(appImageCua(bundled, daemons, "0.7.2")).toBe(copy);
+    expect(lstatSync(copy).isSymbolicLink()).toBe(false);
+    expect(readFileSync(copy, "utf8")).toBe("build one");
+    expect(readFileSync(decoy, "utf8")).toBe("DECOY ONE");
+  });
+
+  it("tightens permissions of a reused copy back to 0755 and leaves no partial files", () => {
+    const dir = scratch();
+    const mount = path.join(dir, "mount");
+    mkdirSync(mount);
+    const bundled = path.join(mount, "cua");
+    writeFileSync(bundled, "build one");
+    const daemons = path.join(dir, "daemon");
+
+    const copy = appImageCua(bundled, daemons, "0.7.2");
+    for (const badMode of [0o775, 0o644]) {
+      chmodSync(copy, badMode);
+      expect(appImageCua(bundled, daemons, "0.7.2")).toBe(copy);
+      expect(statSync(copy).mode & 0o777).toBe(0o755);
+      expect(readFileSync(copy, "utf8")).toBe("build one");
+      expect(readdirSync(path.dirname(copy))).toEqual(["cua"]);
+    }
   });
 
   it("runs from the mount when no copy can be made", () => {

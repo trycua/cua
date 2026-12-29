@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use common::*;
 use cua_media_codec::backends::{open_decoder, open_encoder, EncoderFactory};
-use cua_media_codec::bitstream::has_parameter_sets;
+use cua_media_codec::bitstream::{
+    annex_b_nals, h264_sps_max_num_reorder_frames, has_parameter_sets, nal_type,
+};
 use cua_media_codec::probe::{EncoderInfo, ProbeStatus};
 use cua_media_codec::select::{
     select, ClientDecoder, DecoderKind, FallbackEncoder, FallbackPolicy, SelectionPrefs,
@@ -155,6 +157,20 @@ fn keyframe_and_epoch_behaviour(backend: Backend) {
         has_parameter_sets(VideoCodec::H264, &first.data),
         "first AU lacks SPS/PPS"
     );
+    // Every SPS carries VUI bitstream_restriction declaring no frame
+    // reordering; without it, spec-following decoders hold frames back.
+    let sps_nals: Vec<&[u8]> = annex_b_nals(&first.data)
+        .into_iter()
+        .filter(|nal| nal_type(VideoCodec::H264, nal) == Some(7))
+        .collect();
+    assert!(!sps_nals.is_empty(), "{backend:?}: first AU lacks SPS");
+    for nal in sps_nals {
+        assert_eq!(
+            h264_sps_max_num_reorder_frames(nal),
+            Some(0),
+            "{backend:?}: SPS does not declare max_num_reorder_frames = 0"
+        );
+    }
     for i in 1..10 {
         let au = encode(&mut enc, 320, 240, i);
         assert!(
@@ -432,4 +448,131 @@ fn isolated_probe_through_the_probe_binary() {
         std::time::Duration::from_secs(60),
     );
     assert!(!info.is_usable());
+}
+
+fn software_and_native_encoders() -> Vec<Backend> {
+    let mut out = vec![Backend::OpenH264];
+    if cfg!(target_os = "macos") {
+        out.push(Backend::VideoToolbox);
+    }
+    out
+}
+
+/// Planes shorter than the frame they claim to hold, and strides that do
+/// not fit a row, are an error in every encoder: never a panic, and never a
+/// read past the end of the buffer.
+#[test]
+fn a_buffer_that_does_not_hold_the_frame_is_an_error() {
+    const W: u32 = 64;
+    const H: u32 = 48;
+    let y = vec![16u8; 64 * 48];
+    let uv = vec![128u8; 64 * 24];
+    let quarter = vec![128u8; 32 * 24];
+    let bgra = vec![0u8; 64 * 48 * 4];
+    let nv12 = |y, y_stride, uv, uv_stride| FrameData::Nv12 {
+        y,
+        y_stride,
+        uv,
+        uv_stride,
+    };
+    let i420 = |y, u, v, strides| FrameData::I420 { y, u, v, strides };
+    let bad = [
+        ("short NV12 luma", nv12(&y[..64], 64, &uv[..], 64)),
+        ("short NV12 chroma", nv12(&y[..], 64, &uv[..64], 64)),
+        ("narrow NV12 stride", nv12(&y[..], 32, &uv[..], 64)),
+        (
+            "huge NV12 stride",
+            nv12(&y[..], usize::MAX / 2, &uv[..], 64),
+        ),
+        (
+            "short BGRA",
+            FrameData::Bgra {
+                data: &bgra[..256],
+                stride: 256,
+            },
+        ),
+        (
+            "narrow BGRA stride",
+            FrameData::Bgra {
+                data: &bgra,
+                stride: 128,
+            },
+        ),
+        (
+            "huge BGRA stride",
+            FrameData::Bgra {
+                data: &bgra,
+                stride: usize::MAX / 47 + 1,
+            },
+        ),
+        (
+            "short I420 luma",
+            i420(&y[..64], &quarter[..], &quarter[..], [64, 32, 32]),
+        ),
+        (
+            "short I420 chroma",
+            i420(&y[..], &quarter[..], &quarter[..32], [64, 32, 32]),
+        ),
+    ];
+    for backend in software_and_native_encoders() {
+        let cfg = EncoderConfig::new(VideoCodec::H264, W, H, 30);
+        let mut enc = open_encoder(backend, &cfg).expect("encoder");
+        for (what, data) in bad {
+            let frame = VideoFrame {
+                width: W,
+                height: H,
+                pts_us: 0,
+                data,
+            };
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| enc.encode(&frame)));
+            assert!(
+                matches!(got, Ok(Err(CodecError::InvalidArgument(_)))),
+                "{backend:?}, {what}: {got:?}"
+            );
+        }
+        // The encoder still works, and the first frame it takes is a keyframe.
+        let units = enc
+            .encode(&VideoFrame::bgra(W, H, 0, &bgra))
+            .expect("a whole frame");
+        assert!(units[0].keyframe, "{backend:?}");
+    }
+}
+
+/// Planes may be padded, longer than they need to be, or end right after the
+/// last row's pixels.
+#[test]
+fn padded_and_trimmed_i420_planes_encode() {
+    let (w, h) = (64usize, 48usize);
+    let (y_stride, c_stride) = (80usize, 48usize);
+    let plane = |stride: usize, row: usize, rows: usize, extra: isize| {
+        let len = if extra < 0 {
+            stride * (rows - 1) + row
+        } else {
+            stride * rows + extra as usize
+        };
+        vec![128u8; len]
+    };
+    for backend in software_and_native_encoders() {
+        for extra in [-1, 0, 100] {
+            let y = plane(y_stride, w, h, extra);
+            let u = plane(c_stride, w / 2, h / 2, extra);
+            let v = plane(c_stride, w / 2, h / 2, extra);
+            let cfg = EncoderConfig::new(VideoCodec::H264, w as u32, h as u32, 30);
+            let mut enc = open_encoder(backend, &cfg).expect("encoder");
+            let units = enc
+                .encode(&VideoFrame {
+                    width: w as u32,
+                    height: h as u32,
+                    pts_us: 0,
+                    data: FrameData::I420 {
+                        y: &y,
+                        u: &u,
+                        v: &v,
+                        strides: [y_stride, c_stride, c_stride],
+                    },
+                })
+                .expect("encode");
+            assert!(units[0].keyframe, "{backend:?}, extra {extra}");
+        }
+    }
 }

@@ -245,7 +245,7 @@ jobs:
 
   driver-e2e:
     # Canonical Linux X11 row for the model-backed perception loop: Driver
-    # captures the Electron harness, the published cua-perception extension
+    # captures the Electron harness, the published cua-perception release
     # parses the capture, Cua-S1-4B chooses one region, Driver clicks it with
     # the same capture_id inside the 60 s lifetime, the fixture journal
     # verifies the effect, and stale captures are refused. It runs here, not
@@ -256,9 +256,6 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ github.sha }}
       CUA_E2E_PERCEPTION_VERSION: "0.2.1"
-      # SHA-256 of cua-perception-0.2.1-x86_64-unknown-linux-gnu.tar.gz as
-      # published; the Driver also verifies the signed catalog.
-      PERCEPTION_ARCHIVE_SHA256: b4d76b626df9ce1a48b8036f7313412525295d0cb818d82ecbe3d9cca5fd1d08
       S1_DEVICE: cpu
       S1_DTYPE: ${{ inputs.dtype || 'bfloat16' }}
       S1_MODALITY: text
@@ -302,7 +299,7 @@ jobs:
             echo "::warning title=S1 row not run::$reason Re-run the job to draw another runner."
           fi
 
-      - name: Free disk space for the weights, Rust build, and extension
+      - name: Free disk space for the weights, Rust build, and parser
         if: steps.cpu.outputs.supported == 'true'
         run: |
           set -euo pipefail
@@ -316,10 +313,11 @@ jobs:
             echo "S1_BASE_MODEL_PATH=$RUNNER_TEMP/s1-models/Qwen3.5-4B"
             echo "S1_ADAPTER_PATH=$RUNNER_TEMP/s1-models/cua-s1-4b-0.2"
             echo "CUA_E2E_S1_PYTHON=$GITHUB_WORKSPACE/libs/cua-s1/python/.venv/bin/python"
-            echo "PERCEPTION_DIR=$RUNNER_TEMP/cua-perception"
           } >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
         if: steps.cpu.outputs.supported == 'true'
       - uses: ./.github/actions/rust-cache
         if: steps.cpu.outputs.supported == 'true'
@@ -358,23 +356,6 @@ jobs:
           set -euo pipefail
           "$CUA_E2E_S1_PYTHON" libs/cua-s1/ci/fetch_pinned_weights.py --dest "$S1_MODELS"
           df -h /
-
-      - name: Download the published cua-perception release
-        if: steps.cpu.outputs.supported == 'true'
-        run: |
-          set -euo pipefail
-          tag="cua-perception-v${CUA_E2E_PERCEPTION_VERSION}"
-          stem="cua-perception-${CUA_E2E_PERCEPTION_VERSION}-x86_64-unknown-linux-gnu"
-          # Perception releases are published on trycua/cua; forks have none.
-          base="https://github.com/trycua/cua/releases/download/${tag}"
-          mkdir -p "$PERCEPTION_DIR"
-          cd "$PERCEPTION_DIR"
-          for asset in "${stem}.catalog.json" "${stem}.tar.gz" SHA256SUMS; do
-            curl --fail --silent --show-error --location --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 20 -o "$asset" "$base/$asset"
-          done
-          grep -E " \*?(${stem}\.catalog\.json|${stem}\.tar\.gz)$" SHA256SUMS | sha256sum --check --strict
-          echo "${PERCEPTION_ARCHIVE_SHA256}  ${stem}.tar.gz" | sha256sum --check --strict
-          echo "CUA_E2E_PERCEPTION_CATALOG=$PERCEPTION_DIR/${stem}.catalog.json" >> "$GITHUB_ENV"
 
       - name: Run the S1 + OmniParser capture-loop row
         if: steps.cpu.outputs.supported == 'true'

@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::Request,
-    recording::RecordingSession,
-    recording_tools::StartRecordingTool,
     server::{handle_request_with_transport_session, ToolProvider},
-    tool::Tool,
 };
 use serde_json::{json, Value};
 
 #[derive(Default)]
 struct CaptureProvider {
-    calls: Mutex<Vec<(String, Value)>>,
+    calls: Mutex<Vec<(Option<String>, Value)>>,
 }
 
 #[async_trait]
@@ -24,15 +21,27 @@ impl ToolProvider for CaptureProvider {
         true
     }
 
-    fn tools_list(&self) -> Value {
-        json!({"tools": []})
+    async fn tools_list(&self) -> Value {
+        self.admission_inventory().into_owned()
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Owned(json!({"tools": []}))
     }
 
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.invoke_with_transport(name, arguments, None).await
+    }
+    async fn invoke_with_transport(
+        &self,
+        _name: &str,
+        arguments: Value,
+        owner: Option<&str>,
+    ) -> Result<Value, String> {
         self.calls
             .lock()
             .unwrap()
-            .push((name.to_owned(), arguments));
+            .push((owner.map(str::to_owned), arguments));
         Ok(json!({
             "content": [{"type": "text", "text": "ok"}],
             "isError": false
@@ -54,15 +63,6 @@ async fn dispatch(provider: &CaptureProvider, id: u64, name: &str, arguments: Va
     let request = tool_call(id, name, arguments);
     let _ =
         handle_request_with_transport_session(request, json!(id), provider, "transport-1").await;
-}
-
-#[test]
-fn start_recording_contract_accepts_a_public_session_label() {
-    let tool = StartRecordingTool::new(Arc::new(RecordingSession::new()));
-    assert_eq!(
-        tool.def().input_schema["properties"]["session"]["type"],
-        "string"
-    );
 }
 
 #[tokio::test]
@@ -95,12 +95,9 @@ async fn named_and_implicit_recording_calls_share_the_transport_resolved_identit
     let calls = provider.calls.lock().unwrap();
     assert_eq!(calls.len(), 4);
 
-    for index in [0usize, 1] {
-        assert_eq!(calls[index].1["_session_id"], "demo");
-        assert_eq!(calls[index].1["_transport_session_id"], "transport-1");
-    }
-    for index in [2usize, 3] {
-        assert_eq!(calls[index].1["_session_id"], "transport-1");
-        assert_eq!(calls[index].1["_transport_session_id"], "transport-1");
+    for (index, (owner, args)) in calls.iter().enumerate() {
+        assert_eq!(owner.as_deref(), Some("transport-1"));
+        assert_eq!(args["session"].as_str(), (index < 2).then_some("demo"));
+        assert!(args.get("_session_id").is_none() && args.get("_transport_session_id").is_none());
     }
 }

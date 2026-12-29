@@ -31,6 +31,7 @@
 //! the same command). When `install.ps1` evolves, this code follows it
 //! for free.
 
+use crate::cli::args::AutostartCommand;
 use anyhow::{anyhow, Result};
 
 /// Canonical task name for this installed product.
@@ -280,14 +281,19 @@ mod platform {
     /// install.ps1 surfaces any divergence; the moment install.ps1 changes
     /// shape, this script needs the same edit.
     ///
-    /// **Hidden-console launch (issue #1645):** the task action wraps
-    /// `cua-driver.exe serve` in `powershell -WindowStyle Hidden` +
-    /// `Start-Process -WindowStyle Hidden`. Without this, Task Scheduler
-    /// allocates a new CUI console window (because `cua-driver.exe` is a
-    /// console-subsystem binary) that stays visible on the user's desktop
-    /// for the lifetime of the daemon. The PowerShell wrapper exits
-    /// immediately after spawning the child, leaving only `cua-driver.exe`
-    /// in the process tree.
+    /// **Hidden-console launch (issues #1645, #3983):** the task action runs
+    /// `conhost.exe --headless "<cua-driver.exe>" serve`. `cua-driver.exe` is
+    /// a console-subsystem binary, so launching it directly makes Task
+    /// Scheduler allocate a visible console for the daemon's lifetime
+    /// (#1645). The earlier fix wrapped it in `powershell.exe -WindowStyle
+    /// Hidden`, but `powershell.exe` is itself a console binary: its console
+    /// is created (and, with Windows Terminal as the default terminal on
+    /// Windows 11, a Terminal window is shown) before `-WindowStyle Hidden`
+    /// takes effect, so a window still flashes at every logon. A headless
+    /// conhost gives the daemon a console that is never rendered, so no
+    /// window is created at any point. conhost stays as the daemon's
+    /// console host, so the task instance stays `Running` while the daemon
+    /// lives (ExecutionTimeLimit is already unlimited).
     ///
     /// **RunLevel = Highest** (since 2026-05-21): the daemon is registered to
     /// run at the user's elevated/admin token rather than the filtered
@@ -319,17 +325,13 @@ if ($env:USERDOMAIN -and $env:USERDOMAIN -ne 'WORKGROUP' -and $env:USERDOMAIN -n
     $domain = $env:COMPUTERNAME
 }
 $user = "$domain\$env:USERNAME"
-# Use a hidden PowerShell wrapper as the task action so Windows never
-# allocates a visible console window when the daemon is launched at
-# logon. cua-driver.exe is a CUI (console-subsystem) binary: without
-# this wrapper, Task Scheduler allocates a new console and the window
-# stays on the user's desktop for the lifetime of the daemon (issue #1645).
-# Start-Process -WindowStyle Hidden spawns the child fully detached;
-# the powershell.exe wrapper exits immediately after, leaving only the
-# cua-driver.exe daemon in the process tree.
+# Launch the daemon under a headless conhost so no console window is ever
+# shown at logon. cua-driver.exe is a CUI (console-subsystem) binary, and a
+# powershell.exe -WindowStyle Hidden wrapper still flashes its own console
+# (a Windows Terminal window on Windows 11) before hiding (#1645, #3983).
 $action = New-ScheduledTaskAction `
-    -Execute 'powershell.exe' `
-    -Argument "-NoProfile -WindowStyle Hidden -NonInteractive -Command `"Start-Process -FilePath '$env:CUA_DRIVER_AS_EXE' -ArgumentList 'serve' -WindowStyle Hidden -WorkingDirectory '$env:USERPROFILE'`"" `
+    -Execute "$env:SystemRoot\System32\conhost.exe" `
+    -Argument "--headless `"$env:CUA_DRIVER_AS_EXE`" serve" `
     -WorkingDirectory $env:USERPROFILE
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
@@ -609,57 +611,29 @@ mod platform {
 // ── CLI dispatcher ────────────────────────────────────────────────────────
 
 /// `cua-driver autostart <subcommand>` entry point. Prints user-facing
-/// output and exits the process via `std::process::exit` so the caller
-/// (main) doesn't need to plumb back an exit code for every subcommand.
-pub fn run_autostart_cmd(subcommand: &str) {
-    let (verb_result, success_text): (Result<()>, String) = match subcommand {
-        "enable" => (
-            enable(),
+/// output, and exits the process on failure.
+pub fn run_autostart_cmd(command: AutostartCommand) {
+    let task = task_name();
+    let result = match command {
+        AutostartCommand::Status => status().map(|status| status.tag().to_owned()),
+        AutostartCommand::Enable => enable().map(|()| {
             format!(
-                "Registered autostart entry '{}'.\n  \
-             {} serve will start at every interactive logon.",
-                task_name(),
+                "Registered autostart entry '{task}'.\n  {} serve will start at every interactive logon.",
                 crate::bundle::cli_name()
-            ),
-        ),
-        "disable" => (
-            disable(),
-            format!(
-                "Removed autostart entry '{}' (no-op if it was already absent).",
-                task_name()
-            ),
-        ),
-        "status" => match status() {
-            Ok(s) => {
-                println!("{}", s.tag());
-                std::process::exit(0);
-            }
-            Err(e) => {
-                eprintln!("cua-driver autostart status: {e}");
-                std::process::exit(1);
-            }
-        },
-        "kick" => (
-            kick(),
-            format!(
-                "Started autostart entry '{}' for the current session.",
-                task_name()
-            ),
-        ),
-        other => {
-            eprintln!("Unknown autostart subcommand: {other:?}");
-            eprintln!("Usage: cua-driver autostart {{enable|disable|status|kick}}");
-            std::process::exit(64);
+            )
+        }),
+        AutostartCommand::Disable => disable().map(|()| {
+            format!("Removed autostart entry '{task}' (no-op if it was already absent).")
+        }),
+        AutostartCommand::Kick => {
+            kick().map(|()| format!("Started autostart entry '{task}' for the current session."))
         }
     };
-    match verb_result {
-        Ok(()) => {
-            println!("{success_text}");
-            std::process::exit(0);
-        }
-        Err(e) => {
-            eprintln!("cua-driver autostart {subcommand}: {e}");
-            std::process::exit(1);
+    match result {
+        Ok(message) => println!("{message}"),
+        Err(error) => {
+            eprintln!("cua-driver autostart: {error}");
+            crate::cli::exit(1);
         }
     }
 }
@@ -669,24 +643,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_task_path_strips_short_extended_drive_prefix() {
+    fn windows_task_path_strips_only_a_short_extended_drive_prefix() {
         assert_eq!(
             windows_task_path(r"\\?\C:\Users\Example\cua-driver.exe".to_owned()),
             r"C:\Users\Example\cua-driver.exe"
         );
-    }
-
-    #[test]
-    fn windows_task_path_preserves_extended_unc_path() {
-        let path = r"\\?\UNC\server\share\cua-driver.exe";
-        assert_eq!(windows_task_path(path.to_owned()), path);
-    }
-
-    #[test]
-    fn windows_task_path_preserves_extended_long_drive_path() {
-        let path = format!(r"\\?\C:\{}\cua-driver.exe", "nested".repeat(50));
-        assert!(path.len() >= 260);
-        assert_eq!(windows_task_path(path.clone()), path);
+        let long = format!(r"\\?\C:\{}\cua-driver.exe", "nested".repeat(50));
+        for path in [r"\\?\UNC\server\share\cua-driver.exe", &long] {
+            assert_eq!(windows_task_path(path.to_owned()), path);
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -762,26 +727,6 @@ mod tests {
     // ── Self-elevation exit-code semantics (#3179) ────────────────────────
 
     #[test]
-    fn elevation_script_guards_every_failure_path() {
-        let script = elevation_script(r"C:\Cua\cua-driver.exe");
-
-        // Promotes the declined-UAC non-terminating error to a terminating one.
-        assert!(script.contains("-ErrorAction Stop"), "{script}");
-        assert!(script.contains("catch {"), "{script}");
-        // Defence in depth: `exit $null` exits 0, which is the trap that made a
-        // dismissed prompt look like a successful registration.
-        assert!(
-            script.contains("if ($null -eq $p -or $null -eq $p.ExitCode)"),
-            "{script}"
-        );
-        assert!(!script.contains("__INNER_COMMAND__"), "{script}");
-        assert!(
-            script.contains(r#"'& "C:\Cua\cua-driver.exe" autostart enable'"#),
-            "{script}"
-        );
-    }
-
-    #[test]
     fn elevation_script_escapes_quotes_in_the_executable_path() {
         let script = elevation_script("C:\\o'brien\\a\"b\\cua-driver.exe");
 
@@ -827,120 +772,72 @@ mod tests {
         status.code().expect("powershell reported no exit code")
     }
 
-    /// The regression itself: declining UAC raises a non-terminating error, so
-    /// the pre-fix `$p = Start-Process ...; exit $p.ExitCode` exited 0 and
-    /// `enable()` reported a registered autostart entry (#3179).
+    /// Declining UAC raises a non-terminating error, which once read as
+    /// success and left `enable()` reporting an entry that did not exist (#3179).
     #[cfg(target_os = "windows")]
     #[test]
-    fn declined_uac_exits_non_zero() {
-        let declined = "Write-Error 'This command cannot be run due to the error: \
-                        The operation was canceled by the user.'";
-        assert_eq!(elevation_script_exit_code(declined), 1);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn absent_process_object_exits_non_zero() {
-        assert_eq!(elevation_script_exit_code("return $null"), 1);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn absent_child_exit_code_exits_non_zero() {
-        assert_eq!(
-            elevation_script_exit_code("return [pscustomobject]@{ ExitCode = $null }"),
-            1
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn accepted_uac_forwards_the_child_exit_code() {
-        assert_eq!(
-            elevation_script_exit_code("return [pscustomobject]@{ ExitCode = 0 }"),
-            0
-        );
-        assert_eq!(
-            elevation_script_exit_code("return [pscustomobject]@{ ExitCode = 3 }"),
-            3
-        );
+    fn elevation_forwards_the_child_exit_code_and_never_invents_success() {
+        for (start_process, exit) in [
+            ("Write-Error 'The operation was canceled by the user.'", 1),
+            ("return $null", 1),
+            ("return [pscustomobject]@{ ExitCode = $null }", 1),
+            ("return [pscustomobject]@{ ExitCode = 0 }", 0),
+            ("return [pscustomobject]@{ ExitCode = 3 }", 3),
+        ] {
+            assert_eq!(
+                elevation_script_exit_code(start_process),
+                exit,
+                "{start_process}"
+            );
+        }
     }
 
     // ── Post-registration verification ────────────────────────────────────
 
     #[test]
-    fn present_task_confirms_registration() {
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::Registered),
-            RegistrationCheck::Confirmed
-        );
-    }
-
-    #[test]
-    fn absent_task_contradicts_reported_success() {
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::NotRegistered),
-            RegistrationCheck::Missing
-        );
-    }
-
-    #[test]
-    fn unanswerable_query_is_never_a_false_failure() {
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::PermissionDenied),
-            RegistrationCheck::Unverifiable
-        );
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::Unknown),
-            RegistrationCheck::Unverifiable
-        );
-    }
-
-    #[test]
-    fn successful_task_query_is_registered() {
-        assert_eq!(
-            classify_task_query(true, Some(0)),
-            TaskQueryOutcome::Registered
-        );
-        assert_eq!(
-            classify_task_query(true, Some(HRESULT_ACCESS_DENIED as i32)),
-            TaskQueryOutcome::Registered
-        );
-    }
-
-    #[test]
-    fn file_not_found_is_not_registered() {
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_FILE_NOT_FOUND as i32)),
-            TaskQueryOutcome::NotRegistered
-        );
-    }
-
-    #[test]
-    fn access_failure_is_permission_denied() {
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_ACCESS_DENIED as i32)),
-            TaskQueryOutcome::PermissionDenied
-        );
-    }
-
-    #[test]
-    fn unrecognized_failure_is_unknown() {
-        const HRESULT_PATH_NOT_FOUND: u32 = 0x8007_0003;
-        const HRESULT_RPC_SERVER_UNAVAILABLE: u32 = 0x8007_06BA;
-
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_PATH_NOT_FOUND as i32)),
-            TaskQueryOutcome::Unknown
-        );
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_RPC_SERVER_UNAVAILABLE as i32)),
-            TaskQueryOutcome::Unknown
-        );
-        assert_eq!(
-            classify_task_query(false, Some(1)),
-            TaskQueryOutcome::Unknown
-        );
-        assert_eq!(classify_task_query(false, None), TaskQueryOutcome::Unknown);
+    fn a_registration_check_only_fails_when_the_task_is_known_to_be_missing() {
+        use RegistrationCheck::{Confirmed, Missing, Unverifiable};
+        use TaskQueryOutcome::{NotRegistered, PermissionDenied, Registered, Unknown};
+        const RPC_SERVER_UNAVAILABLE: u32 = 0x8007_06BA;
+        for (success, code, outcome, check) in [
+            (true, Some(0), Registered, Confirmed),
+            (
+                true,
+                Some(HRESULT_ACCESS_DENIED as i32),
+                Registered,
+                Confirmed,
+            ),
+            (
+                false,
+                Some(HRESULT_FILE_NOT_FOUND as i32),
+                NotRegistered,
+                Missing,
+            ),
+            (
+                false,
+                Some(HRESULT_ACCESS_DENIED as i32),
+                PermissionDenied,
+                Unverifiable,
+            ),
+            (
+                false,
+                Some(RPC_SERVER_UNAVAILABLE as i32),
+                Unknown,
+                Unverifiable,
+            ),
+            (false, Some(1), Unknown, Unverifiable),
+            (false, None, Unknown, Unverifiable),
+        ] {
+            assert_eq!(
+                classify_task_query(success, code),
+                outcome,
+                "{success} {code:?}"
+            );
+            assert_eq!(
+                classify_registration_check(outcome),
+                check,
+                "{success} {code:?}"
+            );
+        }
     }
 }

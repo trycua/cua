@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { LOCAL_EXECUTABLE, localCuaHome, resolveChannel } from "../src/channel";
+import { localCuaHome, resolveChannel } from "../src/channel";
 
 const STABLE_EXE = "C:\\Users\\me\\AppData\\Local\\Programs\\cua-spaces\\Cua Spaces.exe";
 const LOCAL_EXE = "C:\\Users\\me\\AppData\\Local\\Programs\\Cua Spaces Local\\Cua Spaces Local.exe";
@@ -25,9 +25,6 @@ describe("resolveChannel", () => {
   });
   it("does not guess at an unknown CUA_CHANNEL", () => {
     expect(() => resolveChannel({ CUA_CHANNEL: "loca1" }, LOCAL_EXE)).toThrow(/not a Cua channel/);
-  });
-  it("names the Local package's executable", () => {
-    expect(LOCAL_EXECUTABLE).toBe("cua spaces local.exe");
   });
 });
 

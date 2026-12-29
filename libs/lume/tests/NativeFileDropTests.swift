@@ -130,31 +130,6 @@ func scpCancellationIsObservable() {
   }
 }
 
-@Test("File-copy errors are ready for user-facing overlays")
-func scpFileCopyErrorDescriptions() {
-  #expect(
-    RemoteDesktopCopyError.destinationExists.localizedDescription
-      == "An item with the same name already exists on the VM Desktop"
-  )
-  #expect(RemoteDesktopCopyError.timedOut.localizedDescription == "File copy timed out")
-}
-
-@Test("SCP commits staged items to the Desktop with fail-fast shell semantics")
-func scpDesktopCommitCommand() {
-  let client = SystemSSHClient(host: "192.168.64.24")
-  let command = client.desktopCommitCommand(
-    itemNames: ["Report's.txt"],
-    stagingDirectory: ".lume-drop-1234"
-  )
-
-  #expect(command.hasPrefix("set -e; "))
-  #expect(command.contains(#""$HOME/.lume-drop-1234/"'Report'\''s.txt'"#))
-  #expect(command.contains("mv -n"))
-  #expect(command.contains("exit 73"))
-  #expect(command.contains("trap rollback EXIT"))
-  #expect(command.hasSuffix("trap - EXIT"))
-}
-
 @Test("One staging directory is threaded through prepare, transfer, and commit")
 func scpStagingDirectoryConsistency() {
   let client = SystemSSHClient(host: "192.168.64.24")

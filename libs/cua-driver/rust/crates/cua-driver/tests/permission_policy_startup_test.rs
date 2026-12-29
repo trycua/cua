@@ -10,15 +10,6 @@ use std::process::{Command, Stdio};
 /// is rejected. Each OS keeps the code it has always used.
 const STARTUP_AUTHORIZATION_EXIT: i32 = if cfg!(target_os = "macos") { 64 } else { 1 };
 
-fn assert_startup_authorization_exit(output: &std::process::Output) {
-    assert_eq!(
-        output.status.code(),
-        Some(STARTUP_AUTHORIZATION_EXIT),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 fn test_socket(directory: &tempfile::TempDir, suffix: &str) -> String {
     #[cfg(not(unix))]
     let _ = directory;
@@ -36,414 +27,178 @@ fn test_socket(directory: &tempfile::TempDir, suffix: &str) -> String {
     }
 }
 
-fn rejected_serve(socket: &str, extra_args: &[&str]) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cua-driver"));
-    command.args([
-        "serve",
-        "--socket",
-        socket,
-        "--no-overlay",
-        "--no-permissions-gate",
-    ]);
-    command.args(extra_args);
-    command
+type Env<'a> = &'a [(&'a str, &'a str)];
+
+/// Start a daemon or a direct MCP server that must refuse its configuration.
+fn rejected(args: &[&str], env: Env) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+        .args(args)
+        .stdin(Stdio::null())
         .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
+        .envs(env.iter().copied())
         .output()
-        .expect("run rejected cua-driver serve configuration")
+        .expect("run a rejected cua-driver configuration")
 }
 
+/// The exit status and the hint a user of the real command sees. Which options
+/// are refused is covered by the parser's own tests.
 #[test]
 fn mcp_rejects_serve_only_authorization_flags() {
-    let cases: &[(&[&str], &str)] = &[
-        (
-            &["mcp", "--direct", "--permission-mode", "bounded"],
-            "--permission-mode",
-        ),
-        (
-            &["mcp", "--capability-manifest", "unused.yaml"],
-            "--capability-manifest",
-        ),
-        (
-            &["mcp", "--approve-capability-manifest"],
-            "--approve-capability-manifest",
-        ),
-        (
-            &["mcp", "--dangerously-bypass-approvals"],
-            "--dangerously-bypass-approvals",
-        ),
-        (&["--permission-mode=bounded"], "--permission-mode"),
-    ];
-
-    for (args, rejected_flag) in cases {
-        let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-            .args(*args)
-            .stdin(Stdio::null())
-            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
-            .output()
-            .expect("run cua-driver mcp with a serve-only authorization flag");
-        assert_eq!(output.status.code(), Some(64), "args={args:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(&format!("does not accept {rejected_flag}")),
-            "args={args:?}, stderr={stderr}"
-        );
-        assert!(
-            stderr.contains("CUA_DRIVER_PERMISSION_MODE"),
-            "args={args:?}, stderr={stderr}"
-        );
-        assert!(
-            stderr.contains("mcp --socket"),
-            "args={args:?}, stderr={stderr}"
-        );
+    let output = rejected(&["mcp", "--direct", "--permission-mode", "bounded"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    for expected in [
+        "unexpected argument '--permission-mode' found",
+        "CUA_DRIVER_PERMISSION_MODE",
+        "mcp --socket",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
     }
 }
 
+/// A server that owns its runtime checks the same configuration before it
+/// writes any protocol output.
 #[test]
-fn direct_mcp_still_reads_permission_profile_from_environment() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-        .args(["mcp", "--direct"])
-        .stdin(Stdio::null())
-        .env("CUA_DRIVER_PERMISSION_MODE", "bounded")
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
-        .output()
-        .expect("run direct MCP with bounded profile from the environment");
-
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --capability-manifest"));
+fn direct_mcp_refuses_invalid_authorization_before_requests() {
+    let cases: [(Env, &str); 3] = [
+        (
+            &[("CUA_DRIVER_PERMISSION_MODE", "bounded")],
+            "requires --capability-manifest",
+        ),
+        (
+            &[
+                ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
+                ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
+                ("CUA_DRIVER_DISABLE_UNRESTRICTED", "1"),
+            ],
+            "unrestricted is disabled",
+        ),
+        (
+            &[("CUA_DRIVER_POLICY_FILE", "/nonexistent/cua-policy.yaml")],
+            "configured permission policy path does not exist",
+        ),
+    ];
+    for (env, reason) in cases {
+        let output = rejected(&["mcp", "--direct"], env);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{reason}: {stderr}");
+        assert!(stderr.contains(reason), "{reason}: {stderr}");
+        assert!(output.stdout.is_empty(), "{reason}");
+    }
 }
 
+/// Every contradictory, incomplete or unapproved configuration stops `serve`
+/// before it binds an action endpoint.
 #[test]
-fn missing_configured_policy_prevents_daemon_startup() {
+fn serve_refuses_invalid_authorization_before_bind() {
     let directory = tempfile::tempdir().expect("temporary policy test directory");
-    let missing_policy = directory.path().join("missing-policy.yaml");
-
-    let socket = test_socket(&directory, "missing-policy");
-    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-        .args([
-            "serve",
-            "--socket",
-            &socket,
-            "--no-overlay",
-            "--no-permissions-gate",
-        ])
-        .env("CUA_DRIVER_POLICY_FILE", &missing_policy)
-        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
-        .output()
-        .expect("run cua-driver serve with a missing configured policy");
-
-    assert_startup_authorization_exit(&output);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("configured permission policy path does not exist"),
-        "unexpected stderr: {stderr}"
+    let write = |name: &str, contents: &str| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, contents).expect("write capability manifest");
+        path.display().to_string()
+    };
+    let valid = write(
+        "valid.yaml",
+        "version: 3\nexpires_after: 1h\nidle_timeout: 10m\nresources: {}\nallow:\n  tools: [start_session, get_session, end_session]\ndeny:\n  tools: [browser_cdp]\n",
     );
-
-    #[cfg(unix)]
-    assert!(
-        !std::path::Path::new(&socket).exists(),
-        "daemon bound its socket before rejecting the configured policy"
+    let no_lifetime = write(
+        "no-lifetime.yaml",
+        "version: 3\nresources: {}\nallow:\n  tools: [start_session]\n",
     );
-}
-
-#[test]
-fn missing_managed_policy_prevents_daemon_startup() {
-    let directory = tempfile::tempdir().expect("temporary managed policy test directory");
-    let missing_policy = directory.path().join("missing-managed-policy.yaml");
-    let socket = test_socket(&directory, "missing-managed-policy");
-    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-        .args([
-            "serve",
-            "--socket",
-            &socket,
-            "--no-overlay",
-            "--no-permissions-gate",
-        ])
-        .env("CUA_DRIVER_MANAGED_POLICY_FILE", &missing_policy)
-        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
-        .output()
-        .expect("run cua-driver serve with a missing managed policy");
-
-    assert_startup_authorization_exit(&output);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("managed policy")
-            && stderr.contains("configured permission policy path does not exist"),
-        "unexpected stderr: {stderr}"
-    );
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
-}
-
-#[test]
-fn unrestricted_mode_requires_the_danger_acknowledgement_before_bind() {
-    let directory = tempfile::tempdir().expect("temporary mode test directory");
-    let socket = test_socket(&directory, "unrestricted-no-ack");
-    let output = rejected_serve(&socket, &["--permission-mode", "unrestricted"]);
-
-    assert_startup_authorization_exit(&output);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("requires --dangerously-bypass-approvals"),
-        "unexpected stderr: {stderr}"
-    );
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
-}
-
-#[test]
-fn danger_acknowledgement_cannot_weaken_standard_mode() {
-    let directory = tempfile::tempdir().expect("temporary mode test directory");
-    let socket = test_socket(&directory, "standard-danger-ack");
-    let output = rejected_serve(
-        &socket,
-        &[
-            "--permission-mode",
-            "standard",
-            "--dangerously-bypass-approvals",
-        ],
-    );
-
-    assert_startup_authorization_exit(&output);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("cannot be combined with a non-unrestricted --permission-mode"),
-        "unexpected stderr: {stderr}"
-    );
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
-}
-
-#[test]
-fn danger_flag_alone_selects_unrestricted_and_managed_config_can_disable_it() {
-    let directory = tempfile::tempdir().expect("temporary mode test directory");
-    let socket = test_socket(&directory, "unrestricted-admin-disabled");
-    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-        .args([
-            "serve",
-            "--socket",
-            &socket,
-            "--no-overlay",
-            "--no-permissions-gate",
-            "--dangerously-bypass-approvals",
-        ])
-        .env("CUA_DRIVER_DISABLE_UNRESTRICTED", "1")
-        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
-        .output()
-        .expect("run administratively disabled unrestricted mode");
-
-    assert_startup_authorization_exit(&output);
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("unrestricted is disabled by managed startup configuration"));
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
-}
-
-fn write_valid_capability_manifest(directory: &tempfile::TempDir) -> String {
-    let path = directory.path().join("capability-manifest.yaml");
-    std::fs::write(
-        &path,
-        r#"
-version: 3
-expires_after: 1h
-idle_timeout: 10m
-resources: {}
-allow:
-  tools: [start_session, get_session, end_session]
-deny:
-  tools: [page]
-"#,
-    )
-    .unwrap();
-    path.display().to_string()
-}
-
-#[test]
-fn bounded_mode_requires_a_capability_manifest_before_bind() {
-    let directory = tempfile::tempdir().expect("temporary bounded test directory");
-    let socket = test_socket(&directory, "bounded-no-policy");
-    let output = rejected_serve(&socket, &["--permission-mode", "bounded"]);
-    assert_startup_authorization_exit(&output);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --capability-manifest"));
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
-}
-
-#[test]
-fn bounded_mode_requires_launch_time_manifest_approval_before_bind() {
-    let directory = tempfile::tempdir().expect("temporary bounded test directory");
-    let policy = write_valid_capability_manifest(&directory);
-    let socket = test_socket(&directory, "bounded-no-approval");
-    let output = rejected_serve(
-        &socket,
-        &[
-            "--permission-mode",
-            "bounded",
-            "--capability-manifest",
-            &policy,
-        ],
-    );
-    assert_startup_authorization_exit(&output);
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("requires --approve-capability-manifest")
-    );
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
-}
-
-#[test]
-fn removed_flags_fail_and_name_their_replacement() {
-    let cases: &[(&[&str], &str)] = &[
+    let missing = directory.path().join("missing.yaml").display().to_string();
+    let missing_policy = "configured permission policy path does not exist";
+    let cases: [(&[&str], Env, &str); 10] = [
+        (&[], &[("CUA_DRIVER_POLICY_FILE", &missing)], missing_policy),
         (
-            &["serve", "--session-policy", "unused.yaml"],
-            "--session-policy was removed; use `cua-driver serve --capability-manifest <path>` instead.",
+            &[],
+            &[("CUA_DRIVER_MANAGED_POLICY_FILE", &missing)],
+            missing_policy,
         ),
         (
-            &["serve", "--session-policy=unused.yaml"],
-            "--session-policy was removed; use `cua-driver serve --capability-manifest <path>` instead.",
+            &["--permission-mode", "unrestricted"],
+            &[],
+            "requires --dangerously-bypass-approvals",
         ),
         (
-            &["mcp", "--session-policy", "unused.yaml"],
-            "--session-policy was removed; use `cua-driver serve --capability-manifest <path>` instead.",
+            &[
+                "--permission-mode",
+                "standard",
+                "--dangerously-bypass-approvals",
+            ],
+            &[],
+            "cannot be combined with a non-unrestricted --permission-mode",
+        ),
+        // The flag alone selects unrestricted mode, which an administrator
+        // can disable.
+        (
+            &["--dangerously-bypass-approvals"],
+            &[("CUA_DRIVER_DISABLE_UNRESTRICTED", "1")],
+            "unrestricted is disabled by managed startup configuration",
         ),
         (
-            &["serve", "--approve-session-policy"],
-            "--approve-session-policy was removed; use `cua-driver serve --approve-capability-manifest` instead.",
+            &["--permission-mode", "bounded"],
+            &[],
+            "requires --capability-manifest",
         ),
         (
-            &["mcp", "--approve-session-policy"],
-            "--approve-session-policy was removed; use `cua-driver serve --approve-capability-manifest` instead.",
+            &[
+                "--permission-mode",
+                "bounded",
+                "--capability-manifest",
+                &valid,
+            ],
+            &[],
+            "requires --approve-capability-manifest",
         ),
         (
-            &["mcp", "--claude-code-computer-use-compat"],
-            "--claude-code-computer-use-compat was removed; it had no effect on the tool surface. Remove it and register the server as plain `cua-driver mcp`",
+            &[
+                "--permission-mode",
+                "bounded",
+                "--capability-manifest",
+                &no_lifetime,
+                "--approve-capability-manifest",
+            ],
+            &[],
+            "requires capability manifest expires_after and idle_timeout",
         ),
         (
-            &["--claude-code-computer-use-compat"],
-            "--claude-code-computer-use-compat was removed;",
+            &[
+                "--permission-mode",
+                "standard",
+                "--capability-manifest",
+                &valid,
+            ],
+            &[],
+            "requires --approve-capability-manifest",
         ),
         (
-            &["serve", "--claude-code-computer-use-compat"],
-            "--claude-code-computer-use-compat was removed;",
-        ),
-        (
-            &["mcp", "--claude-code-computer-use-compat", "--help"],
-            "--claude-code-computer-use-compat was removed;",
-        ),
-        (
-            &["serve", "--session-policy", "x.yaml", "--version"],
-            "--session-policy was removed;",
-        ),
-        (
-            &["mcp", "--approve-session-policy", "--expected-pid", "1"],
-            "--approve-session-policy was removed;",
+            &[
+                "--permission-mode",
+                "standard",
+                "--approve-capability-manifest",
+            ],
+            &[],
+            "requires --capability-manifest",
         ),
     ];
-
-    for (args, message) in cases {
-        let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-            .args(*args)
-            .stdin(Stdio::null())
-            .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
-            .output()
-            .expect("run cua-driver with a removed flag");
-        assert_eq!(output.status.code(), Some(64), "args={args:?}");
+    for (index, (options, env, reason)) in cases.into_iter().enumerate() {
+        let socket = test_socket(&directory, &format!("rejected-{index}"));
+        let mut args = vec!["serve", "--socket", &socket];
+        args.extend(["--no-overlay", "--no-permissions-gate"]);
+        args.extend(options);
+        let output = rejected(&args, env);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(STARTUP_AUTHORIZATION_EXIT),
+            "{options:?} {env:?}: {stderr}"
+        );
+        assert!(stderr.contains(reason), "{options:?} {env:?}: {stderr}");
+        #[cfg(unix)]
         assert!(
-            stderr.starts_with(&format!("cua-driver: {message}")),
-            "args={args:?}, stderr={stderr}"
+            !std::path::Path::new(&socket).exists(),
+            "{options:?} {env:?} bound its socket first"
         );
     }
-}
-
-#[test]
-fn approved_capability_manifest_reaches_bounded_lifetime_validation() {
-    let directory = tempfile::tempdir().expect("temporary bounded manifest test directory");
-    let policy = directory.path().join("no-lifetime.yaml");
-    std::fs::write(
-        &policy,
-        r#"
-version: 3
-resources: {}
-allow:
-  tools: [start_session]
-"#,
-    )
-    .expect("write v3 manifest without bounded lifetime fields");
-    let socket = test_socket(&directory, "bounded-no-lifetime");
-    let output = rejected_serve(
-        &socket,
-        &[
-            "--permission-mode",
-            "bounded",
-            "--capability-manifest",
-            &policy.display().to_string(),
-            "--approve-capability-manifest",
-        ],
-    );
-
-    assert_startup_authorization_exit(&output);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("requires capability manifest expires_after and idle_timeout"),
-        "capability manifest did not reach bounded manifest validation: {stderr}"
-    );
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
-}
-
-#[test]
-fn capability_manifest_without_acknowledgement_fails_in_standard_mode() {
-    let directory = tempfile::tempdir().expect("temporary standard test directory");
-    let policy = write_valid_capability_manifest(&directory);
-    let socket = test_socket(&directory, "standard-session-policy");
-    let output = rejected_serve(
-        &socket,
-        &[
-            "--permission-mode",
-            "standard",
-            "--capability-manifest",
-            &policy,
-        ],
-    );
-    assert_startup_authorization_exit(&output);
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("requires --approve-capability-manifest")
-    );
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
-}
-
-#[test]
-fn capability_manifest_acknowledgement_without_manifest_fails_closed() {
-    let directory = tempfile::tempdir().expect("temporary standard test directory");
-    let socket = test_socket(&directory, "standard-manifest-ack-only");
-    let output = rejected_serve(
-        &socket,
-        &[
-            "--permission-mode",
-            "standard",
-            "--approve-capability-manifest",
-        ],
-    );
-    assert_startup_authorization_exit(&output);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --capability-manifest"));
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
-}
-
-#[test]
-fn autonomous_mode_name_remains_a_bounded_compatibility_alias() {
-    let directory = tempfile::tempdir().expect("temporary mode alias test directory");
-    let socket = test_socket(&directory, "autonomous-alias");
-    let output = rejected_serve(&socket, &["--permission-mode", "autonomous"]);
-    assert_startup_authorization_exit(&output);
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("permission mode bounded requires --capability-manifest"));
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
 }

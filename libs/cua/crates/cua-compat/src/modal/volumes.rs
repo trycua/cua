@@ -315,6 +315,16 @@ impl Modal {
 
     /// Deletes every file of a volume.
     pub async fn vol_purge(&self, caller: &Caller, v: &VolumeRec) {
+        // Older records may share one folder: it is not this volume's alone.
+        let shared = self.db.read(|d| {
+            d.volumes
+                .values()
+                .any(|x| x.id != v.id && x.store == v.store)
+        });
+        if shared {
+            tracing::warn!("compat: volume {} shares its folder; its files stay", v.id);
+            return;
+        }
         let mut stack = vec![String::new()];
         while let Some(d) = stack.pop() {
             let key = Self::vol_key(v, &d);
@@ -430,8 +440,12 @@ impl Modal {
     /// The final push of an owner's mounts (its sandbox or container ended).
     pub async fn volsync_stop(&self, owner: &str) {
         let sync = self.live.volsyncs.lock().await.remove(owner);
-        if let Some(s) = sync {
-            s.stop().await;
+        if let Some(s) = sync
+            && tokio::time::timeout(crate::modal::sandbox::FINAL_PUSH, s.stop())
+                .await
+                .is_err()
+        {
+            tracing::warn!("compat: the last volume changes of {owner} were not saved in time");
         }
     }
 
@@ -594,23 +608,14 @@ impl Modal {
     }
 }
 
-/// Installs AWS Mountpoint for S3 (Apache-2.0) from AWS's release bucket.
+/// Installs AWS Mountpoint for S3 from its pinned release.
 fn mount_s3_install() -> String {
-    format!("{}{}", super::image::FIX_APT_SOURCES, MOUNT_S3_INSTALL)
+    format!(
+        "{}{}\n",
+        super::image::FIX_APT_SOURCES,
+        cua_image::pinned::install_mount_s3()
+    )
 }
-
-const MOUNT_S3_INSTALL: &str = r#"set -e
-case "$(uname -m)" in
-  x86_64) arch=x86_64 ;;
-  aarch64|arm64) arch=arm64 ;;
-  *) echo "no Mountpoint for S3 build for $(uname -m)" >&2; exit 1 ;;
-esac
-tmp=$(mktemp -d)
-curl -fsSL "https://s3.amazonaws.com/mountpoint-s3-release/latest/$arch/mount-s3.deb" -o "$tmp/mount-s3.deb"
-(apt-get update -qq >/dev/null 2>&1 || true)
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$tmp/mount-s3.deb" >/dev/null
-rm -rf "$tmp"
-"#;
 
 #[cfg(test)]
 mod tests {

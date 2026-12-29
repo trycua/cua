@@ -29,4 +29,4 @@ export {
   type Ripple,
 } from './effects';
 export * from './render';
-export * from './driver';
+export * from './snippets';

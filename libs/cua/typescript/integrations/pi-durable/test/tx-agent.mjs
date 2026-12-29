@@ -10,7 +10,7 @@
 // Environment: TX_DIR, TX_CWD, TX_EPOCH, TX_STEPS, TX_MODE.
 
 import { ImageDoc } from "../dist/index.js"
-import { diff, scan, DEFAULT_TRANSACTIONAL_LIMITS } from "../dist/transactional.js"
+import { diff, filesOf, scan, DEFAULT_TRANSACTIONAL_LIMITS } from "../dist/transactional.js"
 import { StaleEpochError } from "../dist/index.js"
 import { context, open } from "./fixture.mjs"
 import { LocalSpacesd } from "./local-space.mjs"
@@ -67,7 +67,7 @@ try {
   const image = await session.harness.snapshot(ImageDoc, session.root.id, context)
   let same = "n/a"
   if (image?.files) {
-    const drift = diff(image.files, await scan(spacesd, cwd, DEFAULT_TRANSACTIONAL_LIMITS))
+    const drift = diff(filesOf(image), await scan(spacesd, cwd, DEFAULT_TRANSACTIONAL_LIMITS))
     same = drift.upsert.length === 0 && drift.remove.length === 0 ? "yes" : `no ${JSON.stringify(drift)}`
   }
   const messages = await session.messages()

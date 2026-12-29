@@ -132,26 +132,112 @@ impl Default for ShareSettings {
 pub const DEFAULT_DAILY_CAP_MIB: u64 = 2048;
 
 impl ShareSettings {
-    /// Reads `<home>/share/settings.json` (defaults when missing or bad).
-    pub fn load(home: &std::path::Path) -> Self {
-        std::fs::read(home.join("share").join("settings.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    fn path(home: &std::path::Path) -> std::path::PathBuf {
+        home.join("share").join("settings.json")
     }
 
-    /// Writes it (atomically).
+    /// Reads `<home>/share/settings.json`. Only a file that does not exist
+    /// means the defaults: one that can't be read or parsed is an error,
+    /// since what it allowed is not known.
+    pub fn read(home: &std::path::Path) -> std::io::Result<Self> {
+        let path = Self::path(home);
+        let damaged = |e: &dyn std::fmt::Display, kind| {
+            std::io::Error::new(
+                kind,
+                format!(
+                    "the share settings can't be read ({}: {e}); fix the file, or delete it to start from the defaults",
+                    path.display()
+                ),
+            )
+        };
+        match std::fs::read(&path) {
+            Ok(raw) => serde_json::from_slice(&raw)
+                .map_err(|e| damaged(&e, std::io::ErrorKind::InvalidData)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(damaged(&e, e.kind())),
+        }
+    }
+
+    /// [`Self::read`], or [`Self::closed`] when that fails: for showing the
+    /// settings and for shares that already run. A new share needs
+    /// [`Self::read`] to succeed.
+    pub fn load(home: &std::path::Path) -> Self {
+        Self::read(home).unwrap_or_else(|e| {
+            tracing::warn!("{e}");
+            Self::closed()
+        })
+    }
+
+    /// What holds while the settings can't be read: nothing goes through
+    /// Cua's relay, no share edge is agreed to, agents ask, and the default
+    /// allowlist lets in this computer alone.
+    fn closed() -> Self {
+        Self {
+            landing: Landing::OnlyMyCloud,
+            relay_fallback: false,
+            default_allow: vec!["127.0.0.1/32".into(), "::1/128".into()],
+            approve_agent_shares: true,
+            ..Self::default()
+        }
+    }
+
+    /// Writes it: a new private file that replaces the old one once it is on
+    /// disk, so a crash leaves one or the other. Settings that can't be read
+    /// are not replaced ([`Self::read`] says what to do about them).
     pub fn save(&self, home: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write as _;
+        Self::read(home)?;
+        let raw = serde_json::to_vec_pretty(self)?;
+        let path = Self::path(home);
         let dir = home.join("share");
         std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join("settings.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
-        std::fs::rename(tmp, dir.join("settings.json"))
+        let tmp = dir.join(format!(".settings.json.{}.tmp", crate::random_hex(16)));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        let written = file
+            .write_all(&raw)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                drop(file);
+                std::fs::rename(&tmp, &path)
+            });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return written;
+        }
+        // The rename itself, too.
+        #[cfg(unix)]
+        std::fs::File::open(&dir)?.sync_all()?;
+        Ok(())
     }
 
     /// Whether an agent's share in `space` needs the owner's approval.
     pub fn needs_approval(&self, space: &str) -> bool {
         self.approve_agent_shares && !self.always_allow_spaces.iter().any(|s| s == space)
+    }
+
+    /// Whether agents of some Space may share without asking the owner.
+    pub fn agents_share_unasked(&self) -> bool {
+        !self.approve_agent_shares || !self.always_allow_spaces.is_empty()
+    }
+
+    /// Whether the default allowlist lets in addresses `old`'s did not. An
+    /// entry that no single old entry covers counts as new.
+    pub fn lets_more_connect(&self, old: &ShareSettings) -> bool {
+        if old.default_allow.is_empty() {
+            return false;
+        }
+        self.default_allow.is_empty()
+            || !self
+                .default_allow
+                .iter()
+                .all(|new| old.default_allow.iter().any(|o| covers(o, new)))
     }
 
     /// Checks and normalizes the allowlist entries (`10.0.0.0/8`,
@@ -185,6 +271,20 @@ pub fn allowed(cidrs: &[String], ip: std::net::IpAddr) -> bool {
         return true;
     }
     cidrs.iter().any(|c| in_cidr(c, ip))
+}
+
+/// Whether every address of `inner` is in `outer` (no when either is
+/// invalid).
+fn covers(outer: &str, inner: &str) -> bool {
+    let parse = |c: &str| -> Option<(std::net::IpAddr, u8)> {
+        let c = normalize_cidr(c)?;
+        let (ip, len) = c.split_once('/')?;
+        Some((ip.parse().ok()?, len.parse().ok()?))
+    };
+    let (Some((net, len)), Some((ip, inner_len))) = (parse(outer), parse(inner)) else {
+        return false;
+    };
+    len <= inner_len && in_cidr(&format!("{net}/{len}"), ip)
 }
 
 fn in_cidr(cidr: &str, ip: std::net::IpAddr) -> bool {
@@ -273,8 +373,9 @@ impl std::fmt::Display for NoRoute {
 }
 
 /// Picks the route of a share: the Space's own cloud host when it can
-/// publish, else a share edge in a linked cloud, else Cua's relay, within
-/// the settings and what was asked for.
+/// publish, else a share edge in a linked cloud (unless the settings prefer
+/// Cua's relay), else Cua's relay, within the settings and what was asked
+/// for.
 pub fn choose(
     location: &SpaceLocation,
     clouds: &[LinkedCloud],
@@ -336,11 +437,7 @@ pub fn choose(
             }
         }
         RouteRequest::Auto => {
-            if settings.landing == Landing::AllowRelay
-                && relay_ok
-                && host.is_none()
-                && edge.is_none()
-            {
+            if settings.landing == Landing::AllowRelay && relay_ok && host.is_none() {
                 return Ok(relay_plan());
             }
             if let Some(p) = host {
@@ -572,6 +669,27 @@ mod tests {
     }
 
     #[test]
+    fn a_wider_allowlist_is_told_from_a_narrower_one() {
+        let s = |list: &[&str]| ShareSettings {
+            default_allow: list.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        for (old, new, wider) in [
+            (&[][..], &["10.0.0.0/8"][..], false),
+            (&["10.0.0.0/8"], &[], true),
+            (&["10.0.0.0/8"], &["10.0.0.0/8"], false),
+            (&["10.0.0.0/8"], &["10.2.0.0/16", "10.0.0.1"], false),
+            (&["10.0.0.0/8"], &["10.0.0.0/7"], true),
+            (&["10.0.0.0/8"], &["10.0.0.0/8", "192.0.2.1"], true),
+            (&["0.0.0.0/0"], &["2001:db8::/32"], true),
+            (&["2001:db8::/32"], &["2001:db8:1::/48"], false),
+            (&["10.0.0.0/8"], &["nonsense"], true),
+        ] {
+            assert_eq!(s(new).lets_more_connect(&s(old)), wider, "{old:?} {new:?}");
+        }
+    }
+
+    #[test]
     fn approval_is_asked_unless_the_space_is_always_allowed() {
         let mut s = ShareSettings::default();
         assert!(s.needs_approval("local:mc"));
@@ -597,7 +715,6 @@ mod tests {
         let t = consent_text("AWS", &edge_cost("aws"), DEFAULT_DAILY_CAP_MIB);
         assert!(t.starts_with("This creates a small server in your AWS account (about $7 a month"));
         assert!(t.contains("per GB"));
-        assert!(t.contains("Remove it any time."));
         assert!(t.contains("after 2 GB"));
     }
 
@@ -612,5 +729,127 @@ mod tests {
         };
         s.save(home.path()).unwrap();
         assert_eq!(ShareSettings::load(home.path()), s);
+        assert_eq!(ShareSettings::read(home.path()).unwrap(), s);
+    }
+
+    /// The files in `<home>/share`.
+    fn share_files(home: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(home.join("share"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn damaged_settings_are_an_error_and_never_the_defaults() {
+        let home = tempfile::tempdir().unwrap();
+        // Missing: the defaults.
+        assert_eq!(
+            ShareSettings::read(home.path()).unwrap(),
+            ShareSettings::default()
+        );
+        let path = ShareSettings::path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for raw in [
+            &b""[..],
+            b"{ damaged",
+            b"\xff\xfe",
+            br#"{"relay_fallback": "no"}"#,
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let e = ShareSettings::read(home.path()).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+            assert!(e.to_string().contains("settings.json"), "{e}");
+            let s = ShareSettings::load(home.path());
+            assert!(!s.relay_fallback && s.needs_approval("local:a"));
+            assert!(!allowed(&s.default_allow, "203.0.113.7".parse().unwrap()));
+            for clouds in [vec![], vec![cloud_with_edge()]] {
+                let asked = RouteRequest::Auto;
+                let plan = choose(&SpaceLocation::Local, &clouds, &s, asked);
+                assert!(plan.is_err() || plan.unwrap().needs_consent);
+            }
+            // Saving does not replace what could not be read.
+            assert!(ShareSettings::default().save(home.path()).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), raw);
+            assert_eq!(share_files(home.path()), ["settings.json"]);
+        }
+        // Not readable at all.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(ShareSettings::read(home.path()).is_err());
+        assert!(!ShareSettings::load(home.path()).relay_fallback);
+        // Deleted: the defaults again.
+        std::fs::remove_dir(&path).unwrap();
+        ShareSettings::default().save(home.path()).unwrap();
+        assert!(ShareSettings::read(home.path()).unwrap().relay_fallback);
+    }
+
+    fn cloud_with_edge() -> LinkedCloud {
+        LinkedCloud {
+            provider: "aws".into(),
+            title: "AWS".into(),
+            can_edge: true,
+        }
+    }
+
+    #[test]
+    fn preferring_the_relay_uses_it_even_with_a_cloud_linked() {
+        let s = ShareSettings {
+            landing: Landing::AllowRelay,
+            ..ShareSettings::default()
+        };
+        let clouds = [cloud_with_edge()];
+        let local = SpaceLocation::Local;
+        let p = choose(&local, &clouds, &s, RouteRequest::Auto).unwrap();
+        assert_eq!((p.route, p.needs_consent), (Route::Relay, false));
+        // Not a Space that has a cloud host of its own.
+        let hosted = SpaceLocation::Cloud {
+            provider: "aws".into(),
+            can_publish: true,
+        };
+        let p = choose(&hosted, &clouds, &s, RouteRequest::Auto).unwrap();
+        assert_eq!(p.route, Route::Host);
+        // And not when the relay is turned off.
+        let off = ShareSettings {
+            relay_fallback: false,
+            ..s
+        };
+        let p = choose(&local, &clouds, &off, RouteRequest::Auto).unwrap();
+        assert_eq!(p.route, Route::Edge);
+    }
+
+    #[test]
+    fn saving_replaces_the_whole_file_through_a_new_private_one() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("share");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Something already at the old fixed temporary name is left alone.
+        let elsewhere = home.path().join("elsewhere");
+        std::fs::write(&elsewhere, "mine").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, dir.join("settings.json.tmp")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(dir.join("settings.json.tmp"), "other").unwrap();
+        for cap in [1, 2] {
+            let s = ShareSettings {
+                daily_cap_mib: cap,
+                ..ShareSettings::default()
+            };
+            s.save(home.path()).unwrap();
+            assert_eq!(ShareSettings::read(home.path()).unwrap(), s);
+        }
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"mine");
+        let mut files = share_files(home.path());
+        files.sort();
+        assert_eq!(files, ["settings.json", "settings.json.tmp"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join("settings.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }

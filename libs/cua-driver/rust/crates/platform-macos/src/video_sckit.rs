@@ -36,7 +36,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use cua_driver_core::video::{VideoBackend, VideoBackendFactory, VideoMetadata};
+use cua_driver_core::video::{VideoBackend, VideoMetadata};
 
 use screencapturekit::prelude::{
     SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration,
@@ -135,12 +135,9 @@ impl SCRecordingOutputDelegate for FinishDelegate {
     }
 }
 
-pub struct SckitVideoBackendFactory;
-
-impl VideoBackendFactory for SckitVideoBackendFactory {
-    fn start(&self, output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
-        SckitVideoBackend::start(output_path).map(|b| Box::new(b) as Box<dyn VideoBackend>)
-    }
+/// The [`cua_driver_core::video::StartVideo`] of this platform.
+pub fn start(output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
+    SckitVideoBackend::start(output_path).map(|b| Box::new(b) as Box<dyn VideoBackend>)
 }
 
 pub struct SckitVideoBackend {
@@ -157,14 +154,6 @@ pub struct SckitVideoBackend {
 
 impl SckitVideoBackend {
     fn start(output_path: &Path) -> anyhow::Result<Self> {
-        if let Some(parent) = output_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to create recording output directory {}: {e}",
-                    parent.display()
-                )
-            })?;
-        }
         // SCRecordingOutput appends-or-fails on an existing file; match the
         // Swift impl by clearing any stale recording.mp4 from a prior run.
         match std::fs::remove_file(output_path) {
@@ -345,11 +334,10 @@ mod tests {
     #[ignore = "requires Screen Recording permission and a display; run with --ignored on a TCC-authorized macOS host"]
     fn short_recording_is_written_when_stop_returns() {
         let dir = std::env::temp_dir().join(format!("cua-sck-finish-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("recording.mp4");
         for _ in 0..5 {
-            let backend = SckitVideoBackendFactory
-                .start(&path)
-                .expect("start sckit recording");
+            let backend = start(&path).expect("start sckit recording");
             thread::sleep(Duration::from_millis(120));
             let meta = backend.stop().expect("stop sckit recording");
             assert!(meta.finalized);

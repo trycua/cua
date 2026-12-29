@@ -27,6 +27,9 @@ LOCAL_HELPER_LABEL="com.trycua.spaces.local.helper"  # CuaChannel::helper_label
 LOCAL_DRIVER_LABEL="com.trycua.spaces.local.driver"  # DriverService.label (build-app.sh)
 LOCAL_HOST_LABEL="com.trycua.spacesd.host.local"     # CuaChannel::host_label
 LOCAL_VOLUME_NAME="Cua Volume Local"               # CuaChannel::volume_name
+# Where a cua home keeps the volume's files, version history and pending
+# uploads: cua-volume's STATE_DIR, and LEGACY_STATE_DIR from before its rename.
+LOCAL_VOLUME_STATE_NAMES=("volume" "drive")
 LOCAL_LUME_BIN_NAME="lume-local"                   # CuaChannel::lume_bin_name
 LOCAL_LUME_DIR_NAME=".lume-local"                  # CuaChannel::lume_dir
 # CuaChannel::keychain_service(Prod) and (Staging). The sign-in and the device
@@ -55,7 +58,7 @@ STABLE_HELPER_LABEL="com.trycua.spaces.helper"
 STABLE_APP_PARENT="/Applications"                   # CuaChannel::app_path
 STABLE_APP_DIR_NAME="Cua Spaces.app"
 STABLE_HOME_DIR_NAME=".cua"                         # CuaChannel::home_dir
-STABLE_CLI_NAME="cua"                               # CuaChannel::cli_name
+STABLE_CLI_NAME="cua-spaces"                        # CuaChannel::cli_name
 STABLE_LUME_DIR_NAME=".lume"                        # CuaChannel::lume_dir
 STABLE_VOLUME_NAME="Cua Volume"                     # CuaChannel::volume_name
 
@@ -144,9 +147,22 @@ local_app_pids() {
     done
 }
 
+# Succeeds while the Local app's own `cua` (its daemon) runs.
+local_daemon_running() {
+    local pid
+    for pid in $(local_app_pids "$1"); do
+        case "$(ps -p "$pid" -o comm= 2>/dev/null)" in
+            */Contents/MacOS/cua) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 # Stops the running Local app, its helper included, and nothing else: only
 # processes started from inside this bundle are matched (not its gateways,
-# see local_app_pids).
+# see local_app_pids). They get 5 seconds; the daemon gets 40, since it saves
+# the volume's pending writes and unmounts it on the way out (SHUTDOWN_GRACE in
+# cua-daemon is 30).
 quit_local_app() {
     local app="$1" pids waited=0
     command -v pgrep >/dev/null 2>&1 || return 0
@@ -155,7 +171,8 @@ quit_local_app() {
     log "stopping the running $LOCAL_APP_DIR_NAME"
     # shellcheck disable=SC2086 # one pid per word
     kill $pids 2>/dev/null || true
-    while [ "$waited" -lt 10 ] && [ -n "$(local_app_pids "$app")" ]; do
+    while [ -n "$(local_app_pids "$app")" ]; do
+        [ "$waited" -lt 10 ] || { [ "$waited" -lt 80 ] && local_daemon_running "$app"; } || break
         sleep 0.5
         waited=$((waited + 1))
     done
@@ -356,6 +373,7 @@ stable_owned_paths() {
         "$STABLE_APP_PARENT/$STABLE_APP_DIR_NAME" \
         "$home/$STABLE_HOME_DIR_NAME" \
         "$home/.local/bin/$STABLE_CLI_NAME" \
+        "$home/.local/bin/cua" \
         "$home/$STABLE_LUME_DIR_NAME" \
         "$home/$STABLE_VOLUME_NAME" \
         "$home/Library/Application Support/$STABLE_BUNDLE_ID"

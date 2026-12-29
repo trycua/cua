@@ -111,16 +111,21 @@ impl BlockCache {
     /// there (oldest files first), and evicts down to `capacity`.
     pub fn open(dir: impl Into<PathBuf>, capacity: u64) -> Result<BlockCache> {
         let dir = dir.into();
-        fs::create_dir_all(&dir)?;
+        crate::create_private_dir(&dir)?;
         let mut found = vec![];
         for sub in fs::read_dir(&dir)?.flatten() {
             if !sub.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
+            let folder = sub.file_name().to_string_lossy().into_owned();
             for f in fs::read_dir(sub.path())?.flatten() {
                 let name = f.file_name().to_string_lossy().into_owned();
                 if name.starts_with(".tmp") {
                     let _ = fs::remove_file(f.path());
+                    continue;
+                }
+                // Anything else in the folder is not a block of ours.
+                if !is_block_id(&name) || name[..2] != folder {
                     continue;
                 }
                 if let Ok(m) = f.metadata() {
@@ -169,26 +174,28 @@ impl BlockCache {
         self.index.lock().unwrap().map.contains_key(id)
     }
 
-    /// `len` bytes at `offset` inside cached block `id`, or `None`.
+    /// Exactly `len` bytes at `offset` inside cached block `id`, or `None`.
+    /// A block that cannot give them (its file is gone, or was cut short by
+    /// a crash) is dropped, so that it is fetched again.
     fn read_cached(&self, id: &str, offset: u64, len: u64) -> Option<Vec<u8>> {
         if !self.index.lock().unwrap().touch(id) {
             return None;
         }
-        let f = File::open(self.path(id)).ok()?;
-        let size = f.metadata().ok()?.len();
-        let start = offset.min(size);
-        let want = len.min(size - start) as usize;
-        let mut buf = vec![0u8; want];
-        let mut done = 0;
-        while done < want {
-            match read_at(&f, &mut buf[done..], start + done as u64) {
-                Ok(0) => break,
-                Ok(n) => done += n,
-                Err(_) => return None,
-            }
+        let bytes = read_exact_at(&self.path(id), offset, len);
+        if bytes.is_none() {
+            self.forget(id);
         }
-        buf.truncate(done);
-        Some(buf)
+        bytes
+    }
+
+    /// Drops one block that turned out to be unusable.
+    fn forget(&self, id: &str) {
+        let mut ix = self.index.lock().unwrap();
+        if let Some((size, t)) = ix.map.remove(id) {
+            ix.lru.remove(&t);
+            ix.total -= size;
+            let _ = fs::remove_file(self.path(id));
+        }
     }
 
     fn insert(&self, id: &str, bytes: &[u8]) -> Result<()> {
@@ -196,13 +203,12 @@ impl BlockCache {
         let dir = path.parent().expect("block path has a parent");
         fs::create_dir_all(dir)?;
         let tmp = dir.join(format!(".tmp-{}", crate::new_id()));
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(bytes)?;
-        }
-        fs::rename(&tmp, &path).inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
-        })?;
+        File::create(&tmp)
+            .and_then(|mut f| f.write_all(bytes))
+            .and_then(|()| fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            })?;
         {
             let mut ix = self.index.lock().unwrap();
             if let Some((old, t)) = ix.map.remove(id) {
@@ -369,14 +375,41 @@ impl BlockCache {
                     }
                 }
             };
-            if bytes.is_empty() {
-                break;
+            if bytes.len() as u64 != take {
+                return Err(Error::Backend(format!(
+                    "{key} version {version}: {} of {take} bytes at {pos}",
+                    bytes.len()
+                )));
             }
-            pos += bytes.len() as u64;
+            pos += take;
             out.extend_from_slice(&bytes);
         }
         Ok(out)
     }
+}
+
+/// Whether `name` is one [`block_id`] gives.
+fn is_block_id(name: &str) -> bool {
+    name.len() == 40
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_exact_at(path: &Path, offset: u64, len: u64) -> Option<Vec<u8>> {
+    let f = File::open(path).ok()?;
+    if f.metadata().ok()?.len() < offset.checked_add(len)? {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let mut done = 0;
+    while done < buf.len() {
+        match read_at(&f, &mut buf[done..], offset + done as u64) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => done += n,
+        }
+    }
+    Some(buf)
 }
 
 #[cfg(unix)]
@@ -448,6 +481,68 @@ mod tests {
         assert!(c.set_capacity(1).is_err());
         c.clear();
         assert_eq!(c.stats().blocks, 0);
+    }
+
+    /// The file of the one block in the cache at `dir`.
+    fn only_block(dir: &Path) -> PathBuf {
+        let sub = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        fs::read_dir(sub).unwrap().next().unwrap().unwrap().path()
+    }
+
+    /// A crash can leave a block's file cut short, and a cleaner can remove
+    /// it: the block is fetched again, never served as a shorter file.
+    #[tokio::test]
+    async fn a_damaged_block_is_fetched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path().join("data"));
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let m = b.put("x", data.clone(), Condition::None).await.unwrap();
+        let at = dir.path().join("cache");
+        for (what, reopen) in [("cut", false), ("cut", true), ("gone", false)] {
+            let c = BlockCache::open(&at, MIN_CAPACITY).unwrap();
+            let read = |c: BlockCache| {
+                let (b, v) = (&b, &m.version);
+                async move {
+                    let got = c.read(b, "x", v, 5000, 0, 5000).await.unwrap();
+                    (got, c)
+                }
+            };
+            let (got, mut c) = read(c).await;
+            assert_eq!(got, data);
+            let file = only_block(&at);
+            if what == "cut" {
+                File::options()
+                    .write(true)
+                    .open(&file)
+                    .unwrap()
+                    .set_len(100)
+                    .unwrap();
+            } else {
+                fs::remove_file(&file).unwrap();
+            }
+            if reopen {
+                c = BlockCache::open(&at, MIN_CAPACITY).unwrap();
+            }
+            let (got, c) = read(c).await;
+            assert!(got == data, "{what}, reopened {reopen}: {}", got.len());
+            // And it is a good block from then on.
+            assert_eq!(fs::metadata(&file).unwrap().len(), 5000, "{what}");
+            assert_eq!(c.stats().size_bytes, 5000, "{what}");
+        }
+    }
+
+    /// A file that is not a block (a file manager's, say) is neither served
+    /// nor evicted.
+    #[tokio::test]
+    async fn a_strange_file_in_the_cache_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join("ab");
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("x"), b"not ours").unwrap();
+        let c = BlockCache::open(dir.path(), MIN_CAPACITY).unwrap();
+        assert_eq!(c.stats().blocks, 0);
+        c.clear();
+        assert!(odd.join("x").exists());
     }
 
     #[tokio::test]

@@ -86,11 +86,16 @@ impl Helper {
     }
 }
 
+/// One user's helper, if it runs. Locked while it starts, so only requests
+/// for the same user wait for it.
+type Slot = Arc<tokio::sync::Mutex<Option<Arc<Helper>>>>;
+
 /// The helpers of one agent and the upload/watcher routes into them.
 pub struct RunAs {
     #[cfg_attr(not(unix), allow(dead_code))]
     ctx: ServerContext,
-    helpers: tokio::sync::Mutex<HashMap<String, Arc<Helper>>>,
+    /// One slot per guest user that was ever asked for.
+    helpers: Mutex<HashMap<String, Slot>>,
     /// Upload or watcher id to (user, last used).
     routes: Mutex<HashMap<String, (String, Instant)>>,
 }
@@ -139,7 +144,7 @@ impl RunAs {
     pub fn new(ctx: ServerContext) -> Self {
         Self {
             ctx,
-            helpers: tokio::sync::Mutex::new(HashMap::new()),
+            helpers: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
         }
     }
@@ -193,26 +198,37 @@ impl RunAs {
         Ok(user)
     }
 
+    fn slot(&self, user: &str) -> Slot {
+        let mut helpers = self.helpers.lock().expect("helpers lock");
+        helpers.entry(user.to_owned()).or_default().clone()
+    }
+
+    /// Forgets the uploads and watchers of a helper that is gone.
+    fn forget_routes(&self, user: &str) {
+        self.routes
+            .lock()
+            .expect("routes lock")
+            .retain(|_, (owner, _)| owner != user);
+    }
+
     /// The helper client of `user` (started on first use).
     pub async fn client_for(
         &self,
         user: &UserInfo,
     ) -> Result<FilesystemServiceClient<Channel>, Status> {
-        let mut helpers = self.helpers.lock().await;
-        if let Some(helper) = helpers.get(&user.name).cloned() {
+        let slot = self.slot(&user.name);
+        let mut slot = slot.lock().await;
+        if let Some(helper) = slot.as_ref() {
             if helper.alive().await {
                 helper.touch();
                 return Ok(helper.client.clone());
             }
-            helpers.remove(&user.name);
-            self.routes
-                .lock()
-                .expect("routes lock")
-                .retain(|_, (owner, _)| owner != &user.name);
+            *slot = None;
+            self.forget_routes(&user.name);
         }
         let helper = Arc::new(self.start(user).await?);
         let client = helper.client.clone();
-        helpers.insert(user.name.clone(), helper);
+        *slot = Some(helper);
         Ok(client)
     }
 
@@ -358,6 +374,23 @@ impl RunAs {
         ))
     }
 
+    /// Uses `client` as the running helper of `user`.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn install_for_test(
+        &self,
+        user: &UserInfo,
+        client: FilesystemServiceClient<Channel>,
+    ) {
+        let mut child = tokio::process::Command::new("sleep");
+        let child = child.arg("60").kill_on_drop(true).spawn().unwrap();
+        let helper = Arc::new(Helper {
+            client,
+            child: tokio::sync::Mutex::new(child),
+            last_used: Mutex::new(Instant::now()),
+        });
+        *self.slot(&user.name).lock().await = Some(helper);
+    }
+
     /// Remembers that upload or watcher `id` lives in `user`'s helper.
     pub fn add_route(&self, id: &str, user: &UserInfo) {
         self.routes
@@ -385,14 +418,14 @@ impl RunAs {
             name.clone()
         };
         let user = Self::lookup(&name)?;
-        let helpers = self.helpers.lock().await;
-        match helpers.get(&name) {
+        let slot = self.slot(&name);
+        let helper = slot.lock().await.clone();
+        match helper {
             Some(helper) if helper.alive().await => {
                 helper.touch();
                 Ok(Some((user, helper.client.clone())))
             }
             _ => {
-                drop(helpers);
                 self.remove_route(id);
                 Err(status(
                     Code::NotFound,
@@ -414,19 +447,24 @@ impl RunAs {
             routes.retain(|_, (_, used)| used.elapsed() < ROUTE_TTL);
             routes.values().map(|(owner, _)| owner.clone()).collect()
         };
-        let mut helpers = self.helpers.lock().await;
-        let mut stale = Vec::new();
-        for (name, helper) in helpers.iter() {
-            if !helper.alive().await || (helper.idle() > HELPER_IDLE_TTL && !busy.contains(name)) {
-                stale.push(name.clone());
+        let slots: Vec<(String, Slot)> = {
+            let helpers = self.helpers.lock().expect("helpers lock");
+            let each = helpers.iter();
+            each.map(|(name, slot)| (name.clone(), slot.clone()))
+                .collect()
+        };
+        for (name, slot) in slots {
+            // Locked: its helper is starting.
+            let Ok(mut slot) = slot.try_lock() else {
+                continue;
+            };
+            let Some(helper) = slot.as_ref() else {
+                continue;
+            };
+            if !helper.alive().await || (helper.idle() > HELPER_IDLE_TTL && !busy.contains(&name)) {
+                *slot = None;
+                self.forget_routes(&name);
             }
-        }
-        for name in stale {
-            helpers.remove(&name);
-            self.routes
-                .lock()
-                .expect("routes lock")
-                .retain(|_, (owner, _)| owner != &name);
         }
     }
 }

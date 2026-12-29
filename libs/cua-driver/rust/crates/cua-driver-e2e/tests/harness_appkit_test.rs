@@ -35,11 +35,18 @@ use std::time::{Duration, Instant};
 use cua_driver_testkit::ax::{element_index_by_id, element_index_containing, has_id, looks_empty};
 use cua_driver_testkit::e2e::{
     execute_case, native_background_case, native_foreground_case, native_readonly_case,
-    recording_evidence, DriverRoute, Evidence, Observation, OracleKind, Targeting,
+    recording_evidence, Delivery, DriverRoute, Evidence, Observation, OracleKind, RefusalCode,
+    Targeting,
 };
 use cua_driver_testkit::observer::{NativeObserver, ObserverBackend, TargetWindow};
 use cua_driver_testkit::sentinel::{run_with_background_oracles, ForegroundSentinel};
 use cua_driver_testkit::{Driver, McpDriver, ToolResponse};
+
+#[path = "support/pixels.rs"]
+mod pixels;
+use pointer::snapshot as snapshot_elements;
+#[path = "support/pointer.rs"]
+mod pointer;
 
 #[path = "support/appkit_snapshot_publication.rs"]
 mod snapshot_publication;
@@ -221,17 +228,6 @@ impl Drop for Harness {
 
 // ── window / element helpers ─────────────────────────────────────────────────
 
-fn snapshot_elements(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
-    driver.call(
-        "get_window_state",
-        serde_json::json!({
-            "pid": pid as i64,
-            "window_id": window_id,
-            "capture_mode": "ax"
-        }),
-    )
-}
-
 struct FrontWindow {
     window_id: u64,
     z_index: i64,
@@ -284,19 +280,16 @@ fn await_front_layer_zero_window(driver: &mut McpDriver, window_id: u64) -> Opti
     }
 }
 
+fn element_by_id(snapshot: &ToolResponse, identifier: &str) -> serde_json::Value {
+    let index = element_index_by_id(snapshot.tree_text(), identifier)
+        .unwrap_or_else(|| panic!("{identifier} element_index not found"));
+    snapshot.element(index).clone()
+}
+
 fn element_token_by_id(snapshot: &ToolResponse, identifier: &str) -> String {
     let index = element_index_by_id(snapshot.tree_text(), identifier)
         .unwrap_or_else(|| panic!("{identifier} element_index not found"));
-    snapshot.structured()["elements"]
-        .as_array()
-        .and_then(|elements| {
-            elements
-                .iter()
-                .find(|element| element["element_index"].as_u64() == Some(index))
-        })
-        .and_then(|element| element["element_token"].as_str())
-        .unwrap_or_else(|| panic!("{identifier} element_token not found"))
-        .to_owned()
+    snapshot.element_token(index).to_owned()
 }
 
 /// The AppKit harness's `activations=` count (`disabled_control` scenario).
@@ -310,34 +303,10 @@ fn activations(snapshot: &ToolResponse) -> u64 {
         .unwrap_or_else(|| panic!("no activations= label:\n{}", snapshot.tree_text()))
 }
 
-fn element_pixel_frame(snapshot: &ToolResponse, identifier: &str) -> (f64, f64, f64, f64) {
+fn element_pixel_frame(snapshot: &ToolResponse, identifier: &str) -> pixels::Rect {
     let index = element_index_by_id(snapshot.tree_text(), identifier)
         .unwrap_or_else(|| panic!("{identifier} element_index not found"));
-    let elements = snapshot.structured()["elements"]
-        .as_array()
-        .expect("AppKit structured elements");
-    let element = elements
-        .iter()
-        .find(|element| element["element_index"].as_u64() == Some(index))
-        .unwrap_or_else(|| panic!("{identifier} element frame not found"));
-    let window = elements
-        .iter()
-        .find(|element| element["role"].as_str() == Some("AXWindow"))
-        .expect("AppKit window frame");
-    let scale = snapshot.structured()["screenshot_width"]
-        .as_f64()
-        .unwrap_or(1.0)
-        / window["frame"]["w"].as_f64().unwrap_or(1.0).max(1.0);
-    (
-        (element["frame"]["x"].as_f64().unwrap_or(0.0)
-            - window["frame"]["x"].as_f64().unwrap_or(0.0))
-            * scale,
-        (element["frame"]["y"].as_f64().unwrap_or(0.0)
-            - window["frame"]["y"].as_f64().unwrap_or(0.0))
-            * scale,
-        element["frame"]["w"].as_f64().unwrap_or(0.0) * scale,
-        element["frame"]["h"].as_f64().unwrap_or(0.0) * scale,
-    )
+    pixels::project(snapshot, index, pixels::window_bounds(snapshot))
 }
 
 fn run_case(
@@ -362,7 +331,7 @@ fn run_case_with(
         let (wid, _) = driver
             .find_window(harness.pid as i64, "CuaTestHarness AppKit")
             .expect("AppKit main window not found");
-        if delivery != cua_driver_testkit::e2e::Delivery::Background {
+        if delivery != Delivery::Background {
             driver.start_behavior_recording();
         }
         test(harness.pid, wid, &mut driver)
@@ -429,9 +398,9 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
             let state = response.structured();
             !response.is_error()
                 && state["activated"] == true
-                && state["observed"]["focused_window_id"].as_u64() == Some(wid)
-                && state["observed"]["frontmost_ordinary_window_id"].as_u64() == Some(wid)
-                && state["observed"]["frontmost_pid"].as_u64() == Some(u64::from(pid))
+                && state["exact_window_effect"]["verified"] == true
+                && state["front_window_id"].as_u64() == Some(wid)
+                && state["pid"].as_u64() == Some(u64::from(pid))
         };
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let (ready, started) = std::sync::mpsc::sync_channel(1);
@@ -439,11 +408,8 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
             let moving = scope.spawn(|| {
                 let snapshot = snapshot_elements(&mut peer, pid, wid);
                 assert!(!snapshot.is_error(), "peer snapshot: {}", snapshot.text());
-                let motion = peer.call(
-                    "set_agent_cursor_motion",
-                    serde_json::json!({"idle_hide_ms": 0, "glide_duration_ms": 0}),
-                );
-                assert!(!motion.is_error(), "cursor motion: {}", motion.text());
+                let shown = peer.call("set_agent_cursor", serde_json::json!({"enabled": true}));
+                assert!(!shown.is_error(), "show cursor: {}", shown.text());
                 let deadline = std::time::Instant::now() + Duration::from_secs(60);
                 let mut first = true;
                 let mut x = 120;
@@ -451,7 +417,7 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
                     && std::time::Instant::now() < deadline
                 {
                     let moved = peer.call(
-                        "move_cursor",
+                        "hover",
                         serde_json::json!({
                             "target": {"kind": "window", "pid": pid, "window_id": wid},
                             "x": x,
@@ -547,23 +513,10 @@ fn harness_appkit_exact_activation_ignores_competing_application_window() {
             "another application ordering its window front must not unverify activation: {}",
             response.raw
         );
-        assert_eq!(
-            response.structured()["code"],
-            "bring_to_front_exact_window_verified"
-        );
         assert_eq!(response.structured()["activated"], true);
-        assert_eq!(response.structured()["process_activated"], true);
         assert_eq!(
-            response.structured()["exact_window_effect"]["focused"],
+            response.structured()["exact_window_effect"]["verified"],
             true
-        );
-        assert_eq!(
-            response.structured()["exact_window_effect"]["front_in_process_on_display"],
-            true
-        );
-        assert_eq!(
-            response.structured()["observed"]["focused_window_id"].as_u64(),
-            Some(wid)
         );
         let after = observer.snapshot(target).expect("observe activated target");
         assert_eq!(after.cursor_pos, before.cursor_pos, "real pointer moved");
@@ -639,7 +592,10 @@ fn harness_appkit_foreground_single_click_has_one_ordered_native_pair() {
         );
         std::thread::sleep(Duration::from_millis(750));
         let events = read_events();
-        let received = &events[1..];
+        let received: Vec<&serde_json::Value> = events[1..]
+            .iter()
+            .filter(|event| event["kind"] != "moved")
+            .collect();
         assert_eq!(
         received.len(),
         2,
@@ -649,7 +605,22 @@ fn harness_appkit_foreground_single_click_has_one_ordered_native_pair() {
         assert_eq!(received[1]["kind"], "up");
         let expected_x = initial[0]["width"].as_f64().unwrap() / 2.0;
         let expected_y = initial[0]["height"].as_f64().unwrap() / 2.0;
-        for event in received {
+        // A view that arms a control on pointer movement must see the pointer
+        // arrive at the target before the press, as with a physical mouse.
+        let down_index = events
+            .iter()
+            .position(|event| event["kind"] == "down")
+            .expect("down event");
+        assert!(
+            events[1..down_index]
+                .iter()
+                .any(|event| event["kind"] == "moved"
+                    && event["window_id"].as_u64() == Some(wid)
+                    && (event["x"].as_f64().unwrap() - expected_x).abs() <= 1.0
+                    && (event["y"].as_f64().unwrap() - expected_y).abs() <= 1.0),
+            "the pointer must move to the target before the press: {events:?}"
+        );
+        for event in &received {
             assert_eq!(event["window_id"].as_u64(), Some(wid));
             assert_eq!(event["click_count"], 1);
             assert!(
@@ -748,7 +719,10 @@ fn harness_appkit_middle_click_px_background_reaches_exact_window() {
                 }
                 std::thread::sleep(Duration::from_millis(750));
                 let events = read_events();
-                let received = &events[1..];
+                let received: Vec<&serde_json::Value> = events[1..]
+                    .iter()
+                    .filter(|event| event["kind"] != "moved")
+                    .collect();
                 assert_eq!(
                     received.len(),
                     2,
@@ -758,7 +732,7 @@ fn harness_appkit_middle_click_px_background_reaches_exact_window() {
                 assert_eq!(received[1]["kind"], "middle_up");
                 let expected_x = initial[0]["width"].as_f64().unwrap() / 2.0;
                 let expected_y = initial[0]["height"].as_f64().unwrap() / 2.0;
-                for event in received {
+                for event in &received {
                     assert_eq!(event["window_id"].as_u64(), Some(wid));
                     assert!((event["x"].as_f64().unwrap() - expected_x).abs() <= 1.0);
                     assert!((event["y"].as_f64().unwrap() - expected_y).abs() <= 1.0);
@@ -859,9 +833,10 @@ fn harness_appkit_left_click_px_background_refuses_point_under_own_popup() {
                     "{}",
                     covered.raw
                 );
-                assert_eq!(
-                    covered.structured()["covering_window"].as_u64(),
-                    Some(popup)
+                assert!(
+                    covered.text().contains(&format!("popup window {popup}")),
+                    "{}",
+                    covered.raw
                 );
                 std::thread::sleep(Duration::from_millis(500));
                 assert_eq!(read_events().len(), 2, "a refused click reached a window");
@@ -950,9 +925,12 @@ fn harness_appkit_smoke() {
             // AXStaticText nodes — assert on their starting text instead of ids.
             assert!(text.contains("counter=0"), "counter label missing");
             assert!(text.contains("clicks=0"), "click_count label missing");
+            // Closed-menu items (e.g. "Harness Test Item") are intentionally
+            // excluded from snapshots (#9253). The menu bar itself is still
+            // present — verify a top-level menu title instead.
             assert!(
-                text.contains("Harness Test Item"),
-                "AppKit menu item title missing"
+                text.contains("Window"),
+                "menu bar title missing from AppKit snapshot"
             );
             assert!(
                 text.contains("last_action=none"),
@@ -1056,78 +1034,8 @@ fn harness_appkit_first_snapshot_waits_for_a_launching_app() {
 #[ignore]
 fn harness_appkit_query_projects_structured_elements() {
     run_case(
-        native_readonly_case(
-            "appkit",
-            "query_projection",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, wid, driver| {
-            let response = driver.call(
-                "get_window_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "query": "btn-increment",
-                    "include_screenshot": false
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "query snapshot failed: {}",
-                response.text()
-            );
-            let total = response.structured()["total_element_count"]
-                .as_u64()
-                .expect("total_element_count");
-            let returned = response.structured()["returned_element_count"]
-                .as_u64()
-                .expect("returned_element_count");
-            let elements = response.structured()["elements"]
-                .as_array()
-                .expect("projected elements");
-            assert_eq!(returned as usize, elements.len());
-            assert!(
-                returned < total,
-                "query did not compact {returned}/{total} elements"
-            );
-            assert!(has_id(response.tree_text(), "btn-increment"));
-            let _ = element_token_by_id(&response, "btn-increment");
-            assert!(!response.text().contains("elements match query"));
-
-            let mut query = |query: &str| {
-                driver.call(
-                    "get_window_state",
-                    serde_json::json!({
-                        "pid": pid as i64,
-                        "window_id": wid,
-                        "query": query,
-                        "include_screenshot": false
-                    }),
-                )
-            };
-            // `|` separates alternatives: each one's row is kept.
-            let either = query("btn-increment|btn-reset");
-            assert!(!either.is_error(), "alternation read: {}", either.text());
-            assert!(
-                has_id(either.tree_text(), "btn-increment"),
-                "{}",
-                either.text()
-            );
-            assert!(has_id(either.tree_text(), "btn-reset"), "{}", either.text());
-
-            // A query that matches nothing says so in the text.
-            let none = query("no-such-control|nor-this-one");
-            assert!(!none.is_error(), "empty query read: {}", none.text());
-            assert!(
-                none.text()
-                    .contains("elements match query \"no-such-control|nor-this-one\""),
-                "{}",
-                none.text()
-            );
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
+        pointer::tree_case("appkit", "query_projection"),
+        pointer::query_projection,
     );
 }
 
@@ -1135,84 +1043,8 @@ fn harness_appkit_query_projects_structured_elements() {
 #[ignore]
 fn harness_appkit_stale_element_token_fails_closed() {
     run_case(
-        native_readonly_case(
-            "appkit",
-            "stale_element_token",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, wid, driver| {
-            let first = snapshot_elements(driver, pid, wid);
-            assert!(first.tree_text().contains("counter=0"));
-            let token = element_token_by_id(&first, "btn-increment");
-            let index = element_index_by_id(first.tree_text(), "btn-increment").unwrap();
-            let newer = snapshot_elements(driver, pid, wid);
-            assert!(
-                !newer.is_error(),
-                "replacement read failed: {}",
-                newer.text()
-            );
-            assert_ne!(first.snapshot_id(), newer.snapshot_id());
-            let refused = driver.call(
-                "click",
-                serde_json::json!({"pid": pid as i64, "element_token": token}),
-            );
-            assert!(
-                refused.is_error(),
-                "stale token was accepted: {}",
-                refused.text()
-            );
-            assert_eq!(
-                refused.structured()["refusal"]["code"].as_str(),
-                Some("stale_element_token")
-            );
-            let refused_index = driver.call(
-                "click",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "element_token": first.element_token(index)
-                }),
-            );
-            assert!(
-                refused_index.is_error(),
-                "stale snapshot/index was accepted"
-            );
-            assert_eq!(
-                refused_index.structured()["refusal"]["code"].as_str(),
-                Some("stale_element_token")
-            );
-            let post = snapshot_elements(driver, pid, wid);
-            assert!(
-                post.tree_text().contains("counter=0"),
-                "stale targeting mutated counter"
-            );
-            let fresh_token = element_token_by_id(&post, "btn-increment");
-            let delivered = driver.call(
-                "click",
-                serde_json::json!({"pid": pid as i64, "element_token": fresh_token}),
-            );
-            assert!(
-                !delivered.is_error(),
-                "fresh recovery failed: {}",
-                delivered.text()
-            );
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let recovered = snapshot_elements(driver, pid, wid);
-                if recovered.tree_text().contains("counter=1") {
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "fresh recovery did not increment exactly once: {}",
-                    recovered.tree_text()
-                );
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
+        pointer::tree_case("appkit", "stale_element_token"),
+        pointer::stale_element_token,
     );
 }
 
@@ -1247,9 +1079,7 @@ fn harness_appkit_invoke_menu_live_path() {
             assert!(
                 refused.structured()["refusal"]["message"]
                     .as_str()
-                    .is_some_and(
-                        |message| message.contains("path segment 2 \"Missing\" was not found")
-                    ),
+                    .is_some_and(|message| message.contains("\"Missing\" was not found")),
                 "{}",
                 refused.raw
             );
@@ -1260,31 +1090,29 @@ fn harness_appkit_invoke_menu_live_path() {
             // A second native process deliberately steals AppKit activation
             // and key-window status. The target menu item validates against
             // both, so an AXFocused-only implementation cannot pass this cell.
-            let _distractor = Harness::launch();
-            // The target revalidates the item only once it has processed
-            // losing activation, and until then AppKit still reports it
-            // enabled. Wait for that, so the call below runs in the background
-            // state it is meant to test.
+            let distractor = Harness::launch();
+            // Closed-menu items are excluded from snapshots (#9253), so we
+            // cannot observe the item's enabled state directly. Wait for the
+            // distractor to become the frontmost app: once it is, the target
+            // app has lost activation and the call below runs in the
+            // background state it is meant to test.
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             loop {
-                let state = snapshot_elements(driver, pid, wid);
-                if state
-                    .tree_text()
-                    .contains("[id=menu-window-arrange-left enabled=false")
-                {
+                if frontmost_pid() == distractor.pid {
                     break;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "Window > Arrange > Left stayed enabled with the distractor in front: {}",
-                    state.tree_text()
+                    "distractor never became the frontmost app"
                 );
                 std::thread::sleep(Duration::from_millis(100));
             }
 
-            // invoke_menu does not activate a background app (#4955): with
-            // the distractor in front, the item stays disabled and the call
-            // refuses without touching the fixture.
+            // invoke_menu does not activate a background app (#4955). The item
+            // is disabled only because the app is inactive, so the call makes
+            // the window key inside the app, opens the menu levels above the
+            // item so AppKit re-validates it, and presses it, with the
+            // distractor still in front.
             let background = driver.call(
                 "invoke_menu",
                 serde_json::json!({
@@ -1294,42 +1122,11 @@ fn harness_appkit_invoke_menu_live_path() {
                 }),
             );
             assert!(
-                background.is_error(),
-                "a disabled background menu item was invoked: {}",
+                !background.is_error(),
+                "background invoke_menu failed: {}",
                 background.raw
             );
-            assert_eq!(
-                background.structured()["refusal"]["code"],
-                "background_unavailable",
-                "{}",
-                background.raw
-            );
-            assert!(snapshot_elements(driver, pid, wid)
-                .tree_text()
-                .contains("menu_action=none"));
-
-            // The foreground route the refusal names: bring the exact window
-            // to front, then invoke the menu.
-            let raised = driver.call(
-                "bring_to_front",
-                serde_json::json!({"pid": pid, "window_id": wid}),
-            );
-            assert!(!raised.is_error(), "bring_to_front failed: {}", raised.raw);
-
-            let invoked = driver.call(
-                "invoke_menu",
-                serde_json::json!({
-                    "pid": pid,
-                    "window_id": wid,
-                    "path": ["Window", "Arrange", "Left"]
-                }),
-            );
-            assert!(
-                !invoked.is_error(),
-                "invoke_menu failed: {}",
-                invoked.text()
-            );
-            assert_eq!(invoked.action_effect(), Some("unverifiable"));
+            assert_eq!(background.action_effect(), Some("unverifiable"));
             // Poll for the fixture's menu_action instead of sleeping a fixed
             // 300 ms: a loaded runner delivers the action later.
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1345,6 +1142,17 @@ fn harness_appkit_invoke_menu_live_path() {
                 );
                 std::thread::sleep(Duration::from_millis(100));
             }
+            assert_eq!(
+                frontmost_pid(),
+                distractor.pid,
+                "the background menu call took the front app from the distractor"
+            );
+            // The press closes the menu it opened: none of the fixture's menu
+            // windows stays on screen over the distractor.
+            assert!(
+                !own_menu_window_on_screen(driver, pid),
+                "a menu opened by the background call was left on screen"
+            );
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
         },
     );
@@ -1408,12 +1216,12 @@ fn harness_appkit_invoke_menu_failed_path_leaves_no_menu_open() {
             assert!(
                 refused.structured()["refusal"]["message"]
                     .as_str()
-                    .is_some_and(|message| message
-                        .contains("path segment 2 \"Missing\" was not found")
-                        && message.contains("No menu window this call opened is still on screen")),
+                    .is_some_and(|message| message.contains("\"Missing\" was not found")),
                 "{}",
                 refused.raw
             );
+            // It warns when a menu that it opened is still on screen.
+            assert!(refused.structured()["warning"].is_null(), "{}", refused.raw);
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
         },
     );
@@ -1458,6 +1266,131 @@ fn harness_appkit_text_input() {
                 post_text.contains("hello-cua"),
                 "text_input value did not propagate to mirror; snapshot:\n{post_text}"
             );
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_appkit_set_value_commits_the_edit() {
+    run_background_case(
+        "set_value_commit",
+        DriverRoute::MacosCgEventPid,
+        |pid, wid, driver| {
+            let before = snapshot_elements(driver, pid, wid);
+            assert!(
+                before.tree_text().contains("committed=none"),
+                "fixture did not start uncommitted:\n{}",
+                before.tree_text()
+            );
+            let set = driver.call(
+                "set_value",
+                serde_json::json!({
+                    "pid": pid as i64,
+                    "window_id": wid,
+                    "element_token": element_token_by_id(&before, "txt-input"),
+                    "value": "commit-cua"
+                }),
+            );
+            assert!(!set.is_error(), "set_value failed: {}", set.text());
+            assert_eq!(
+                set.structured()["committed"],
+                serde_json::json!("committed"),
+                "set_value did not report a committed write: {}",
+                set.raw
+            );
+            assert_eq!(
+                set.action_route(),
+                Some("synthetic_events"),
+                "a bound field must be written through the keystroke rung: {}",
+                set.raw
+            );
+
+            std::thread::sleep(Duration::from_millis(250));
+            let after = snapshot_elements(driver, pid, wid);
+            assert!(
+                after.tree_text().contains("committed=commit-cua"),
+                "the app never registered the write:\n{}",
+                after.tree_text()
+            );
+            assert!(
+                after.tree_text().contains("AXStaticText = \"commit-cua\""),
+                "controlTextDidChange never fired, so the value was echoed rather than typed:\n{}",
+                after.tree_text()
+            );
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_appkit_set_value_replaces_a_non_bmp_value_whole() {
+    run_background_case(
+        "set_value_non_bmp",
+        DriverRoute::MacosCgEventPid,
+        |pid, wid, driver| {
+            for value in ["\u{1F600}AB", "zed"] {
+                let before = snapshot_elements(driver, pid, wid);
+                let set = driver.call(
+                    "set_value",
+                    serde_json::json!({
+                        "pid": pid as i64,
+                        "window_id": wid,
+                        "element_token": element_token_by_id(&before, "txt-input"),
+                        "value": value
+                    }),
+                );
+                assert!(
+                    !set.is_error(),
+                    "set_value {value:?} failed: {}",
+                    set.text()
+                );
+                assert_eq!(
+                    set.structured()["committed"],
+                    serde_json::json!("committed"),
+                    "set_value {value:?} did not replace the whole value: {}",
+                    set.raw
+                );
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let after = snapshot_elements(driver, pid, wid);
+            assert!(
+                after.tree_text().contains("\"committed=zed\""),
+                "the app did not commit exactly the replacement:\n{}",
+                after.tree_text()
+            );
+        },
+    );
+}
+
+/// set_value keeps a numeric-looking value exact in a text field, and still
+/// gives a slider the number.
+#[test]
+#[ignore]
+fn harness_appkit_set_value_keeps_numeric_text_exact() {
+    run_background_case(
+        "set_value_numeric_text",
+        DriverRoute::MacosAxValue,
+        |pid, wid, driver| {
+            for (identifier, value) in [("txt-input", "007"), ("sld-value", "42")] {
+                let before = snapshot_elements(driver, pid, wid);
+                let set = driver.call(
+                    "set_value",
+                    serde_json::json!({
+                        "pid": pid as i64,
+                        "window_id": wid,
+                        "element_token": element_token_by_id(&before, identifier),
+                        "value": value
+                    }),
+                );
+                assert!(!set.is_error(), "set_value failed: {}", set.text());
+                let shown = element_by_id(&snapshot_elements(driver, pid, wid), identifier);
+                assert_eq!(
+                    shown["value"].as_str(),
+                    Some(value),
+                    "{identifier} does not hold {value:?}: {shown}"
+                );
+            }
         },
     );
 }
@@ -1588,6 +1521,87 @@ fn harness_appkit_custom_actions_are_published_and_dispatch_by_name_or_envelope(
 
 #[test]
 #[ignore]
+fn harness_appkit_unlabeled_group_custom_action_is_published_and_dispatches() {
+    run_background_case(
+        "unlabeled_group_custom_action",
+        DriverRoute::MacosAxAction,
+        |pid, wid, driver| {
+            for (use_raw, count) in [(false, 1), (true, 2)] {
+                let before = driver.call(
+                    "get_window_state",
+                    serde_json::json!({
+                        "pid": pid, "window_id": wid,
+                        "include_screenshot": false, "tree_format": "both"
+                    }),
+                );
+                assert!(!before.is_error(), "snapshot: {}", before.text());
+                let data = before.structured();
+                let element = data["elements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|element| {
+                        element["custom_actions"].as_array().is_some_and(|actions| {
+                            actions.iter().any(|action| action["name"] == "Archive Row")
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "the unlabeled group's custom action was not published:\n{}",
+                            before.tree_text()
+                        )
+                    });
+                assert_eq!(element["role"], "AXGroup", "{element}");
+                assert!(
+                    element.get("title").is_none_or(|title| title.is_null())
+                        && element
+                            .get("description")
+                            .is_none_or(|description| description.is_null()),
+                    "the fixture group is not unlabeled: {element}"
+                );
+                assert_eq!(
+                    element["element_token"],
+                    element_token_by_id(&before, "grp-unlabeled-action").as_str(),
+                    "the custom action is not on the unlabeled group"
+                );
+                let action = element["custom_actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|action| action["name"] == "Archive Row")
+                    .unwrap();
+                assert!(action["raw"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Name:Archive Row\n"));
+                assert!(before
+                    .tree_text()
+                    .contains("custom_actions=[\"Archive Row\"]"));
+                let clicked = driver.call(
+                    "click",
+                    serde_json::json!({
+                        "pid": pid, "window_id": wid,
+                        "element_token": element["element_token"],
+                        "action": action[if use_raw { "raw" } else { "name" }]
+                    }),
+                );
+                assert!(!clicked.is_error(), "custom action: {}", clicked.text());
+                std::thread::sleep(Duration::from_millis(300));
+                let after = snapshot_elements(driver, pid, wid);
+                assert!(
+                    after
+                        .tree_text()
+                        .contains(&format!("unlabeled_custom={count}")),
+                    "{}",
+                    after.tree_text()
+                );
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore]
 fn harness_appkit_element_foreground_press_key_commits_edit() {
     run_case(
         native_foreground_case(
@@ -1599,16 +1613,23 @@ fn harness_appkit_element_foreground_press_key_commits_edit() {
         |pid, wid, driver| {
             let first = snapshot_elements(driver, pid, wid);
             let field = element_token_by_id(&first, "txt-input");
-            let set = driver.call(
-                "set_value",
+            let typed = driver.call(
+                "type_text",
                 serde_json::json!({
                     "pid": pid as i64,
                     "window_id": wid,
                     "element_token": field,
-                    "value": "inline-cua"
+                    "text": "inline-cua",
+                    "delivery_mode": "foreground"
                 }),
             );
-            assert!(!set.is_error(), "set_value failed: {}", set.text());
+            assert!(!typed.is_error(), "type_text failed: {}", typed.text());
+            assert_eq!(
+                typed.structured()["committed"],
+                serde_json::json!("unproven"),
+                "type_text implied the app had taken the value: {}",
+                typed.raw
+            );
 
             let second = snapshot_elements(driver, pid, wid);
             assert!(
@@ -1814,14 +1835,19 @@ fn harness_appkit_px_background_press_key_reports_honest_delivery_truth() {
                         // An explicit target bypasses the PID-only window resolver so
                         // this negative oracle reaches the posting preflight. Without
                         // one, the earlier and equally truthful result is
-                        // window_target_not_found because /usr/bin/true owns no window.
+                        // window_not_found because /usr/bin/true owns no window.
                         "window_id": wid,
                         "key": "return",
                         "delivery_mode": "background"
                     }),
                 );
                 assert!(failed.is_error(), "dead-pid post unexpectedly succeeded");
-                assert_eq!(failed.structured()["code"], "delivery_failed");
+                assert_eq!(failed.structured()["code"], "operation_failed");
+                assert!(
+                    failed.text().contains("is not available for event posting"),
+                    "{}",
+                    failed.raw
+                );
             },
         )
         .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
@@ -2066,17 +2092,41 @@ fn harness_appkit_click_on_a_text_role_focuses_it() {
     );
 }
 
-#[test]
-#[ignore]
-fn harness_appkit_scroll_foreground() {
-    run_case(
-        native_foreground_case(
-            "appkit",
-            "scroll",
-            Targeting::Ax,
-            DriverRoute::MacosAxAction,
-        ),
-        |pid, wid, driver| {
+/// Each pair makes the same assertion about the receiver. Only the background
+/// case has to prove the sentinel kept focus and the pointer stayed put.
+fn run_input_pair(
+    action: &str,
+    targeting: Targeting,
+    delivery: Delivery,
+    test: impl FnOnce(u32, u64, &mut McpDriver, &str),
+) {
+    let route = match (targeting, delivery) {
+        (Targeting::Ax, _) => DriverRoute::MacosAxAction,
+        (Targeting::Px, Delivery::Background) => DriverRoute::MacosCgEventPid,
+        (Targeting::Px, Delivery::Foreground) => DriverRoute::MacosCgEventHid,
+        _ => unreachable!("AppKit pointer input requires a native target and delivery mode"),
+    };
+    if delivery == Delivery::Background {
+        run_background_case_targeting(action, targeting, route, |pid, wid, driver| {
+            test(pid, wid, driver, "background")
+        });
+    } else {
+        run_case(
+            native_foreground_case("appkit", action, targeting, route),
+            |pid, wid, driver| {
+                test(pid, wid, driver, "foreground");
+                Observation::delivered_with_fixture_state(Vec::new())
+            },
+        );
+    }
+}
+
+fn scroll_tall_view(delivery: Delivery) {
+    run_input_pair(
+        "scroll",
+        Targeting::Ax,
+        delivery,
+        |pid, wid, driver, mode| {
             let pre = snapshot_elements(driver, pid, wid);
             assert!(pre.tree_text().contains("scroll_offset=0"));
             let index = element_index_by_id(pre.tree_text(), "scroll-tall")
@@ -2087,67 +2137,32 @@ fn harness_appkit_scroll_foreground() {
             let response = driver.call(
                 "scroll",
                 serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "element_token": pre.element_token(index),
-                    "direction": "down",
-                    "amount": 5,
-                    "delivery_mode": "foreground"
+                    "pid": pid, "window_id": wid, "element_token": pre.element_token(index),
+                    "direction": "down", "amount": 5, "delivery_mode": mode
                 }),
             );
             assert!(
                 !response.is_error(),
-                "AppKit foreground scroll failed: {}; raw={}",
-                response.text(),
+                "AppKit {mode} scroll failed: {}",
                 response.raw
             );
-            std::thread::sleep(Duration::from_millis(300));
-            let post = snapshot_elements(driver, pid, wid);
-            assert!(
-                !post.tree_text().contains("scroll_offset=0"),
-                "AppKit foreground scroll did not move the NSScrollView; response={}; raw={}",
-                response.text(),
-                response.raw
-            );
-            Observation::delivered_with_fixture_state(Vec::new())
+            pointer::wait(driver, pid, wid, |tree| {
+                tree.contains("scroll_offset=") && !tree.contains("scroll_offset=0")
+            });
         },
     );
 }
 
 #[test]
 #[ignore]
+fn harness_appkit_scroll_foreground() {
+    scroll_tall_view(Delivery::Foreground);
+}
+
+#[test]
+#[ignore]
 fn harness_appkit_scroll_background() {
-    run_background_case("scroll", DriverRoute::MacosAxAction, |pid, wid, driver| {
-        let pre = snapshot_elements(driver, pid, wid);
-        assert!(pre.tree_text().contains("scroll_offset=0"));
-        let index = element_index_by_id(pre.tree_text(), "scroll-tall")
-            .or_else(|| element_index_containing(pre.tree_text(), "SCROLL_TOP_MARKER_v1"))
-            .unwrap_or_else(|| panic!("scroll-tall element_index not found:\n{}", pre.tree_text()));
-        let response = driver.call(
-            "scroll",
-            serde_json::json!({
-                "pid": pid as i64,
-                "window_id": wid,
-                "element_token": pre.element_token(index),
-                "direction": "down",
-                "amount": 5,
-                "delivery_mode": "background"
-            }),
-        );
-        assert!(
-            !response.is_error(),
-            "AppKit background scroll failed: {}; raw={}",
-            response.text(),
-            response.raw
-        );
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            !snapshot_elements(driver, pid, wid)
-                .tree_text()
-                .contains("scroll_offset=0"),
-            "AppKit background AX scroll did not move the NSScrollView"
-        );
-    });
+    scroll_tall_view(Delivery::Background);
 }
 
 /// counter: click the increment button via element_index, verify the
@@ -2367,11 +2382,6 @@ fn harness_appkit_disabled_control_is_published_and_its_press_refused() {
                     "a press on a disabled control was reported as performed: {}",
                     refused.raw
                 );
-                assert!(
-                    refused.text().contains("AXEnabled=false"),
-                    "{}",
-                    refused.raw
-                );
                 assert_eq!(
                     refused.structured()["code"],
                     "element_disabled",
@@ -2383,8 +2393,8 @@ fn harness_appkit_disabled_control_is_published_and_its_press_refused() {
                 let token = &element["element_token"];
                 let writers = [
                     ("set_value", serde_json::json!({ "value": "1" })),
-                    ("right_click", serde_json::json!({})),
-                    ("double_click", serde_json::json!({})),
+                    ("click", serde_json::json!({"button":"right"})),
+                    ("click", serde_json::json!({"count":2})),
                     ("click", serde_json::json!({ "button": "middle" })),
                     ("type_text", serde_json::json!({ "text": "x" })),
                 ];
@@ -2399,10 +2409,8 @@ fn harness_appkit_disabled_control_is_published_and_its_press_refused() {
                         refused.raw
                     );
                     assert!(
-                        refused.text().contains("\nNext: ")
-                            && refused.structured()["hint"].is_string()
-                            && refused.structured()["next_call"]["tool"] == "get_window_state",
-                        "{tool} refusal gave no next step: {}",
+                        refused.text().contains("AXEnabled=false"),
+                        "{tool} refusal did not name the cause: {}",
                         refused.raw
                     );
                 }
@@ -2464,9 +2472,9 @@ fn harness_appkit_foreground_from_the_background_rereads_enablement_after_activa
                 Some("active_only=click"),
             ),
             (
-                "double_click",
+                "click",
                 "btn-active-only",
-                serde_json::json!({}),
+                serde_json::json!({"count":2}),
                 Some("active_only=double_click"),
             ),
             (
@@ -2481,7 +2489,12 @@ fn harness_appkit_foreground_from_the_background_rereads_enablement_after_activa
                 serde_json::json!({ "text": "ok" }),
                 Some("active_only=text:ok"),
             ),
-            ("double_click", "chk-disabled", serde_json::json!({}), None),
+            (
+                "click",
+                "chk-disabled",
+                serde_json::json!({"count":2}),
+                None,
+            ),
             (
                 "click",
                 "chk-disabled",
@@ -2594,7 +2607,12 @@ fn element_token_by_role_text(snapshot: &ToolResponse, role: &str, text: &str) -
 /// Press the fixture's Save… button and wait until the sheet's name field,
 /// holding `harness-untitled`, is in the window's tree. Returns that snapshot
 /// and the field's token.
-fn open_save_sheet(driver: &mut McpDriver, pid: u32, wid: u64) -> (ToolResponse, String) {
+fn open_save_sheet(
+    driver: &mut McpDriver,
+    pid: u32,
+    wid: u64,
+    delivery: Delivery,
+) -> (ToolResponse, String) {
     let snapshot = snapshot_elements(driver, pid, wid);
     // AppKit often answers this press with -25204 or -25205 while the panel
     // loads, after opening it; the sheet appearing below is the evidence.
@@ -2611,7 +2629,11 @@ fn open_save_sheet(driver: &mut McpDriver, pid: u32, wid: u64) -> (ToolResponse,
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let snapshot = snapshot_elements(driver, pid, wid);
-        let field = (!snapshot.is_error() && snapshot.structured()["degraded"] != true)
+        let ready = !snapshot.is_error()
+            && snapshot.structured()["degraded"] != true
+            && (delivery == Delivery::Background
+                || snapshot.tree_text().contains("save_sheet=key"));
+        let field = ready
             .then(|| element_token_by_role_text(&snapshot, "AXTextField", "harness-untitled"))
             .flatten();
         if let Some(field) = field {
@@ -2624,7 +2646,7 @@ fn open_save_sheet(driver: &mut McpDriver, pid: u32, wid: u64) -> (ToolResponse,
         }
         assert!(
             Instant::now() < deadline,
-            "the Save sheet's name field did not appear in its window's tree: {}",
+            "the Save sheet was not ready for {delivery:?} input: {}",
             snapshot.raw
         );
         std::thread::sleep(Duration::from_millis(100));
@@ -2717,7 +2739,7 @@ fn harness_appkit_save_sheet_controls_act_through_their_window() {
                     native_id: wid,
                 },
                 |driver| {
-                    let (_, name_field) = open_save_sheet(driver, pid, wid);
+                    let (_, name_field) = open_save_sheet(driver, pid, wid, Delivery::Background);
                     let named = driver.call(
                         "set_value",
                         serde_json::json!({
@@ -2812,15 +2834,103 @@ fn harness_appkit_foreground_key_reaches_an_attached_sheet() {
                     pressed.raw
                 );
             };
-            open_save_sheet(driver, pid, wid);
+            open_save_sheet(driver, pid, wid, Delivery::Foreground);
             press(driver, wid, "return");
             await_save_sheet_closed(driver, pid, wid, "save_sheet=saved name=harness-untitled");
 
-            open_save_sheet(driver, pid, wid);
+            open_save_sheet(driver, pid, wid, Delivery::Foreground);
             let sheet_id = save_sheet_window_id(driver, pid, wid);
             press(driver, sheet_id, "escape");
             await_save_sheet_closed(driver, pid, wid, "save_sheet=cancelled");
             Observation::delivered_with_fixture_state(Vec::new())
+        },
+    );
+}
+
+/// With a sheet open, the sheet is the app's focused window and its parent
+/// stays main (#10054). A background menu command aimed at the sheet runs. A
+/// menu shortcut aimed at the parent is refused and names the sheet. The
+/// command uses `invoke_menu` because a shortcut aimed at a Save panel goes to
+/// the panel, not to the app's menu.
+#[test]
+#[ignore]
+fn harness_appkit_background_menu_command_runs_under_a_sheet() {
+    run_case_with(
+        native_background_case(
+            "appkit",
+            "save_sheet_menu",
+            Targeting::Ax,
+            DriverRoute::MacosAxAction,
+        ),
+        Harness::launch_with_save_sheet,
+        |pid, wid, driver| {
+            let (_, passed) = run_with_background_oracles(
+                driver,
+                TargetWindow {
+                    pid,
+                    native_id: wid,
+                },
+                |driver| {
+                    open_save_sheet(driver, pid, wid, Delivery::Background);
+                    let sheet_id = save_sheet_window_id(driver, pid, wid);
+
+                    let refused = driver.call(
+                        "press_key",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "key": "j", "modifiers": ["ctrl", "cmd"],
+                            "delivery_mode": "background"
+                        }),
+                    );
+                    assert!(
+                        refused.is_error()
+                            && refused.structured()["code"] == "background_unavailable"
+                            && refused.structured()["reason"] == "window_not_key"
+                            && refused.text().contains(&format!("window {sheet_id}")),
+                        "a shortcut aimed at the window under sheet {sheet_id}: {}",
+                        refused.raw
+                    );
+                    let before = snapshot_elements(driver, pid, wid);
+                    assert!(
+                        before.tree_text().contains("menu_action=none"),
+                        "the refused shortcut ran its command:\n{}",
+                        before.tree_text()
+                    );
+
+                    let sent = driver.call(
+                        "invoke_menu",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": sheet_id,
+                            "path": ["Window", "Record Command"]
+                        }),
+                    );
+                    assert!(
+                        !sent.is_error(),
+                        "a menu command aimed at the sheet: {}",
+                        sent.raw
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let after = snapshot_elements(driver, pid, wid);
+                        if after
+                            .tree_text()
+                            .contains("menu_action=window_record_command")
+                        {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "the menu command did not reach the fixture:\n{}",
+                            after.tree_text()
+                        );
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                },
+            )
+            .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+            Observation::delivered_with_fixture_state(passed)
         },
     );
 }
@@ -2836,106 +2946,9 @@ fn harness_appkit_counter_px_background() {
         Targeting::Px,
         DriverRoute::MacosAxAction,
         |pid, wid, driver| {
-            let config = driver.call(
-                "set_config",
-                serde_json::json!({"max_image_dimension": 200}),
-            );
-            assert!(
-                !config.is_error(),
-                "small capture config: {}",
-                config.text()
-            );
-            let pre = snapshot_elements(driver, pid, wid);
-            let (x, y, width, height) = element_pixel_frame(&pre, "btn-increment");
-            let zoom = driver.call(
-                "zoom",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": wid,
-                    "x1": x, "y1": y, "x2": x + width, "y2": y + height
-                }),
-            );
-            assert!(
-                !zoom.is_error(),
-                "create owned zoom context: {}",
-                zoom.text()
-            );
-            let small_width = pre.structured()["screenshot_width"]
-                .as_u64()
-                .expect("small screenshot width");
-            let mut observer = driver
-                .spawn_peer_unrecorded()
-                .expect("start independent capture client on the same daemon");
-            let config = observer.call("set_config", serde_json::json!({"max_image_dimension": 0}));
-            assert!(
-                !config.is_error(),
-                "native capture config: {}",
-                config.text()
-            );
-            let other = snapshot_elements(&mut observer, pid, wid);
-            assert!(
-                other.structured()["screenshot_width"]
-                    .as_u64()
-                    .expect("native screenshot width")
-                    > small_width
-            );
-            // Snapshots belong to the session that read them, so the driver's own
-            // frame and zoom stay valid after another client reads the window. A
-            // third client that never read it holds no frame and must be refused.
-            let mut stranger = driver
-                .spawn_peer_unrecorded()
-                .expect("start a client that has not read the window");
-            for (tool, args) in [
-                (
-                    "double_click",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "right_click",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "scroll",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"x":x,"y":y,"direction":"down","amount":1,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "drag",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"from_x":x,"from_y":y,"to_x":x+1.0,"to_y":y+1.0,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
-                ),
-            ] {
-                let stale = stranger.call(tool, args);
-                assert_eq!(
-                    stale.structured()["code"],
-                    "screenshot_context_missing",
-                    "{tool} must refuse another client's screenshot transform"
-                );
-            }
-            for (tool, args) in [
-                (
-                    "click",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"x":1.0,"y":1.0,"from_zoom":true,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "drag",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"from_x":1.0,"from_y":1.0,"to_x":2.0,"to_y":2.0,"from_zoom":true,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
-                ),
-            ] {
-                let stale = stranger.call(tool, args);
-                assert_eq!(
-                    stale.structured()["code"],
-                    "zoom_context_missing",
-                    "{tool} must refuse a zoom bound to the replaced snapshot"
-                );
-            }
-            let stale = stranger.call(
-                "click",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": wid,
-                    "x": x + width / 2.0, "y": y + height / 2.0,
-                    "delivery_mode": "background"
-                }),
-            );
-            assert_eq!(stale.structured()["code"], "screenshot_context_missing");
-
+            let _observer = pointer::check_peers(driver, pid, wid, "background", |_, s| {
+                element_pixel_frame(s, "btn-increment")
+            });
             let refreshed = snapshot_elements(driver, pid, wid);
             let (x, y, width, height) = element_pixel_frame(&refreshed, "btn-increment");
             let response = driver.call(
@@ -2964,154 +2977,108 @@ fn harness_appkit_counter_px_background() {
     );
 }
 
+fn click_target(action: &str, delivery: Delivery, mut args: serde_json::Value) {
+    use serde_json::json;
+    run_input_pair(action, Targeting::Px, delivery, |pid, wid, driver, mode| {
+        let pre = snapshot_elements(driver, pid, wid);
+        let (x, y, w, h) = element_pixel_frame(&pre, "btn-clicktarget");
+        args["pid"] = json!(pid);
+        args["window_id"] = json!(wid);
+        args["x"] = json!(x + w / 2.);
+        args["y"] = json!(y + h / 2.);
+        args["delivery_mode"] = json!(mode);
+        let response = driver.call("click", args);
+        assert!(
+            !response.is_error(),
+            "AppKit {mode} {action} failed: {}",
+            response.raw
+        );
+        let expected = format!("last_action={action}");
+        pointer::wait(driver, pid, wid, |tree| {
+            tree.contains(&expected)
+                && (action != "double_click"
+                    || delivery != Delivery::Background
+                    || tree.contains("clicks=2"))
+        });
+    });
+}
+
 #[test]
 #[ignore]
 fn harness_appkit_right_click_px_foreground() {
-    run_case(
-        native_foreground_case(
-            "appkit",
-            "right_click",
-            Targeting::Px,
-            DriverRoute::MacosCgEventHid,
-        ),
-        |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
-            let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
-            let response = driver.call(
-                "right_click",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "x": x + width / 2.0,
-                    "y": y + height / 2.0,
-                    "delivery_mode": "foreground"
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "AppKit right click failed: {}",
-                response.text()
-            );
-            std::thread::sleep(Duration::from_millis(250));
-            assert!(
-                snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("last_action=right_click"),
-                "AppKit right-click handler did not fire"
-            );
-            Observation::delivered_with_fixture_state(Vec::new())
-        },
+    click_target(
+        "right_click",
+        Delivery::Foreground,
+        serde_json::json!({"button":"right"}),
     );
 }
 
 #[test]
 #[ignore]
 fn harness_appkit_right_click_px_background() {
-    run_background_case_targeting(
+    click_target(
         "right_click",
-        Targeting::Px,
-        DriverRoute::MacosCgEventPid,
-        |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
-            let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
-            let response = driver.call(
-                "right_click",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "x": x + width / 2.0,
-                    "y": y + height / 2.0,
-                    "delivery_mode": "background"
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "AppKit right click failed: {}",
-                response.text()
-            );
-            std::thread::sleep(Duration::from_millis(250));
-            assert!(
-                snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("last_action=right_click"),
-                "AppKit background right-click handler did not fire"
-            );
-        },
+        Delivery::Background,
+        serde_json::json!({"button":"right"}),
     );
 }
 
 #[test]
 #[ignore]
 fn harness_appkit_double_click_px_foreground() {
-    run_case(
-        native_foreground_case(
-            "appkit",
-            "double_click",
-            Targeting::Px,
-            DriverRoute::MacosCgEventHid,
-        ),
-        |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
-            let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
-            let response = driver.call(
-                "double_click",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "x": x + width / 2.0,
-                    "y": y + height / 2.0,
-                    "delivery_mode": "foreground"
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "AppKit double click failed: {}",
-                response.text()
-            );
-            std::thread::sleep(Duration::from_millis(250));
-            assert!(
-                snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("last_action=double_click"),
-                "AppKit double-click handler did not fire"
-            );
-            Observation::delivered_with_fixture_state(Vec::new())
-        },
+    click_target(
+        "double_click",
+        Delivery::Foreground,
+        serde_json::json!({"count":2}),
     );
 }
 
 #[test]
 #[ignore]
 fn harness_appkit_double_click_px_background() {
-    run_background_case_targeting(
+    click_target(
         "double_click",
+        Delivery::Background,
+        serde_json::json!({"count":2}),
+    );
+}
+
+fn drag_slider(delivery: Delivery) {
+    run_input_pair(
+        "slider_drag",
         Targeting::Px,
-        DriverRoute::MacosCgEventPid,
-        |pid, wid, driver| {
+        delivery,
+        |pid, wid, driver, mode| {
             let pre = snapshot_elements(driver, pid, wid);
-            let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
+            assert!(pre.tree_text().contains("slider_value=0"));
+            let (x, y, w, h) = element_pixel_frame(&pre, "sld-value");
             let response = driver.call(
-                "double_click",
+                "drag",
                 serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "x": x + width / 2.0,
-                    "y": y + height / 2.0,
-                    "delivery_mode": "background"
+                    "pid": pid, "window_id": wid,
+                    "from_x": x + w * 0.05, "from_y": y + h / 2.,
+                    "to_x": x + w * 0.90, "to_y": y + h / 2.,
+                    "duration_ms": 500, "steps": 30, "delivery_mode": mode
                 }),
             );
             assert!(
                 !response.is_error(),
-                "AppKit double click failed: {}",
-                response.text()
+                "AppKit {mode} drag failed: {}",
+                response.raw
             );
-            std::thread::sleep(Duration::from_millis(250));
-            let receiver_snapshot = snapshot_elements(driver, pid, wid);
-            let receiver = receiver_snapshot.tree_text();
-            assert!(
-                receiver.contains("last_action=double_click") && receiver.contains("clicks=2"),
-                "AppKit background double-click receiver did not record exactly two clicks"
-            );
+            if delivery == Delivery::Background {
+                assert_eq!(
+                    response.action_delivery_mode(),
+                    Some(mode),
+                    "{}",
+                    response.raw
+                );
+            }
+            pointer::wait(driver, pid, wid, |tree| {
+                pointer::slider_number(tree, "slider_value=")
+                    .is_some_and(|value| (80..=100).contains(&value))
+                    && pointer::slider_number(tree, "starts=") == Some(1)
+            });
         },
     );
 }
@@ -3119,184 +3086,216 @@ fn harness_appkit_double_click_px_background() {
 #[test]
 #[ignore]
 fn harness_appkit_slider_drag_px_foreground() {
-    run_case(
-        native_foreground_case(
-            "appkit",
-            "slider_drag",
-            Targeting::Px,
-            DriverRoute::MacosCgEventHid,
-        ),
-        |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
-            assert!(pre.tree_text().contains("slider_value=0"));
-            let (x, y, width, height) = element_pixel_frame(&pre, "sld-value");
-            let response = driver.call(
-                "drag",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "from_x": x + width * 0.05,
-                    "from_y": y + height / 2.0,
-                    "to_x": x + width * 0.90,
-                    "to_y": y + height / 2.0,
-                    "duration_ms": 500,
-                    "steps": 30,
-                    "delivery_mode": "foreground"
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "AppKit slider drag failed: {}",
-                response.text()
-            );
-            std::thread::sleep(Duration::from_millis(300));
-            assert!(
-                !snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("slider_value=0"),
-                "AppKit foreground drag did not move the slider"
-            );
-            Observation::delivered_with_fixture_state(Vec::new())
-        },
-    );
+    drag_slider(Delivery::Foreground);
 }
 
 #[test]
 #[ignore]
 fn harness_appkit_slider_drag_px_background() {
-    let case = native_background_case(
-        "appkit",
-        "slider_drag",
-        Targeting::Px,
-        DriverRoute::MacosCgEventPid,
-    );
+    drag_slider(Delivery::Background);
+}
+
+/// Run `action` on the AppKit fixture element `element_id` while the
+/// foreground sentinel covers the fixture, and require a
+/// `background_unavailable` refusal with `reason` that left `unchanged` in the
+/// fixture and never raised the window, not even for a frame.
+fn run_background_menu_refusal(
+    action: &str,
+    element_id: &str,
+    unchanged: &str,
+    reason: &str,
+    call: impl FnOnce(&mut McpDriver, u32, u64, String) -> ToolResponse,
+) {
+    let case = native_background_case("appkit", action, Targeting::Ax, DriverRoute::MacosAxAction)
+        .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
     run_case(case, |pid, wid, driver| {
-        let pre = snapshot_elements(driver, pid, wid);
-        assert!(pre.tree_text().contains("slider_value=0"));
-        let (x, y, width, height) = element_pixel_frame(&pre, "sld-value");
-        // The background oracles fail the case if the drag moves the user's
-        // pointer, raises or activates the fixture, or takes key focus from
-        // the foreground sentinel.
-        let (response, mut passed) = run_with_background_oracles(
+        let (refused, passed) = run_with_background_oracles(
             driver,
             TargetWindow {
                 pid,
                 native_id: wid,
             },
             |driver| {
-                driver.call(
-                    "drag",
-                    serde_json::json!({
-                        "pid": pid as i64,
-                        "window_id": wid,
-                        "from_x": x + width * 0.05,
-                        "from_y": y + height / 2.0,
-                        "to_x": x + width * 0.90,
-                        "to_y": y + height / 2.0,
-                        "duration_ms": 500,
-                        "steps": 30,
-                        "delivery_mode": "background"
-                    }),
-                )
+                let pre = snapshot_elements(driver, pid, wid);
+                assert!(
+                    pre.tree_text().contains(unchanged),
+                    "fixture is missing {unchanged}:\n{}",
+                    pre.tree_text()
+                );
+                let refused = call(driver, pid, wid, element_token_by_id(&pre, element_id));
+                std::thread::sleep(Duration::from_millis(250));
+                assert!(
+                    snapshot_elements(driver, pid, wid)
+                        .tree_text()
+                        .contains(unchanged),
+                    "a refused menu action changed the fixture: {}",
+                    refused.raw
+                );
+                refused
             },
         )
         .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
         assert!(
-            !response.is_error(),
-            "AppKit background drag failed: {}",
-            response.text()
+            refused.is_error(),
+            "a menu in a covered background window was opened instead of refused: {}",
+            refused.raw
         );
-        assert!(
-            response
-                .text()
-                .contains("background: routed to the window's pid"),
-            "AppKit background drag was not routed to the window's pid: {}",
-            response.text()
+        assert_eq!(
+            refused.structured()["code"],
+            "background_unavailable",
+            "{}",
+            refused.raw
         );
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(
-            !snapshot_elements(driver, pid, wid)
-                .tree_text()
-                .contains("slider_value=0"),
-            "AppKit background drag did not move the slider"
-        );
+        assert_eq!(refused.structured()["reason"], reason, "{}", refused.raw);
+        let mut passed = passed;
         passed.push(OracleKind::FixtureState);
-        Observation::delivered_with_fixture_state(passed)
+        Observation::refused(
+            RefusalCode::BackgroundUnavailable,
+            passed,
+            refused.text(),
+            Evidence::default(),
+        )
     });
 }
 
-/// popup_select: a background AXPress opens the NSPopUpButton's menu. The menu
-/// steals key focus from the front app, so the background oracles (the
-/// foreground sentinel must not blur) check that the driver hands it back.
-/// The menu stays open and its item is chosen through accessibility.
+/// popup_select through set_value in the background. AppKit lists a popup's
+/// items only while its menu is open, and opening the menu of an app that is
+/// not frontmost raises its window over the user's window for a frame or two
+/// before the driver can put it back. So set_value chooses the item by
+/// type-select instead: it shows the app active to itself with AppKit's own
+/// activation records, types the item's title into the closed popup and reads
+/// the popup back. The menu never opens, so the window must never rise, even
+/// transiently (the z-order oracle samples the window order while the action
+/// runs), and the user's front window keeps focus. Refusals stay owned by the
+/// popup click and context menu tests below.
 #[test]
 #[ignore]
-fn harness_appkit_popup_click_keeps_front_key_focus_background() {
-    run_background_case(
-        "popup_click",
-        DriverRoute::MacosAxAction,
+fn harness_appkit_popup_set_value_background_never_raises_the_window() {
+    popup_set_value_in_the_background("popup_set_value", false);
+}
+
+/// The same after a background press, which can leave the app counting itself
+/// active with no key window (#9823).
+#[test]
+#[ignore]
+fn harness_appkit_popup_set_value_background_after_a_press() {
+    popup_set_value_in_the_background("popup_set_value_after_press", true);
+}
+
+fn popup_set_value_in_the_background(action: &str, press_first: bool) {
+    run_case(
+        native_background_case("appkit", action, Targeting::Ax, DriverRoute::MacosAxValue),
         |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
+            let (set, passed) = run_with_background_oracles(
+                driver,
+                TargetWindow {
+                    pid,
+                    native_id: wid,
+                },
+                |driver| {
+                    let pre = snapshot_elements(driver, pid, wid);
+                    assert!(
+                        pre.tree_text().contains("popup_value=Choose a team"),
+                        "popup fixture missing:\n{}",
+                        pre.tree_text()
+                    );
+                    let pre = if press_first {
+                        let press = driver.call(
+                            "click",
+                            serde_json::json!({
+                                "pid": pid as i64,
+                                "window_id": wid,
+                                "element_token": element_token_by_id(&pre, "btn-increment")
+                            }),
+                        );
+                        assert!(!press.is_error(), "press failed: {}", press.raw);
+                        snapshot_elements(driver, pid, wid)
+                    } else {
+                        pre
+                    };
+                    let set = driver.call(
+                        "set_value",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "element_token": element_token_by_id(&pre, "pop-team"),
+                            "value": "Finance"
+                        }),
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !snapshot_elements(driver, pid, wid)
+                        .tree_text()
+                        .contains("popup_value=Finance")
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "popup set_value did not land: {}",
+                            set.raw
+                        );
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    set
+                },
+            )
+            .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+            assert!(!set.is_error(), "popup set_value failed: {}", set.raw);
             assert!(
-                pre.tree_text().contains("popup_value=Choose a team"),
-                "popup fixture missing:\n{}",
-                pre.tree_text()
+                set.text().contains("type-select"),
+                "popup was set by opening its menu, not by type-select: {}",
+                set.raw
             );
-            let opened = driver.call(
-                "click",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "element_token": element_token_by_id(&pre, "pop-team"),
-                    "delivery_mode": "background"
-                }),
-            );
-            assert!(!opened.is_error(), "popup click failed: {}", opened.text());
-
-            let open = snapshot_elements(driver, pid, wid);
-            let item = element_index_containing(open.tree_text(), "AXMenuItem \"Research\"")
-                .unwrap_or_else(|| {
-                    panic!("open popup lists no Research item:\n{}", open.tree_text())
-                });
-            let chosen = driver.call(
-                "click",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "element_token": open.element_token(item),
-                    "delivery_mode": "background"
-                }),
-            );
-            assert!(
-                !chosen.is_error(),
-                "menu item click failed: {}",
-                chosen.text()
-            );
-
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("popup_value=Research")
-                {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "popup selection did not land");
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            Observation::delivered_with_fixture_state(passed)
         },
     );
 }
 
-/// popup_select through set_value: the driver opens the menu, presses the
-/// matching item and closes it, while the front window keeps key status.
+/// popup_select through a background click: pressing the popup would open the
+/// same menu, so it is refused the same way.
 #[test]
 #[ignore]
-fn harness_appkit_popup_set_value_keeps_front_key_focus_background() {
-    run_background_case(
-        "popup_set_value",
-        DriverRoute::MacosAxValue,
+fn harness_appkit_popup_click_background_never_raises_the_window() {
+    run_background_menu_refusal(
+        "popup_click",
+        "pop-team",
+        "popup_value=Choose a team",
+        "popup_menu_would_raise_window",
+        |driver, pid, wid, token| {
+            driver.call(
+                "click",
+                serde_json::json!({
+                    "pid": pid as i64,
+                    "window_id": wid,
+                    "element_token": token,
+                    "delivery_mode": "background"
+                }),
+            )
+        },
+    );
+}
+
+/// The route the refusal names: with the user's agreement the window comes
+/// forward (bring_to_front), and set_value then opens the menu, presses the
+/// item and closes the menu.
+#[test]
+#[ignore]
+fn harness_appkit_popup_set_value_after_bring_to_front() {
+    run_case(
+        native_foreground_case(
+            "appkit",
+            "popup_set_value",
+            Targeting::Ax,
+            DriverRoute::MacosAxAction,
+        ),
         |pid, wid, driver| {
+            let fronted = driver.call(
+                "bring_to_front",
+                serde_json::json!({ "pid": pid as i64, "window_id": wid }),
+            );
+            assert!(
+                !fronted.is_error(),
+                "bring_to_front failed: {}",
+                fronted.text()
+            );
             let pre = snapshot_elements(driver, pid, wid);
             let set = driver.call(
                 "set_value",
@@ -3315,58 +3314,31 @@ fn harness_appkit_popup_set_value_keeps_front_key_focus_background() {
                     .contains("popup_value=Finance"),
                 "popup set_value did not land"
             );
+            Observation::delivered_with_fixture_state(Vec::new())
         },
     );
 }
 
 /// context_menu through right_click (AXShowMenu) in the background: the menu
-/// steals key focus like a popup does; the front window must keep it.
+/// would raise the covered window over the user's, so it is refused and the
+/// window never rises.
 #[test]
 #[ignore]
-fn harness_appkit_context_menu_keeps_front_key_focus_background() {
-    run_background_case(
+fn harness_appkit_context_menu_background_never_raises_the_window() {
+    run_background_menu_refusal(
         "context_menu",
-        DriverRoute::MacosAxAction,
-        |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
-            let shown = driver.call(
-                "right_click",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "element_token": element_token_by_id(&pre, "btn-context")
-                }),
-            );
-            assert!(!shown.is_error(), "context menu failed: {}", shown.text());
-            let open = snapshot_elements(driver, pid, wid);
-            let item = element_index_containing(open.tree_text(), "AXMenuItem \"Copy\"")
-                .unwrap_or_else(|| {
-                    panic!(
-                        "open context menu lists no Copy item:\n{}",
-                        open.tree_text()
-                    )
-                });
-            let chosen = driver.call(
+        "btn-context",
+        "menu_action=none",
+        "context_menu_would_raise_window",
+        |driver, pid, wid, token| {
+            driver.call(
                 "click",
-                serde_json::json!({
+                serde_json::json!({"button":"right",
                     "pid": pid as i64,
                     "window_id": wid,
-                    "element_token": open.element_token(item),
-                    "delivery_mode": "background"
+                    "element_token": token
                 }),
-            );
-            assert!(
-                !chosen.is_error(),
-                "context item click failed: {}",
-                chosen.text()
-            );
-            std::thread::sleep(Duration::from_millis(250));
-            assert!(
-                snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("menu_action=Copy"),
-                "context menu item did not fire"
-            );
+            )
         },
     );
 }
@@ -3492,6 +3464,79 @@ fn harness_appkit_window_capture_ignores_pointer_outside_window() {
                 );
             }
             Observation::delivered(vec![OracleKind::Pixels], Evidence::default())
+        },
+    );
+}
+
+fn frontmost_pid() -> u32 {
+    let output = Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"System Events\" to unix id of first process whose frontmost is true",
+        ])
+        .output()
+        .expect("query frontmost process");
+    assert!(
+        output.status.success(),
+        "frontmost oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("frontmost pid")
+}
+
+/// Whether a menu window (WindowServer layer 101) of `pid` is still on screen
+/// after up to 1 s, read from `list_windows`.
+fn own_menu_window_on_screen(driver: &mut McpDriver, pid: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let response = driver.call(
+            "list_windows",
+            serde_json::json!({"pid": pid, "on_screen_only": true}),
+        );
+        assert!(!response.is_error(), "list_windows: {}", response.raw);
+        let open = response.structured()["windows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("list_windows returned no windows array: {}", response.raw))
+            .iter()
+            .any(|window| window["layer"].as_i64() == Some(101));
+        if !open || Instant::now() >= deadline {
+            return open;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+#[ignore]
+fn harness_appkit_drag_path_px_foreground() {
+    run_input_pair(
+        "drag_path",
+        Targeting::Px,
+        Delivery::Foreground,
+        |pid, wid, driver, _| {
+            pointer::stroke(driver, pid, wid, |_, s| element_pixel_frame(s, "sld-value"));
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_appkit_region_click_px_foreground() {
+    run_input_pair(
+        "region_click",
+        Targeting::Px,
+        Delivery::Foreground,
+        |pid, wid, driver, _| {
+            pointer::crop_click(
+                driver,
+                pid,
+                wid,
+                |_, s| element_pixel_frame(s, "btn-increment"),
+                "counter=1",
+            );
         },
     );
 }

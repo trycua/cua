@@ -3,10 +3,7 @@
 # cua-driver-rs local/debug installer (macOS + Linux). Builds from the
 # current source tree into a durable, separate local-product namespace.
 #
-# Private helper — invoked by install-local.sh (the multi-backend
-# dispatcher) when the user picks --backend=rust / --experimental-rust
-# or runs on a non-macOS host. Do not invoke directly; flag parity with
-# the dispatcher's argv shape is maintained from there.
+# Private helper invoked by install-local.sh.
 #
 # Rust local installer (dev-only helper for libs/cua-driver/rust):
 #   --release    build the release configuration (default: debug)
@@ -231,20 +228,28 @@ export CARGO_TARGET_DIR="$BUILD_TARGET_DIR"
 
 echo "${BOLD}Building cua-driver ($BUILD_CONFIG)...${NORMAL}"
 cd "$REPO_ROOT"
-if [ "$BUILD_CONFIG" = "release" ]; then
-    cargo build --release -p cua-driver -p cursor-theme-cli
+if [ -n "${CUA_E2E_DESKTOP:-}" ]; then
+    if [ "$BUILD_CONFIG" != release ] || { [ "$OS" = Darwin ] && [ "$CUA_DRIVER_REQUIRE_STABLE_SIGNING" != 1 ]; } ||
+        [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] ||
+        [ "$CUA_DRIVER_SOURCE_SHA" != "${CUA_E2E_SOURCE_SHA:-}" ]; then
+        echo "Desktop build transfer requires an exact hosted release install (stable signing on macOS)" >&2
+        exit 1
+    fi
+    python3 "$REPO_ROOT/../../../scripts/ci/lib/desktop_e2e.py" restore driver
+elif [ "$BUILD_CONFIG" = "release" ]; then
+    cargo build --release -p cua-driver
 else
-    cargo build -p cua-driver -p cursor-theme-cli
+    cargo build -p cua-driver
 fi
 
 BUILT_BINARY="$BUILD_TARGET_DIR/$BUILD_CONFIG/cua-driver"
-BUILT_THEME_BINARY="$BUILD_TARGET_DIR/$BUILD_CONFIG/cua-cursor-theme"
+BUILT_LAUNCH_HELPER_BINARY="$BUILD_TARGET_DIR/$BUILD_CONFIG/cua-launch-helper"
 if [ ! -x "$BUILT_BINARY" ]; then
     echo "${RED}Error: build produced no binary at $BUILT_BINARY${NORMAL}"
     exit 1
 fi
-if [ ! -x "$BUILT_THEME_BINARY" ]; then
-    echo "${RED}Error: build produced no cursor-theme compiler at $BUILT_THEME_BINARY${NORMAL}"
+if [ "$OS" = "Darwin" ] && [ ! -x "$BUILT_LAUNCH_HELPER_BINARY" ]; then
+    echo "${RED}Error: build produced no launch helper at $BUILT_LAUNCH_HELPER_BINARY${NORMAL}"
     exit 1
 fi
 echo ""
@@ -280,7 +285,9 @@ stage_binary() {
     mv -f "$stage_tmp" "$stage_dest"
 }
 stage_binary "$BUILT_BINARY" "$VERSIONED_DIR/cua-driver-local"
-stage_binary "$BUILT_THEME_BINARY" "$VERSIONED_DIR/cua-cursor-theme"
+if [ "$OS" = "Darwin" ]; then
+    stage_binary "$BUILT_LAUNCH_HELPER_BINARY" "$VERSIONED_DIR/cua-launch-helper"
+fi
 
 # Re-sign with a fresh ad-hoc signature.
 #
@@ -297,8 +304,10 @@ if [ "$OS" = "Darwin" ]; then
     if command -v codesign >/dev/null 2>&1; then
         codesign --force --sign - "$VERSIONED_DIR/cua-driver-local" 2>/dev/null \
             || echo "${YELLOW}warning: codesign --force --sign - failed; first run may fail with SIGKILL on macOS 26+${NORMAL}" >&2
-        codesign --force --sign - "$VERSIONED_DIR/cua-cursor-theme" 2>/dev/null \
-            || echo "${YELLOW}warning: cursor-theme sidecar signing failed${NORMAL}" >&2
+        codesign --force --options runtime,library \
+            --identifier com.trycua.driver.launch-helper \
+            --sign - "$VERSIONED_DIR/cua-launch-helper" 2>/dev/null \
+            || echo "${YELLOW}warning: launch-helper signing failed${NORMAL}" >&2
     fi
 fi
 
@@ -397,12 +406,12 @@ if [ "$OS" = "Darwin" ]; then
     fi
     APP_STAGE="$VERSIONED_DIR/CuaDriverLocal.app"
     rm -rf "$APP_STAGE"
-    mkdir -p "$APP_STAGE/Contents/MacOS"
+    mkdir -p "$APP_STAGE/Contents/MacOS" "$APP_STAGE/Contents/Helpers"
     cp -R "$SKELETON/Contents/." "$APP_STAGE/Contents/"
     cp "$VERSIONED_DIR/cua-driver-local" "$APP_STAGE/Contents/MacOS/cua-driver-local"
-    cp "$VERSIONED_DIR/cua-cursor-theme" "$APP_STAGE/Contents/MacOS/cua-cursor-theme"
+    cp "$VERSIONED_DIR/cua-launch-helper" "$APP_STAGE/Contents/Helpers/cua-launch-helper"
     chmod +x "$APP_STAGE/Contents/MacOS/cua-driver-local"
-    chmod +x "$APP_STAGE/Contents/MacOS/cua-cursor-theme"
+    chmod 0755 "$APP_STAGE/Contents/Helpers/cua-launch-helper"
     rm -f "$APP_STAGE/Contents/MacOS/.gitkeep"
     PREVIOUS_REQUIREMENT=""
     if [ -d "$APP_DEST" ] && command -v codesign >/dev/null 2>&1; then
@@ -548,9 +557,6 @@ if [ "$OS" = "Darwin" ]; then
     fi
 fi
 
-# Agent skill pack symlinks: NOT auto-created. Run
-# `cua-driver skills install --local` to symlink agent dirs to the
-# staged copy at $VERSIONED_DIR/Skills/cua-driver above.
 echo ""
 
 # --- Autostart (optional) ----------------------------------------------
@@ -614,7 +620,7 @@ echo ""
 # Unified post-install hints come from a single shared text file so the
 # 4 Rust installers (this script + install-local.ps1 + _install-rust.sh +
 # install.ps1) never drift. The .txt holds the OS-agnostic bulk
-# (Try-it / skill pack / MCP setup / docs link) with {{BINARY}}
+# (agent setup / permissions / docs link) with {{BINARY}}
 # placeholders; OS-specific bits stay inline below.
 HINTS_TXT="$SCRIPT_DIR/post-install-hints.txt"
 if [ -f "$HINTS_TXT" ]; then
@@ -622,7 +628,7 @@ if [ -f "$HINTS_TXT" ]; then
 else
     # Repo layout changed or running from an unexpected location — fall
     # back to one-line essentials so users still know what to do next.
-    echo "Next steps: $INSTALLED_BIN --version  |  $INSTALLED_BIN mcp-config  |  $INSTALLED_BIN skills install"
+    echo "Next steps: cua connect setup --cua-driver  |  $INSTALLED_BIN doctor"
     echo "Docs: https://github.com/trycua/cua/tree/main/libs/cua-driver/rust"
 fi
 
@@ -637,8 +643,8 @@ if [ ! -e "$RELEASE_BIN" ]; then
     echo ""
     echo "${YELLOW}Migration note: the published cua-driver CLI is not installed at $RELEASE_BIN.${NORMAL}" >&2
     echo "  Existing MCP clients configured for 'cua-driver' will not use this local build." >&2
-    echo "  To configure Codex for the local build, run:" >&2
-    echo "    $INSTALLED_BIN mcp-config --client codex" >&2
+    echo "  To connect your agents to the local build, run:" >&2
+    echo "    cua connect setup --cua-driver --mcp-command '$INSTALLED_BIN'" >&2
     echo "  To restore the published product instead, run:" >&2
     echo '    /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"' >&2
 fi

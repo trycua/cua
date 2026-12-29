@@ -7,8 +7,11 @@ It registers with the real AT-SPI registry on the accessibility bus of the
 session it runs in, so the driver finds it the way it finds any application.
 `ToolkitName` and the unit `InsertText` reads its length in follow the toolkit
 the test names: GTK reads UTF-8 bytes, Qt resizes the string to exactly that
-many UTF-16 units, and with no toolkit the property is absent. The test reads
-the text, caret and calls back over stdin/stdout, not over AT-SPI.
+many UTF-16 units, and with no toolkit the property is absent. Offsets follow
+the toolkit too: Qt's bridge hands out and takes QString indices, which are
+UTF-16 units, while the others count characters. The editable is multi-line
+unless the test asks for a single-line one. The test reads the text, caret and
+calls back over stdin/stdout, not over AT-SPI.
 """
 
 import json
@@ -32,11 +35,29 @@ T = "org.a11y.atspi.Text"
 E = "org.a11y.atspi.EditableText"
 ROOT = "/org/a11y/atspi/accessible/root"
 ENTRY = "/org/a11y/atspi/accessible/entry"
-state: dict[str, Any] = dict(text="", caret=0, mode="reject", toolkit=None, sets=0, inserts=[])
+state: dict[str, Any] = dict(text="", caret=0, mode="reject", toolkit=None, multiline=True, sets=0, inserts=[])
+MULTI_LINE = 1 << 17
 
 
 def unknown_property():
     return dbus.exceptions.DBusException("unknown property", name="org.freedesktop.DBus.Error.UnknownProperty")
+
+
+def width(text):
+    """Length of `text` in the toolkit's offset unit."""
+    if state["toolkit"] == "Qt":
+        return len(text.encode("utf-16-le")) // 2
+    return len(text)
+
+
+def index(offset):
+    """Index into `state["text"]` of the toolkit `offset`."""
+    count = 0
+    for i, character in enumerate(state["text"]):
+        if count >= offset:
+            return i
+        count += width(character)
+    return len(state["text"])
 
 
 def insert_as_toolkit(text, length):
@@ -68,7 +89,8 @@ class Accessible(dbus.service.Object):
 
     @dbus.service.method(A, in_signature="", out_signature="au")
     def GetState(self):
-        return [256 | (1 << 30), 0]  # Enabled and Showing; not focused.
+        states = 256 | (1 << 30)  # Enabled and Showing; not focused.
+        return [states | (MULTI_LINE if state["multiline"] and not self.root else 0), 0]
 
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
     def Get(self, interface, prop):
@@ -83,12 +105,12 @@ class Accessible(dbus.service.Object):
                 raise dbus.exceptions.DBusException("caret failed", name="org.a11y.Test.Error")
             return dbus.Int32(state["caret"])
         if prop == "CharacterCount":
-            return dbus.Int32(len(state["text"]))
+            return dbus.Int32(width(state["text"]))
         raise unknown_property()
 
     @dbus.service.method(T, in_signature="ii", out_signature="s")
     def GetText(self, start, end):
-        return state["text"][start : end if end >= 0 else None]
+        return state["text"][index(start) : index(end) if end >= 0 else None]
 
     @dbus.service.method(E, in_signature="s", out_signature="b")
     def SetTextContents(self, text):
@@ -108,8 +130,9 @@ class Accessible(dbus.service.Object):
         if state["mode"] == "insert-false":
             return False
         inserted = insert_as_toolkit(str(text), int(length))
-        state["text"] = state["text"][:offset] + inserted + state["text"][offset:]
-        state["caret"] = int(offset) + len(inserted)
+        at = index(int(offset))
+        state["text"] = state["text"][:at] + inserted + state["text"][at:]
+        state["caret"] = int(offset) + width(inserted)
         return True
 
 
@@ -136,6 +159,7 @@ def command(source, condition):
             caret=request.get("caret", 0),
             mode=request.get("mode", "reject"),
             toolkit=request["toolkit"],
+            multiline=request.get("multiline", True),
             sets=0,
             inserts=[],
         )

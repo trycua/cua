@@ -93,7 +93,10 @@ with the account signed in to each and marks the one used last, and the profile
 you choose is the one that is read. Nothing is read, and Touch ID is not asked,
 until you continue past the sheet.
 
-Files land in `~/Downloads/Teleported` in the Space and open in the app.
+Files land in `~/Downloads/Teleported` in the Space and open in the app. A file
+whose name is taken there lands beside it as `name (1).ext`, and that copy is
+the one that opens. What you turn off on the consent screen is not sent, even
+when it is inside a folder you do send.
 
 ![Teleport an app: the apps on this Mac, narrowed to an aarch64 Linux Space](/img/spaces/spaces-teleport-picker.png)
 
@@ -229,7 +232,7 @@ runs teleport; an SDK runtime without Cua Spaces raises
   <Tab value="Swift">
     ```swift test="excerpt" id="sw-teleport" source="examples/cua-bots-macos/Sources/CuaBotsCua/Keyvault.swift#sw-teleport"
     let receipt = try await space.teleport(app: item.providerId, scope: nil,
-                                           approver: SelectItems(label: item.label))
+                                           approver: SelectItems(label: item.appDisplay))
     ```
   </Tab>
 </Tabs>

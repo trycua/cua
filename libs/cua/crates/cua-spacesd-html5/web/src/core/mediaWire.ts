@@ -474,6 +474,35 @@ export class CommandSides {
   }
 }
 
+/** Keys that only change the modifiers, as `keyEventToInput` names them. */
+const MODIFIER_KEY_NAMES = new Set(["meta", "os", "shift", "alt", "control"]);
+
+/**
+ * The keys a viewer has pressed on the Space and not yet released. When the
+ * viewer loses the keyboard their key-ups go elsewhere, so it releases them
+ * itself (`releaseAll`): otherwise the Space keeps the key held, and a held
+ * Super turns every later keystroke into a Super chord.
+ */
+export class HeldKeys {
+  private readonly held = new Set<string>();
+
+  /** Notes a key event about to be sent. */
+  note(event: InteractiveInputEvent): void {
+    if (event.kind !== "key") return;
+    if (event.state === "down") this.held.add(event.key);
+    else this.held.delete(event.key);
+  }
+
+  /** The key-ups that release every held key, other keys before modifiers,
+   * and forgets them. */
+  releaseAll(): InteractiveInputEvent[] {
+    const keys = [...this.held];
+    this.held.clear();
+    const order = [...keys.filter((k) => !MODIFIER_KEY_NAMES.has(k)), ...keys.filter((k) => MODIFIER_KEY_NAMES.has(k))];
+    return order.map((key) => ({ kind: "key" as const, key, state: "up" as const, modifiers: [], repeat: false }));
+  }
+}
+
 /** Coalesce adjacent text commits without crossing other events (keeps a
  * burst of typing to one event). */
 export function coalesceText(events: readonly InteractiveInputEvent[]): InteractiveInputEvent[] {

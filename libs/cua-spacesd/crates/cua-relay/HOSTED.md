@@ -60,7 +60,7 @@ These flags exist only with the feature on (`cua-relay --help`).
 | `CUA_RELAY_SPACES_API_TOKEN_URL` | the issuer's token endpoint | Where the relay gets its client-credentials token. |
 | `CUA_RELAY_SPACES_API_CLIENT_ID` / `_CLIENT_SECRET` | `cua-relay-svc` / unset | The relay's service client. |
 | `CUA_RELAY_ORG_CACHE_SECS` | `60` | How long a team access answer (yes or no) is cached. A miss with the API down refuses team access (personal machines are unaffected). |
-| `CUA_RELAY_INTERNAL_TOKEN` | unset | Bearer token the Spaces API presents on `POST /internal/v1/membership-changed {org, sub?}`, which drops the cached answers and re-checks open sessions, and on `GET /internal/v1/records/{id}` -> `{id, owner_sub, platform, kind}` (404 `record_not_found`), which the API checks before binding a machine to an org. Under `org`, a bound record is reachable only while its owner is a member of the same org. Also guards `DELETE /internal/v1/accounts/{sub}` (see [Account erasure](#account-erasure)). Also guards the read-only `GET /internal/v1/devices/{id}` -> `{id, account, public_jwk, state, enrolled, revoked}` (404 `device_not_found`), which the Cua OIDC issuer (`cua-oidc`) calls in-cluster before it mints a cloud token for a device. Use at least 32 characters (`openssl rand -hex 32`). The relay refuses to start with a shorter token. No token while `CUA_RELAY_TEAMS_SOURCE=org` or `CUA_RELAY_TEAM_ONLY_SHARING=on` logs a loud error and the relay keeps serving; `CUA_RELAY_STRICT_INTERNAL_TOKEN=on` makes that a startup failure too. The token is never printed. Keep `/internal/` off the ingress. |
+| `CUA_RELAY_INTERNAL_TOKEN` | unset | Bearer token the Spaces API presents on `POST /internal/v1/membership-changed {org, sub?}`, which drops the cached answers and re-checks open sessions, and on `GET /internal/v1/records/{id}` -> `{id, owner_sub, platform, kind}` (404 `record_not_found`), which the API checks before binding a machine to an org. Under `org`, a bound record is reachable only while its owner is a member of the same org. Also guards `DELETE /internal/v1/accounts/{sub}` (see [Account erasure](#account-erasure)). Use at least 32 characters (`openssl rand -hex 32`). The relay refuses to start with a shorter token. No token while `CUA_RELAY_TEAMS_SOURCE=org` or `CUA_RELAY_TEAM_ONLY_SHARING=on` logs a loud error and the relay keeps serving; `CUA_RELAY_STRICT_INTERNAL_TOKEN=on` makes that a startup failure too. The token is never printed. Keep `/internal/` off the ingress. |
 | `CUA_RELAY_STRICT_INTERNAL_TOKEN` | `off` | `on` refuses to start when the internal token is missing while the organization teams source or team-only sharing is on (and team-only sharing lacks the service client secret). Off logs an error and keeps serving, so an existing deployment stays up. A token shorter than 32 characters is always refused. |
 | `CUA_RELAY_LIVE_SESSION_AFTER_SECS` | `10` | How long a stream must stay open before its session counts as live (short calls never do). |
 | `CUA_RELAY_POSTHOG_KEY` | unset | PostHog project capture key: hourly `relay_usage` and `relay_allowance_soft_limit` events (hashed user ids, no emails). Unset: usage goes to the logs (`cua_relay::usage`) only. |
@@ -98,7 +98,8 @@ It erases:
 - live streams and outstanding tickets (cut; the tickets stay refused for their
   lifetime by a hash of the id, never the id);
 - its devices (deleted, not revoked), device sessions, and its whole audit
-  chain (other accounts' chains are separate and still verify), pairing codes;
+  chain (other accounts' chains are separate and still verify), its phones' push
+  registrations and alert preferences, pairing codes, public TCP shares;
 - teams: it leaves every team, a team it solely owns is deleted, a team it owns
   with other members passes to the longest-standing admin (else member),
   invites addressed to its emails or created by it are revoked, and its name
@@ -106,6 +107,14 @@ It erases:
 - who-reached-what rows (`grants`), usage and queued analytics events, the
   cached plan and its snapshot, cached team-access answers, mesh pairings and
   the account's pool (memory and `<state>.pool/<hash>/`).
+
+The account is locked out while the erasure runs: its tokens, computers, pairing
+codes, tickets and share sessions are refused (`401`, or `403` for a ticket) on
+every route, and requests it had in progress are ended before anything is
+erased, so none of them writes afterwards. Account tokens issued before the
+erasure finished, or that do not say when they were issued, stay refused.
+Someone who signs up again with the same id gets in with a new token. This does
+not depend on device enrollment.
 
 Idempotent: a repeat, or an unknown account, answers the same 200 with zero
 counts. Resumable: a failed write answers `500` with `"complete": false` and a
@@ -115,13 +124,13 @@ account under (`relay_` and 16 hex of SHA-256 of the id), so the caller can
 delete that person in PostHog. The relay logs the account by a short hash only.
 
 ```json
-{"machines":1,"shares_removed":1,"devices":1,"pairing_codes":1,"sessions_cut":2,
- "mesh_nodes":2,"usage":true,"plan_cache":false,"pool":true,"teams":4,"grants":3,
+{"machines":1,"shares_removed":1,"devices":1,"pairing_codes":1,"tcp_shares":0,"sessions_cut":2,
+ "mesh_nodes":2,"push":true,"usage":true,"plan_cache":false,"pool":true,"teams":4,"grants":3,
  "posthog_distinct_id":"relay_0123456789abcdef","complete":true}
 ```
 
 `sessions_cut` is live client connections cut plus device sessions ended;
-`usage`, `plan_cache` and `pool` say whether that store knew the account.
+`push`, `usage`, `plan_cache` and `pool` say whether that store knew the account.
 
 Other accounts' audit logs that name the erased account (its id or any of its
 emails, for example an owner's "shared access" line) are rewritten to say

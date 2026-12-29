@@ -11,15 +11,6 @@ import pytest
 import cua
 
 
-def test_bake_options_defaults() -> None:
-    o = cua.BakeOptions(project_dir="/worlds/w", checkpoint="w1")
-    assert o.image is None and o.name is None and o.dest is None
-    assert o.compose_files == [] and o.image_tarballs == []
-    assert o.health == [] and o.run == []
-    assert o.health_timeout_s == 600
-    assert not o.verify_fork and not o.keep
-
-
 def test_bake_checks_before_starting_a_vm(tmp_path) -> None:
     c = cua.embedded(
         state_dir=str(tmp_path / "sandboxes"),

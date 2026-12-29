@@ -589,12 +589,13 @@ message ConnectSpaceResponse {
   // env passthrough base URL (speaks `cua.env.v1`, gRPC and gRPC-Web, and
   // relays the `/media` and `/tunnel` WebSockets).
   string env_url = 2;
-  // Bearer for `env_url` (the daemon's loopback token).
+  // Bearer for `env_url`: opens this env only, until the Space stops, is
+  // suspended or is deleted. Empty when `env_url` is.
   string token = 3;
   // `cua.env.v1.GetCapabilitiesResponse` of the Space, protobuf-encoded.
   bytes capabilities = 4;
-  // The Space's declared services through the daemon (same bearer as
-  // `env_url`). `env_url` is empty when the Space runs no cua-spacesd.
+  // The Space's declared services through the daemon, each with its own
+  // token. `env_url` is empty when the Space runs no cua-spacesd.
   repeated SpaceServiceEndpoint services = 5;
   // Which way the daemon's connection to the Space went when connecting,
   // as `GetSpaceRouteResponse.route` describes it.
@@ -649,6 +650,9 @@ message SpaceServiceEndpoint {
   string url = 2;
   // Its MCP endpoint path, for example "/mcp".
   string mcp_path = 3;
+  // Bearer for `url`: opens this service only, until the Space stops, is
+  // suspended or is deleted.
+  string token = 4;
 }
 
 // Request for `SpaceService.ListSpaceTools`.
@@ -1008,6 +1012,12 @@ message CreateSpaceRequest {
   // Let the Space make child Spaces of its own (`SetSpaceChildren`).
   // Unset: off.
   optional bool children = 33;
+  // Whether a local gVisor container Space keeps its files across a stop and
+  // a start: "keep" (the default when empty) or "discard" (it starts warm and
+  // can take memory checkpoints, and its root filesystem is gone after a
+  // stop). Other kinds keep their disk and ignore it. Anything else is
+  // rejected.
+  string files = 34;
 }
 
 // Request for `SpaceService.SetSpaceChildren`.

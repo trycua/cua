@@ -155,6 +155,7 @@ impl Exchange {
                 "Microsoft Entra answered without an access token".into(),
             ));
         }
-        Ok((token, now_secs() + v["expires_in"].as_u64().unwrap_or(3600)))
+        let lasts = v["expires_in"].as_u64().unwrap_or(3600);
+        Ok((token, now_secs().saturating_add(lasts)))
     }
 }

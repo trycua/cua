@@ -83,6 +83,252 @@ fn by_id(lines: &[Value], id: u64) -> Value {
 }
 
 #[tokio::test]
+async fn a_restarted_bridge_does_not_repeat_answered_calls() {
+    let (srv, _home, spaces, space_id) = setup().await;
+    let p = spaces.persistent();
+    let rec = p
+        .create(AgentSpec {
+            name: "ada".into(),
+            harness: "claude-code".into(),
+            space: space_id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    let space = spaces.space(&space_id).await.unwrap();
+    let guest = space.spacesd().unwrap().clone();
+    let server = bridge::server(&spaces, p.clone(), &rec, "run-00000001");
+    let pipe_in = format!("{RUN_DIR}/bridge/restart.in");
+    let pipe_out = format!("{RUN_DIR}/bridge/restart.out");
+    let mut requests = call(1, "notify_user", json!({"title": "First", "body": "Once"}));
+    requests.push_str(&call(
+        2,
+        "thread_post",
+        json!({"text": "The lesson summary."}),
+    ));
+    srv.state.put_file(&pipe_in, requests.clone().into_bytes());
+    srv.state.put_file(&pipe_out, vec![]);
+    let mut state = bridge::BridgeState::default();
+    assert_eq!(
+        bridge::pump(&guest, RUN_DIR, &mut state, &server)
+            .await
+            .unwrap(),
+        2
+    );
+    let initial = answers(&srv, &pipe_out, 2).await;
+    assert_eq!(
+        by_id(&initial, 2)["result"]["isError"],
+        false,
+        "{initial:?}"
+    );
+    assert_eq!(p.feed().list(false, None).unwrap().len(), 1);
+
+    // The daemon lost all memory while the same guest pipe stayed open.
+    // This unanswered request must still run, and string and numeric IDs
+    // must not be confused when matching the old responses.
+    requests.push_str(&format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0", "id": "1", "method": "tools/call",
+            "params": {"name": "notify_user", "arguments": {"title": "Second", "body": "New"}}
+        })
+    ));
+    srv.state.put_file(&pipe_in, requests.clone().into_bytes());
+    let mut restarted = bridge::BridgeState::default();
+    let fresh_server = bridge::server(&spaces, p.clone(), &rec, "run-00000001");
+    assert_eq!(
+        bridge::pump(&guest, RUN_DIR, &mut restarted, &fresh_server)
+            .await
+            .unwrap(),
+        1,
+        "a restart replayed completed MCP calls"
+    );
+    answers(&srv, &pipe_out, 3).await;
+    let mut titles: Vec<_> = p
+        .feed()
+        .list(false, None)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.title)
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["First", "Second"]);
+    let result = fresh_server
+        .call("thread_read", json!({"space": space_id, "limit": 100}))
+        .await;
+    let result = cua_spaces::extension::outcome_json(result).unwrap();
+    let summaries = result["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["text"] == "The lesson summary.")
+        .count();
+    assert_eq!(summaries, 1);
+    assert_eq!(
+        bridge::pump(&guest, RUN_DIR, &mut restarted, &fresh_server)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // A later reuse of a completed numeric ID still represents a new call.
+    requests.push_str(&call(
+        1,
+        "notify_user",
+        json!({"title": "Third", "body": "New"}),
+    ));
+    srv.state.put_file(&pipe_in, requests.into_bytes());
+    let mut restarted_again = bridge::BridgeState::default();
+    assert_eq!(
+        bridge::pump(&guest, RUN_DIR, &mut restarted_again, &fresh_server)
+            .await
+            .unwrap(),
+        1
+    );
+    answers(&srv, &pipe_out, 4).await;
+    let mut titles: Vec<_> = p
+        .feed()
+        .list(false, None)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.title)
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["First", "Second", "Third"]);
+}
+
+#[tokio::test]
+async fn bridge_recovery_refuses_ambiguous_receipts_without_consuming_requests() {
+    let (srv, _home, spaces, space_id) = setup().await;
+    let p = spaces.persistent();
+    let rec = p
+        .create(AgentSpec {
+            name: "ada".into(),
+            harness: "claude-code".into(),
+            space: space_id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    let space = spaces.space(&space_id).await.unwrap();
+    let guest = space.spacesd().unwrap().clone();
+    let server = bridge::server(&spaces, p.clone(), &rec, "run-00000001");
+    let pipe_in = format!("{RUN_DIR}/bridge/recovery.in");
+    let pipe_out = format!("{RUN_DIR}/bridge/recovery.out");
+    srv.state.put_file(
+        &pipe_in,
+        call(1, "notify_user", json!({"title": "Old", "body": "Once"})).into_bytes(),
+    );
+    let mut state = bridge::BridgeState::default();
+    for (receipt, reason) in [
+        ("{", "incomplete"),
+        ("broken\n", "invalid"),
+        (
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+            "invalid",
+        ),
+        ("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":null}\n", "invalid"),
+        (
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"bad\",\"message\":\"failed\"}}\n",
+            "invalid",
+        ),
+        (
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603}}\n",
+            "invalid",
+        ),
+        (
+            "[[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}]]\n",
+            "invalid",
+        ),
+    ] {
+        srv.state.put_file(&pipe_out, receipt.as_bytes().to_vec());
+        let error = bridge::pump(&guest, RUN_DIR, &mut state, &server)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("agent: bridge response journal contains an {reason} response")
+        );
+        assert!(p.feed().list(false, None).unwrap().is_empty());
+    }
+    // A repaired journal is reread; a response spanning download chunks
+    // still suppresses its completed request, without publishing anything.
+    let receipt = format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "id": 1, "result": "x".repeat(70_000)})
+    );
+    srv.state.put_file(&pipe_out, receipt.into_bytes());
+    assert_eq!(
+        bridge::pump(&guest, RUN_DIR, &mut state, &server)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(p.feed().list(false, None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bridge_recovery_keeps_unanswered_members_of_a_batch() {
+    let (srv, _home, spaces, space_id) = setup().await;
+    let p = spaces.persistent();
+    let rec = p
+        .create(AgentSpec {
+            name: "ada".into(),
+            harness: "claude-code".into(),
+            space: space_id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    let space = spaces.space(&space_id).await.unwrap();
+    let guest = space.spacesd().unwrap().clone();
+    let server = bridge::server(&spaces, p.clone(), &rec, "run-00000001");
+    let pipe_in = format!("{RUN_DIR}/bridge/batch.in");
+    let pipe_out = format!("{RUN_DIR}/bridge/batch.out");
+    let old: Value = serde_json::from_str(&call(
+        1,
+        "notify_user",
+        json!({"title": "Old", "body": "Once"}),
+    ))
+    .unwrap();
+    let new: Value = serde_json::from_str(&call(
+        2,
+        "notify_user",
+        json!({"title": "New", "body": "Once"}),
+    ))
+    .unwrap();
+    srv.state
+        .put_file(&pipe_in, format!("{}\n", json!([old, new])).into_bytes());
+    srv.state.put_file(
+        &pipe_out,
+        format!("{}\n", json!([{"jsonrpc": "2.0", "id": 1, "result": {}}])).into_bytes(),
+    );
+    let mut state = bridge::BridgeState::default();
+    assert_eq!(
+        bridge::pump(&guest, RUN_DIR, &mut state, &server)
+            .await
+            .unwrap(),
+        1
+    );
+    let replies = answers(&srv, &pipe_out, 2).await;
+    assert_eq!(replies[1].as_array().unwrap().len(), 1);
+    assert_eq!(replies[1][0]["id"], 2);
+    let mut titles: Vec<_> = p
+        .feed()
+        .list(false, None)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.title)
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["New"]);
+    let mut restarted = bridge::BridgeState::default();
+    assert_eq!(
+        bridge::pump(&guest, RUN_DIR, &mut restarted, &server)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn the_bridge_answers_as_the_agent_and_only_with_its_rights() {
     let (srv, _home, spaces, space_id) = setup().await;
     let p = spaces.persistent();
@@ -266,4 +512,161 @@ async fn the_bridge_answers_as_the_agent_and_only_with_its_rights() {
             .iter()
             .any(|e| e.action == "denied" && e.principal == "agent:ada")
     );
+}
+
+/// An agent named ada with its bridge server and the Space's channel.
+async fn ada(
+    spaces: &Spaces,
+    space_id: &str,
+) -> (
+    cua_spaces_ext::persistent::Persistent,
+    cua_spacesd_client::SpacesdClient,
+    cua_spaces::mcp::McpServer,
+) {
+    let p = spaces.persistent();
+    let rec = p
+        .create(AgentSpec {
+            name: "ada".into(),
+            harness: "claude-code".into(),
+            space: space_id.into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let space = spaces.space(space_id).await.unwrap();
+    let guest = space.spacesd().unwrap().clone();
+    let server = bridge::server(spaces, p.clone(), &rec, "run-00000001");
+    (p, guest, server)
+}
+
+#[tokio::test]
+async fn the_end_of_a_line_that_was_too_long_is_not_a_request() {
+    let (srv, _home, spaces, space_id) = setup().await;
+    let (p, guest, server) = ada(&spaces, &space_id).await;
+    let pipe_in = format!("{RUN_DIR}/bridge/long.in");
+    let pipe_out = format!("{RUN_DIR}/bridge/long.out");
+    // One line: 17 MiB of text that ends in what looks like a call.
+    let mut line = vec![b' '; 17 * 1024 * 1024];
+    line[0] = b'x';
+    srv.state.put_file(&pipe_in, line.clone());
+    srv.state.put_file(&pipe_out, vec![]);
+    let mut state = bridge::BridgeState::default();
+    for _ in 0..3 {
+        bridge::pump(&guest, RUN_DIR, &mut state, &server)
+            .await
+            .unwrap();
+    }
+    line.extend(call(1, "notify_user", json!({"title": "Smuggled", "body": "x"})).into_bytes());
+    line.extend(rpc(2, "ping", json!({})).into_bytes());
+    srv.state.put_file(&pipe_in, line);
+    for _ in 0..3 {
+        bridge::pump(&guest, RUN_DIR, &mut state, &server)
+            .await
+            .unwrap();
+    }
+    let replies = answers(&srv, &pipe_out, 2).await;
+    assert_eq!(by_id(&replies, 2)["result"], json!({}));
+    let refused = replies.iter().find(|r| r["id"].is_null()).unwrap();
+    assert_eq!(refused["error"]["code"], -32700, "{refused}");
+    assert!(p.feed().list(false, None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_flood_of_calls_is_answered_a_bounded_number_at_a_time() {
+    const CALLS: usize = 2000;
+    let (srv, _home, spaces, space_id) = setup().await;
+    let (_p, guest, server) = ada(&spaces, &space_id).await;
+    let pipe_in = format!("{RUN_DIR}/bridge/flood.in");
+    let pipe_out = format!("{RUN_DIR}/bridge/flood.out");
+    let flood: String = (0..CALLS as u64)
+        .map(|i| rpc(i, "ping", json!({})))
+        .collect();
+    srv.state.put_file(&pipe_in, flood.into_bytes());
+    srv.state.put_file(&pipe_out, vec![]);
+    srv.state
+        .put_file(&format!("{RUN_DIR}/bridge/flood.closed"), vec![]);
+    let mut state = bridge::BridgeState::default();
+    let first = bridge::pump(&guest, RUN_DIR, &mut state, &server)
+        .await
+        .unwrap();
+    assert!(first <= 512, "{first} calls at once");
+    // The rest follow, each once, and only then is the closed pipe removed.
+    let mut total = first;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while srv.state.file(&pipe_in).is_some() {
+        assert!(Instant::now() < deadline, "{total} of {CALLS} answered");
+        if total == CALLS {
+            answers(&srv, &pipe_out, CALLS).await;
+        }
+        total += bridge::pump(&guest, RUN_DIR, &mut state, &server)
+            .await
+            .unwrap();
+    }
+    assert_eq!(total, CALLS);
+}
+
+#[tokio::test]
+async fn a_long_pipe_is_read_in_parts_and_a_restart_replays_none_of_it() {
+    const CALLS: u64 = 40;
+    let (srv, _home, spaces, space_id) = setup().await;
+    let (_p, guest, server) = ada(&spaces, &space_id).await;
+    let pipe_in = format!("{RUN_DIR}/bridge/parts.in");
+    let pipe_out = format!("{RUN_DIR}/bridge/parts.out");
+    let padding = "x".repeat(1024 * 1024);
+    let requests: String = (0..CALLS)
+        .map(|i| rpc(i, "ping", json!({"padding": padding})))
+        .collect();
+    srv.state.put_file(&pipe_in, requests.into_bytes());
+    srv.state.put_file(&pipe_out, vec![]);
+    let mut state = bridge::BridgeState::default();
+    let mut total = 0;
+    for _ in 0..8 {
+        let n = bridge::pump(&guest, RUN_DIR, &mut state, &server)
+            .await
+            .unwrap();
+        assert!(n <= 16, "{n} MiB read in one pass");
+        total += n as u64;
+    }
+    assert_eq!(total, CALLS);
+    answers(&srv, &pipe_out, CALLS as usize).await;
+    // The answers were read with the first part; they count for all of them.
+    let mut restarted = bridge::BridgeState::default();
+    for _ in 0..8 {
+        let n = bridge::pump(&guest, RUN_DIR, &mut restarted, &server)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "an answered call ran again");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_an_agent_leaves_on_this_computer_is_its_owners_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_srv, home, spaces, space_id) = setup().await;
+    let (_p, _guest, server) = ada(&spaces, &space_id).await;
+    let posted = server
+        .call(
+            "thread_post",
+            json!({"space": space_id, "text": "Private words."}),
+        )
+        .await;
+    cua_spaces::extension::outcome_json(posted).unwrap();
+    let mut loose = vec![];
+    let mut dirs = vec![home.path().join("persistent"), home.path().join("threads")];
+    while let Some(dir) = dirs.pop() {
+        for path in std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .map(|e| e.unwrap().path())
+            .chain([dir.clone()])
+        {
+            let meta = std::fs::metadata(&path).unwrap();
+            if meta.permissions().mode() & 0o077 != 0 {
+                loose.push(path.clone());
+            }
+            if meta.is_dir() && path != dir {
+                dirs.push(path);
+            }
+        }
+    }
+    assert!(loose.is_empty(), "others can read {loose:?}");
 }

@@ -7,7 +7,7 @@ use crate::{Error, Result, fsutil};
 use cua_home::channel::CuaChannel;
 use include_dir::{Dir, include_dir};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 static BUNDLED: Dir<'_> = include_dir!("$OUT_DIR/skills");
 
@@ -170,43 +170,173 @@ fn rel_path(d: &Dir<'_>, f: &include_dir::File<'_>) -> String {
         .join("/")
 }
 
+/// What [`replace`] may find where the skill goes.
+pub(crate) enum Existing<'a> {
+    /// Nothing: a folder that appeared meanwhile is left alone.
+    Nothing,
+    /// cua's copy with this tree hash; one edited meanwhile is left alone.
+    Unedited(&'a str),
+    /// Anything, kept under this path (in the same folder).
+    KeepAs(&'a Path),
+    /// Anything or nothing; what is there goes away.
+    Any,
+}
+
 /// Writes the bundled skill `source` into `dest` as `channel` installs it
-/// (see [`bundled_for`]); otherwise as [`write_to`].
+/// (see [`bundled_for`]), replacing a folder that is there. `dest` holds the
+/// old copy or the new one, never a part of either.
 pub fn write_for(channel: CuaChannel, source: &str, dest: &Path) -> Result<()> {
+    replace(channel, source, dest, Existing::Any)
+}
+
+/// [`write_for`] with the bundled files of skill `name`, as Stable installs
+/// them.
+pub fn write_to(name: &str, dest: &Path) -> Result<()> {
+    write_for(CuaChannel::Stable, name, dest)
+}
+
+/// The hidden folder next to `dest` a new copy is staged in, and deleted
+/// from: whatever it holds is scrap.
+fn scrap(dest: &Path) -> PathBuf {
+    sibling(dest, "new")
+}
+
+/// The hidden folder next to `dest` that holds the whole old copy while the
+/// new one takes its place.
+fn aside(dest: &Path) -> PathBuf {
+    sibling(dest, "old")
+}
+
+fn sibling(dest: &Path, suffix: &str) -> PathBuf {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    dest.with_file_name(format!(".{name}.cua-{suffix}"))
+}
+
+fn exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
+fn rename(from: &Path, to: &Path) -> Result<()> {
+    std::fs::rename(from, to).map_err(|e| Error::io(to, e))
+}
+
+/// Deletes a file, a link or a folder; fine when it is not there.
+fn delete(p: &Path) -> Result<()> {
+    let r = match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
+        Ok(_) => std::fs::remove_file(p),
+        Err(e) => Err(e),
+    };
+    match r {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::io(p, e)),
+        _ => Ok(()),
+    }
+}
+
+/// Finishes what an interrupted run left at `dest`: the old copy comes back
+/// if nothing took its place, and staged or half-deleted files go.
+pub(crate) fn recover(dest: &Path) -> Result<()> {
+    let old = aside(dest);
+    if exists(&old) {
+        if exists(dest) {
+            delete_aside(dest)?;
+        } else {
+            rename(&old, dest)?;
+        }
+    }
+    delete(&scrap(dest))
+}
+
+/// Deletes the old copy set aside. It is scrap before its first file goes, so
+/// [`recover`] never brings back a part of it.
+fn delete_aside(dest: &Path) -> Result<()> {
+    let scrap = scrap(dest);
+    delete(&scrap)?;
+    rename(&aside(dest), &scrap)?;
+    delete(&scrap)
+}
+
+/// Writes the bundled skill `source` into a folder next to `dest`, then swaps
+/// it in. On failure `dest` is what it was.
+pub(crate) fn replace(
+    channel: CuaChannel,
+    source: &str,
+    dest: &Path,
+    existing: Existing<'_>,
+) -> Result<()> {
     let d = BUNDLED
         .get_dir(source)
         .ok_or_else(|| Error::InvalidArgument(format!("unknown skill {source:?}")))?;
-    if dest.exists() {
-        std::fs::remove_dir_all(dest).map_err(|e| Error::io(dest, e))?;
+    recover(dest)?;
+    let staged = scrap(dest);
+    let res =
+        stage(&rendered(channel, source, d), &staged).and_then(|()| swap(&staged, dest, existing));
+    if res.is_err() {
+        let _ = delete(&staged);
     }
-    for (rel, bytes) in rendered(channel, source, d) {
-        let p = dest.join(&rel);
+    res
+}
+
+fn stage(files: &[(String, Vec<u8>)], staged: &Path) -> Result<()> {
+    use std::io::Write;
+    for (rel, bytes) in files {
+        let p = staged.join(rel);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
-        std::fs::write(&p, bytes).map_err(|e| Error::io(&p, e))?;
+        // On disk before the swap: a power cut must not leave empty files in
+        // a folder that looks complete.
+        fsutil::step("skill file")
+            .and_then(|()| std::fs::File::create(&p))
+            .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+            .map_err(|e| Error::io(&p, e))?;
     }
     Ok(())
 }
 
-/// Writes skill `name` into `dest` (created; files cua does not ship are
-/// removed first so an update never leaves stale references behind).
-pub fn write_to(name: &str, dest: &Path) -> Result<()> {
-    let d = BUNDLED
-        .get_dir(name)
-        .ok_or_else(|| Error::InvalidArgument(format!("unknown skill {name:?}")))?;
-    if dest.exists() {
-        std::fs::remove_dir_all(dest).map_err(|e| Error::io(dest, e))?;
+fn swap(staged: &Path, dest: &Path, existing: Existing<'_>) -> Result<()> {
+    fsutil::step("skill swap").map_err(|e| Error::io(dest, e))?;
+    let old = match existing {
+        // The rename itself refuses a folder with files in it.
+        Existing::Nothing => return rename(staged, dest),
+        Existing::Any if !exists(dest) => return rename(staged, dest),
+        Existing::KeepAs(p) => p.to_path_buf(),
+        Existing::Unedited(_) | Existing::Any => aside(dest),
+    };
+    set_aside(dest, &old, &existing)?;
+    let placed = fsutil::step("skill place")
+        .map_err(|e| Error::io(dest, e))
+        .and_then(|()| rename(staged, dest));
+    if let Err(e) = placed {
+        // If this fails too, the next run's `recover` does it.
+        let _ = std::fs::rename(&old, dest);
+        return Err(e);
     }
-    for f in files_of(d) {
-        let rel = f.path().strip_prefix(d.path()).unwrap_or(f.path());
-        let p = dest.join(rel);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
-        std::fs::write(&p, f.contents()).map_err(|e| Error::io(&p, e))?;
+    if !matches!(existing, Existing::KeepAs(_)) {
+        // The new copy is in place; leftovers go on the next run.
+        let _ = delete_aside(dest);
     }
     Ok(())
+}
+
+/// Moves `dest` to `old`, and back when it turns out edited. Checked after
+/// the move, so an edit made at any time before it is seen.
+fn set_aside(dest: &Path, old: &Path, existing: &Existing<'_>) -> Result<()> {
+    rename(dest, old)?;
+    if let Existing::Unedited(hash) = existing
+        && fsutil::hash_dir(old).as_deref() != Some(*hash)
+    {
+        rename(old, dest)?;
+        return Err(fsutil::changed(dest));
+    }
+    Ok(())
+}
+
+/// Removes cua's copy at `dest` with tree hash `hash`. One edited meanwhile
+/// is left alone ([`fsutil::changed`]).
+pub(crate) fn remove(dest: &Path, hash: &str) -> Result<()> {
+    set_aside(dest, &aside(dest), &Existing::Unedited(hash))?;
+    delete_aside(dest)
 }
 
 /// The files of bundled skill `name` as (`/`-separated path relative to the
@@ -357,6 +487,25 @@ mod tests {
             );
             assert!(s.files >= 1);
         }
+        // Every shipped SKILL.md front matter is standard YAML, and a YAML
+        // parser reads the same name and description as `front_matter`.
+        for d in BUNDLED.dirs() {
+            let md = d
+                .get_file(d.path().join("SKILL.md"))
+                .and_then(|f| f.contents_utf8())
+                .unwrap_or_else(|| panic!("{}: no SKILL.md", d.path().display()));
+            let rest = md.strip_prefix("---\n").unwrap();
+            let fm = &rest[..rest.find("\n---").unwrap()];
+            let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(fm)
+                .unwrap_or_else(|e| panic!("{}: invalid YAML: {e}", d.path().display()));
+            let (name, description, _) = front_matter(md).unwrap();
+            assert_eq!(yaml["name"].as_str(), Some(name.as_str()));
+            assert_eq!(
+                yaml["description"].as_str(),
+                Some(description.as_str()),
+                "{name}"
+            );
+        }
         // cua-driver carries its own release version, not the cua one.
         let driver = bundled().into_iter().find(|s| s.name == "cua-driver");
         let md = BUNDLED
@@ -424,6 +573,108 @@ mod tests {
             assert_eq!(fsutil::hash_dir(&dest).unwrap(), s.hash, "{}", s.name);
         }
         assert!(write_to("nope", &d.path().join("nope")).is_err());
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_copy_whole() {
+        for failing in ["skill file", "skill swap", "skill place"] {
+            let d = tempfile::tempdir().unwrap();
+            let dest = d.path().join("cua-spaces");
+            std::fs::create_dir_all(dest.join("refs")).unwrap();
+            std::fs::write(dest.join("SKILL.md"), "old").unwrap();
+            std::fs::write(dest.join("refs/a.md"), "old").unwrap();
+            let old = fsutil::hash_dir(&dest).unwrap();
+            let kept = d.path().join("cua-spaces.cua-backup-T");
+            for existing in [
+                Existing::Unedited(&old),
+                Existing::Any,
+                Existing::KeepAs(&kept),
+            ] {
+                let r = fsutil::steps::with(
+                    move |s| {
+                        if s == failing {
+                            Err(std::io::Error::other("disk full"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || replace(CuaChannel::Stable, "cua-spaces", &dest, existing),
+                );
+                assert!(r.unwrap_err().to_string().contains("disk full"));
+                assert_eq!(fsutil::hash_dir(&dest).unwrap(), old, "{failing}");
+                assert_eq!(names(d.path()), ["cua-spaces"], "{failing}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_edited_during_the_write_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("cua-spaces");
+        let md = dest.join("SKILL.md");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(&md, "old").unwrap();
+        let old = fsutil::hash_dir(&dest).unwrap();
+        let edited = md.clone();
+        let r = fsutil::steps::with(
+            move |s| {
+                if s == "skill swap" {
+                    std::fs::write(&edited, "mine")?;
+                }
+                Ok(())
+            },
+            || {
+                replace(
+                    CuaChannel::Stable,
+                    "cua-spaces",
+                    &dest,
+                    Existing::Unedited(&old),
+                )
+            },
+        );
+        assert!(fsutil::is_changed(&r.unwrap_err()));
+        assert!(fsutil::is_changed(&remove(&dest, &old).unwrap_err()));
+        // One that appeared where there was none, too.
+        replace(CuaChannel::Stable, "cua-spaces", &dest, Existing::Nothing).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), "mine");
+        assert_eq!(names(d.path()), ["cua-spaces"]);
+    }
+
+    #[test]
+    fn recover_finishes_what_a_killed_run_left() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("cua-spaces");
+        let put = |dir: PathBuf, text: &str| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), text).unwrap();
+        };
+        let md = || std::fs::read_to_string(dest.join("SKILL.md")).unwrap();
+        // Killed between the two renames: the old copy comes back.
+        put(aside(&dest), "old");
+        put(scrap(&dest), "new");
+        recover(&dest).unwrap();
+        assert_eq!(md(), "old");
+        assert_eq!(names(d.path()), ["cua-spaces"]);
+        // Killed after them, or while staging: only the leftovers go.
+        put(aside(&dest), "older");
+        put(scrap(&dest), "partial");
+        recover(&dest).unwrap();
+        assert_eq!(md(), "old");
+        assert_eq!(names(d.path()), ["cua-spaces"]);
+        remove(&dest, &fsutil::hash_dir(&dest).unwrap()).unwrap();
+        assert!(names(d.path()).is_empty());
+        recover(&dest).unwrap();
     }
 
     #[test]

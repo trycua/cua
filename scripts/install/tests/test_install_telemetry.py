@@ -17,6 +17,8 @@ import threading
 import unittest
 from pathlib import Path
 
+from host_tools import host_tools
+
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "install.sh"
 MANIFEST_TOOL = HERE.parent / "release_manifest.py"
@@ -47,6 +49,7 @@ class InstallTelemetry(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
         cls.release = root / "release"
+        cls.tools = host_tools(root / "tools")
         tag = cls.release / f"cua-sdk-v{VERSION}"
         tag.mkdir(parents=True)
         stage = root / "stage"
@@ -79,7 +82,7 @@ class InstallTelemetry(unittest.TestCase):
 
     def run_installer(self, *args, env=None, manifest=None):
         e = {
-            "PATH": os.environ["PATH"],
+            "PATH": str(self.tools),
             "HOME": str(self.home),
             "CUA_HOME": str(self.home / ".cua"),
             "CUA_INSTALL_OS": "linux",
@@ -163,7 +166,7 @@ class InstallTelemetry(unittest.TestCase):
             f'install_cli() {{ cua_bin="{cli}"; }}\ninstall_app_linux() {{ :; }}\nmain "$@"',
         ))
         e = {
-            "PATH": f'{self.home}:{os.environ["PATH"]}',
+            "PATH": f'{self.home}:{self.tools}',
             "HOME": str(self.home),
             "CUA_HOME": str(self.home / ".cua"),
             "CUA_INSTALL_OS": "linux",

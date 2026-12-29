@@ -558,7 +558,7 @@ const fn file_store_reason() -> &'static str {
     if cfg!(target_os = "macos") {
         "this build of cua keeps credentials in a file, and agent keys are only kept in the Keychain (a Cua-signed build of Cua Spaces does). Set the key for the Cua daemon instead"
     } else if cfg!(target_os = "windows") {
-        "cua is set to keep credentials in a file (CUA_CREDENTIAL_STORE=file), and agent keys are only kept in Windows Credential Manager. Set the key for the Cua daemon instead"
+        "cua is set to keep credentials in a file (CUA_CREDENTIAL_STORE=file), and agent keys are only kept in Windows Credential Manager or the Windows DPAPI store. Set the key for the Cua daemon instead"
     } else {
         "cua has no secure place to keep agent keys on this computer yet, and they are never saved to a file. Set the key for the Cua daemon instead"
     }
@@ -578,7 +578,7 @@ impl AgentKeys {
     /// credentials, and [`AgentKeys::insecure`] says so.
     pub fn new_for(store: cua_auth::Store, channel: cua_home::channel::CuaChannel) -> Self {
         let mut insecure = None;
-        let store = if store.kind() == "keychain" {
+        let store = if store.is_os_protected() {
             Some(store)
         } else if let (true, cua_auth::Store::File(p)) =
             (channel.allows_insecure_dev_store(), &store)
@@ -1536,6 +1536,10 @@ impl AgentKeys {
         if !todo.is_empty() {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(6))
+                // A redirect would carry `x-api-key` / `x-goog-api-key` on to
+                // whatever host it names (only `Authorization` is dropped on
+                // the way), and that host's answer says nothing of the key.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| Error::Agent(e.to_string()))?;
             let mut rejected: Vec<(String, u64)> = vec![];
@@ -2360,6 +2364,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&vault);
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_dpapi_store_holds_agent_keys_without_insecure_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let dpapi = cua_auth::Store::Dpapi(dir.path().join("dpapi"));
+        let keys = AgentKeys::new_for(dpapi.clone(), cua_home::channel::CuaChannel::Stable);
+        assert!(keys.available());
+        assert!(keys.insecure().is_none());
+        keys.set("anthropic", None, "sk-ant-dpapi-test-4321")
+            .unwrap();
+        let reopened = AgentKeys::new_for(dpapi, cua_home::channel::CuaChannel::Stable);
+        let r = reopened.report().unwrap();
+        assert!(r.available && r.unavailable.is_none() && r.insecure.is_none());
+        assert_eq!(r.keys.len(), 1);
+        assert_eq!(r.keys[0].last4, "4321");
+        assert!(reopened.remove("ANTHROPIC_API_KEY").unwrap());
+    }
+
     #[test]
     fn other_names_must_be_safe_env_names() {
         for ok in ["MISTRAL_API_KEY", "groq_key", "_X", "A1"] {
@@ -3121,6 +3143,32 @@ mod tests {
             .unwrap()
             .is_err()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A provider's redirect is no answer about the key, and the key goes to no other host.
+    #[tokio::test]
+    async fn a_key_check_never_follows_a_redirect_with_the_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (elsewhere, hits) = provider().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = CheckEndpoints::all_at(&format!("http://{}/", listener.local_addr().unwrap()));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut vec![0u8; 4096]).await;
+                let answer = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: {elsewhere}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        let (keys, dir) = temp_keys();
+        keys.set("anthropic", None, "sk-ant-moved-4444-abcd")
+            .unwrap();
+        keys.set("google", None, "AIza-moved-5555-wxyz").unwrap();
+        let report = keys.recheck(&ep).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(report.keys.iter().all(|k| !k.expired), "nobody refused it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

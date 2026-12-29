@@ -382,26 +382,38 @@ async fn routine_create(
     if schedule.next_fire(chrono::Utc::now()).is_none() {
         return Err(Error::Invalid("that schedule never fires".into()));
     }
-    s.routines.lock().await.create(
-        &bot,
-        title.trim(),
-        prompt.trim(),
-        schedule,
-        true,
-        chrono::Utc::now(),
-    );
+    s.routines
+        .lock()
+        .await
+        .create(
+            &bot,
+            title.trim(),
+            prompt.trim(),
+            schedule,
+            true,
+            chrono::Utc::now(),
+        )
+        .map_err(openkoalabot_example_core::cua_spaces::Error::from)?;
     Ok(routines_view(&s).await)
 }
 
 #[tauri::command]
 async fn routine_set_enabled(s: State<'_, AppState>, id: String, enabled: bool) -> R<RoutinesView> {
-    s.routines.lock().await.set_enabled(&id, enabled);
+    s.routines
+        .lock()
+        .await
+        .set_enabled(&id, enabled)
+        .map_err(openkoalabot_example_core::cua_spaces::Error::from)?;
     Ok(routines_view(&s).await)
 }
 
 #[tauri::command]
 async fn routine_delete(s: State<'_, AppState>, id: String) -> R<RoutinesView> {
-    s.routines.lock().await.delete(&id);
+    s.routines
+        .lock()
+        .await
+        .delete(&id)
+        .map_err(openkoalabot_example_core::cua_spaces::Error::from)?;
     Ok(routines_view(&s).await)
 }
 
@@ -409,24 +421,14 @@ async fn routine_delete(s: State<'_, AppState>, id: String) -> R<RoutinesView> {
 /// locked while the Bot is being started.
 #[tauri::command]
 async fn routine_run(s: State<'_, AppState>, id: String) -> R<RoutinesView> {
-    let (routine, runner) = {
-        let g = s.routines.lock().await;
-        let r = g
-            .routine(&id)
-            .cloned()
-            .ok_or_else(|| Error::Invalid(format!("no routine {id}")))?;
-        (r, g.runner())
-    };
-    let firing = match runner {
-        Some(r) => r.fire(&routine).await,
-        None => routines::RoutineFiring::Failed {
-            reason: "no runner attached".into(),
-        },
-    };
-    s.routines
+    let routine = s
+        .routines
         .lock()
         .await
-        .record(&routine, firing, chrono::Utc::now());
+        .routine(&id)
+        .cloned()
+        .ok_or_else(|| Error::Invalid(format!("no routine {id}")))?;
+    routines::fire_shared(&s.routines, &routine, chrono::Utc::now()).await;
     Ok(routines_view(&s).await)
 }
 

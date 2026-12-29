@@ -21,7 +21,7 @@
 //! targets and decisions.
 
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,11 @@ pub const GENESIS: &str = "00000000000000000000000000000000000000000000000000000
 pub const MAX_LINES: usize = 1_000_000;
 /// Upper bound on one line's length.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Upper bound on an event's free text. It can quote what a caller sent, and
+/// an entry over [`MAX_LINE_BYTES`] is refused: without this bound a caller
+/// could keep a refusal out of the log by sending something long.
+pub const MAX_DETAIL_BYTES: usize = 4096;
 
 /// What happened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +95,15 @@ pub struct AuditEntry {
     /// HMAC-SHA256 of `hash` under the audit key; empty while locked.
     #[serde(default)]
     pub mac: String,
+}
+
+impl AuditEntry {
+    pub(crate) fn head(&self) -> Head {
+        Head {
+            seq: self.seq,
+            hash: self.hash.clone(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -168,6 +182,7 @@ impl Verification {
 pub struct AuditLog {
     path: PathBuf,
     head: Head,
+    needs_separator: bool,
 }
 
 impl AuditLog {
@@ -175,13 +190,32 @@ impl AuditLog {
     /// created 0600.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        if !path.exists() {
+        // Not `exists()`: that follows a link, and creating would replace it.
+        if let Err(e) = std::fs::symlink_metadata(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
             crate::store::write_private(&path, b"")?;
         }
         let v = verify_file(&path, None, None)?;
         // Opening never refuses a damaged log: appends keep chaining from the
         // last readable line and verification keeps reporting the damage.
-        Ok(Self { path, head: v.head })
+        // lines() accepts a complete last record without a trailing newline.
+        // Keep the next append from joining two JSON objects on that line.
+        let needs_separator = if v.ok() && v.entries != 0 {
+            let mut file = open_log(&path, OpenOptions::new().read(true))?;
+            file.seek(SeekFrom::End(-1))?;
+            let mut byte = [0u8];
+            file.read_exact(&mut byte)?;
+            byte[0] != b'\n'
+        } else {
+            false
+        };
+        Ok(Self {
+            path,
+            head: v.head,
+            needs_separator,
+        })
     }
 
     /// The current head.
@@ -191,33 +225,75 @@ impl AuditLog {
 
     /// Appends an event. `key` is the audit MAC key (`None` while locked).
     pub fn append(&mut self, event: AuditEvent, key: Option<&SecretKey>) -> Result<AuditEntry> {
-        let seq = self.head.seq + 1;
-        let ts_ms = crate::now_ms();
-        let prev = self.head.hash.clone();
+        let entry = Self::prepare(&self.head, event, key);
+        self.append_prepared(&entry)?;
+        Ok(entry)
+    }
+
+    pub(crate) fn prepare(head: &Head, event: AuditEvent, key: Option<&SecretKey>) -> AuditEntry {
+        Self::prepare_at(head, event, key, crate::now_ms())
+    }
+
+    pub(crate) fn prepare_at(
+        head: &Head,
+        mut event: AuditEvent,
+        key: Option<&SecretKey>,
+        ts_ms: u64,
+    ) -> AuditEntry {
+        clip(&mut event.detail);
+        let seq = head.seq + 1;
+        let prev = head.hash.clone();
         let authless = key.is_none();
         let hash = entry_hash(seq, ts_ms, &event, &prev, authless);
         let mac = key
             .map(|k| hex::encode(k.mac(hash.as_bytes())))
             .unwrap_or_default();
-        let entry = AuditEntry {
+        AuditEntry {
             seq,
             ts_ms,
             event,
             prev,
             authless,
-            hash: hash.clone(),
+            hash,
             mac,
-        };
-        let mut line = serde_json::to_vec(&entry).expect("serializable");
+        }
+    }
+
+    pub(crate) fn append_prepared(&mut self, entry: &AuditEntry) -> Result<()> {
+        if entry.seq != self.head.seq + 1 || entry.prev != self.head.hash {
+            return Err(Error::Corrupt("delivery audit sequence changed".into()));
+        }
+        let mut line = serde_json::to_vec(entry).expect("serializable");
         line.push(b'\n');
         if line.len() > MAX_LINE_BYTES {
             return Err(Error::Invalid("audit entry too large".into()));
         }
-        let mut f = OpenOptions::new().append(true).open(&self.path)?;
-        f.write_all(&line)?;
+        if self.needs_separator {
+            line.insert(0, b'\n');
+        }
+        let mut f = open_log(&self.path, OpenOptions::new().append(true))?;
+        let before = f.metadata()?.len();
+        if let Err(e) = f.write_all(&line) {
+            // A full disk can take part of the line, and the next entry would
+            // join it. Take back only what this call wrote.
+            if let Err(undo) = open_log(&self.path, OpenOptions::new().write(true))
+                .and_then(|f| Ok(f.set_len(before)?))
+            {
+                tracing::warn!(error = %undo, "keyvault audit: a partial entry stays in the log");
+            }
+            return Err(e.into());
+        }
+        self.needs_separator = false;
+        // A complete write consumes the sequence even if the sync fails.
+        // The next event must not reuse it.
+        self.head = entry.head();
         f.sync_data()?;
-        self.head = Head { seq, hash };
-        Ok(entry)
+        Ok(())
+    }
+
+    pub(crate) fn sync(&self) -> Result<()> {
+        open_log(&self.path, OpenOptions::new().append(true))?.sync_data()?;
+        Ok(())
     }
 
     /// Reads the most recent `limit` entries (newest last).
@@ -245,15 +321,132 @@ impl AuditLog {
         verify_file(&self.path, key, anchor)
     }
 
+    // The only records allowed after the exact sealed prefix are locked
+    // events. They remain unauthenticated and cannot count as deliveries.
+    pub(crate) fn delivery_prefix(
+        &mut self,
+        key: &SecretKey,
+        base: &Head,
+        plan: &[AuditEntry],
+    ) -> Result<Option<usize>> {
+        let mut done = 0;
+        let mut locked = false;
+        let mut matched = base.seq == 0;
+        let verified = verify_entries(&self.path, Some(key), Some(&self.head), |entry| {
+            if entry.seq == base.seq {
+                matched = entry.head() == *base;
+            } else if entry.seq > base.seq {
+                if entry.authless {
+                    locked = true;
+                } else if !locked && plan.get(done) == Some(entry) {
+                    done += 1;
+                } else {
+                    matched = false;
+                }
+            }
+        })?;
+        if !matched || verified.head != self.head {
+            return Ok(None);
+        }
+        if verified.ok() {
+            return Ok(Some(done));
+        }
+        // A crash can leave a short final write. Only extend a byte-for-byte
+        // prefix of the next sealed entry at EOF. Never truncate the log.
+        if !locked
+            && let Some(next) = plan.get(done)
+            && self.finish_short_write(next)?
+            && self.verify(Some(key), Some(&self.head))?.ok()
+        {
+            return Ok(Some(done + 1));
+        }
+        Ok(None)
+    }
+
+    fn finish_short_write(&mut self, next: &AuditEntry) -> Result<bool> {
+        if next.prev != self.head.hash || next.seq != self.head.seq + 1 {
+            return Ok(false);
+        }
+        let mut reader = BufReader::new(open_log(&self.path, OpenOptions::new().read(true))?);
+        for _ in 0..self.head.seq {
+            if reader.skip_until(b'\n')? == 0 {
+                return Ok(false);
+            }
+        }
+        let mut expected = serde_json::to_vec(next)?;
+        expected.push(b'\n');
+        let mut tail = Vec::new();
+        reader.take(expected.len() as u64).read_to_end(&mut tail)?;
+        if tail.is_empty() || tail.len() >= expected.len() || !expected.starts_with(&tail) {
+            return Ok(false);
+        }
+        let repair = open_log(&self.path, OpenOptions::new().append(true)).and_then(|mut file| {
+            file.write_all(&expected[tail.len()..])?;
+            Ok(file.sync_data()?)
+        });
+        if let Err(e) = repair {
+            // Leave recovery pending. The owner must still be able to revoke
+            // access when audit storage is full.
+            tracing::warn!(error = %e, "keyvault audit repair deferred");
+            return Ok(false);
+        }
+        self.head = next.head();
+        Ok(true)
+    }
+
     /// The file path.
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
+/// Cuts `detail` to [`MAX_DETAIL_BYTES`], marking the cut.
+fn clip(detail: &mut String) {
+    const CUT: &str = " [cut]";
+    if detail.len() > MAX_DETAIL_BYTES {
+        detail.truncate(detail.floor_char_boundary(MAX_DETAIL_BYTES - CUT.len()));
+        detail.push_str(CUT);
+    }
+}
+
+/// Opens the log, refusing a link or anything else that is not a file, so an
+/// entry is never appended to a file the link points at.
+fn open_log(path: &Path, opts: &mut OpenOptions) -> Result<std::fs::File> {
+    let f = cua_home::open_no_follow(path, opts)?;
+    if !f.metadata()?.is_file() {
+        return Err(Error::Corrupt("the audit log is not a regular file".into()));
+    }
+    Ok(f)
+}
+
+/// The log's lines. A line over [`MAX_LINE_BYTES`] comes back cut (still over
+/// the bound), so a tampered log with one huge line is not read into memory.
 fn read_lines(path: &Path) -> Result<impl Iterator<Item = std::io::Result<String>>> {
-    let f = std::fs::File::open(path)?;
-    Ok(BufReader::new(f).lines())
+    let mut r = BufReader::new(open_log(path, OpenOptions::new().read(true))?);
+    Ok(std::iter::from_fn(move || {
+        let mut line = Vec::new();
+        let most = MAX_LINE_BYTES as u64 + 2;
+        match r.by_ref().take(most).read_until(b'\n', &mut line) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(e) => return Some(Err(e)),
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        } else if line.len() as u64 == most {
+            return Some(
+                r.skip_until(b'\n')
+                    .map(|_| String::from_utf8_lossy(&line).into_owned()),
+            );
+        }
+        Some(
+            String::from_utf8(line)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    }))
 }
 
 /// Verifies a log file. With `key`, every MAC present must verify. With
@@ -263,6 +456,15 @@ pub fn verify_file(
     path: &Path,
     key: Option<&SecretKey>,
     anchor: Option<&Head>,
+) -> Result<Verification> {
+    verify_entries(path, key, anchor, |_| {})
+}
+
+fn verify_entries(
+    path: &Path,
+    key: Option<&SecretKey>,
+    anchor: Option<&Head>,
+    mut visit: impl FnMut(&AuditEntry),
 ) -> Result<Verification> {
     let mut head = Head::genesis();
     let mut entries = 0u64;
@@ -280,6 +482,7 @@ pub fn verify_file(
         }
         let line = match line {
             Ok(l) => l,
+            Err(e) if e.kind() != std::io::ErrorKind::InvalidData => return Err(e.into()),
             Err(_) => {
                 tamper = Some(Tamper {
                     line: lineno,
@@ -364,10 +567,8 @@ pub fn verify_file(
                 break;
             }
         }
-        head = Head {
-            seq: e.seq,
-            hash: e.hash.clone(),
-        };
+        visit(&e);
+        head = e.head();
         entries += 1;
         if let Some(a) = anchor
             && a.seq == e.seq
@@ -589,6 +790,88 @@ mod tests {
         let v = log.verify(Some(&key), Some(log.head())).unwrap();
         assert!(v.ok());
         assert_eq!(v.unauthenticated, 1);
+    }
+
+    #[test]
+    fn a_long_detail_is_cut_and_still_logged() {
+        let key = SecretKey::generate().unwrap();
+        let (_d, mut log) = log_with(1, &key);
+        let mut e = ev("login.denied");
+        e.detail = "\u{e9}".repeat(MAX_LINE_BYTES);
+        let entry = log.append(e, Some(&key)).unwrap();
+        assert!(entry.event.detail.len() <= MAX_DETAIL_BYTES);
+        assert!(entry.event.detail.ends_with("[cut]"));
+        assert!(log.verify(Some(&key), Some(log.head())).unwrap().ok());
+    }
+
+    #[test]
+    fn an_overlong_line_is_tampering_and_does_not_hide_later_entries() {
+        let key = SecretKey::generate().unwrap();
+        let (_d, log) = log_with(3, &key);
+        rewrite(log.path(), |l| {
+            l.insert(1, "x".repeat(3 * MAX_LINE_BYTES));
+        });
+        let v = log.verify(Some(&key), Some(log.head())).unwrap();
+        assert_eq!(v.tamper.unwrap().line, 2);
+        assert_eq!(log.tail(10).unwrap().len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_log_is_refused_and_its_target_untouched() {
+        let d = tempfile::tempdir().unwrap();
+        let (victim, path) = (d.path().join("victim"), d.path().join("audit.log"));
+        std::fs::write(&victim, b"").unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let logged = AuditLog::open(&path).and_then(|mut log| log.append(ev("e"), None));
+        assert!(logged.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"");
+    }
+
+    /// A full disk, as a file size limit: a child process, because the limit
+    /// is process-wide.
+    #[cfg(unix)]
+    #[test]
+    fn a_partly_written_entry_does_not_damage_the_log() {
+        const CHILD: &str = "CUA_AUDIT_FULL_DISK";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "audit::tests::a_partly_written_entry_does_not_damage_the_log",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{text}");
+            return;
+        }
+        let key = SecretKey::generate().unwrap();
+        let (_d, mut log) = log_with(2, &key);
+        let len = std::fs::metadata(log.path()).unwrap().len();
+        let limit = |bytes: libc::rlim_t| {
+            // SAFETY: plain calls on a local struct; ignoring SIGXFSZ makes
+            // the write fail instead of ending the process.
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let mut r: libc::rlimit = std::mem::zeroed();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut r), 0);
+                r.rlim_cur = bytes.min(r.rlim_max);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &r), 0);
+            }
+        };
+        // Room for part of the entry only, also on macOS, which measures an
+        // append from the handle's own offset (0).
+        limit(len as libc::rlim_t + 20);
+        let mut e = ev("full");
+        e.detail = "x".repeat(MAX_DETAIL_BYTES);
+        let failed = log.append(e, Some(&key));
+        limit(libc::RLIM_INFINITY);
+        assert!(failed.is_err());
+        log.append(ev("after"), Some(&key)).unwrap();
+        let v = log.verify(Some(&key), Some(log.head())).unwrap();
+        assert!(v.ok(), "{v:?}");
     }
 
     proptest! {

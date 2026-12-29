@@ -155,7 +155,13 @@ export function StartTaskSheet({
     try {
       if (outbox) {
         // Written down first: a lost connection keeps the job, and the same id never starts it twice.
-        const { done } = await outbox.send({ space: `task:${plan.request.client_id}`, kind: "task", text: prompt.trim(), extra: { request: plan.request } });
+        const host = plan.request.where.kind === "auto" ? backend.taskHost?.() : null;
+        const { done } = await outbox.send({
+          space: `task:${plan.request.client_id}`,
+          kind: "task",
+          text: prompt.trim(),
+          extra: { request: plan.request, ...(host ? { host } : {}) },
+        });
         const settled = await Promise.race([done, new Promise<null>((r) => setTimeout(() => r(null), 3_000))]);
         if (settled?.task) follow(settled.task);
         else onClose();

@@ -17,9 +17,9 @@ import {
 import { stableJson } from './lib/mdx';
 
 const CLI_COMMANDS = [
-  'mcp', 'connect', 'mcp-config', 'list-tools', 'describe', 'call', 'manifest', 'dump-docs', 'serve', 'stop', 'status', 'sessions',
-  'revoke', 'autostart', 'permissions', 'kwin-capture', 'doctor', 'diagnose', 'test', 'recording', 'history', 'config', 'telemetry',
-  'cursor-theme', 'cursor', 'skills', 'extension', 'perception', 'check-update', 'update', 'channel',
+  'mcp', 'list-tools', 'describe', 'call', 'dump-docs', 'serve', 'stop', 'status', 'sessions',
+  'grant', 'revoke', 'autostart', 'permissions', 'kwin-capture', 'doctor', 'recording', 'config', 'telemetry',
+  'perception', 'version',
 ];
 
 function docs(description = 'Inspect the native tree.'): DumpDocsOutput {

@@ -9,7 +9,7 @@
 //!   root window: a sizing border (the invisible DWM resize band included)
 //!   is a resize cursor, exactly as the window itself would answer. Otherwise
 //!   UI Automation `ElementFromPoint` on the crate's single-flight UIA worker
-//!   (150 ms budget), mapped by [`crate::pointer_shape_map`] with up to
+//!   (150 ms budget), mapped by [`cua_driver_core::pointer_shape_map`] with up to
 //!   three generic parents.
 //! - **System ("getcursorinfo")**: `GetCursorInfo`'s `hCursor` compared with
 //!   the shared `LoadCursorW(NULL, IDC_*)` handles, which are the same handle
@@ -47,7 +47,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCHITTEST,
 };
 
-use crate::pointer_shape_map::{resolve_uia_chain, shape_for_idc, shape_for_nchittest, IDC_IDS};
+use cua_driver_core::pointer_shape_map::{
+    resolve_uia_chain, shape_for_idc, shape_for_nchittest, IDC_IDS,
+};
 
 /// `WM_NCHITTEST` budget: a hung window must not stall the hit-test.
 const NCHITTEST_TIMEOUT_MS: u32 = 50;
@@ -190,7 +192,7 @@ fn nc_hit_test(root: HWND, sx: i32, sy: i32) -> Option<isize> {
 }
 
 fn control_type_name(id: i32) -> &'static str {
-    use crate::pointer_shape_map::control_type::*;
+    use cua_driver_core::pointer_shape_map::control_type::*;
     match id {
         BUTTON => "Button",
         CHECK_BOX => "CheckBox",

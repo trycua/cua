@@ -143,6 +143,11 @@
    "flags": [
     {
      "default_value": false,
+     "help": "Read the registry password as one line from standard input; prompts without echo on a terminal. Requires --username",
+     "name": "password-stdin"
+    },
+    {
+     "default_value": false,
      "help": "Download again even if the image is cached",
      "name": "force"
     },
@@ -181,7 +186,7 @@
      "type": "String"
     },
     {
-     "help": "Registry password for authentication",
+     "help": "Registry password for authentication. Deprecated: other local users can read it; use --password-stdin",
      "is_optional": true,
      "name": "password",
      "type": "String"
@@ -606,8 +611,16 @@
      "description": "With no audio or clipboard-sharing device"
     },
     {
+     "command": "lume run my-vm --display none --audio-device null-output",
+     "description": "Headless, with a silent audio output so guest apps can play media"
+    },
+    {
      "command": "lume run my-vm --time-vsock 5000",
      "description": "Serve the host's time to the guest on vsock port 5000"
+    },
+    {
+     "command": "lume run my-vm --vsock-unix 6000=/tmp/app.sock",
+     "description": "Carry guest vsock port 6000 to a host Unix socket"
     }
    ],
    "flags": [
@@ -629,7 +642,7 @@
     },
     {
      "default_value": false,
-     "help": "Leave the virtio sound device (host audio input and output) out of the VM, so the guest has no audio device",
+     "help": "Alias for --audio-device none: leave the virtio sound device out of the VM, so the guest has no audio device. Cannot be combined with --audio-device",
      "name": "no-audio-device"
     },
     {
@@ -715,10 +728,21 @@
      "type": "Int"
     },
     {
-     "help": "Password for the VNC server (default: a random passphrase)",
+     "help": "Password for the VNC server (default: a random password). Other local users can read command arguments: prefer the LUME_VNC_PASSWORD environment variable. VNC uses only the first 8 characters",
      "is_optional": true,
      "name": "vnc-password",
      "type": "String"
+    },
+    {
+     "default_value": "loopback",
+     "help": "Who can reach the VNC server: loopback (this Mac only) or all (every network interface, including the guest, the LAN and VPNs)",
+     "is_optional": true,
+     "name": "vnc-listen",
+     "possible_values": [
+      "loopback",
+      "all"
+     ],
+     "type": "VNCListen"
     },
     {
      "default_value": "false",
@@ -752,10 +776,28 @@
      "type": "String"
     },
     {
+     "default_value": "host",
+     "help": "Sound device for the guest. host uses the host's audio input and output; null-output is an output-only device that discards the sound, so guest apps can play audio while nothing reaches the host speakers and there is no microphone; none attaches no sound device",
+     "is_optional": true,
+     "name": "audio-device",
+     "possible_values": [
+      "host",
+      "null-output",
+      "none"
+     ],
+     "type": "AudioDevice"
+    },
+    {
      "help": "Serve the host's UTC time to the guest on this vsock port, for guests with no clock to read at boot. Each connection receives one line, time-v1 <seconds> <nanoseconds>. Off by default",
      "is_optional": true,
      "name": "time-vsock",
      "type": "Int"
+    },
+    {
+     "help": "Carry guest vsock connections on PORT to the host Unix stream socket at PATH, as PORT=PATH. Repeatable. Each connection opens a new connection to PATH; PATH must be an absolute path to a socket (symbolic links are refused). At most 8 connections per port at a time",
+     "is_optional": true,
+     "name": "vsock-unix",
+     "type": "String"
     }
    ],
    "subcommands": []
@@ -865,7 +907,13 @@
      "description": "With another SSH user and a longer timeout"
     }
    ],
-   "flags": [],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Read the guest password as one line from standard input; prompts without echo on a terminal",
+     "name": "password-stdin"
+    }
+   ],
    "name": "shutdown",
    "options": [
     {
@@ -878,7 +926,7 @@
     },
     {
      "default_value": "lume",
-     "help": "SSH and sudo password",
+     "help": "SSH and sudo password. Deprecated: other local users can read it; use --password-stdin",
      "is_optional": true,
      "name": "password",
      "short_name": "p",
@@ -921,7 +969,13 @@
      "description": "With another SSH user and a longer timeout"
     }
    ],
-   "flags": [],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Read the guest password as one line from standard input; prompts without echo on a terminal",
+     "name": "password-stdin"
+    }
+   ],
    "name": "restart",
    "options": [
     {
@@ -934,7 +988,7 @@
     },
     {
      "default_value": "lume",
-     "help": "SSH and sudo password",
+     "help": "SSH and sudo password. Deprecated: other local users can read it; use --password-stdin",
      "is_optional": true,
      "name": "password",
      "short_name": "p",
@@ -988,7 +1042,13 @@
      "description": "A long-running command with no timeout"
     }
    ],
-   "flags": [],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Read the guest password as one line from standard input; prompts without echo on a terminal",
+     "name": "password-stdin"
+    }
+   ],
    "name": "ssh",
    "options": [
     {
@@ -1001,7 +1061,7 @@
     },
     {
      "default_value": "lume",
-     "help": "SSH password",
+     "help": "SSH password. Deprecated: other local users can read it; use --password-stdin",
      "is_optional": true,
      "name": "password",
      "short_name": "p",
@@ -1058,6 +1118,11 @@
    "flags": [
     {
      "default_value": false,
+     "help": "Read the guest password as one line from standard input; prompts without echo on a terminal",
+     "name": "password-stdin"
+    },
+    {
+     "default_value": false,
      "help": "Copy directories recursively",
      "name": "recursive",
      "short_name": "r"
@@ -1075,7 +1140,7 @@
     },
     {
      "default_value": "lume",
-     "help": "SSH password",
+     "help": "SSH password. Deprecated: other local users can read it; use --password-stdin",
      "is_optional": true,
      "name": "password",
      "short_name": "p",

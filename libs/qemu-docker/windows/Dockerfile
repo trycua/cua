@@ -26,8 +26,9 @@ ENV CPU_CORES="8"
 ENV VERSION="win11x64-enterprise-eval"
 ENV DISK_SIZE="30G"
 
-# Enable QEMU Machine Protocol for VM control
-ENV ARGUMENTS="-qmp tcp:0.0.0.0:7200,server,nowait"
+# QEMU Machine Protocol for VM control. It has no authentication, so it listens
+# on a UNIX socket in a directory that entry.sh makes private, never on TCP.
+ENV ARGUMENTS="-qmp unix:/run/cua-qmp/qmp.sock,server=on,wait=off"
 
 # Pass build arg as env var for setup.ps1 to read
 ENV INSTALL_WINARENA_APPS=${INSTALL_WINARENA_APPS}

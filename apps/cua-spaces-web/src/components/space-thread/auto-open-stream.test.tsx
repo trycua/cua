@@ -5,7 +5,6 @@ import { renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { firstNewStream, useAutoOpenFirstStream, type StreamEntry } from "./auto-open-stream";
-import { hasStreamChoice } from "./layout-mode";
 
 type P = { windows: StreamEntry[]; ready?: boolean; enabled?: boolean; spaceId?: string; chosen?: boolean };
 
@@ -84,11 +83,5 @@ describe("a home's first new window stream opens by itself", () => {
     rerender({ windows: [], spaceId: "other" });
     rerender({ windows: w("b"), spaceId: "other" });
     expect(onOpen).toHaveBeenCalledTimes(2);
-  });
-
-  it("a default is not a choice, a saved fold or show is", () => {
-    expect(hasStreamChoice("x")).toBe(false);
-    localStorage.setItem("cua-spaces:stream-hidden:x", "1");
-    expect(hasStreamChoice("x")).toBe(true);
   });
 });

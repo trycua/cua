@@ -48,7 +48,6 @@ let
     cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = "${rustSrc}/Cargo.lock"; };
     nativeBuildInputs = with pkgs; [
       pkg-config
-      rustPlatform.bindgenHook
       clang
       python3
     ];
@@ -57,7 +56,6 @@ let
       libxi
       libxtst
       libxext
-      pipewire
       libei
       # platform-linux resolves niri and libei text against the XKB keymap.
       libxkbcommon

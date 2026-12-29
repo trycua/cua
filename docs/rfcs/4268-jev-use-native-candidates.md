@@ -752,7 +752,7 @@ TypeScript parity in the same change.
   act, and one view without an accessibility tree that exercises the OmniParser
   fallback.
 - Before the implementation pull request is made ready, run the canonical
-  desktop E2E harnesses on the exact candidate SHA, as AGENTS.md requires.
+  desktop E2E harnesses on the exact candidate SHA.
 
 ## Unresolved questions
 

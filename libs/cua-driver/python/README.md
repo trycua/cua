@@ -39,28 +39,20 @@ import asyncio
 
 from cua_driver import (
     CuaDriver,
-    CursorReducedMotion,
     EndSessionInput,
     GetDesktopStateInput,
-    SetAgentCursorThemeInput,
+    SetAgentCursorInput,
     StartSessionInput,
 )
 
 async def main() -> None:
     driver = CuaDriver.create()
     await driver.start_session(
-        StartSessionInput(
-            session="demo", capture_scope=None, cursor_theme=None,
-            cursor_motion=None, cursor_badge=None,
-        )
+        StartSessionInput(session="demo", cursor_badge=None)
     )
     try:
-        await driver.set_agent_cursor_theme(
-            SetAgentCursorThemeInput(
-                session="demo",
-                theme_id="cua.default",
-                reduced_motion=CursorReducedMotion.AUTO,
-            )
+        await driver.set_agent_cursor(
+            SetAgentCursorInput(session="demo", enabled=True)
         )
         desktop = await driver.get_desktop_state(
             GetDesktopStateInput(session="demo", screenshot_out_file=None)
@@ -85,12 +77,9 @@ end, or five minutes of inactivity. Use a named session when application code
 needs to configure or inspect that run explicitly.
 
 The agent cursor is session-owned and initializes on the first cursor-bearing
-action, including `move_cursor`. Its default theme and custom dotLottie
-authoring workflow are documented in
-[`docs/cursor-themes.md`](../docs/cursor-themes.md). Custom source is compiled
-and installed with the local CLI; SDK and MCP tools select only an installed
-theme ID. The built-in cursor shows the sanitized public session name in a
-badge below the pointer.
+action, including `hover`. Each session has its own
+color, and the sanitized public session name shows in a badge below the pointer
+while several cursors are on screen.
 
 ## Typed native-window migration
 

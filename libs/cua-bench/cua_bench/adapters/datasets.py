@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -25,6 +26,30 @@ from typing import Optional
 
 class GatedDatasetError(PermissionError):
     """The dataset needs an access request on Hugging Face first."""
+
+
+_CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+
+
+def _origin(url: str) -> tuple:
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.scheme, parts.hostname, port
+
+
+class _SameOriginCredentials(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but keep credentials on the origin they were meant for.
+
+    urllib copies every header to the redirect target, and Hugging Face
+    redirects file downloads to a CDN on another host.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(req.full_url) != _origin(new.full_url):
+            for name in [h for h in new.headers if h.lower() in _CREDENTIAL_HEADERS]:
+                del new.headers[name]
+        return new
 
 
 def cache_dir(name: str) -> Path:
@@ -49,28 +74,41 @@ def _verify(path: Path, sha256: Optional[str]) -> None:
         raise RuntimeError(f"{path}: sha256 does not match the pinned {sha256}")
 
 
-def fetch_url(url: str, dest: Path, sha256: Optional[str] = None,
-              headers: Optional[dict] = None, timeout: float = 300) -> Path:
+def fetch_url(
+    url: str,
+    dest: Path,
+    sha256: Optional[str] = None,
+    headers: Optional[dict] = None,
+    timeout: float = 300,
+) -> Path:
     """``url`` into ``dest`` (skipped when present and matching ``sha256``)."""
     if dest.is_file() and (sha256 is None or sha256_of(dest) == sha256):
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "cua-bench", **(headers or {})})
+    opener = urllib.request.build_opener(_SameOriginCredentials)
     with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
-        req = urllib.request.Request(url, headers={"User-Agent": "cua-bench", **(headers or {})})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            shutil.copyfileobj(r, tmp, 1 << 20)
-    tmp_path = Path(tmp.name)
+        tmp_path = Path(tmp.name)
     try:
+        with opener.open(req, timeout=timeout) as r, open(tmp_path, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
         _verify(tmp_path, sha256)
-    except Exception:
+        tmp_path.replace(dest)
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
-    tmp_path.replace(dest)
     return dest
 
 
-def hf_file(repo: str, filename: str, revision: str, *, sha256: Optional[str] = None,
-            name: Optional[str] = None, gated: bool = False) -> Path:
+def hf_file(
+    repo: str,
+    filename: str,
+    revision: str,
+    *,
+    sha256: Optional[str] = None,
+    name: Optional[str] = None,
+    gated: bool = False,
+) -> Path:
     """One file of a Hugging Face dataset at a pinned ``revision`` (a commit sha)."""
     dest = cache_dir(name or repo.replace("/", "__")) / revision / filename
     if dest.is_file():
@@ -85,14 +123,26 @@ def hf_file(repo: str, filename: str, revision: str, *, sha256: Optional[str] = 
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 raise GatedDatasetError(
-                    f"{repo} is gated: request access at {page}, then retry") from None
+                    f"{repo} is gated: request access at {page}, then retry"
+                ) from None
             raise
     if gated and shutil.which("hf"):
         # The hf CLI's cached login (never echoed).
         proc = subprocess.run(
-            ["hf", "download", repo, filename, "--repo-type", "dataset", "--revision", revision,
-             "--local-dir", str(dest.parent.parent / (revision + ".hf"))],
-            capture_output=True, text=True,
+            [
+                "hf",
+                "download",
+                repo,
+                filename,
+                "--repo-type",
+                "dataset",
+                "--revision",
+                revision,
+                "--local-dir",
+                str(dest.parent.parent / (revision + ".hf")),
+            ],
+            capture_output=True,
+            text=True,
         )
         if proc.returncode != 0:
             text = proc.stderr + proc.stdout
@@ -100,11 +150,12 @@ def hf_file(repo: str, filename: str, revision: str, *, sha256: Optional[str] = 
                 raise GatedDatasetError(f"{repo} is gated: request access at {page}, then retry")
             raise RuntimeError(f"hf download {repo}/{filename} failed: {text.strip()[-300:]}")
         got = dest.parent.parent / (revision + ".hf") / filename
+        _verify(got, sha256)
         dest.parent.mkdir(parents=True, exist_ok=True)
         got.replace(dest)
-        _verify(dest, sha256)
         return dest
     if gated:
         raise GatedDatasetError(
-            f"{repo} is gated: request access at {page}, then set HF_TOKEN (or `hf auth login`)")
+            f"{repo} is gated: request access at {page}, then set HF_TOKEN (or `hf auth login`)"
+        )
     return fetch_url(url, dest, sha256)

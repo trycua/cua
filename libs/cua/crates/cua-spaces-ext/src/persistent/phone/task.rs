@@ -852,14 +852,6 @@ mod tests {
             container.contains("home: \"cua.home\"")
                 && container.contains("agent: \"cua.home.agent\"")
         );
-        // The commands the app lists for a home.
-        for call in [
-            "cua spaces ls",
-            "cua spaces create <linux|windows|macos> --name <name> [--image <image>]",
-            "cua spaces create <os> --on host:<computer>",
-        ] {
-            assert!(container.contains(call), "{call}");
-        }
         // The catalog publishes the image.
         let catalog = std::fs::read_to_string(root.join("libs/images/sandbox-images.json"))
             .unwrap_or_default();

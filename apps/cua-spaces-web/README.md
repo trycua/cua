@@ -5,7 +5,7 @@ onboarding) as one web app. The browser, the Electron shell and the SwiftUI
 host all run it. Screens get their data from `src/bridge`, which picks the
 host and loads the app core as wasm. See [src/bridge/README.md](src/bridge/README.md).
 
-This is a standalone pnpm project: `pnpm install --ignore-workspace`.
+This is a standalone pnpm project: `pnpm install`.
 
 ```sh
 pnpm dev          # Vite on http://localhost:5174
@@ -43,7 +43,7 @@ mode inside a real host.
 ```sh
 pnpm build                       # here: writes dist/
 cd ../cua-spaces-desktop
-pnpm install --ignore-workspace
+pnpm install
 pnpm build && pnpm start         # loads ../cua-spaces-web/dist
 ```
 

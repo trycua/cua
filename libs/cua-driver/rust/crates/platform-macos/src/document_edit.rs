@@ -20,10 +20,8 @@
 
 use std::time::Duration;
 
-use crate::ax::bindings::{
-    copy_element_attr, copy_string_attr, kAXValueCFRangeType, AXUIElementRef,
-    AXUIElementSetAttributeValue, AXValueCreate,
-};
+use crate::ax::bindings::{copy_element_attr, copy_string_attr, set_range_attr, AXUIElementRef};
+use crate::events::{AxSignal, AxWait};
 
 /// What the document's edited mark showed after an AX text write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,36 +36,15 @@ pub enum DocumentEdited {
 }
 
 impl DocumentEdited {
-    /// A sentence for the tool result, or nothing when there is nothing to say.
-    pub fn note(self) -> &'static str {
-        match self {
-            DocumentEdited::NotADocument => "",
-            DocumentEdited::Marked => {
-                " A net-zero key edit (space, backspace) was sent so the document registers the \
-                 change and saves it; an accessibility write alone does not."
-            }
-            DocumentEdited::NotMarked => {
-                " Warning: the document is not marked edited, so saving or closing it may keep \
-                 the old content. Type the text with key events instead (click the field, then \
-                 type_text), or edit it in the foreground."
-            }
-        }
-    }
-
-    /// The structured value, `None` when the element is not in a document.
-    pub fn structured(self) -> Option<bool> {
+    pub(crate) fn note(self) -> Option<&'static str> {
         match self {
             DocumentEdited::NotADocument => None,
-            DocumentEdited::NotMarked => Some(false),
-            DocumentEdited::Marked => Some(true),
+            DocumentEdited::Marked => Some("The document is marked as edited."),
+            DocumentEdited::NotMarked => {
+                Some("The document is not marked as edited, so the app may not save this text.")
+            }
         }
     }
-}
-
-#[repr(C)]
-struct CfRange {
-    location: isize,
-    length: isize,
 }
 
 /// Whether `element` sits in a document window (its window has an
@@ -76,12 +53,9 @@ struct CfRange {
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
 unsafe fn in_document_window(element: AXUIElementRef) -> bool {
-    let Some(window) = copy_element_attr(element, "AXWindow") else {
-        return false;
-    };
-    let document = copy_string_attr(window, "AXDocument");
-    core_foundation::base::CFRelease(window as _);
-    document.is_some_and(|url| !url.is_empty())
+    copy_element_attr(element, "AXWindow")
+        .and_then(|window| copy_string_attr(*window, "AXDocument"))
+        .is_some_and(|url| !url.is_empty())
 }
 
 /// Whether the app's key window (its `AXFocusedWindow`) is the element's
@@ -90,11 +64,7 @@ unsafe fn in_document_window(element: AXUIElementRef) -> bool {
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
 unsafe fn keys_reach_element_window(pid: i32, element: AXUIElementRef) -> bool {
-    let Some(window) = copy_element_attr(element, "AXWindow") else {
-        return false;
-    };
-    let own = crate::ax::bindings::ax_get_window_id(window);
-    core_foundation::base::CFRelease(window as _);
+    let own = element_window_id(element);
     own.is_some() && crate::ax::bindings::focused_window_id_of_pid(pid).map(|w| w.own) == own
 }
 
@@ -142,13 +112,13 @@ pub unsafe fn ensure_marked_after_ax_write(
         Some(false) => {}
     }
     let previous = crate::ax::bindings::focused_window_id_of_pid(pid).map(|w| w.own);
-    if !crate::input::skylight::activate_without_raise_with(pid, own, false) {
+    let settle = Duration::from_millis(120);
+    if crate::input::skylight::activate_without_raise_settled(pid, own, settle).is_none() {
         return DocumentEdited::NotMarked;
     }
-    std::thread::sleep(Duration::from_millis(120));
     let sent = send_net_zero_edit(pid, element, caret_to_end);
     if let Some(previous) = previous {
-        crate::input::skylight::activate_without_raise_with(pid, previous, false);
+        crate::input::skylight::activate_without_raise(pid, previous);
     }
     if sent == DocumentEdited::Marked
         && crate::apple_events::document_modified(&bundle_id, &path) == Some(true)
@@ -165,9 +135,7 @@ pub unsafe fn ensure_marked_after_ax_write(
 /// `element` must be a live `AXUIElementRef`.
 unsafe fn document_path(element: AXUIElementRef) -> Option<std::path::PathBuf> {
     let window = copy_element_attr(element, "AXWindow")?;
-    let url = copy_string_attr(window, "AXDocument");
-    core_foundation::base::CFRelease(window as _);
-    crate::apple_events::file_url_to_path(&url?)
+    crate::apple_events::file_url_to_path(&copy_string_attr(*window, "AXDocument")?)
 }
 
 /// Type a space and a backspace into `element` and check the text did not
@@ -182,18 +150,39 @@ unsafe fn send_net_zero_edit(
     }
     let _ = crate::input::ax_actions::focus_element(element as usize);
     let before = copy_string_attr(element, "AXValue");
+    let landed = AxWait::arm(pid, &[AxSignal::ValueChanged]);
     if crate::input::keyboard::press_key(pid, "space", &[]).is_err()
         || crate::input::keyboard::press_key(pid, "delete", &[]).is_err()
     {
         return DocumentEdited::NotMarked;
     }
-    // Let the two keys land, then check they cancelled out.
-    std::thread::sleep(Duration::from_millis(150));
-    if copy_string_attr(element, "AXValue") == before {
+    if net_zero_edit_landed(&landed, NET_ZERO_SETTLE, || {
+        copy_string_attr(element, "AXValue") == before
+    }) {
         DocumentEdited::Marked
     } else {
         DocumentEdited::NotMarked
     }
+}
+
+/// Longest wait for the space and the backspace to land.
+const NET_ZERO_SETTLE: Duration = Duration::from_millis(150);
+
+/// Let the two keys land, then check they cancelled out. The text also reads
+/// unchanged before the first key lands, so that counts early only once both
+/// keys showed: the text moved meanwhile, or the app announced two changes.
+fn net_zero_edit_landed(
+    landed: &AxWait,
+    cap: Duration,
+    mut unchanged: impl FnMut() -> bool,
+) -> bool {
+    let mut moved = false;
+    let early = landed.until(cap, |noticed| {
+        let same = unchanged();
+        moved |= !same;
+        (same && (moved || noticed >= 2)).then_some(())
+    });
+    early.is_some() || unchanged()
 }
 
 /// The CGWindowID of the window `element` sits in.
@@ -201,10 +190,7 @@ unsafe fn send_net_zero_edit(
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
 unsafe fn element_window_id(element: AXUIElementRef) -> Option<u32> {
-    let window = copy_element_attr(element, "AXWindow")?;
-    let id = crate::ax::bindings::ax_get_window_id(window);
-    core_foundation::base::CFRelease(window as _);
-    id
+    crate::ax::bindings::ax_get_window_id(*copy_element_attr(element, "AXWindow")?)
 }
 
 /// Collapse the selection to the end of the text.
@@ -215,32 +201,43 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
     let len = copy_string_attr(element, "AXValue")
         .map(|v| v.encode_utf16().count())
         .unwrap_or(0);
-    let range = CfRange {
-        location: len as isize,
-        length: 0,
-    };
-    let value = AXValueCreate(kAXValueCFRangeType, &range as *const CfRange as *const _);
-    if !value.is_null() {
-        use core_foundation::{base::TCFType, string::CFString};
-        let attr = CFString::new("AXSelectedTextRange");
-        let _ = AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value as _);
-        core_foundation::base::CFRelease(value as _);
-    }
+    set_range_attr(element, "AXSelectedTextRange", len as isize, 0);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::DocumentEdited;
+    use super::*;
 
     #[test]
-    fn only_a_document_left_unedited_gets_a_warning() {
-        assert_eq!(DocumentEdited::NotADocument.note(), "");
-        assert!(DocumentEdited::Marked.note().contains("net-zero key edit"));
-        assert!(DocumentEdited::NotMarked
-            .note()
-            .contains("may keep the old content"));
-        assert_eq!(DocumentEdited::NotADocument.structured(), None);
-        assert_eq!(DocumentEdited::Marked.structured(), Some(true));
-        assert_eq!(DocumentEdited::NotMarked.structured(), Some(false));
+    fn a_net_zero_edit_counts_only_once_both_keys_landed() {
+        let pid = 42;
+        let hub = crate::events::AxSignals::new();
+        let hour = Duration::from_secs(3600);
+        let cap = Duration::from_millis(30);
+
+        // The app announces both changes.
+        let wait = hub.arm(pid, &[AxSignal::ValueChanged]);
+        hub.notify(pid as u32, AxSignal::ValueChanged);
+        hub.notify(pid as u32, AxSignal::ValueChanged);
+        assert!(net_zero_edit_landed(&wait, hour, || true));
+
+        // The space is seen, then the backspace.
+        let wait = hub.arm(pid, &[AxSignal::ValueChanged]);
+        let mut reads = [true, false, true].into_iter();
+        assert!(net_zero_edit_landed(&wait, hour, || reads.next().unwrap()));
+
+        // One notice may be the space alone, and silence proves nothing: the
+        // unchanged text counts only at the cap.
+        for notices in 0..2 {
+            let wait = hub.arm(pid, &[AxSignal::ValueChanged]);
+            (0..notices).for_each(|_| hub.notify(pid as u32, AxSignal::ValueChanged));
+            let start = std::time::Instant::now();
+            assert!(net_zero_edit_landed(&wait, cap, || true));
+            assert!(start.elapsed() >= cap);
+        }
+
+        // Text that stays moved is not a net-zero edit.
+        let wait = hub.arm(pid, &[AxSignal::ValueChanged]);
+        assert!(!net_zero_edit_landed(&wait, cap, || false));
     }
 }

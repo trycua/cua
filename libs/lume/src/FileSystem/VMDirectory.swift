@@ -24,6 +24,8 @@ struct VMDirectory: Sendable {
         static let savedState = "state.vzvmsave"
         static let savedStateVsock = "state.vsock"
         static let vsockSession = "vsock.json"
+        static let runLock = ".run.lock"
+        static let manifestDigest = ".manifest-digest"
     }
 
     // MARK: - Properties
@@ -39,6 +41,13 @@ struct VMDirectory: Sendable {
     let diskBackupPath: Path
     let configBackupPath: Path
     let resizeGuardPath: Path
+    /// Locked exclusively for as long as the VM runs. Nothing ever writes,
+    /// replaces or removes this file, unlike `config.json`.
+    let runLockPath: Path
+    /// Held by the pull that downloads into this directory.
+    private let pullLockPath: Path
+    /// The digest of the image the VM was pulled from.
+    let manifestDigestPath: Path
     /// The VM's saved machine state (`lume suspend`), restored by the next run.
     let statePath: Path
     /// Present when the saved state was saved with a virtio socket device
@@ -72,6 +81,30 @@ struct VMDirectory: Sendable {
         self.resizeGuardPath = Path(
             dir.url.deletingLastPathComponent()
                 .appendingPathComponent(".\(dir.name).resize.guard", isDirectory: false))
+        self.runLockPath = dir.file(FileNames.runLock)
+        self.pullLockPath = Path(
+            dir.url.deletingLastPathComponent()
+                .appendingPathComponent(".\(dir.name).pull.lock", isDirectory: false))
+        self.manifestDigestPath = dir.file(FileNames.manifestDigest)
+    }
+
+    /// The one path that names this VM, whichever storage name, symbolic link
+    /// or letter case led here. Two VMs that share a name differ in it. It stays
+    /// the same when the directory, or the storage it is in, is created later.
+    var canonicalPath: String {
+        var existing = dir.url
+        var missing: [String] = []
+        while true {
+            if let path = realpath(existing.path(percentEncoded: false), nil) {
+                defer { free(path) }
+                let base = String(cString: path)
+                return ([base == "/" ? "" : base] + missing.reversed()).joined(separator: "/")
+            }
+            let parent = existing.deletingLastPathComponent()
+            guard parent.path != existing.path, existing.path != "/" else { return dir.path }
+            missing.append(existing.lastPathComponent)
+            existing = parent
+        }
     }
 }
 
@@ -192,18 +225,7 @@ extension VMDirectory {
 
 extension VMDirectory {
     func tryAcquireResizeGuard(exclusive: Bool) throws -> FileHandle? {
-        if !resizeGuardPath.exists() {
-            guard FileManager.default.createFile(atPath: resizeGuardPath.path, contents: Data()) else {
-                throw VMDirectoryError.fileCreationFailed(resizeGuardPath.path)
-            }
-        }
-        let handle = try FileHandle(forUpdating: resizeGuardPath.url)
-        let operation = exclusive ? (LOCK_EX | LOCK_NB) : (LOCK_SH | LOCK_NB)
-        guard flock(handle.fileDescriptor, operation) == 0 else {
-            try? handle.close()
-            return nil
-        }
-        return handle
+        try LockFile.tryAcquire(resizeGuardPath.url, exclusive: exclusive)
     }
 
     /// Removes the resize guard file. Call it only after the VM directory
@@ -274,6 +296,91 @@ extension VMDirectory {
     }
 }
 
+// MARK: - Run Lock and Exclusive Use
+
+/// The locks a run holds on its VM.
+struct RunLock {
+    fileprivate let handles: [FileHandle]
+
+    func release() { handles.forEach(LockFile.release) }
+}
+
+extension VMDirectory {
+    /// Locks the VM for a run, or returns nil when something else runs it.
+    ///
+    /// The run also locks `config.json`: Lume releases without `.run.lock`,
+    /// the disk resizer and the offline setup look for a run there.
+    func tryAcquireRunLock() throws -> RunLock? {
+        guard let own = try LockFile.tryAcquire(runLockPath.url, exclusive: true) else { return nil }
+        do {
+            if let config = try LockFile.tryAcquire(configPath.url, exclusive: true, create: false) {
+                return RunLock(handles: [own, config])
+            }
+        } catch {
+            LockFile.release(own)
+            throw error
+        }
+        LockFile.release(own)
+        return nil
+    }
+
+    /// The file whose lock shows a run of this VM: `.run.lock`, or
+    /// `config.json` for a run of an older Lume. Nil when neither is locked.
+    /// A disk resize locks `config.json` too, while it has exclusive use.
+    func heldRunLock() -> Path? {
+        [runLockPath, configPath].first { RunOwner.lockHeld($0.url) == true }
+    }
+
+    /// Takes the VM for an operation that must not overlap a run, a copy or
+    /// another change, until the returned handle is released. A run holds the
+    /// same guard shared from before it starts, so none can begin meanwhile.
+    /// `running` replaces the error for a VM that runs.
+    func acquireExclusiveUse(running: Error? = nil) throws -> FileHandle {
+        guard let handle = try tryAcquireResizeGuard(exclusive: true) else {
+            throw contentionError(running: running)
+        }
+        do {
+            try requireUnused(running: running)
+            return handle
+        } catch {
+            LockFile.release(handle)
+            throw error
+        }
+    }
+
+    func withExclusiveUse<T>(running: Error? = nil, _ body: () throws -> T) throws -> T {
+        let handle = try acquireExclusiveUse(running: running)
+        defer { LockFile.release(handle) }
+        return try body()
+    }
+
+    /// Why the guard could not be taken. Runs share it, so an exclusive holder
+    /// is another operation; an armed marker means a resize.
+    func contentionError(running: Error? = nil) -> Error {
+        if hasResizeMarker() { return DiskResizeError.resizeInProgress(name) }
+        if RunOwner.lockHeld(resizeGuardPath.url) == true { return VMBusyError.inUse(name) }
+        return running ?? DiskResizeError.vmRunning(name)
+    }
+
+    /// Reserves this directory for one pull, across processes. Nil when
+    /// another pull has it. Give it back with `releasePullLock`.
+    func tryAcquirePullLock() throws -> FileHandle? {
+        try FileManager.default.createDirectory(
+            at: dir.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return try LockFile.tryAcquire(pullLockPath.url, exclusive: true)
+    }
+
+    func releasePullLock(_ handle: FileHandle) {
+        try? FileManager.default.removeItem(atPath: pullLockPath.path)
+        LockFile.release(handle)
+    }
+
+    /// Whether the VM is complete and its configuration can be read.
+    func isReadable() -> Bool {
+        initialized() && !isProvisioning() && (try? loadConfig()) != nil
+    }
+}
+
 // MARK: - Configuration Management
 
 extension VMDirectory {
@@ -318,8 +425,7 @@ extension VMDirectory {
 /// Legacy markers carry only `url` and `sharedDirectories`; both still decode
 /// unchanged, and a VNC-backed session still encodes exactly those two fields.
 /// A VNC-disabled session has no URL, so it omits `url` and instead records the
-/// owning `lume run` process, which `get`/`list` verify against the config-file
-/// run lock. Older Lume binaries fail to decode that marker and therefore
+/// owning `lume run` process, which `get`/`list` verify against the run lock. Older Lume binaries fail to decode that marker and therefore
 /// report the VM as stopped instead of acting on stale information.
 struct VNCSession: Codable {
     let url: String?
@@ -376,10 +482,8 @@ extension VMDirectory {
         encoder.outputFormatting = .prettyPrinted
         
         do {
-            let data = try encoder.encode(session)
-            guard FileManager.default.createFile(atPath: sessionsPath.path, contents: data) else {
-                throw VMDirectoryError.fileCreationFailed(sessionsPath.path)
-            }
+            // The session URL holds the VNC password.
+            try PrivateFile.write(try encoder.encode(session), to: sessionsPath.url)
         } catch {
             throw VMDirectoryError.invalidSessionData
         }
@@ -475,7 +579,26 @@ extension VMDirectory: CustomStringConvertible {
 
 extension VMDirectory {
     func delete() throws {
-        try FileManager.default.removeItem(atPath: dir.path)
+        try VMStorage.remove(self)
+    }
+
+    /// Throws when a run or a resize uses this VM. Call it with the resize
+    /// guard held exclusively to rely on the answer.
+    func requireUnused(running: Error? = nil) throws {
+        if hasResizeMarker() { throw DiskResizeError.resizeInProgress(name) }
+        if heldRunLock() != nil { throw running ?? DiskResizeError.vmRunning(name) }
+    }
+
+    /// Moves the finished VM at `staged` here. An existing VM is replaced only
+    /// with `replacing`, and never while it runs.
+    func install(_ staged: URL, replacing: Bool) throws {
+        guard let resizeGuard = try tryAcquireResizeGuard(exclusive: true) else {
+            throw contentionError()
+        }
+        defer { LockFile.release(resizeGuard) }
+        let existing = replacing ? try VMStorage.identity(of: self) : nil
+        if existing != nil { try requireUnused() }
+        try VMStorage.install(staged, at: self, replacing: existing)
     }
 }
 
@@ -504,6 +627,18 @@ extension VMDirectory {
         }
 
         return DiskSize(allocated: 0, total: 0)
+    }
+
+    /// Creation time of the VM directory as seconds since the Unix epoch, or nil
+    /// when the underlying filesystem does not report a valid creation date.
+    func creationTimestamp() -> Double? {
+        // Build a fresh URL so Foundation's per-URL resource cache cannot hide updates.
+        let url = URL(fileURLWithPath: dir.path)
+        guard let created = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate else {
+            return nil
+        }
+        let seconds = created.timeIntervalSince1970
+        return seconds.isFinite && seconds > 0 ? seconds : nil
     }
 
     /// Build VMDetails directly without instantiating a full VM object
@@ -554,7 +689,8 @@ extension VMDirectory {
             macAddress: config.macAddress,
             savedState: hasSavedState(),
             vsock: vsockSession.map { _ in true },
-            forwards: vsockSession.flatMap { $0.agent ? $0.forwards : nil }
+            forwards: vsockSession.flatMap { $0.agent ? $0.forwards : nil },
+            createdAt: creationTimestamp()
         )
     }
 }

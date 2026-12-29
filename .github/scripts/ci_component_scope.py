@@ -55,8 +55,7 @@ DRIVER_PLATFORM = {
 }
 # Driver crates every OS compiles.
 DRIVER_COMMON = (
-    "cua-driver-core", "cua-driver-contract", "cua-driver-sdk", "cua-cursor-motion",
-    "cursor-overlay",
+    "cua-driver-core", "cua-driver-contract", "cua-driver-sdk", "cursor-overlay",
 )
 
 LANES = {
@@ -83,11 +82,13 @@ LANES = {
         "labels": {LINUX: "ubuntu-latest", MACOS: "macos-latest", WINDOWS: "windows-latest"},
         "common": (
             r"libs/cua-driver/(contract|compat-fixtures|typescript|python|examples/agent-sdks)/",
-            r"libs/cua-driver/scripts/(generate-uniffi-bindings|stage-uniffi-library|build-npm-packages)\.mjs",
+            r"libs/cua-driver/scripts/(generate-uniffi-bindings|stage-uniffi-library|build-npm-packages|build-node-runtime)\.mjs$",
+            r"libs/cua-driver/scripts/node-runtime-(Cargo\.lock|trampoline-cache\.rs)$",
             r"libs/python/cua-sandbox/",
             r"\.github/scripts/cua-driver-mcp-compat/",
             *(DRIVER + f"crates/{c}/" for c in DRIVER_COMMON),
             DRIVER + "crates/cua-driver/",
+            DRIVER + "crates/cua-driver-live/",
             DRIVER + "crates/cua-driver-bindgen/",
             DRIVER + "crates/cua-driver-testkit/",
         ),

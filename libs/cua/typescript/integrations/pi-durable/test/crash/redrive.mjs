@@ -336,7 +336,7 @@ async function raceCase({ lab, name, seed, steps, record, driverEnv, selfFaults,
     for (const k of Object.keys(sessions)) {
       const env = k === "a" ? { ...driverEnv, CRASH_SELF_FAULTS: JSON.stringify(selfFaults) } : { ...driverEnv, CRASH_SEED: String(seed + 7), CRASH_WORK: `${driverEnv.CRASH_WORK}-b`, CRASH_SELF_FAULTS: "{}" }
       state[k].start = async () => {
-        await lab.call("session_start", {
+        return lab.call("session_start", {
           name: sessions[k],
           max_attempts: maxAttempts,
           spec: { argv: JSON.parse(process.env.CRASH_DRIVER_ARGV ?? JSON.stringify(["node", `${driverDir}/test/crash/agent.mjs`])), env, image: process.env.CRASH_DRIVER_IMAGE ?? "", kind: "container", space: name, label: "crash-campaign" },
@@ -378,8 +378,9 @@ async function raceCase({ lab, name, seed, steps, record, driverEnv, selfFaults,
       if (v.state === "running" || ["done", "failed", "stopped"].includes(v.state)) break
       await sleep(200)
     }
-    await state.b.start()
-    let sawWait = false
+    // The answer already says why B waits: A holds the Space from its first drive to its end.
+    const waiting = await state.b.start()
+    const sawWait = waiting.state === "pending" && /held by/.test(waiting.error ?? "")
     let bTokenProbe = false
     const deadline = Date.now() + RUN_TIMEOUT_MS * 2
     for (;;) {
@@ -388,7 +389,6 @@ async function raceCase({ lab, name, seed, steps, record, driverEnv, selfFaults,
         await state[k].read().catch(() => {})
       }
       const [va, vb] = [state.a.view, state.b.view]
-      if (vb.state === "pending" && /held by/.test(vb.error ?? "") && va.state !== "done") sawWait = true
       // While B holds the lease, A's last token must be refused for every use.
       if (!bTokenProbe && state.b.firstLease && state.a.leases.length > 0) {
         bTokenProbe = true
@@ -416,11 +416,12 @@ async function raceCase({ lab, name, seed, steps, record, driverEnv, selfFaults,
     const [va, vb] = [state.a.view, state.b.view]
     for (const k of ["a", "b"]) {
       const v = state[k].view
+      state[k].kills = Math.max(state[k].kills ?? 0, killsIn(v.history ?? []))
       if (v.state !== "done") problems.push(`session ${k.toUpperCase()} ended ${v.state}/${v.reason ?? ""}: ${v.error}`)
       if (!state[k].verify) problems.push(`session ${k.toUpperCase()}: no VERIFY line`)
       else if (!state[k].verify.ok) problems.push(`session ${k.toUpperCase()}: workspace differs from the log: ${JSON.stringify(state[k].verify).slice(0, 400)}`)
       const drives = (v.history ?? []).filter((h) => h.event === "started")
-      if (v.attempts !== (state[k].kills ?? 0) + 1) problems.push(`session ${k.toUpperCase()}: ${v.attempts} drives for ${state[k].kills ?? 0} kills`)
+      if (v.attempts !== state[k].kills + 1) problems.push(`session ${k.toUpperCase()}: ${v.attempts} drives for ${state[k].kills} kills`)
       checkLeases(drives, state[k].leases, problems, summary)
     }
     // Exactly one holder: B's first drive started only after A's last ended.
@@ -444,7 +445,7 @@ async function raceCase({ lab, name, seed, steps, record, driverEnv, selfFaults,
       }
     }
     record.race = { aDrives: va.attempts, bDrives: vb.attempts, aLeases: state.a.leases.map((l) => l.lease), bLeases: state.b.leases.map((l) => l.lease), aEnd, bStart, waitedMs: bStart - aEnd }
-    record.kills = state.a.kills ?? 0
+    record.kills = state.a.kills
     record.attempts = va.attempts + vb.attempts
     summary.kills += record.kills
     summary.attempts += record.attempts
@@ -468,30 +469,51 @@ async function raceCase({ lab, name, seed, steps, record, driverEnv, selfFaults,
   await lab.call("durable_delete", { name }).catch(() => {})
 }
 
-/** Reads a session's new output and feeds parsed events to `onEvent`. */
+/**
+ * Reads a session's new output and feeds parsed events to `onEvent`. The stand-in lab keeps
+ * every job's output (`latest_job` in its answer): each is read to its end before the next.
+ * The real lab only has the newest job's.
+ */
 function outputReader(lab, name, onEvent) {
-  let job
+  let job = 1
   let from = 0
   let buffer = ""
   return async () => {
-    const o = await lab.call("session_output", { name, from })
-    if (o.job !== job) {
-      job = o.job
-      from = 0
-      buffer = ""
-      if (o.next !== 0 && o.from !== 0) return
-    }
-    if (o.text) {
-      buffer += o.text
-      from = o.next ?? from + Buffer.byteLength(o.text)
+    for (;;) {
+      const o = await lab.call("session_output", { name, from, job })
+      if (o.job !== job) {
+        job = o.job
+        buffer = ""
+        if (from !== 0) {
+          from = 0
+          continue
+        }
+      }
+      buffer += o.text ?? ""
+      from = o.next ?? from + Buffer.byteLength(o.text ?? "")
       let newline
       while ((newline = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, newline)
         buffer = buffer.slice(newline + 1)
         onEvent(line, o.epoch)
       }
+      if (o.latest_job === undefined || o.latest_job <= job) return
+      job += 1
+      from = 0
+      buffer = ""
     }
   }
+}
+
+/**
+ * Drives of `history` that ended because the runner or the driver itself killed them: SIGKILL
+ * (exit 137) or a freeze ended by stall detection. A drive the coordinator lost by being killed
+ * itself is not one. The coordinator saves its history, so nothing here depends on polling.
+ */
+function killsIn(history) {
+  return history.filter(
+    (h) => h.event === "stalled" || (h.event === "crashed" && h.exit_code === 137 && !/lost with the coordinator/.test(h.detail ?? "")),
+  ).length
 }
 
 export async function campaign({ runs, steps, out, seedBase }) {
@@ -611,9 +633,28 @@ export async function campaign({ runs, steps, out, seedBase }) {
           driverEnv.CRASH_EXT_SPACE_TOKEN = "redrive-token"
           driverEnv.CRASH_SPACE = name
         }
+        // What the runner does while the session is in backoff. The stand-in holds the retry until that
+        // is done; the real coordinator's backoff is long enough to act in.
+        const duringBackoff =
+          flavor === "coordinator" || sub === "coordinator"
+            ? async () => {
+                await lab.kill()
+                summary.coordinatorRestarts++
+                await sleep(300)
+                await lab.start()
+                record.coordinatorRestarted = true
+              }
+            : sub === "space" && BACKEND === "local"
+              ? () => loseSpace()
+              : undefined
+        const loseSpace = async () => {
+          summary.spaceRemovals += (await removeSpace(lab, name)) > 0 ? 1 : 0
+          record.spaceRemovals = (record.spaceRemovals ?? 0) + 1
+        }
         await lab.call("session_start", {
           name,
           max_attempts: maxAttempts,
+          ...(duringBackoff && BACKEND === "local" ? { x_hold_retry: true } : {}),
           spec: {
             argv: JSON.parse(process.env.CRASH_DRIVER_ARGV ?? JSON.stringify(["node", `${driverDir}/test/crash/agent.mjs`])),
             env: driverEnv,
@@ -627,7 +668,7 @@ export async function campaign({ runs, steps, out, seedBase }) {
         // Poll the session and its output; inject the faults the driver cannot inject itself.
         const marks = {}
         const pendingRunnerKills = new Set()
-        let coordinatorKilled = false
+        let backoffUsed = false
         const read = outputReader(lab, name, (line, epoch) => {
           raw.push(line)
           if (raw.length > 80) raw.shift()
@@ -645,11 +686,10 @@ export async function campaign({ runs, steps, out, seedBase }) {
           if (kind === "KILL") {
             killsSeen.push({ at, rest })
             // The host lost the Space as well: remove its container shortly after the driver died.
-            if (sub === "space") {
+            if (sub === "space" && BACKEND !== "local") {
               setTimeout(async () => {
                 try {
-                  summary.spaceRemovals += (await removeSpace(lab, name)) > 0 ? 1 : 0
-                  record.spaceRemovals = (record.spaceRemovals ?? 0) + 1
+                  await loseSpace()
                 } catch (error) {
                   problems.push(`could not remove the durable Space: ${error.message}`)
                 }
@@ -681,8 +721,7 @@ export async function campaign({ runs, steps, out, seedBase }) {
               setTimeout(async () => {
                 try {
                   if (f.kind === "spacelive") {
-                    summary.spaceRemovals += (await removeSpace(lab, name)) > 0 ? 1 : 0
-                    record.spaceRemovals = (record.spaceRemovals ?? 0) + 1
+                    await loseSpace()
                     return
                   }
                   await killDriverContainer(lab, name)
@@ -704,13 +743,10 @@ export async function campaign({ runs, steps, out, seedBase }) {
             await read().catch(() => {})
             break
           }
-          if ((flavor === "coordinator" || sub === "coordinator") && view.state === "backoff" && !coordinatorKilled) {
-            coordinatorKilled = true
-            await lab.kill()
-            summary.coordinatorRestarts++
-            await sleep(300)
-            await lab.start()
-            record.coordinatorRestarted = true
+          if (duringBackoff && view.state === "backoff" && !backoffUsed) {
+            backoffUsed = true
+            await duringBackoff()
+            if (BACKEND === "local") await lab.call("x_release_retry", { name })
             continue
           }
           if (Date.now() > deadline) throw new Error(`session ${name} not finished after ${RUN_TIMEOUT_MS / 1000}s: ${JSON.stringify({ state: view.state, attempts: view.attempts, error: view.error })}`)
@@ -721,10 +757,8 @@ export async function campaign({ runs, steps, out, seedBase }) {
         const history = view.history ?? []
         const drives = history.filter((h) => h.event === "started")
         const ended = history.filter((h) => ["crashed", "stalled", "fenced", "done", "permanent", "exhausted", "stopped"].includes(h.event))
-        // A driver killed within a poll of its start leaves its KILL line unread (the output of an ended job is
-        // only reachable while it is the newest one): the history's exit 137 (SIGKILL) counts those too.
-        const selfKills = lease ? history.filter((h) => h.event === "crashed" && h.exit_code === 137).length : 0
-        const kills = Math.max(killsSeen.length, selfKills)
+        // The saved history has every kill, whether or not its KILL line could be read.
+        const kills = Math.max(killsSeen.length, killsIn(history))
         record.kills = kills
         record.attempts = view.attempts
         record.view = { state: view.state, reason: view.reason, epoch: view.epoch, attempts: view.attempts, error: view.error }

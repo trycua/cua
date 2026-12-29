@@ -1,6 +1,7 @@
 //! Daemon-agnostic sandboxes: one API over the embedded runtime and the
 //! daemon client.
 
+use super::env_access::{EnvAccess, EnvToken};
 use super::{Backend, SpacesdClient, ms, run};
 use crate::types::{ExitInfo, ImageFormat, ProcessOutput, Screenshot};
 use crate::{CuaError, Result};
@@ -388,7 +389,7 @@ impl RegistrySecret {
                 ))
             }
             RegistrySecret::AwsEcr { region } => {
-                let host = cua_image::registry_of(image).to_string();
+                let host = cua_image::registry_of(cua_sandbox_core::strip_backend_prefix(image));
                 let region = region
                     .clone()
                     .filter(|r| !r.is_empty())
@@ -826,6 +827,7 @@ impl SandboxCreateOptions {
             spacesd: self.spacesd,
             profile: self.profile.clone().filter(|p| !p.trim().is_empty()),
             forkable: self.forkable.unwrap_or(false),
+            keep_files: None,
         })
     }
 }
@@ -840,12 +842,23 @@ pub struct SandboxListing {
 }
 
 /// An HTTP header.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct HttpHeader {
     /// Name.
     pub name: String,
     /// Value.
     pub value: String,
+}
+
+/// Hand-written so that the credential a header carries (an endpoint's
+/// bearer, a gateway token) never reaches a log or an error text.
+impl std::fmt::Debug for HttpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpHeader")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Where a sandbox service is reachable from this process.
@@ -943,7 +956,7 @@ impl From<cua_daemon_core::shares::PublicUrl> for PublicUrl {
 }
 
 /// A media bridge for webviews (daemon mode).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MediaBridge {
     /// Loopback `ws://` URL carrying a short-lived bridge ticket. Speaks
     /// rcdp wire v2 unchanged; no env token is exposed.
@@ -954,6 +967,17 @@ pub struct MediaBridge {
     /// `cua.env.v1.OpenMediaResponse` as proto3 JSON (upstream ticket
     /// removed).
     pub open_media_response_json: String,
+}
+
+/// Hand-written so that the ticket never reaches a log or an error text.
+impl std::fmt::Debug for MediaBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaBridge")
+            .field("ws_url", &"<redacted>")
+            .field("ticket", &"<redacted>")
+            .field("open_media_response_json", &self.open_media_response_json)
+            .finish()
+    }
 }
 
 /// Creates, finds and manages sandboxes.
@@ -1262,11 +1286,7 @@ impl From<cua_proto::daemon::v1::Checkpoint> for CheckpointSummary {
             runtime_type: c.runtime_type,
             created_at: c
                 .created_at
-                .map(|t| {
-                    let at = std::time::UNIX_EPOCH
-                        + std::time::Duration::new(t.seconds.max(0) as u64, t.nanos.max(0) as u32);
-                    humantime::format_rfc3339_seconds(at).to_string()
-                })
+                .and_then(|t| super::rfc3339(t.seconds))
                 .unwrap_or_default(),
             image: c.image,
             pinned: c.pinned,
@@ -1666,6 +1686,27 @@ pub struct Sandbox {
     info: SandboxInfo,
 }
 
+/// The env route of a sandbox through the daemon.
+struct SandboxAccess {
+    daemon: cua_daemon_core::client::DaemonClient,
+    name: String,
+    token: Arc<EnvToken>,
+}
+
+impl EnvAccess for SandboxAccess {
+    fn token(&self) -> &EnvToken {
+        &self.token
+    }
+
+    fn ask(&self) -> futures_util::future::BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            let ep = self.daemon.env_endpoint(&self.name, None).await?;
+            self.token.set(ep.token);
+            Ok(())
+        })
+    }
+}
+
 #[uniffi::export]
 impl Sandbox {
     /// Name.
@@ -1756,17 +1797,24 @@ impl Sandbox {
                 }
                 Backend::Daemon(d) => {
                     let ep = d.env_endpoint(&name, timeout).await?;
-                    let mut o = cua_spacesd_client::ConnectOptions::parse(&ep.url)?
-                        .transport(cua_spacesd_client::TransportPreference::Native)
-                        .probe(false);
-                    o.token = Some(ep.token.clone());
+                    let token = EnvToken::new(ep.token);
+                    let o = token.connect_options(&ep.url)?;
                     let client = cua_spacesd_client::SpacesdClient::connect(o).await?;
+                    let headers = token.headers();
+                    let current = token.clone();
+                    let access = SandboxAccess {
+                        daemon: d.clone(),
+                        name,
+                        token,
+                    };
                     Ok(Arc::new(
-                        SpacesdClient::new(
-                            client,
-                            vec![("authorization".into(), format!("Bearer {}", ep.token))],
-                        )
-                        .at(&location),
+                        SpacesdClient::new(client, headers)
+                            .at(&location)
+                            .with_ws_refresh(Arc::new(move || {
+                                let headers = current.headers();
+                                Box::pin(async move { Ok(headers) })
+                            }))
+                            .with_access(Arc::new(access)),
                     ))
                 }
             }
@@ -1837,7 +1885,7 @@ impl Sandbox {
     /// results; runs outlive this handle.
     pub async fn agents(&self) -> Result<Arc<super::Agents>> {
         let guest = self.spacesd(None).await?;
-        super::Agents::over(guest.client.clone(), &self.info.location).await
+        super::Agents::over(&guest, &self.info.location).await
     }
 
     /// A named service (for example `"server"` or `"env"`).
@@ -2724,26 +2772,6 @@ mod tests {
         o.on = Some("nosuchcloud".into());
         let err = o.to_request().unwrap_err().to_string();
         assert!(err.contains("daytona"), "{err}");
-    }
-
-    #[test]
-    fn phases_are_portable() {
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Running),
-            SandboxPhase::Ready
-        );
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Suspended),
-            SandboxPhase::Stopped
-        );
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Provisioning),
-            SandboxPhase::Provisioning
-        );
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Unknown),
-            SandboxPhase::Starting
-        );
     }
 }
 

@@ -87,14 +87,8 @@ public enum DriverService {
     /// failed (the item isn't loaded).
     @discardableResult
     public static func kickstart(restart: Bool) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["kickstart"] + (restart ? ["-k"] : []) + ["gui/\(getuid())/\(label)"]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        BoundedProcess.run("/bin/launchctl", ["kickstart"] + (restart ? ["-k"] : []) + ["gui/\(getuid())/\(label)"],
+                           timeout: LaunchAgentRegistration.launchctlTimeout).status == 0
     }
 
     /// `CuaSpacesMac --driver-helper register|unregister|status`: prints one

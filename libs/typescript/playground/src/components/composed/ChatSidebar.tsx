@@ -25,6 +25,7 @@ import {
   useIsChatGenerating,
   usePlayground,
 } from '../../hooks/usePlayground';
+import { useLoadChatMessages } from '../../hooks/useLoadChatMessages';
 import type { Chat, Computer } from '../../types';
 import { cn } from '../../utils/cn';
 
@@ -48,7 +49,7 @@ export function ChatSidebar({
   onReplayChat,
   onToast,
 }: ChatSidebarProps) {
-  const { state, dispatch, adapters } = usePlayground();
+  const { state, dispatch, adapters, agentRuns } = usePlayground();
   const { chats, computers, activeChatId, currentComputerId } = state;
   const activeChat = useActiveChat();
   const defaultModel = useFindDefaultModel();
@@ -58,7 +59,9 @@ export function ChatSidebar({
 
   // Use global generating state (persists across chat switches)
   const isGenerating = useIsChatGenerating(activeChatId);
-  const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
+  const { loadingChatId, load: loadMessages } = useLoadChatMessages(
+    useCallback((message: string) => onToast?.(message), [onToast])
+  );
 
   // Track loaded chats to avoid re-fetching
   const [loadedChatIds, setLoadedChatIds] = useState<Set<string>>(new Set());
@@ -111,6 +114,7 @@ export function ChatSidebar({
     } catch (error) {
       console.error('Failed to create chat:', error);
       const message = error instanceof Error ? error.message : 'Unknown error occurred';
+      dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: message });
       onToast?.(`Failed to create chat: ${message}`);
     } finally {
       setIsCreating(false);
@@ -130,12 +134,16 @@ export function ChatSidebar({
 
     setIsDeleting(true);
     try {
-      await adapters.persistence.deleteChat(deleteConfirmChat.id);
-      dispatch({ type: 'DELETE_CHAT', payload: deleteConfirmChat.id });
+      // Stop the agent first, then delete after any save in progress, which could restore the chat
+      const { id } = deleteConfirmChat;
+      agentRuns.abort(id, 'manual');
+      await agentRuns.enqueueSave(id, () => adapters.persistence.deleteChat(id));
+      dispatch({ type: 'DELETE_CHAT', payload: id });
       setDeleteConfirmChat(null);
     } catch (error) {
       console.error('Failed to delete chat from DB:', error);
       const message = error instanceof Error ? error.message : 'Unknown error occurred';
+      dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: message });
       onToast?.(`Failed to delete chat: ${message}`);
     } finally {
       setIsDeleting(false);
@@ -149,30 +157,8 @@ export function ChatSidebar({
     // Only fetch from DB if chat hasn't been loaded yet (cold start/page refresh).
     // During a session, messages are kept in global state via setMessages(),
     // so we don't need to re-fetch on every chat switch.
-    if (!loadedChatIds.has(chat.id)) {
-      setLoadingChatId(chat.id);
-
-      const loadMessages = async () => {
-        try {
-          if (adapters.persistence.loadChat) {
-            const fullChat = await adapters.persistence.loadChat(chat.id);
-            if (fullChat) {
-              dispatch({
-                type: 'SET_CHAT_MESSAGES',
-                payload: { id: chat.id, messages: fullChat.messages || [] },
-              });
-              setLoadedChatIds((prev) => new Set([...prev, chat.id]));
-            }
-          }
-        } catch (error) {
-          console.error('Failed to load chat messages:', error);
-          const message = error instanceof Error ? error.message : 'Unknown error occurred';
-          onToast?.(`Failed to load chat: ${message}`);
-        }
-      };
-
-      await loadMessages();
-      setLoadingChatId(null);
+    if (!loadedChatIds.has(chat.id) && (await loadMessages(chat))) {
+      setLoadedChatIds((prev) => new Set([...prev, chat.id]));
     }
 
     onChatSelect?.();

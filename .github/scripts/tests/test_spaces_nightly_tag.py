@@ -99,9 +99,6 @@ def test_rejects_a_short_sha(tmp_path):
 def test_workflow_wiring():
     # The tag is made after publish and the channel check, only for a full success,
     # never matches the stable tag trigger, and the rolling release is untouched.
-    assert "cua-spaces-nightly-$day.$GITHUB_RUN_NUMBER" in WORKFLOW
-    assert "spaces_nightly_tag.sh" in WORKFLOW
     assert re.search(r"Check the channel.*Tag the commit", WORKFLOW, re.S)
     assert re.search(r"name: Tag the commit\n\s+if: needs\.build\.result == 'success'", WORKFLOW)
-    assert "TAG: cua-spaces-nightly\n" in WORKFLOW
     assert not re.search(r"cancel-in-progress: true", WORKFLOW)

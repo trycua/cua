@@ -20,7 +20,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 /// `pidfd_open(2)` — a handle to `pid` usable with `pidfd_getfd`.
-fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+pub(crate) fn pidfd_open(pid: u32) -> Option<OwnedFd> {
     // SAFETY: thin syscall wrapper; returns a fresh fd or -1 on error.
     let ret = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
     (ret >= 0).then(|| unsafe { OwnedFd::from_raw_fd(ret as i32) })
@@ -77,4 +77,52 @@ pub fn inject_via_master(emulator_pid: u32, target_ptn: u32, text: &str) -> anyh
         }
     }
     Ok(false)
+}
+
+fn process_name(pid: u32) -> Option<String> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let argv = String::from_utf8_lossy(&cmdline);
+    let program = argv.split('\0').next().unwrap_or("").trim();
+    if program.is_empty() {
+        return crate::proc_fs::live_process_name(pid);
+    }
+    let name = std::path::Path::new(program).file_name();
+    Some(name.map_or_else(
+        || program.into(),
+        |name| name.to_string_lossy().into_owned(),
+    ))
+}
+
+pub(crate) fn is_terminal_process(pid: u32) -> bool {
+    process_name(pid).is_some_and(|name| crate::terminal::is_terminal_process_name(&name))
+}
+
+/// The pty numbers of the shells below a terminal, in the order they started.
+fn descendant_ptys(pid: u32) -> Vec<u32> {
+    let mut shells = crate::toolkit::process_tree(pid);
+    shells.retain(|&shell| shell != pid);
+    shells.sort_unstable();
+    let pty = |shell| {
+        let stdin = std::fs::read_link(format!("/proc/{shell}/fd/0")).ok()?;
+        let number = stdin.strip_prefix("/dev/pts").ok()?;
+        number.to_str()?.parse().ok()
+    };
+    shells.into_iter().filter_map(pty).collect()
+}
+
+/// Type into a terminal window without touching X focus. Resolves the window's
+/// pty, then writes to its master as [`inject_via_master`] does. `Ok(false)`
+/// when the target isn't a terminal reachable this way, so that the caller
+/// falls back to the generic XSendEvent path.
+pub(crate) fn inject_terminal_input(pid: u32, xid: u64, text: &str) -> anyhow::Result<bool> {
+    if !is_terminal_process(pid) {
+        return Ok(false);
+    }
+    let mut windows = crate::x11::list_windows(Some(pid));
+    windows.sort_by_key(|window| window.xid);
+    let window = windows.iter().position(|window| window.xid == xid);
+    match window.and_then(|index| descendant_ptys(pid).get(index).copied()) {
+        Some(pty) => inject_via_master(pid, pty, text),
+        None => Ok(false),
+    }
 }

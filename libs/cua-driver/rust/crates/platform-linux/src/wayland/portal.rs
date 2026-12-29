@@ -3,12 +3,8 @@
 
 //! Shared xdg-desktop-portal connection helpers.
 //!
-//! ashpd's convenience constructors cache their first session-bus connection
-//! process-wide. That is unsafe for our portal callers because several of them
-//! deliberately use short-lived Tokio runtimes: once the first runtime is
-//! dropped, the cached zbus connection no longer has a running executor and a
-//! later portal call can wait forever. Always give ashpd an explicit
-//! connection whose lifetime is owned by the caller's runtime instead.
+//! A process-wide ashpd connection could outlive the host runtime driving
+//! it. Give each caller an explicit connection on its own runtime.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

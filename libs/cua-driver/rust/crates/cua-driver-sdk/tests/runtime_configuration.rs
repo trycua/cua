@@ -11,12 +11,10 @@ const PROBE_ENV: &str = "CUA_DRIVER_SDK_CONFIGURATION_PROBE";
 
 fn options(allowed_modes: Vec<SessionPermissionMode>) -> ConfiguredDriverOptions {
     ConfiguredDriverOptions {
-        claude_code_compatibility: false,
         authorization: RuntimeAuthorizationOptions {
             allowed_modes,
             compatibility_mode: SessionPermissionMode::Standard,
             compatibility_capability_manifest_path: None,
-            compatibility_bounded_manifest_path: None,
             unrestricted_acknowledged: true,
             max_session_ttl_seconds: 60,
             max_idle_ttl_seconds: 30,
@@ -62,9 +60,7 @@ fn run_probe(case: &str, environment: &[(&str, &str)]) {
         .env_remove("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS")
         .env_remove("CUA_DRIVER_DISABLE_UNRESTRICTED")
         .env_remove("CUA_DRIVER_CAPABILITY_MANIFEST_FILE")
-        .env_remove("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED")
-        .env_remove("CUA_DRIVER_SESSION_POLICY_FILE")
-        .env_remove("CUA_DRIVER_SESSION_POLICY_APPROVED");
+        .env_remove("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED");
     for (name, value) in environment {
         command.env(name, value);
     }

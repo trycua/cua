@@ -21,13 +21,15 @@
 //!   scheme-specific value permits `ALL_PROXY`. Unauthenticated HTTP proxies
 //!   use CONNECT for both HTTP and HTTPS origins. Origin TLS verification stays
 //!   enabled. Proxy credentials, HTTPS/SOCKS proxies and CGI proxy use are refused;
-//!   a selected proxy failure never falls back to a direct connection. This does
-//!   not change the separate WebSocket media and tunnel transports.
+//!   a selected proxy failure never falls back to a direct connection. Media
+//!   and tunnel WebSockets to an endpoint ([`connect_websocket`]) follow the
+//!   same policy.
 //! - Auth: `authorization: Bearer <token>`; `x-cua-principal-bin`; through
 //!   a gateway (the relay) the gateway bearer, with the env token moved to
 //!   `x-cua-env-authorization`.
 //! - Errors: `google.rpc.Status` + `cua.env.v1.ErrorInfo` → [`Error`].
 
+pub mod accept;
 #[cfg(unix)]
 mod bulk;
 mod client;
@@ -39,6 +41,7 @@ mod endpoint;
 pub mod error;
 pub mod expect;
 mod fs;
+mod host_path;
 mod http;
 pub mod manifest;
 pub mod old_host;
@@ -56,6 +59,7 @@ pub use computer::{
     DESKTOP_COMPONENT, DesktopReadiness, KeySpec, MediaOptions, MediaSession, Screenshot,
     ScreenshotOptions,
 };
+pub use connector::{RoutedStream, RoutedWebSocket, connect_websocket};
 pub use egress::EgressPolicy;
 pub use endpoint::{Endpoint, EndpointKind};
 pub use error::{Error, ErrorDetails, Result};
@@ -63,6 +67,7 @@ pub use fs::{
     DownloadOptions, DownloadResult, DownloadSink, FileAccess, RUN_AS_FEATURE, UploadOptions,
     UploadResult, UploadSource, XATTR_FEATURE,
 };
+pub use host_path::{check_host_component, check_host_relative_path, create_host_dir_under};
 pub use http::{
     DEFAULT_HTTP_RESPONSE_LIMIT, DEFAULT_HTTP_TIMEOUT, HttpCall, HttpReply, MAX_HTTP_REQUEST_BYTES,
 };

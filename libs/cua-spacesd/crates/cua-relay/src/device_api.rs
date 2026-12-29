@@ -9,6 +9,10 @@
 //! - `POST   /v1/devices/session`  signed timestamp -> device session token.
 //! - `POST   /v1/devices/approve`  from an enrolled device: approve a
 //!   pending or expired device by code or id (a `dev_…` code is an id).
+//! - `POST   /v1/devices/requests/lookup`  what is waiting with a one-time
+//!   code (enrolled device; read-only).
+//! - `POST   /v1/devices/requests/decide`  approve or deny it (enrolled
+//!   device, sign-in made in the last ten minutes).
 //! - `GET    /v1/devices`          the account's devices.
 //! - `PATCH  /v1/devices/{id}`     rename (enrolled device).
 //! - `DELETE /v1/devices/{id}`     revoke (enrolled device).
@@ -19,7 +23,10 @@
 // Handlers short-circuit with ready-made responses.
 #![allow(clippy::result_large_err)]
 
-use axum::extract::{Path, Query, State};
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -29,12 +36,13 @@ use serde::{Deserialize, Serialize};
 use crate::assertion::now_secs;
 use crate::auth_log::{self, Reason, Route, TokenFacts};
 use crate::devices::{
-    AuditEvent, DeviceError, DeviceRecord, DeviceState, Registration, DEVICE_SESSION_HEADER,
-    ENROLLMENT_HEADER,
+    AuditEvent, Decision, DeviceError, DeviceRecord, DeviceState, Registration,
+    DEVICE_SESSION_HEADER, ENROLLMENT_HEADER,
 };
 use crate::directory::{MachineRecord, Role};
 use crate::oidc::Identity;
 use crate::server::{account_token, bearer, Relay};
+use crate::viewer::client_network;
 
 /// Whether a registration is a phone's: it says so, or its token was issued
 /// to the phone app's client. Only while the relay has phone support on (a
@@ -102,6 +110,21 @@ pub fn gate(relay: &Relay, session: Option<&str>, who: &Identity) -> Result<Gate
         return Ok(Gate::Grace);
     }
     Err(NOT_ENROLLED.into())
+}
+
+/// Whether a client [`gate`] let in as `device` still would be: what a
+/// connection that takes a while to join checks again.
+pub(crate) fn still_admitted(relay: &Relay, account: &str, device: Option<&str>) -> bool {
+    if !relay.config.device_enrollment || relay.config.oidc.is_none() {
+        return true;
+    }
+    match device {
+        Some(id) => {
+            relay.devices.is_enrolled(id)
+                && relay.devices.get(id).is_some_and(|d| d.account == account)
+        }
+        None => relay.devices.in_grace(now_secs()),
+    }
 }
 
 /// The device session a request carries.
@@ -222,6 +245,8 @@ pub(crate) fn routes() -> Router<Relay> {
         .route("/v1/devices", get(list).post(register))
         .route("/v1/devices/session", post(session))
         .route("/v1/devices/approve", post(approve))
+        .route("/v1/devices/requests/lookup", post(lookup_request))
+        .route("/v1/devices/requests/decide", post(decide_request))
         .route("/v1/devices/revoke-phones", post(revoke_phones))
         .route("/v1/devices/{id}", patch(rename).delete(revoke))
         .route("/v1/audit", get(audit))
@@ -289,24 +314,44 @@ fn too_many_calls(relay: &Relay, who: &Identity) -> Option<Response> {
         .viewer_limits()
         .device_call(&format!("{}|{}", who.account, stepped_up(who)))
         .err()?;
-    let mut r = error(
-        StatusCode::TOO_MANY_REQUESTS,
-        "rate_limited",
+    Some(rate_limited(
+        wait,
         "too many requests from this account; try again in a minute",
-    );
+    ))
+}
+
+fn rate_limited(wait: std::time::Duration, message: &str) -> Response {
+    let mut r = error(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message);
     if let Ok(v) = HeaderValue::from_str(&wait.as_secs().saturating_add(1).to_string()) {
         r.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
     }
-    Some(r)
+    r
 }
+
+/// The `code` of a refusal because the calling device's key was revoked or
+/// replaced: the app makes a new key, registering this one again is no use.
+pub const DEVICE_REVOKED: &str = "device_revoked";
+
+/// The `code` of a refusal that a new sign-in lifts: the app has the person
+/// sign in again and retries.
+pub const REAUTH_REQUIRED: &str = "reauth_required";
+
+/// The `code` a device gets when someone denied its pairing request.
+pub const DEVICE_DENIED: &str = "device_denied";
 
 fn device_error(e: DeviceError) -> Response {
     let (status, code) = match &e {
         DeviceError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
         DeviceError::Proof(_) => (StatusCode::UNAUTHORIZED, "device_proof"),
         DeviceError::Forbidden(_) => (StatusCode::FORBIDDEN, "device_forbidden"),
+        DeviceError::Revoked(_) => (StatusCode::FORBIDDEN, DEVICE_REVOKED),
+        DeviceError::ReauthRequired(_) => (StatusCode::FORBIDDEN, REAUTH_REQUIRED),
         DeviceError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
         DeviceError::CodeNotFound => (StatusCode::NOT_FOUND, "code_not_found"),
+        DeviceError::RequestNotFound => (StatusCode::NOT_FOUND, "request_not_found"),
+        DeviceError::CodeExpired => (StatusCode::NOT_FOUND, "code_expired"),
+        DeviceError::SelfApproval => (StatusCode::FORBIDDEN, "self_approval_forbidden"),
+        DeviceError::Denied => (StatusCode::FORBIDDEN, DEVICE_DENIED),
         DeviceError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
         DeviceError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "storage"),
     };
@@ -367,7 +412,7 @@ pub(crate) async fn account(relay: &Relay, headers: &HeaderMap) -> Result<Identi
             "missing account token",
         ));
     };
-    oidc.validate(token).await.map_err(|e| {
+    relay.account_for_token(oidc, token).await.map_err(|e| {
         auth_log::rejected(headers, Route::Devices, e.reason, Some(&e.facts));
         error(
             StatusCode::UNAUTHORIZED,
@@ -375,6 +420,35 @@ pub(crate) async fn account(relay: &Relay, headers: &HeaderMap) -> Result<Identi
             format!("invalid account token: {e}"),
         )
     })
+}
+
+struct Account(Identity);
+
+impl FromRequestParts<Relay> for Account {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        account(state, &parts.headers).await.map(Self)
+    }
+}
+
+/// The address a request came from: the socket peer, or the client a trusted
+/// proxy forwarded (`X-Forwarded-For` from anyone else is ignored).
+struct ClientIp(Option<IpAddr>);
+
+impl FromRequestParts<Relay> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        let xff = parts.headers.get_all("x-forwarded-for");
+        Ok(Self(peer.map(|c| {
+            state
+                .config
+                .trusted_proxies
+                .client_ip(c.0.ip(), xff.iter().filter_map(|v| v.to_str().ok()))
+        })))
+    }
 }
 
 /// The caller's enrolled device (required for changes).
@@ -419,13 +493,11 @@ struct RegisterBody {
 
 async fn register(
     State(relay): State<Relay>,
+    Account(who): Account,
+    client: ClientIp,
     headers: HeaderMap,
     Json(body): Json<RegisterBody>,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     if let Some(r) = too_many_calls(&relay, &who) {
         return r;
     }
@@ -434,6 +506,7 @@ async fn register(
             return error(StatusCode::BAD_REQUEST, "invalid_capabilities", message);
         }
     }
+    let client_ip = client.0.map(|ip| ip.to_string());
     match relay
         .devices
         .register(&Registration {
@@ -452,11 +525,15 @@ async fn register(
             mfa: who.mfa,
             phone: is_phone_registration(&relay, &who, &body.platform),
             capabilities: body.capabilities.clone(),
+            client_ip: client_ip.as_deref(),
         })
         .await
     {
         Ok(r) => {
             let state = r.device.state(now_secs());
+            if !r.superseded.is_empty() {
+                relay.drop_revoked_devices(&who.account);
+            }
             tracing::info!(account = %crate::ident::tag(&who.account), device = %r.device.id, ?state, superseded = ?r.superseded, "device registered");
             Json(serde_json::json!({
                 "device": view(&r.device, Some(&r.device.id)),
@@ -483,13 +560,10 @@ struct SessionBody {
 
 async fn session(
     State(relay): State<Relay>,
+    Account(who): Account,
     headers: HeaderMap,
     Json(body): Json<SessionBody>,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     if let Some(r) = too_many_calls(&relay, &who) {
         return r;
     }
@@ -523,13 +597,10 @@ struct ApproveBody {
 
 async fn approve(
     State(relay): State<Relay>,
+    Account(who): Account,
     headers: HeaderMap,
     Json(body): Json<ApproveBody>,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     if let Some(r) = too_many_calls(&relay, &who) {
         return r;
     }
@@ -549,6 +620,8 @@ async fn approve(
         .await
     {
         Ok(d) => {
+            // Approving a new key of a computer replaces its old device.
+            relay.drop_revoked_devices(&who.account);
             tracing::info!(account = %crate::ident::tag(&who.account), device = %d.id, approver = %approver, "device approved");
             Json(serde_json::json!({ "device": view(&d, Some(&approver)) })).into_response()
         }
@@ -556,11 +629,199 @@ async fn approve(
     }
 }
 
-async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
+#[derive(Deserialize)]
+struct LookupBody {
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct DecideBody {
+    code: String,
+    device_id: String,
+    decision: Decision,
+}
+
+/// What the person deciding sees about the device that asks.
+#[derive(Serialize)]
+struct RequestView {
+    device_id: String,
+    name: String,
+    platform: String,
+    /// `phone` or `computer`.
+    class: &'static str,
+    fingerprint: Option<String>,
+    requested_at: u64,
+    expires_at: u64,
+    requester_ip: Option<String>,
+    /// The request came from the caller's address (IPv6: its /64).
+    same_ip: bool,
+    /// The account's computers (no phones, no web browsers).
+    machines: Vec<ComputerView>,
+}
+
+#[derive(Serialize)]
+struct ComputerView {
+    device_id: String,
+    name: String,
+    platform: String,
+    last_seen_at: Option<u64>,
+}
+
+/// Counts one try of a pairing code; a 429 when the account missed too often.
+fn code_try(relay: &Relay, who: &Identity) -> Result<(), Response> {
+    relay
+        .viewer_limits()
+        .code_try(&who.account)
+        .map_err(|wait| {
+            rate_limited(
+                wait,
+                "too many pairing codes that did not match; try again in a minute",
+            )
+        })
+}
+
+/// Whether `result` says the code or device did not match a waiting request.
+fn missed<T>(result: &Result<T, DeviceError>) -> bool {
+    matches!(
+        result,
+        Err(DeviceError::RequestNotFound | DeviceError::CodeExpired)
+    )
+}
+
+async fn lookup_request(
+    State(relay): State<Relay>,
+    Account(who): Account,
+    client: ClientIp,
+    headers: HeaderMap,
+    Json(body): Json<LookupBody>,
+) -> Response {
+    if let Some(r) = too_many_calls(&relay, &who) {
+        return r;
+    }
+    if let Err(r) = enrolled(&relay, &headers, &who) {
+        return r;
+    }
+    if let Err(r) = code_try(&relay, &who) {
+        return r;
+    }
+    let found = relay.devices.waiting_request(&who.account, &body.code);
+    if !missed(&found) {
+        relay.viewer_limits().code_matched(&who.account);
+    }
+    let request = match found {
+        Ok(r) => r,
+        Err(e) => return device_error(e),
+    };
+    let requested_from: Option<IpAddr> = request
+        .requested_ip
+        .as_deref()
+        .and_then(|ip| ip.parse().ok());
+    let same_ip = requested_from
+        .zip(client.0)
+        .is_some_and(|(a, b)| client_network(a) == client_network(b));
+    Json(RequestView {
+        class: if request.device.is_phone() {
+            "phone"
+        } else {
+            "computer"
+        },
+        fingerprint: crate::devices::fingerprint(&request.device.public_key),
+        device_id: request.device.id,
+        name: request.device.name,
+        platform: request.device.platform,
+        requested_at: request.requested_at,
+        expires_at: request.expires_at,
+        requester_ip: request.requested_ip,
+        same_ip,
+        machines: relay
+            .devices
+            .computers(&who.account)
+            .into_iter()
+            .map(|d| ComputerView {
+                device_id: d.id,
+                name: d.name,
+                platform: d.platform,
+                last_seen_at: d.last_seen,
+            })
+            .collect(),
+    })
+    .into_response()
+}
+
+async fn decide_request(
+    State(relay): State<Relay>,
+    Account(who): Account,
+    client: ClientIp,
+    headers: HeaderMap,
+    Json(body): Json<DecideBody>,
+) -> Response {
+    if let Some(r) = too_many_calls(&relay, &who) {
+        return r;
+    }
+    let approver = match enrolled(&relay, &headers, &who) {
+        Ok(d) => d,
         Err(r) => return r,
     };
+    // From any device, not just a phone: a session left open must not be able
+    // to add a device.
+    if !stepped_up(&who) {
+        return device_error(DeviceError::ReauthRequired(
+            "deciding a pairing request needs you to sign in again just now".into(),
+        ));
+    }
+    let target = body.device_id.trim();
+    if approver == target {
+        return device_error(DeviceError::SelfApproval);
+    }
+    if let Err(r) = code_try(&relay, &who) {
+        return r;
+    }
+    let via = format!(
+        "client={}; ip={}",
+        who.azp.as_deref().unwrap_or("unknown"),
+        client
+            .0
+            .map_or_else(|| "unknown".into(), |ip| ip.to_string()),
+    );
+    let decided = relay
+        .devices
+        .decide(
+            &who.account,
+            &approver,
+            target,
+            &body.code,
+            body.decision,
+            &via,
+        )
+        .await;
+    if !missed(&decided) {
+        relay.viewer_limits().code_matched(&who.account);
+    }
+    let device = match decided {
+        Ok(d) => d,
+        Err(e) => return device_error(e),
+    };
+    tracing::info!(account = %crate::ident::tag(&who.account), device = %device.id, approver = %approver, decision = ?body.decision, "pairing request decided");
+    match body.decision {
+        Decision::Approve => {
+            // Approving a new key of a computer replaces its old device.
+            relay.drop_revoked_devices(&who.account);
+            Json(serde_json::json!({
+                "decision": "approved",
+                "device_id": device.id,
+                "device": view(&device, Some(&approver)),
+            }))
+            .into_response()
+        }
+        Decision::Deny => Json(serde_json::json!({
+            "decision": "denied",
+            "device_id": device.id,
+        }))
+        .into_response(),
+    }
+}
+
+async fn list(State(relay): State<Relay>, Account(who): Account, headers: HeaderMap) -> Response {
     let current = match gate(&relay, session_header(&headers), &who) {
         Ok(g) => g.device().map(str::to_owned),
         Err(m) => return error(StatusCode::FORBIDDEN, "device_not_enrolled", m),
@@ -569,6 +830,8 @@ async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
         .devices
         .list(&who.account)
         .iter()
+        // A denied request is over; shipped clients would offer to approve it.
+        .filter(|d| !relay.devices.is_denied(&d.id))
         .map(|d| view(d, current.as_deref()))
         .collect();
     Json(serde_json::json!({
@@ -585,14 +848,11 @@ struct RenameBody {
 
 async fn rename(
     State(relay): State<Relay>,
+    Account(who): Account,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<RenameBody>,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     let actor = match enrolled(&relay, &headers, &who) {
         Ok(d) => d,
         Err(r) => return r,
@@ -609,13 +869,10 @@ async fn rename(
 
 async fn revoke(
     State(relay): State<Relay>,
+    Account(who): Account,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     let actor = match enrolled(&relay, &headers, &who) {
         Ok(d) => d,
         Err(r) => return r,
@@ -626,6 +883,7 @@ async fn revoke(
         .await
     {
         Ok(d) => {
+            relay.drop_revoked_devices(&who.account);
             // Open streams and outstanding tickets of the revoked device's
             // user end too (tickets don't say which device they were minted
             // on; the user's other devices reconnect). No one else is cut.
@@ -651,11 +909,11 @@ async fn revoke(
 /// (its sessions, its viewer tickets, its alerts). Asked from a computer, or
 /// from a phone with a sign-in made just now, like any revoke of another
 /// device.
-async fn revoke_phones(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
+async fn revoke_phones(
+    State(relay): State<Relay>,
+    Account(who): Account,
+    headers: HeaderMap,
+) -> Response {
     let actor = match enrolled(&relay, &headers, &who) {
         Ok(d) => d,
         Err(r) => return r,
@@ -671,6 +929,7 @@ async fn revoke_phones(State(relay): State<Relay>, headers: HeaderMap) -> Respon
             .await
         {
             Ok(d) => {
+                relay.drop_revoked_devices(&who.account);
                 if d.is_phone() {
                     // Only the phones' streams: the account's computers keep theirs.
                     relay.cut_phones(&d.user);
@@ -709,13 +968,10 @@ const MAX_AUDIT_EXPORT: usize = crate::devices::AUDIT_LIMIT;
 
 async fn audit(
     State(relay): State<Relay>,
+    Account(who): Account,
     headers: HeaderMap,
     Query(q): Query<AuditQuery>,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     if let Err(m) = gate(&relay, session_header(&headers), &who) {
         return error(StatusCode::FORBIDDEN, "device_not_enrolled", m);
     }

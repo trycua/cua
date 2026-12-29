@@ -364,8 +364,8 @@ pub struct StorageState {
     pub seen: Option<String>,
 }
 
-/// An input to the section.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An input to the section. `Debug` never prints the secret key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum StorageAction {
     /// `volume_storage` was read: the form follows it unless edited.
@@ -423,6 +423,25 @@ pub enum StorageAction {
     Failed {
         error: String,
     },
+}
+
+impl std::fmt::Debug for StorageAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SetField {
+                field: field @ StorageField::SecretAccessKey,
+                ..
+            } => f
+                .debug_struct("SetField")
+                .field("field", field)
+                .field("value", &"<redacted>")
+                .finish(),
+            other => match serde_json::to_string(other) {
+                Ok(json) => f.write_str(&json),
+                Err(_) => f.write_str("StorageAction"),
+            },
+        }
+    }
 }
 
 const DEFAULT_REGION: &str = "us-east-1";
@@ -998,8 +1017,6 @@ mod tests {
         assert!(v.rows[0].options[0].active);
         assert_eq!(v.rows[1].value.as_deref(), Some("~/.cua/volume/data"));
         assert!(!v.button_enabled, "nothing to save");
-        // No Cua cloud option.
-        assert!(v.rows[0].options.iter().all(|o| o.id != "cloud"));
 
         let mut s = storage_reduce(&s, &storage_choose("backend", "s3").unwrap());
         // The agent prompt first; the fields on request.
@@ -1328,5 +1345,20 @@ mod tests {
         let s = storage_reduce(&s, &StorageAction::ShowManual { on: true });
         let s = storage_reduce(&s, &StorageAction::Loaded { storage: fs });
         assert!(s.manual);
+    }
+
+    #[test]
+    fn debug_output_never_holds_the_typed_secret_key() {
+        let typed = StorageAction::SetField {
+            field: StorageField::SecretAccessKey,
+            value: "hunter2".into(),
+        };
+        let shown = format!("{typed:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        let bucket = StorageAction::SetField {
+            field: StorageField::Bucket,
+            value: "my-bucket".into(),
+        };
+        assert!(format!("{bucket:?}").contains("my-bucket"));
     }
 }

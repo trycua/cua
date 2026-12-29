@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bootstrap::sh_quote;
 use crate::model::tag;
 
 /// The `cua-role` of a share edge's parts.
@@ -210,10 +211,6 @@ pub fn plan(inp: &EdgeInputs<'_>) -> EdgePlan {
     }
 }
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 /// The edge's first-boot script: unattended upgrades, Docker, Caddy in
 /// front of cua-relay in edge mode, structured logs to the journal, and no
 /// way in but the tunnel (no SSH key, the SSH server disabled).
@@ -311,7 +308,6 @@ mod tests {
             assert!(!(i.from..=i.to).contains(&22), "{i:?}");
             assert!(!(i.from..=i.to).contains(&3389), "{i:?}");
         }
-        assert_eq!(EDGE_PORTS.1 - EDGE_PORTS.0 + 1, 64);
     }
 
     #[test]

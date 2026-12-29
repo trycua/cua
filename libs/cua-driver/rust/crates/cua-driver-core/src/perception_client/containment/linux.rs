@@ -31,16 +31,14 @@ use std::path::Path;
 
 use cua_driver_contract::VisualParseError;
 
-use super::unix::{apply_resource_limits, base_command, ProcessGroupGuard};
+use super::filesystem::{FilesystemBoundary, ResolvedLaunch};
+use super::unix::{apply_resource_limits, ProcessGroupGuard};
 use super::{
-    containment_error, os_detail, spawn_error, unsupported_error, ContainedChild,
-    ContainmentLimits, FilesystemBoundary,
+    base_command, containment_error, os_detail, spawn_error, unsupported_error, ContainedChild,
+    ContainmentLimits,
 };
 
 pub(super) type Guard = ProcessGroupGuard;
-pub(super) type Process = super::unix::Process;
-pub(super) type WorkerStdin = tokio::process::ChildStdin;
-pub(super) type WorkerStdout = tokio::process::ChildStdout;
 
 const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
 const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
@@ -214,26 +212,24 @@ struct SockFprog {
     filter: *const SockFilter,
 }
 
-pub(super) async fn spawn(
+pub(super) fn spawn(
     executable: &Path,
     args: &[String],
     working_directory: &Path,
-    boundary: &FilesystemBoundary,
     limits: &ContainmentLimits,
 ) -> Result<ContainedChild, VisualParseError> {
+    let launch = ResolvedLaunch::new(executable, args, working_directory, limits)?;
     // Both rulesets are built in the parent so an unsupported kernel or
     // architecture is reported explicitly rather than as an opaque
     // `pre_exec` failure after the point of no return.
-    let ruleset = build_landlock_ruleset(boundary)?;
+    let ruleset = build_landlock_ruleset(&launch.boundary)?;
     let mut filter = build_seccomp_filter()?;
 
-    let mut command = base_command(executable, working_directory);
-    command.args(args).current_dir(working_directory);
-    command.process_group(0);
+    let mut command = base_command(&launch.executable, &launch.working_directory);
+    command.args(&launch.args).process_group(0);
 
     let max_memory_bytes = limits.max_memory_bytes;
-    let max_cpu_seconds = limits.max_cpu_seconds();
-    let max_open_files = limits.max_open_files;
+    let max_cpu_seconds = limits.max_cpu_time.as_secs();
     // Runs between fork and exec. Every call below is a raw syscall, nothing
     // allocates, and both the ruleset descriptor and the filter program were
     // materialized before the fork.
@@ -248,7 +244,7 @@ pub(super) async fn spawn(
             if libc::getppid() != parent {
                 libc::raise(libc::SIGKILL);
             }
-            apply_resource_limits(Some(max_memory_bytes), max_cpu_seconds, max_open_files)?;
+            apply_resource_limits(Some(max_memory_bytes), max_cpu_seconds)?;
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -289,19 +285,12 @@ pub(super) async fn spawn(
         });
     }
 
-    let mut child = command.spawn().map_err(spawn_error)?;
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
+    let child = command.spawn().map_err(spawn_error)?;
     // seccomp denies `fork`, `clone` without `CLONE_THREAD`, `setsid` and
     // `setpgid`, so the worker is provably the only member of its process
     // group and the group is empty once it is reaped.
     let guard = ProcessGroupGuard::new(child.id(), false);
-    Ok(ContainedChild {
-        guard,
-        process: Process::new(child),
-        stdin,
-        stdout,
-    })
+    Ok(ContainedChild { guard, child })
 }
 
 fn landlock_abi() -> Option<u32> {

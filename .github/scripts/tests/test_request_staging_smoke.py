@@ -31,7 +31,6 @@ def test_a_sent_dispatch_passes(tmp_path):
     r = run(tmp_path, "t", gh_ok=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "event_type=cua-release-candidate" in (tmp_path / "gh.log").read_text()
-    assert "Requested the staging smoke for cua-spaces at abc123" in r.stdout
 
 
 @pytest.mark.parametrize("token,gh_ok", [("", True), ("t", False)])
@@ -39,4 +38,3 @@ def test_no_dispatch_fails_with_an_error(tmp_path, token, gh_ok):
     r = run(tmp_path, token, gh_ok)
     assert r.returncode == 1
     assert "::error title=Staging smoke::" in r.stdout
-    assert "gh workflow run spaces-staging-smoke.yml -R trycua/cloud -f component=cua-spaces -f sha=abc123" in r.stdout

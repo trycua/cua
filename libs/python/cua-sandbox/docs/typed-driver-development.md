@@ -33,12 +33,14 @@ Given a sandbox whose image runs cua-spacesd with the envelope extension, the
 proposed usage is:
 
 ```python
-from cua_driver import GetAgentCursorStateInput, GetScreenSizeInput
+from cua_driver import GetAgentCursorStateInput, DesktopMetadata, GetDesktopStateInput
 
 
 async def inspect_guest(sandbox):
     async with sandbox.driver.connect() as driver:
-        size = await driver.get_screen_size(GetScreenSizeInput(session=None))
+        size = await driver.get_desktop_state(GetDesktopStateInput(
+            session=None, screenshot_out_file=None, metadata_only=DesktopMetadata.DISPLAY
+        ))
         session = sandbox.driver.session_name(driver)
         cursor = await driver.get_agent_cursor_state(GetAgentCursorStateInput(session=session))
         return size, cursor

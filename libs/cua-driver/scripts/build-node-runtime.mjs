@@ -22,6 +22,16 @@
  *
  * The patched source remains MPL-2.0 and comes from the exact, pinned
  * uniffi-bindgen-react-native development dependency.
+ *
+ * The pinned Cargo dependency graph for the staged runtime lives alongside this
+ * script in node-runtime-Cargo.lock. Normal builds and --check pass --locked so
+ * Cargo never resolves unpinned crates from crates.io; regenerate the lockfile
+ * with --update-lockfile when updating uniffi-bindgen-react-native or its
+ * runtime dependencies.
+ *
+ * Note: upstream runtimes/napi/Cargo.toml in UBRN 0.31.0-3 omits a `license`
+ * metadata field, while its source headers, runtimes/napi/package.json,
+ * runtimes/core/Cargo.toml, and the upstream LICENSE file all declare MPL-2.0.
  */
 import { spawnSync } from "node:child_process"
 import {
@@ -41,19 +51,76 @@ import { fileURLToPath } from "node:url"
 const scriptDirectory = dirname(fileURLToPath(import.meta.url))
 const driverRoot = resolve(scriptDirectory, "..")
 const typescriptRoot = join(driverRoot, "typescript")
+const lockfileName = "node-runtime-Cargo.lock"
+const lockfilePath = join(scriptDirectory, lockfileName)
+const updateCommand = "node libs/cua-driver/scripts/build-node-runtime.mjs --update-lockfile"
+const usage =
+  "usage: build-node-runtime.mjs (--output <path> [--target <triple>] | --check | --update-lockfile)"
 const upstreamRoot = join(
   typescriptRoot,
   "node_modules",
   "uniffi-bindgen-react-native",
 )
-const outputIndex = process.argv.indexOf("--output")
-if (outputIndex < 0 || !process.argv[outputIndex + 1]) {
-  throw new Error("usage: build-node-runtime.mjs --output <path> [--target <triple>]")
+
+function parseArgs(argv) {
+  let output
+  let target
+  let check = false
+  let updateLockfile = false
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]
+    if (arg === "-h" || arg === "--help") {
+      return { help: true }
+    }
+    if (arg === "--check") {
+      check = true
+      continue
+    }
+    if (arg === "--update-lockfile") {
+      updateLockfile = true
+      continue
+    }
+    if (arg === "--output" || arg === "--target") {
+      const value = argv[index + 1]
+      if (!value || value.startsWith("--")) {
+        throw new Error(`missing ${arg} value\n${usage}`)
+      }
+      if (arg === "--output") {
+        if (output !== undefined) throw new Error(`duplicate --output flag\n${usage}`)
+        output = resolve(value)
+      } else {
+        if (target !== undefined) throw new Error(`duplicate --target flag\n${usage}`)
+        target = value
+      }
+      index += 1
+      continue
+    }
+    throw new Error(`unknown argument: ${arg}\n${usage}`)
+  }
+  if (check && updateLockfile) {
+    throw new Error(`cannot combine --check and --update-lockfile\n${usage}`)
+  }
+  if ((check || updateLockfile) && (output !== undefined || target !== undefined)) {
+    const mode = check ? "--check" : "--update-lockfile"
+    throw new Error(`${mode} does not accept --output or --target\n${usage}`)
+  }
+  if (!check && !updateLockfile && output === undefined) {
+    throw new Error(usage)
+  }
+  return {
+    help: false,
+    mode: check ? "check" : updateLockfile ? "update-lockfile" : "build",
+    output,
+    target,
+  }
 }
-const output = resolve(process.argv[outputIndex + 1])
-const targetIndex = process.argv.indexOf("--target")
-const target = targetIndex < 0 ? undefined : process.argv[targetIndex + 1]
-if (targetIndex >= 0 && !target) throw new Error("missing --target value")
+
+const options = parseArgs(process.argv.slice(2))
+if (options.help) {
+  console.log(usage)
+  process.exit(0)
+}
+const { mode, output, target } = options
 
 function cargoEnvironment() {
   const environment = { ...process.env }
@@ -237,15 +304,31 @@ function patchCallTrampolines(source) {
   )
 }
 
-const temporaryRoot = mkdtempSync(join(tmpdir(), "cua-driver-node-runtime-"))
-try {
-  const runtimeRoot = join(temporaryRoot, "runtime")
+function requireLockfile() {
+  if (!existsSync(lockfilePath)) {
+    throw new Error(
+      `missing pinned Node runtime lockfile ${lockfilePath}; run \`${updateCommand}\``,
+    )
+  }
+}
+
+function runCargo(args, { env = process.env, stdio = "inherit", hint } = {}) {
+  const result = spawnSync("cargo", args, { env, stdio })
+  if (result.error) throw result.error
+  if (result.status !== 0) {
+    const detail = result.signal ? `signal ${result.signal}` : `status ${result.status}`
+    throw new Error(hint ? `cargo exited with ${detail} (${hint})` : `cargo exited with ${detail}`)
+  }
+}
+
+function stageRuntime(runtimeRoot, { applyPatches }) {
   cpSync(join(upstreamRoot, "runtimes", "core"), join(runtimeRoot, "core"), {
     recursive: true,
   })
   cpSync(join(upstreamRoot, "runtimes", "napi"), join(runtimeRoot, "napi"), {
     recursive: true,
   })
+  if (!applyPatches) return
   const registerPath = join(runtimeRoot, "napi", "src", "register", "mod.rs")
   writeFileSync(registerPath, patchRegister(readFileSync(registerPath, "utf8")))
   const callPath = join(runtimeRoot, "napi", "src", "call", "mod.rs")
@@ -257,29 +340,65 @@ try {
     join(scriptDirectory, "node-runtime-trampoline-cache.rs"),
     join(runtimeRoot, "napi", "src", "callback", "cache.rs"),
   )
+}
 
-  const args = ["build", "--release", "--manifest-path", join(runtimeRoot, "napi", "Cargo.toml")]
-  if (target) args.push("--target", target)
-  const result = spawnSync("cargo", args, {
-    env: cargoEnvironment(),
-    stdio: "inherit",
-  })
-  if (result.error) throw result.error
-  if (result.status !== 0) throw new Error(`cargo exited with status ${result.status}`)
+if (mode === "build" || mode === "check") {
+  requireLockfile()
+}
 
-  const targetDirectory = target
-    ? join(runtimeRoot, "napi", "target", target, "release")
-    : join(runtimeRoot, "napi", "target", "release")
-  const candidates = [
-    "libuniffi_runtime_napi.dylib",
-    "libuniffi_runtime_napi.so",
-    "uniffi_runtime_napi.dll",
-  ]
-  const built = candidates.map((name) => join(targetDirectory, name)).find(existsSync)
-  if (!built) throw new Error(`missing built N-API runtime under ${targetDirectory}`)
-  mkdirSync(dirname(output), { recursive: true })
-  copyFileSync(built, output)
-  console.log(`built ${basename(output)} from UBRN ${actualVersion}`)
+const temporaryRoot = mkdtempSync(join(tmpdir(), "cua-driver-node-runtime-"))
+try {
+  const runtimeRoot = join(temporaryRoot, "runtime")
+  const manifestPath = join(runtimeRoot, "napi", "Cargo.toml")
+  const stagedLockfilePath = join(runtimeRoot, "napi", "Cargo.lock")
+
+  if (mode === "update-lockfile") {
+    stageRuntime(runtimeRoot, { applyPatches: false })
+    // Start from the staged manifests alone so any stray upstream lockfile is ignored.
+    rmSync(stagedLockfilePath, { force: true })
+    runCargo(["generate-lockfile", "--manifest-path", manifestPath])
+    if (!existsSync(stagedLockfilePath)) {
+      throw new Error(`cargo did not produce ${stagedLockfilePath}`)
+    }
+    const generated = readFileSync(stagedLockfilePath, "utf8").replaceAll("\r\n", "\n")
+    writeFileSync(lockfilePath, generated, "utf8")
+    console.log(`updated ${lockfileName} for UBRN ${actualVersion}`)
+  } else if (mode === "check") {
+    stageRuntime(runtimeRoot, { applyPatches: false })
+    copyFileSync(lockfilePath, stagedLockfilePath)
+    runCargo(
+      ["metadata", "--locked", "--format-version", "1", "--manifest-path", manifestPath],
+      {
+        stdio: ["ignore", "ignore", "inherit"],
+        hint: `if ${lockfileName} is out of date, run \`${updateCommand}\``,
+      },
+    )
+    console.log(`verified ${lockfileName} matches UBRN ${actualVersion}`)
+  } else {
+    stageRuntime(runtimeRoot, { applyPatches: true })
+    copyFileSync(lockfilePath, stagedLockfilePath)
+
+    const args = ["build", "--release", "--locked", "--manifest-path", manifestPath]
+    if (target) args.push("--target", target)
+    runCargo(args, {
+      env: cargoEnvironment(),
+      hint: `if ${lockfileName} is out of date, run \`${updateCommand}\``,
+    })
+
+    const targetDirectory = target
+      ? join(runtimeRoot, "napi", "target", target, "release")
+      : join(runtimeRoot, "napi", "target", "release")
+    const candidates = [
+      "libuniffi_runtime_napi.dylib",
+      "libuniffi_runtime_napi.so",
+      "uniffi_runtime_napi.dll",
+    ]
+    const built = candidates.map((name) => join(targetDirectory, name)).find(existsSync)
+    if (!built) throw new Error(`missing built N-API runtime under ${targetDirectory}`)
+    mkdirSync(dirname(output), { recursive: true })
+    copyFileSync(built, output)
+    console.log(`built ${basename(output)} from UBRN ${actualVersion}`)
+  }
 } finally {
   rmSync(temporaryRoot, { recursive: true, force: true })
 }

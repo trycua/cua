@@ -60,7 +60,12 @@ async fn the_guest_mount_round_trips_and_detaches() {
         .find(|f| f.name == "volume.mount")
         .expect("volume.mount is reported");
     assert!(f.supported, "{}", f.limitation);
-    let c = cua_spacesd_doctor::checks::volume::mount_round_trip(&client, "t1").await;
+    let c = cua_spacesd_doctor::checks::volume::mount_round_trip(
+        &client,
+        "t1",
+        Duration::from_secs(90),
+    )
+    .await;
     assert_eq!(c.status, Status::Pass, "{}", c.message);
     eprintln!("{}", c.message);
     let s = client

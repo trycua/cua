@@ -65,8 +65,8 @@ async function pickSurface(): Promise<React.ReactElement> {
     document.documentElement.classList.add("is-browser");
   }
   if (hasTauri()) {
-    // Only the portal reaches this point; kick off a background auto-update
-    // check so long-lived installs pick up new releases without user action.
+    // Only the portal reaches this point; check for an update and download it
+    // in the background. The user chooses when to restart into it.
     void import("./native/updater").then(({ checkForUpdateSilently }) => checkForUpdateSilently());
   }
   return <App bridge={createBridge()} />;

@@ -28,6 +28,7 @@ use crate::filesystem::{FilesystemServiceImpl, FsState};
 use crate::http::mcp::McpState;
 use crate::process::{ProcessManager, ProcessServiceImpl};
 use crate::provider::{feature, register_stub, ServiceProvider, DESKTOP_SERVICES};
+use crate::services::agent_runs::AgentRunsServiceImpl;
 use crate::services::diagnose::{DiagnoseState, Diagnoser};
 use crate::services::driver::{DriverServiceImpl, NO_REGISTRY};
 use crate::services::system::SystemServiceImpl;
@@ -44,6 +45,7 @@ pub const RELAY_ATTACH_FEATURE: &str = "relay_attach";
 pub const CORE_SERVICES: &[&str] = &[
     "cua.env.v1.SystemService",
     "cua.env.v1.ProcessService",
+    "cua.env.v1.AgentRunsService",
     "cua.env.v1.FilesystemService",
     "cua.env.v1.DriverService",
     "cua.env.v1.TeleportService",
@@ -233,7 +235,9 @@ impl ServerBuilder {
         core_features.push(feature(crate::process::EXEC_LEDGER_FEATURE, true, ""));
         // `ProcessService.PutService` and the rest: commands kept running.
         core_features.push(feature(crate::process::services::FEATURE, true, ""));
+        let driver = DriverServiceImpl::new(tools.clone(), ctx.clone());
         let system = SystemServiceImpl::new(ctx.clone(), providers.clone(), core_features)
+            .with_driver(driver.clone())
             .with_diagnose(DiagnoseState::new(ctx.clone(), self.diagnoser));
 
         let reflection_v1 = tonic_reflection::server::Builder::configure()
@@ -246,13 +250,14 @@ impl ServerBuilder {
             .expect("valid descriptor set");
 
         let mut routes = tonic::service::Routes::new(system.into_server())
+            .add_service(AgentRunsServiceImpl::new(ctx.clone(), processes.clone()).into_server())
             .add_service(
                 ProcessServiceImpl::new(processes)
                     .with_services(services)
                     .into_server(),
             )
             .add_service(FilesystemServiceImpl::new(fs.clone()).into_server())
-            .add_service(DriverServiceImpl::new(tools.clone()).into_server())
+            .add_service(driver.into_server())
             .add_service(teleport.into_server())
             .add_service(TunnelServiceImpl::new(tunnel.clone()).into_server())
             .add_service(VolumeServiceImpl::new(volume.clone()).into_server())

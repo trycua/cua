@@ -25,22 +25,33 @@ pub struct LinkContext {
 }
 
 /// Link of a share served through `machine_url` (what the relay directory
-/// lists for the machine) for machine `machine_id`.
+/// lists for the machine) for machine `machine_id`. `share_label` is the label
+/// the relay issued to the machine; a relay that predates it sends none and
+/// resolves the first 16 characters of the id.
 ///
 /// - Host mode (`https://<id>.<domain>`): each share gets its own origin,
-///   `https://<s|p><key>-<id prefix>.<domain>/`, so a shared app's root-relative
+///   `https://<s|p><key>-<share label>.<domain>/`, so a shared app's root-relative
 ///   links work and one share's cookies never reach another.
 /// - Path mode (`<relay>/m/<id>`): `<url>/share/<key>/` (and `/share/pub/<key>/`).
-pub fn compose_link(machine_url: &str, machine_id: &str, key: &str, access: Access) -> String {
+pub fn compose_link(
+    machine_url: &str,
+    machine_id: &str,
+    share_label: Option<&str>,
+    key: &str,
+    access: Access,
+) -> String {
     let kind = if access == Access::Public { 'p' } else { 's' };
     if let Ok(u) = url::Url::parse(machine_url)
         && !u.path().trim_matches('/').starts_with("m/")
         && let Some(host) = u.host_str()
         && let Some(domain) = host.strip_prefix(&format!("{machine_id}."))
     {
-        let id_prefix: String = machine_id.chars().take(16).collect();
+        let label = match share_label.filter(|l| !l.is_empty()) {
+            Some(label) => label.to_owned(),
+            None => machine_id.chars().take(16).collect(),
+        };
         let mut out = u.clone();
-        let _ = out.set_host(Some(&format!("{kind}{key}-{id_prefix}.{domain}")));
+        let _ = out.set_host(Some(&format!("{kind}{key}-{label}.{domain}")));
         out.set_path("/");
         return out.to_string();
     }
@@ -116,7 +127,13 @@ impl LinkContext {
 
     /// The link for a share with `key`.
     pub fn link(&self, key: &str, access: Access) -> String {
-        compose_link(&self.machine.url, &self.machine.id, key, access)
+        compose_link(
+            &self.machine.url,
+            &self.machine.id,
+            self.machine.share_label.as_deref(),
+            key,
+            access,
+        )
     }
 
     /// The computer's relay id.
@@ -193,6 +210,7 @@ mod tests {
         let u = compose_link(
             &format!("https://{ID}.m.cua.sh"),
             ID,
+            None,
             "aaaa1111bbbb2222",
             Access::Private,
         );
@@ -201,6 +219,7 @@ mod tests {
         let p = compose_link(
             &format!("https://{ID}.m.cua.sh"),
             ID,
+            None,
             &token,
             Access::Public,
         );
@@ -210,11 +229,43 @@ mod tests {
     }
 
     #[test]
+    fn host_mode_uses_the_label_the_relay_issued() {
+        let link = |id: &str, label: Option<&str>| {
+            compose_link(
+                &format!("https://{id}.m.cua.sh"),
+                id,
+                label,
+                "aaaa1111bbbb2222",
+                Access::Private,
+            )
+        };
+        for id in [ID, "space-0123456789abcdef"] {
+            assert_eq!(
+                link(id, Some("fedcba9876543210")),
+                "https://saaaa1111bbbb2222-fedcba9876543210.m.cua.sh/"
+            );
+        }
+        // A relay that sends no label resolves the start of the id.
+        for none in [None, Some("")] {
+            assert_eq!(
+                link(ID, none),
+                "https://saaaa1111bbbb2222-0123456789abcdef.m.cua.sh/"
+            );
+        }
+        // The directory's answer carries the label; an older one does not.
+        let machine = |v: serde_json::Value| serde_json::from_value::<Machine>(v).unwrap();
+        let new = machine(serde_json::json!({"id": ID, "share_label": "fedcba9876543210"}));
+        assert_eq!(new.share_label.as_deref(), Some("fedcba9876543210"));
+        assert_eq!(machine(serde_json::json!({"id": ID})).share_label, None);
+    }
+
+    #[test]
     fn host_mode_follows_whatever_domain_the_relay_lists() {
         // A self-hosted relay's own domain, and a relay URL with a port.
         let u = compose_link(
             &format!("https://{ID}.m.relay.example.com:8443/"),
             ID,
+            None,
             "aaaa1111bbbb2222",
             Access::Team,
         );
@@ -229,6 +280,7 @@ mod tests {
         let u = compose_link(
             &format!("https://relay.example.com/m/{ID}"),
             ID,
+            None,
             "aaaa",
             Access::Team,
         );
@@ -236,6 +288,7 @@ mod tests {
         let p = compose_link(
             &format!("http://127.0.0.1:8080/m/{ID}"),
             ID,
+            None,
             "tok",
             Access::Public,
         );

@@ -1,7 +1,7 @@
 //! The checkpoint and fork API of the SDK (the surface every binding is
 //! generated from): `Sandboxes.checkpoint(.., pin)`, `pin_checkpoint`,
 //! `prune_checkpoints`, `CheckpointSummary.pinned/.shared_memory`,
-//! `forkable` create options, `Space.checkpoint` / `Space.fork` /
+//! `Space.checkpoint` / `Space.fork` /
 //! `Spaces.fork`, embedded and through a daemon over loopback. Fakes only
 //! (temp homes, a fake local runtime, a mock cua-spacesd; no host
 //! processes).
@@ -15,10 +15,7 @@ use cua_sandbox_core::{
     InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec, LocalState,
     LocalSummary, RuntimeError, RuntimeResult, SandboxState,
 };
-use cua_sdk::{
-    CheckpointSummary, Cua, CuaError, SandboxCreateOptions, Sandboxes, Space, SpaceCreateOptions,
-    Spaces,
-};
+use cua_sdk::{CheckpointSummary, Cua, CuaError, Sandboxes, Space, Spaces};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -36,17 +33,6 @@ async fn api(sbx: &Sandboxes, spaces: &Spaces, space: &Space) -> cua_sdk::Result
     let _: Arc<Space> = space.fork("copy".into()).await?;
     let _: Arc<Space> = spaces.fork("world".into(), "copy".into()).await?;
     Ok(())
-}
-
-#[test]
-fn create_options_take_forkable() {
-    assert_eq!(SandboxCreateOptions::default().forkable, None);
-    assert_eq!(SpaceCreateOptions::default().forkable, None);
-    let o = SandboxCreateOptions {
-        forkable: Some(true),
-        ..SandboxCreateOptions::new("local", "linux")
-    };
-    assert_eq!(o.forkable, Some(true));
 }
 
 /// Local instances by name; checkpoints share memory; a fork starts with

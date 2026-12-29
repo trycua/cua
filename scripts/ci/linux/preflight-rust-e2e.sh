@@ -49,7 +49,7 @@ if [[ -n "${DISPLAY:-}" ]]; then
 fi
 
 if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
-  fail 'no DISPLAY or WAYLAND_DISPLAY; enter the desktop session or use xvfb-run with dbus-run-session'
+  fail 'no DISPLAY or WAYLAND_DISPLAY; enter the desktop session or use scripts/ci/linux/x11-session.sh'
 fi
 
 for tool in ffprobe jq; do

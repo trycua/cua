@@ -133,6 +133,16 @@ async fn create(
             "This sandbox's image has no running sshd, so SSH access cannot be offered (use a PTY: process.create_pty_session)",
         );
     }
+    // The endpoint: loopback listener piped to the guest's sshd.
+    let upstream = match d.backend.forward(&r.identity(), &r.cua_name, 22).await {
+        Ok(a) => a,
+        Err(e) => return backend_error(e),
+    };
+    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     // A one-time key, authorized for the sandbox user.
     let aid = super::api_uuid();
     let dir = d
@@ -183,16 +193,6 @@ async fn create(
             "Authorizing the access key in the sandbox failed",
         );
     }
-    // The endpoint: loopback listener piped to the guest's sshd.
-    let upstream = match d.backend.forward(&r.identity(), &r.cua_name, 22).await {
-        Ok(a) => a,
-        Err(e) => return backend_error(e),
-    };
-    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
-        Ok(l) => l,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let handle = tokio::spawn(async move {
         loop {
             let Ok((mut s, _)) = listener.accept().await else {
@@ -211,7 +211,7 @@ async fn create(
     let acc = Access {
         sandbox_id: r.id.clone(),
         key_id: key.id(),
-        expires_ms: now + minutes * 60_000,
+        expires_ms: crate::state::deadline_in(minutes.saturating_mul(60_000)),
         key_path: key_path.clone(),
         pub_line,
         listener: handle,
@@ -225,7 +225,7 @@ async fn create(
     // Expire it.
     let d2 = d.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(minutes * 60)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(minutes.saturating_mul(60))).await;
         end(&d2, &token).await;
     });
     ok_json(out)

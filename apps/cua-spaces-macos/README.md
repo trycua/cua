@@ -359,7 +359,7 @@ before they are all there.
 
 `--prefix` is resolved first (`..` and symlinks included) and refused when the
 app or `cua-local` would land on, or inside, anything the released Cua Spaces
-owns: `/Applications`, `~/.cua`, `~/.local/bin/cua`, `~/.lume`, `~/Cua Volume`.
+owns: `/Applications`, `~/.cua`, `~/.local/bin/cua-spaces`, `~/.local/bin/cua`, `~/.lume`, `~/Cua Volume`.
 
 The Local build shares nothing with the released app. Every name comes from
 `CuaChannel::Local` (`libs/cua/crates/cua-home/src/channel.rs`):
@@ -368,14 +368,14 @@ The Local build shares nothing with the released app. Every name comes from
 |---|---|---|
 | App | `/Applications/Cua Spaces.app` | `~/Applications/Cua Spaces Local.app` |
 | Bundle id | `com.trycua.spaces.macos` | `com.trycua.spaces.macos.local` |
-| CLI | `~/.local/bin/cua` | `~/.local/bin/cua-local` |
+| CLI | `~/.local/bin/cua-spaces` | `~/.local/bin/cua-local` |
 | Home | `~/.cua` | `~/.cua-local` |
 | Backend | production | staging (`CUA_ENV=prod` opts in) |
 | URL scheme | `cua://` | `cua-local://` |
 | Updates | Sparkle | none |
 
 The script builds the web UI as the release build does (`pnpm install
---ignore-workspace --frozen-lockfile`, `pnpm build` in `apps/cua-spaces-web`;
+--frozen-lockfile`, `pnpm build` in `apps/cua-spaces-web`;
 `--skip-web-build` or `CUA_WEBUI_DIST` use a build that is already there) and
 stops, with a message, when there is none: without it the app says "The new UI
 is not in this build". Then it builds the library, the `cua` CLI and
@@ -388,7 +388,7 @@ It copies the app to a staging folder, signs it, checks the signature, the bundl
 and that there is no update feed, and only then swaps it in. If the copy does
 not verify it puts the previous Local app back. It refuses to replace anything
 at the Local path that is not a Cua Spaces Local bundle, and it never writes to
-`/Applications/Cua Spaces.app`, `~/.local/bin/cua`, `~/.cua` or `~/.lume`.
+`/Applications/Cua Spaces.app`, `~/.local/bin/cua-spaces`, `~/.local/bin/cua`, `~/.cua` or `~/.lume`.
 `cua-local` is a link to the `cua` inside the app; no shell profile is edited,
 so put `~/.local/bin` on your PATH. It names itself in what it prints: its help,
 its hints and its error messages tell you to run `cua-local host setup`, never
@@ -446,9 +446,21 @@ scripts/uninstall-local.sh               # asks first; --yes to skip, --with-lum
 ```
 
 It unregisters the Local helper login item and removes the app, `cua-local`,
-`~/.cua-local`, the Local app support folder and the Local Keychain items
-(`ai.cua.session.local*`). It keeps `~/Cua Volume Local` and the permissions
-macOS granted.
+the Local app support folder, the Local Keychain items
+(`ai.cua.session.local*`) and everything in `~/.cua-local` except the files of
+Cua Volume Local. It resets the permissions macOS granted unless
+`--keep-permissions` is given.
+
+**Your volume's files stay.** They are in `~/.cua-local/volume` (and
+`~/.cua-local/envs/prod/volume` when Local was opted in to production): every
+file, its version history and the changes not uploaded yet. `~/Cua Volume Local`
+only shows them while Local runs, so the uninstaller stops the daemon first,
+which saves pending writes and unmounts that folder. Install Local again to see
+the same files. A volume on S3 needs its keys entered again, since they go with
+the sign-in.
+
+`--delete-volume-data` deletes those files too. It is off by default and
+**cannot be undone**: files, history and changes not uploaded yet are gone.
 
 **The Local bundle id changed.** The first Local builds were
 `com.trycua.spaces.local`; Local is now `com.trycua.spaces.macos.local` (Stable

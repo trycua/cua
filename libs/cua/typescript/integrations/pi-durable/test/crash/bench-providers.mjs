@@ -37,7 +37,8 @@ const time = async (fn) => {
 try {
   await chosen.spaces.ensure(name)
   const spacesd = await chosen.spaces.spacesd(name)
-  const fill = await sh(spacesd, `mkdir -p ${root} && for i in $(seq 1 10); do head -c 4096 /dev/urandom > ${root}/f$i; done`)
+  const writer = { epoch: 1 }
+  const fill = await sh(spacesd, `mkdir -p ${root} && for i in $(seq 1 10); do head -c 4096 /dev/urandom > ${root}/f$i; done`, writer)
   if (fill.code !== 0) throw new Error(fill.stderr)
   const providers = {
     workspace: new WorkspaceSnapshots({ spaces: chosen.spaces, root }),
@@ -54,13 +55,13 @@ try {
     const restore = []
     for (let i = 0; i < N; i++) {
       let id
-      checkpoint.push(await time(async () => (id = await provider.checkpoint(name, `${name}-${label}-${i}`))))
+      checkpoint.push(await time(async () => (id = await provider.checkpoint(name, `${name}-${label}-${i}`, writer))))
       restore.push(
         await time(async () => {
-          await provider.restore(name, id)
+          await provider.restore(name, id, writer)
           chosen.spaces.invalidate(name)
           // Ready for the next command: the Space answers again.
-          const ok = await sh(await chosen.spaces.spacesd(name), "true")
+          const ok = await sh(await chosen.spaces.spacesd(name), "true", writer)
           if (ok.code !== 0) throw new Error("not ready")
         }),
       )

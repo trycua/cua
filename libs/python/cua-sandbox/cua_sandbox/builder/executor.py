@@ -11,8 +11,18 @@ import asyncio
 import base64
 import logging
 import os
+import shlex
 import time
 from typing import Any, Optional
+
+from cua_sandbox._guest_commands import (
+    PowerShellExpression,
+    check_packages,
+    powershell_run,
+    sudo_prefix,
+    write_env,
+)
+from cua_sandbox.builder._downloads import INSTALL_UV_SH
 
 logger = logging.getLogger(__name__)
 
@@ -116,11 +126,24 @@ class LayerExecutor:
         env = await self._client()
         return _output_dict(await env.sh(command, int(t * 1000)))
 
-    async def write_file(self, path: str, content_b64: str, timeout: float | None = None) -> dict:
-        """Upload a file to the guest (chunked, SHA-256 verified)."""
+    async def write_file(
+        self,
+        path: str,
+        content_b64: str,
+        timeout: float | None = None,
+        *,
+        permissions: int | None = None,
+    ) -> dict:
+        """Upload a file to the guest (chunked, SHA-256 verified). It is created
+        with the Unix ``permissions``, or the default ones."""
         env = await self._client()
+        options = None
+        if permissions is not None:
+            from cua_sandbox._sdk import native
+
+            options = native().UploadOptions(permissions=permissions)
         try:
-            await env.upload(path, base64.b64decode(content_b64), None)
+            await env.upload(path, base64.b64decode(content_b64), options)
         except Exception as error:  # noqa: BLE001 - reported like a failed layer
             return {"success": False, "return_code": 1, "error": str(error)}
         return {"success": True, "return_code": 0}
@@ -143,11 +166,9 @@ class LayerExecutor:
             rc = result.get("return_code", result.get("returncode", -1))
             success = result.get("success", rc == 0)
             if not success or rc not in (0, None):
-                logger.error(f"Layer {lt} failed (rc={rc}): {result.get('stderr', '')}")
-                raise RuntimeError(
-                    f"Layer {i + 1} ({lt}) failed with exit code {rc}: "
-                    f"{result.get('stderr', '')}"
-                )
+                detail = result.get("stderr") or result.get("error") or ""
+                logger.error(f"Layer {lt} failed (rc={rc}): {detail}")
+                raise RuntimeError(f"Layer {i + 1} ({lt}) failed with exit code {rc}: {detail}")
             logger.info(f"Layer {lt} completed successfully")
             results.append(result)
         return results
@@ -176,78 +197,59 @@ class LayerExecutor:
         return await self.run_command(cmd)
 
     async def _exec_apt_install(self, layer: dict) -> dict:
-        pkgs = " ".join(layer["packages"])
+        pkgs = shlex.join(check_packages("apt", layer["packages"]))
         return await self.run_command(
             f"sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
             f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {pkgs}"
         )
 
     async def _exec_brew_install(self, layer: dict) -> dict:
-        pkgs = " ".join(layer["packages"])
+        pkgs = shlex.join(check_packages("brew", layer["packages"]))
         return await self.run_command(f"brew install {pkgs}", timeout=900)
 
     async def _exec_choco_install(self, layer: dict) -> dict:
-        pkgs = " ".join(layer["packages"])
-        return await self.run_command(f"choco install -y {pkgs}", timeout=900)
+        pkgs = check_packages("choco", layer["packages"])
+        return await self.run_command(
+            powershell_run(["choco", "install", "-y", *pkgs]), timeout=900
+        )
 
     async def _exec_winget_install(self, layer: dict) -> dict:
-        cmds = []
-        for pkg in layer["packages"]:
-            cmds.append(
-                f"winget install --accept-source-agreements "
-                f"--accept-package-agreements -e --id {pkg}"
-            )
-        combined = " && ".join(cmds)
-        return await self.run_command(combined, timeout=900)
+        install = [
+            "winget",
+            "install",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+            "-e",
+            "--id",
+        ]
+        pkgs = check_packages("winget", layer["packages"])
+        return await self.run_command(
+            powershell_run(*([*install, pkg] for pkg in pkgs)), timeout=900
+        )
 
     async def _exec_uv_install(self, layer: dict) -> dict:
-        pkgs = " ".join(layer["packages"])
+        pkgs = check_packages("uv", layer["packages"])
         if self._is_windows():
+            project = PowerShellExpression("(Join-Path $env:USERPROFILE 'cua-server')")
             return await self.run_command(
-                f"uv add --directory %USERPROFILE%\\cua-server {pkgs}",
-                timeout=600,
+                powershell_run(["uv", "add", "--directory", project, *pkgs]), timeout=600
             )
         # Linux/macOS: install uv if missing, then install packages system-wide
         return await self.run_command(
-            f"command -v uv >/dev/null 2>&1 || "
-            f"(curl -LsSf https://astral.sh/uv/install.sh | sh && "
-            f'export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH") && '
-            f"uv pip install --system {pkgs}",
-            timeout=600,
+            f"{INSTALL_UV_SH}uv pip install --system {shlex.join(pkgs)}", timeout=600
         )
 
     async def _exec_pip_install(self, layer: dict) -> dict:
-        pkgs = " ".join(layer["packages"])
+        pkgs = check_packages("pip", layer["packages"])
         if self._is_windows():
-            return await self.run_command(f"pip install {pkgs}", timeout=600)
-        return await self.run_command(f"pip3 install --break-system-packages {pkgs}", timeout=600)
+            return await self.run_command(powershell_run(["pip", "install", *pkgs]), timeout=600)
+        return await self.run_command(
+            f"pip3 install --break-system-packages {shlex.join(pkgs)}", timeout=600
+        )
 
     async def _exec_env(self, layer: dict) -> dict:
-        import re as _re
-
         variables = layer.get("variables", {})
-        if not variables:
-            return {"success": True, "return_code": 0}
-        if self._is_windows():
-            cmds = [f'setx {k} "{v}"' for k, v in variables.items()]
-            return await self.run_command(" && ".join(cmds))
-        # Validate keys before composing any shell commands
-        for k in variables:
-            if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
-                raise ValueError(f"Unsafe env var name: {k!r}")
-        # Linux/macOS: append to /etc/environment for persistence.
-        # Write each line as a separate printf call so values are treated as
-        # literals — no heredoc expansion, no quote stripping.
-        sudo = "echo lume | sudo -S" if self.os_type == "macos" else "sudo"
-        result: dict = {"success": True, "return_code": 0}
-        for k, v in variables.items():
-            safe_v = v.replace("'", "'\\''")
-            result = await self.run_command(
-                f"printf '%s=%s\\n' '{k}' '{safe_v}' | {sudo} tee -a /etc/environment > /dev/null"
-            )
-            if not result.get("success"):
-                return result
-        return result
+        return await write_env(self, variables.items(), self.os_type, layer=True)
 
     async def _exec_copy(self, layer: dict) -> dict:
         src = layer["src"]
@@ -272,7 +274,7 @@ class LayerExecutor:
         result = await self.write_file(tmp_path, content_b64)
         if not result.get("success", False):
             return {"success": False, "return_code": 1, "error": result.get("error", "")}
-        sudo = "echo lume | sudo -S" if self.os_type == "macos" else "sudo"
+        sudo = sudo_prefix(self.os_type)
         dst_dir = posixpath.dirname(dst)
         if dst_dir and dst_dir != "/":
             await self.run_command(f"{sudo} mkdir -p {_sh_quote(dst_dir)}")
@@ -312,8 +314,12 @@ class LayerExecutor:
             remote_path = f"/data/local/tmp/{os.path.basename(apk_path)}"
             with open(apk_path, "rb") as f:
                 content_b64 = base64.b64encode(f.read()).decode()
-            await self.write_file(remote_path, content_b64)
-            r = await self.run_command(f"pm install -r {remote_path}", timeout=120)
+            r = await self.write_file(remote_path, content_b64)
+            if not r.get("success", False):
+                return r
+            r = await self.run_command(f"pm install -r {shlex.quote(remote_path)}", timeout=120)
+            if not r.get("success", False):
+                return r
             results.append(r)
         return results[-1] if results else {"success": True, "return_code": 0}
 

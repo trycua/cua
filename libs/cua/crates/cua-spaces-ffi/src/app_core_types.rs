@@ -3773,7 +3773,7 @@ pub struct AppWizardState {
     pub resource_edit: Option<AppResourceEdit>,
 }
 
-/// An input to the wizard.
+/// An input to the wizard. `Debug` never prints the token.
 pub type AppWizardAction = core::wizard::WizardAction;
 #[uniffi::remote(Enum)]
 pub enum AppWizardAction {
@@ -5587,7 +5587,7 @@ pub struct KvPassphraseCheck {
     pub hint: Option<String>,
 }
 
-/// What a command returned.
+/// What a command returned. `Debug` never prints the recovery key.
 pub type KvOutcome = core::keyvault::client::KvOutcome;
 #[uniffi::remote(Enum)]
 pub enum KvOutcome {
@@ -5798,7 +5798,7 @@ pub struct AppStorageState {
     pub seen: Option<String>,
 }
 
-/// An input to the section.
+/// An input to the section. `Debug` never prints the secret key.
 pub type AppStorageAction = core::drive_settings::StorageAction;
 #[uniffi::remote(Enum)]
 pub enum AppStorageAction {
@@ -8866,8 +8866,8 @@ pub struct AppApproveSheetState {
     pub busy: bool,
     /// The last failure.
     pub error: Option<String>,
-    /// The last code the relay saw expired: offers approving the waiting
-    /// device of this name by id instead (see [`code_expired_fallback`]).
+    /// The last code the relay saw expired: offers approving this
+    /// waiting device by id instead (see [`code_expired_fallback`]).
     /// Typing a new code clears it.
     pub code_expired: bool,
 }
@@ -10474,7 +10474,7 @@ pub struct AppMachinePageRow {
     pub online: bool,
     /// `macos`, `linux`, `windows`, or empty when unknown.
     pub os: String,
-    /// `local` (this machine) or `relay`.
+    /// `local` (this machine), `relay`, or `direct`.
     pub via: String,
     /// The machine this app runs on.
     pub current: bool,

@@ -8,11 +8,13 @@
 //!
 //! Safety contract every implementation keeps:
 //!
-//! - [`CloudApi::provision`] tags every resource it creates with
-//!   [`crate::ProvisionSpec::tags`] in the create call itself (never after),
-//!   and creates nothing else: no IAM users or keys, no change to an
-//!   existing network, security group or firewall (it may create one
-//!   dedicated, tagged, outbound-only group or rule and reuse it).
+//! - [`CloudApi::provision`] tags each created machine (and its attached
+//!   per-instance resources where the provider tags them, such as AWS root EBS
+//!   volumes) with [`crate::ProvisionSpec::tags`] in the create call itself
+//!   (never after), and creates nothing else: no IAM users or keys, no change
+//!   to an existing network, security group or firewall (shared, reused
+//!   infrastructure such as a security group, firewall or VPC carries Cua's
+//!   ownership tags from [`crate::model::tags`] instead).
 //! - [`CloudApi::delete`], [`CloudApi::stop`] and [`CloudApi::start`] read
 //!   the resource's current tags first and refuse unless
 //!   [`crate::model::is_ours`] holds for the owner they are given.
@@ -194,9 +196,12 @@ pub trait CloudApi: Send + Sync + 'static {
     /// Checks `conn` without creating anything.
     async fn test(&self, conn: &Connection) -> Tested;
 
-    /// Creates what one sandbox needs, tagged with `spec.tags`, and returns
-    /// every resource it created (the instance or sandbox first). A
-    /// failure leaves nothing behind that it could delete.
+    /// Creates what one sandbox or host needs, tagging its per-instance
+    /// resources (where supported, such as an AWS instance and root volume)
+    /// with `spec.tags` and any newly created shared infrastructure with
+    /// [`crate::model::tags`], and returns every resource it created (the
+    /// instance or sandbox first). A failure leaves nothing behind that it
+    /// could delete.
     async fn provision(&self, conn: &Connection, spec: &ProvisionSpec) -> Result<Vec<Resource>>;
 
     /// The resource's current state (`pending`, `running`, `stopping`,
@@ -257,10 +262,7 @@ pub(crate) fn retry_backoff(n: u32) -> Option<std::time::Duration> {
 /// Whether an HTTP answer is worth a retry: 429 and 503 always (the cloud
 /// did not act on the call), 500, 502 and 504 only for reads and deletes
 /// (a create that may have happened is never repeated).
-#[cfg_attr(
-    not(any(feature = "gcp", feature = "azure", feature = "modal")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "gcp", feature = "azure")), allow(dead_code))]
 pub(crate) fn retryable_status(status: u16, idempotent: bool) -> bool {
     matches!(status, 429 | 503) || (idempotent && matches!(status, 500 | 502 | 504))
 }

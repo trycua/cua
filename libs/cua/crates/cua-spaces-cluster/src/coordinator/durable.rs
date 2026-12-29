@@ -484,6 +484,23 @@ pub(crate) fn remove_named(c: &Connection, name: &str) -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Whether `spaces` (reported by the copy's host) still includes `row`'s copy.
+/// Relay-backed copies are matched by `relay_machine` when reported so a
+/// sanitized local Space name cannot trigger a spurious re-create if a
+/// placement fell back to the unsanitized request name.
+fn host_has_copy(row: &Row, spaces: &[cua_proto::env::v1::HostSpace]) -> bool {
+    if let Some(relay) = row.id.strip_prefix("relay:").filter(|s| !s.is_empty()) {
+        return spaces.iter().any(|s| {
+            if !s.relay_machine.is_empty() {
+                s.relay_machine == relay
+            } else {
+                !row.local_space.is_empty() && s.local_space == row.local_space
+            }
+        });
+    }
+    !row.local_space.is_empty() && spaces.iter().any(|s| s.local_space == row.local_space)
+}
+
 /// How often a running durable Space's host is asked whether it still has
 /// it.
 const CHECK_EVERY: Duration = Duration::from_secs(15);
@@ -585,13 +602,20 @@ impl Coordinator {
         if !place {
             return Ok(row.view());
         }
-        let row = self.durable_place(row, false).await?;
+        let row = self.durable_place(row, false, true).await?;
         Ok(row.view())
     }
 
-    /// Places `row` on a host (another one than its current when
-    /// `elsewhere`), as the next generation.
-    async fn durable_place(&self, mut row: Row, elsewhere: bool) -> Result<Row, CoordError> {
+    /// Places `row` on a host (preferring another one than its current when
+    /// `elsewhere`; when `allow_same` is true and no other host can take it,
+    /// falls back to the full pool so a single-host pool cannot stay stranded
+    /// in `pending`), as the next generation.
+    async fn durable_place(
+        &self,
+        mut row: Row,
+        elsewhere: bool,
+        allow_same: bool,
+    ) -> Result<Row, CoordError> {
         let exclude: Vec<String> = if elsewhere && !row.node.is_empty() {
             vec![row.node.clone()]
         } else {
@@ -611,7 +635,14 @@ impl Coordinator {
             durable: true,
             arch: row.spec.arch.clone(),
         };
-        match self.place_space_excluding(req, &exclude).await {
+        let placed = match self.place_space_excluding(req.clone(), &exclude).await {
+            Ok(p) => Ok(p),
+            Err(CoordError::Unavailable(_)) if !exclude.is_empty() && allow_same => {
+                self.place_space_excluding(req, &[]).await
+            }
+            Err(e) => Err(e),
+        };
+        match placed {
             Ok(p) => {
                 let from = row.node.clone();
                 row.node = p.node.clone();
@@ -759,10 +790,10 @@ impl Coordinator {
         }
         if let Some((Health::Up, link)) = self.node_way(&row.node)
             && let Ok(host) = link.host().await
-            && !host.spaces.iter().any(|s| s.local_space == row.local_space)
+            && !host_has_copy(&row, &host.spaces)
         {
             tracing::warn!(space = %name, node = %row.node, "durable Space is gone from its host: creating it again");
-            let _ = self.durable_place(row, false).await;
+            let _ = self.durable_place(row, false, true).await;
         }
     }
 
@@ -868,8 +899,11 @@ impl Coordinator {
             .durable_load(name)
             .await?
             .ok_or_else(|| CoordError::NotFound(format!("no durable Space {name}")))?;
-        if !r.local_space.is_empty() {
-            r.stale.push((r.node.clone(), r.copy_ref()));
+        if !r.local_space.is_empty() || r.id.strip_prefix("relay:").is_some_and(|s| !s.is_empty()) {
+            let entry = (r.node.clone(), r.copy_ref());
+            if !r.stale.contains(&entry) {
+                r.stale.push(entry);
+            }
         }
         r.state = state::DELETED.into();
         r.holder.clear();
@@ -952,7 +986,11 @@ impl Coordinator {
                     }
                     state::PENDING => {
                         let elsewhere = row.generation > 0;
-                        let _ = self.durable_place(row, elsewhere).await;
+                        let allow_same = !row.stale.iter().any(|(n, _)| n == &row.node);
+                        // `durable_clean` already ran above; prefer another
+                        // host first, then allow the previous host back only
+                        // once no uncleaned stale copy remains on it.
+                        let _ = self.durable_place(row, elsewhere, allow_same).await;
                     }
                     _ => {
                         let way = self.node_way(&row.node);
@@ -961,7 +999,9 @@ impl Coordinator {
                             tracing::warn!(space = %name, node = %row.node, "durable Space's host is down: creating it again elsewhere");
                             let mut r = row;
                             r.stale.push((r.node.clone(), r.copy_ref()));
-                            let _ = self.durable_place(r, true).await;
+                            // Keep the old host excluded on this tick so a
+                            // concurrent recovery runs `durable_clean` first.
+                            let _ = self.durable_place(r, true, false).await;
                             continue;
                         }
                         // A setup a restart interrupted runs again.
@@ -974,10 +1014,10 @@ impl Coordinator {
                         checked.insert(name.clone(), now);
                         if let Some((Health::Up, link)) = way
                             && let Ok(host) = link.host().await
-                            && !host.spaces.iter().any(|s| s.local_space == row.local_space)
+                            && !host_has_copy(&row, &host.spaces)
                         {
                             tracing::warn!(space = %name, node = %row.node, "durable Space is gone from its host: creating it again");
-                            let _ = self.durable_place(row, false).await;
+                            let _ = self.durable_place(row, false, true).await;
                         }
                     }
                 }
@@ -1031,5 +1071,41 @@ mod tests {
         assert_eq!(back, r);
         assert_eq!(back.view().setup, "failed");
         assert_eq!(back.connection().setup_note, "exit 2");
+    }
+
+    #[test]
+    fn host_has_copy_matches_relay_machine_even_when_local_name_was_sanitized() {
+        use cua_proto::env::v1::HostSpace;
+        let row = Row {
+            id: "relay:space-abc".into(),
+            local_space: "local:build-01.mac-1a2b".into(),
+            ..Default::default()
+        };
+        let sanitized = HostSpace {
+            relay_machine: "space-abc".into(),
+            local_space: "local:build-01-mac-1a2b".into(),
+            ..Default::default()
+        };
+        let different_relay = HostSpace {
+            relay_machine: "space-def".into(),
+            local_space: "local:build-01.mac-1a2b".into(),
+            ..Default::default()
+        };
+        assert!(host_has_copy(&row, &[sanitized]));
+        assert!(!host_has_copy(&row, &[different_relay]));
+
+        let direct = Row {
+            id: "direct:127.0.0.1:40001".into(),
+            local_space: "local:research-1a2b".into(),
+            ..Default::default()
+        };
+        assert!(host_has_copy(
+            &direct,
+            &[HostSpace {
+                local_space: "local:research-1a2b".into(),
+                ..Default::default()
+            }]
+        ));
+        assert!(!host_has_copy(&direct, &[]));
     }
 }

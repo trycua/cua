@@ -214,6 +214,7 @@ async fn running_claimed_space_checkpoints_and_forks() {
                 &ClaimIdentity {
                     token: Some(token.clone()),
                     hostname: None,
+                    create_id: None,
                 },
             )
             .await

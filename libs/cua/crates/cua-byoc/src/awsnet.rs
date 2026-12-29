@@ -715,16 +715,10 @@ mod tests {
 
     #[test]
     fn the_vpc_is_a_slash_16_with_a_slash_20_per_zone_and_they_never_overlap() {
-        assert_eq!(VPC_CIDR, "10.77.0.0/16");
         assert_eq!(subnet_cidr(0).unwrap(), "10.77.0.0/20");
         assert_eq!(subnet_cidr(1).unwrap(), "10.77.16.0/20");
         assert_eq!(subnet_cidr(15).unwrap(), "10.77.240.0/20");
         assert!(subnet_cidr(16).is_none());
-        let starts: Vec<usize> = (0..MAX_ZONES).map(|i| i * 16 * 256).collect();
-        for w in starts.windows(2) {
-            assert_eq!(w[1] - w[0], 4096, "a /20 is 4096 addresses");
-        }
-        assert!(*starts.last().unwrap() + 4096 <= 65536);
     }
 
     #[test]

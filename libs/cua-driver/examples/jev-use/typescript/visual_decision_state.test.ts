@@ -65,7 +65,7 @@ function replayClient(recorded: RecordedStep[]) {
 test('visual fixture exposes Submit only as text and as one visual region', () => {
   for (const snapshot of [BEFORE, AFTER]) {
     assert.equal(
-      (snapshot.refs ?? []).some((ref) => ref.role === 'button'),
+      (snapshot.controls ?? []).some((ref) => ref.role === 'button'),
       false
     );
     assert.ok((snapshot.outline ?? '').includes('statictext "Submit"'));
@@ -118,18 +118,18 @@ test('pre-fix step-one state contradicted the outline', () => {
   assert.ok(criteria.reobserve.includes('still pending'));
 });
 
-test('page-structure fixture types then submits with browser_click', () => {
+test('page-structure fixture types then submits with browser_cdp', () => {
   const first = buildCandidates(PAGE.snapshots.before_typing, PAGE.token);
   assert.equal(chooseMock(first).choice, 'type-verification-value');
   const second = buildCandidates(PAGE.snapshots.after_typing, PAGE.token);
   const choice = validateChoice(chooseMock(second).choice!, second);
-  assert.deepEqual([choice.id, choice.tool], ['submit-form', 'browser_click']);
+  assert.deepEqual([choice.id, choice.tool], ['submit-form', 'browser_cdp']);
 });
 
 test('visual fixture types then submits with a capture-bound click', () => {
   const first = buildCandidates(BEFORE, TOKEN, undefined, true);
   const typed = validateChoice(chooseMock(first).choice!, first);
-  assert.deepEqual([typed.id, typed.tool], ['type-verification-value', 'browser_type']);
+  assert.deepEqual([typed.id, typed.tool], ['type-verification-value', 'browser_cdp']);
 
   // After typing the page structure offers no action, so the runner parses.
   assert.equal(hasExecutableCandidate(buildCandidates(AFTER, TOKEN, undefined, true)), false);

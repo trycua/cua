@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import * as path from 'node:path';
 import test from 'node:test';
-import { readFileFromPath, readFiles } from 'next-validate-link';
+import { readFileFromPath } from 'next-validate-link';
 import { buildScannedUrls, checkLinks, pathToUrl } from './check-links';
 
 const fixtures = path.join(__dirname, 'fixtures/link-checks');
@@ -83,23 +83,4 @@ test('preserves root-page fragments rather than replacing them with an unchecked
     results[0].errors.map(({ url, reason }) => [url, reason]),
     [['/#missing', 'invalid-fragment']]
   );
-});
-
-test('the four repaired source links validate against their current destinations', async () => {
-  const files = await readFiles(path.join(docs, 'content/docs/**/*.mdx'), { pathToUrl });
-  const scanned = await buildScannedUrls(files);
-  const referringPages = files.filter((file) =>
-    [
-      '/lume/concepts/how-lume-works',
-      '/cua-driver/concepts/how-cua-driver-works',
-    ].includes(file.url!)
-  );
-  assert.equal(referringPages.length, 2);
-  assert.deepEqual(await checkLinks(referringPages, scanned), []);
-  for (const file of referringPages) {
-    assert.doesNotMatch(
-      file.content,
-      /cli-reference#set\)|limits#native-wayland-apps-cant-receive-synthetic-keystrokes\)/
-    );
-  }
 });

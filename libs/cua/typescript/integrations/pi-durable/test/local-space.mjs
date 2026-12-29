@@ -9,8 +9,9 @@
 // - the exec ledger: a command with a request id is claimed atomically
 //   (mkdir) and runs detached with its output and exit code in files, so a
 //   later spawn with the same id replays or reattaches;
-// - the fencing epoch: a spawn with a lower epoch is refused, AdvanceEpoch
-//   raises it and kills older-epoch commands;
+// - the fencing epoch: epoch 0 is unfenced, a spawn with a lower non-zero
+//   epoch is refused, and AdvanceEpoch raises it and kills older non-zero-epoch
+//   commands;
 // - GetExecRecord, SignalProcess, upload and download.
 //
 // It is not isolated: commands run as this user. Tests point `cwd` at a
@@ -128,7 +129,8 @@ export class LocalSpacesd {
   async spawn(command) {
     this.spawned.push(command)
     const current = this.epoch()
-    if (command.epoch !== undefined && Number(command.epoch) < current) {
+    const epoch = Number(command.epoch ?? 0)
+    if (epoch > 0 && epoch < current) {
       throw new Error(`epoch ${command.epoch} is older than the Space's current epoch ${current}`)
     }
     const key = command.requestId ?? `anon-${randomUUID()}`
@@ -246,13 +248,15 @@ export class LocalSpacesd {
       return JSON.stringify({ record, epoch })
     }
     if (method === "ProcessService/AdvanceEpoch") {
-      const target = Number(request.epoch)
-      if (target < this.epoch()) throw new Error(`epoch ${target} is older than the Space's current epoch ${this.epoch()}`)
+      const target = Number(request.epoch ?? 0)
+      const current = this.epoch()
+      if (target === 0 || target === current) return JSON.stringify({ epoch: String(current), killed: 0 })
+      if (target < current) throw new Error(`epoch ${target} is older than the Space's current epoch ${current}`)
       writeFileSync(join(this.stateDir, "epoch.tmp"), String(target))
       renameSync(join(this.stateDir, "epoch.tmp"), join(this.stateDir, "epoch"))
       let killed = 0
       for (const entry of this.#entries()) {
-        if (!entry.exited && entry.pid && alive(entry.pid) && entry.meta.epoch < target) {
+        if (!entry.exited && entry.pid && alive(entry.pid) && entry.meta.epoch > 0 && entry.meta.epoch < target) {
           try {
             process.kill(-entry.pid, "SIGKILL")
             killed++

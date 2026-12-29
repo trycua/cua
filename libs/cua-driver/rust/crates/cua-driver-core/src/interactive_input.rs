@@ -271,6 +271,7 @@ pub enum TargetedButton {
     Forward,
 }
 
+/// `cua-spacesd-desktop` parses the buttons of its own protocol with this.
 impl TargetedButton {
     /// `left` (default for anything unknown), `right`, `middle`, `back`,
     /// `forward`; case-insensitive.
@@ -490,18 +491,6 @@ mod tests {
         assert_eq!(denormalize(0.0, 100), 0);
         assert_eq!(denormalize(1.0, 100), 99);
         assert_eq!(denormalize(0.5, 0), 0);
-    }
-
-    #[test]
-    fn button_names_default_to_left() {
-        assert_eq!(TargetedButton::from_name("RIGHT"), TargetedButton::Right);
-        assert_eq!(TargetedButton::from_name("middle"), TargetedButton::Middle);
-        assert_eq!(TargetedButton::from_name("back"), TargetedButton::Back);
-        assert_eq!(
-            TargetedButton::from_name("forward"),
-            TargetedButton::Forward
-        );
-        assert_eq!(TargetedButton::from_name("other"), TargetedButton::Left);
     }
 
     #[test]

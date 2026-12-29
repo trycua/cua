@@ -18,14 +18,15 @@ name: "CD: Cua Perception release"
 #   4. candidate: the existing reviewed candidate workflow re-verifies the input
 #      at the exact tag, executes the worker release gates, packages, and signs
 #      each catalog in the cua-perception-candidate-signing environment.
-#   5. verify: on each target, install the published Cua Driver with its
-#      canonical installer and prove inspect, install, self-test, a real parse,
-#      and remove against the signed catalog.
+#   5. verify: on each target, check the signed catalog against the trust root,
+#      then install the published Cua Driver with its canonical installer and
+#      prove install, a real parse, and remove with the exact signed archive.
 #   6. release: publish the verified catalogs, archives, SBOMs, and provenance
 #      as the `cua-perception-vX.Y.Z` GitHub release, never marked Latest.
 #
-# Pull requests that change this pipeline run steps 1-3 plus an unsigned
-# package and developer-only install check. They never sign or publish.
+# Pull requests that change this pipeline run steps 1-3, then install and parse
+# the unsigned package with a Driver built from the same commit. They never sign
+# or publish.
 
 on:
   push:
@@ -207,15 +208,18 @@ jobs:
             target: x86_64-unknown-linux-gnu
             input_artifact: cua-perception-input-linux-x86_64
             worker: cua-perception
+            driver: cua-driver
           # Match the production Driver build and hosted desktop E2E image.
           - runner: macos-26
             target: aarch64-apple-darwin
             input_artifact: cua-perception-input-macos-aarch64
             worker: cua-perception
+            driver: cua-driver
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             input_artifact: cua-perception-input-windows-x86_64
             worker: cua-perception.exe
+            driver: cua-driver.exe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -225,7 +229,9 @@ jobs:
           ref: ${{ needs.resolve.outputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
@@ -312,52 +318,30 @@ jobs:
             --expires-unix "$EXPIRES_UNIX"
           python .github/scripts/perception_release.py \
             verify-checksums perception-candidate/checksums.txt
-      - name: Install the published Cua Driver (macOS and Linux)
-        if: needs.resolve.outputs.publish != 'true' && runner.os != 'Windows'
+      - name: Install Cua Driver build dependencies
+        if: needs.resolve.outputs.publish != 'true' && runner.os == 'Linux'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev
+      - name: Build the Cua Driver under review
+        if: needs.resolve.outputs.publish != 'true'
         shell: bash
-        env:
-          CUA_DRIVER_RS_HOME: ${{ runner.temp }}/cua-driver-installer-home
-          CUA_DRIVER_RS_INSTALL_DIR: ${{ runner.temp }}/cua-driver-bin
-          CUA_DRIVER_RS_NO_MODIFY_PATH: "1"
-          CUA_DRIVER_RS_TELEMETRY_ENABLED: "false"
-          CUA_TELEMETRY_ENABLED: "false"
         run: |
           set -euo pipefail
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
-          fi
-          bash libs/cua-driver/scripts/install.sh --no-modify-path
-          echo "CUA_DRIVER_BINARY=$CUA_DRIVER_RS_INSTALL_DIR/cua-driver" >> "$GITHUB_ENV"
-      - name: Install the published Cua Driver (Windows)
-        if: needs.resolve.outputs.publish != 'true' && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $root = Join-Path $env:RUNNER_TEMP "cua-driver-installer"
-          $env:CUA_DRIVER_RS_HOME = Join-Path $root "home"
-          $env:CUA_DRIVER_RS_INSTALL_DIR = Join-Path $root "bin"
-          $env:CUA_DRIVER_RS_TELEMETRY_ENABLED = "false"
-          & ./libs/cua-driver/scripts/install.ps1 -NoAutoStart -NoPathUpdate
-          $binary = Join-Path $env:CUA_DRIVER_RS_INSTALL_DIR "cua-driver.exe"
-          if (-not (Test-Path -LiteralPath $binary)) { throw "installer did not create $binary" }
-          # The installer can leave a nonzero $LASTEXITCODE from an optional
-          # probe; the step result must reflect the installed binary instead.
-          & $binary --version
-          if ($LASTEXITCODE -ne 0) { throw "installed binary exited with $LASTEXITCODE" }
-          "CUA_DRIVER_BINARY=$binary" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          exit 0
-      - name: Developer-only install check of the unsigned package
+          cargo build --manifest-path libs/cua-driver/rust/Cargo.toml -p cua-driver --locked
+      - name: Install, parse, and remove the unsigned package
         if: needs.resolve.outputs.publish != 'true'
         shell: bash
         env:
+          DRIVER: ${{ matrix.driver }}
           SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
           python .github/scripts/perception_release_install_check.py \
-            --driver "$CUA_DRIVER_BINARY" \
+            --driver "libs/cua-driver/rust/target/debug/$DRIVER" \
             --unsigned-archive "perception-candidate/cua-perception-$VERSION-$TARGET.tar.gz" \
             --version "$VERSION" \
             --target "$TARGET" \
@@ -481,6 +465,11 @@ jobs:
           }
           console.log(`verified ${payload.archive} for ${payload.target} (catalog ${payload.catalog_version})`);
           JS
+      - name: Install Cua Driver desktop libraries
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
       - name: Install the published Cua Driver (macOS and Linux)
         if: runner.os != 'Windows'
         shell: bash
@@ -492,11 +481,6 @@ jobs:
           CUA_TELEMETRY_ENABLED: "false"
         run: |
           set -euo pipefail
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
-          fi
           bash libs/cua-driver/scripts/install.sh --no-modify-path
           echo "CUA_DRIVER_BINARY=$CUA_DRIVER_RS_INSTALL_DIR/cua-driver" >> "$GITHUB_ENV"
       - name: Install the published Cua Driver (Windows)
@@ -516,7 +500,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "installed binary exited with $LASTEXITCODE" }
           "CUA_DRIVER_BINARY=$binary" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           exit 0
-      - name: Inspect, install, self-test, parse, and remove with the published Driver
+      - name: Install, parse, and remove with the published Driver
         shell: bash
         env:
           SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
@@ -604,10 +588,10 @@ jobs:
             [[ "$(jq -r .payload.target "$DIR/signed-catalog.json")" == "$TARGET" ]]
             [[ "$(jq -r .payload.corresponding_source_revision "$DIR/signed-catalog.json")" == "$SOURCE_SHA" ]]
             jq -e --arg target "$TARGET" --arg version "$VERSION" \
-              '.target == $target and .extension_version == $version and .trust == "publisher-verified"' \
+              --arg archive "$(jq -r .payload.archive_sha256 "$DIR/signed-catalog.json")" \
+              '.target == $target and .extension_version == $version and .archive_sha256 == $archive' \
               "evidence/install-check-$TARGET.json" >/dev/null
-            # The Driver resolves the archive beside the catalog, so the
-            # archive keeps its signed name and the catalog gets a unique one.
+            # `cua-driver perception install` downloads both by these names.
             cp "$DIR/$ARCHIVE" "release-upload/$ARCHIVE"
             cp "$DIR/signed-catalog.json" "release-upload/$BASE.catalog.json"
             cp "$DIR/sbom.spdx.json" "release-upload/$BASE.sbom.spdx.json"
@@ -634,21 +618,14 @@ jobs:
 
           ## Install
 
-          Cua Perception is an optional, separately licensed extension for Cua Driver. Download the catalog and the archive for your platform into the same directory, then inspect before installing:
-
-          | Platform | Catalog | Archive |
-          | --- | --- | --- |
-          | macOS arm64 | \`cua-perception-$VERSION-aarch64-apple-darwin.catalog.json\` | \`cua-perception-$VERSION-aarch64-apple-darwin.tar.gz\` |
-          | Linux x64 | \`cua-perception-$VERSION-x86_64-unknown-linux-gnu.catalog.json\` | \`cua-perception-$VERSION-x86_64-unknown-linux-gnu.tar.gz\` |
-          | Windows x64 | \`cua-perception-$VERSION-x86_64-pc-windows-msvc.catalog.json\` | \`cua-perception-$VERSION-x86_64-pc-windows-msvc.tar.gz\` |
+          Cua Perception is the optional, separately licensed visual parser for Cua Driver. Cua Driver downloads the archive for your platform (macOS arm64, Linux x64, or Windows x64), checks the \`cua\` publisher signature and the archive digest, and installs it:
 
           \`\`\`bash
-          cua-driver extension inspect cua-perception --catalog cua-perception-$VERSION-<target>.catalog.json
-          cua-driver extension install cua-perception --catalog cua-perception-$VERSION-<target>.catalog.json
-          cua-driver extension status cua-perception --self-test
+          cua-driver perception install $VERSION
+          cua-driver perception status
           \`\`\`
 
-          Each catalog is signed with the \`cua\` publisher key pinned in Cua Driver. The release gate installed, self-tested, and parsed with every catalog using $DRIVER_VERSION from the canonical installer. Source: \`$SOURCE_SHA\`.
+          The release gate installed and parsed with every archive using $DRIVER_VERSION from the canonical installer. Source: \`$SOURCE_SHA\`.
 
           The archive bundles the OmniParser detector (AGPL-3.0-only) and its corresponding source; see the included notices and \`libs/cua-driver/docs/perception-third-party-notices.md\`.
           EOF

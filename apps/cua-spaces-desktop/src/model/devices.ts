@@ -81,6 +81,8 @@ export class DevicesModel {
    * page only when what it shows differs). An open detail follows an approval this way. */
   onChange: (() => void) | null = null;
   private refreshing: Promise<void> | null = null;
+  /** Moves on with the account: an answer read for an earlier one is dropped. */
+  private generation = 0;
 
   constructor(
     private readonly native: Native,
@@ -126,6 +128,17 @@ export class DevicesModel {
     return out;
   }
 
+  /** The account changed (signed in, out, or another one): forget what was read for the last one. */
+  reset(signedIn: boolean): void {
+    this.generation += 1;
+    this.signedIn = signedIn;
+    this.snapshot = null;
+    this.refreshedAt = null;
+    this.pendingCode = null;
+    this.error = null;
+    this.refreshing = null;
+  }
+
   /** Reads the relay again when the last answer is older than `maxAgeMs`. */
   async refreshIfStale(maxAgeMs = 30_000): Promise<void> {
     if (this.refreshedAt !== null && this.clock() - this.refreshedAt < maxAgeMs) return;
@@ -134,11 +147,20 @@ export class DevicesModel {
 
   /** Reads the relay; announces devices newly asking for approval. One read at a time. */
   refresh(): Promise<void> {
-    this.refreshing ??= this.read().finally(() => {
+    if (this.refreshing) return this.refreshing;
+    const reading = this.read().finally(() => {
+      if (this.refreshing !== reading) return;
       this.refreshing = null;
       this.onChange?.();
     });
-    return this.refreshing;
+    this.refreshing = reading;
+    return reading;
+  }
+
+  /** Reads the relay after a change here: a read already on its way may predate the change. */
+  private async reread(): Promise<void> {
+    await this.refreshing;
+    await this.refresh();
   }
 
   private async read(): Promise<void> {
@@ -147,11 +169,15 @@ export class DevicesModel {
       this.snapshot = null;
       return;
     }
+    const generation = this.generation;
     try {
-      this.snapshot = await devices.snapshot(50);
+      const snapshot = await devices.snapshot(50);
+      if (generation !== this.generation) return;
+      this.snapshot = snapshot;
       this.refreshedAt = this.clock();
       this.error = null;
     } catch (error) {
+      if (generation !== this.generation) return;
       this.error = words(error);
       return;
     }
@@ -174,17 +200,23 @@ export class DevicesModel {
 
   /** Registers this machine: enrolled at once, or the code another device approves. */
   async enroll(): Promise<{ enrolled: boolean; code: string | null }> {
+    const generation = this.generation;
     const r = await this.relay().enroll();
-    this.pendingCode = r.enrolled ? null : (r.code ?? null);
-    this.onChange?.();
+    if (generation === this.generation) {
+      this.pendingCode = r.enrolled ? null : (r.code ?? null);
+      this.onChange?.();
+    }
     return { enrolled: r.enrolled, code: r.code ?? null };
   }
 
   /** Whether an enrolled device approved this one yet. */
   async checkEnrolled(): Promise<boolean> {
+    const generation = this.generation;
     const ok = await this.relay().checkEnrolled();
-    if (ok) this.pendingCode = null;
-    this.onChange?.();
+    if (generation === this.generation) {
+      if (ok) this.pendingCode = null;
+      this.onChange?.();
+    }
     return ok;
   }
 
@@ -196,14 +228,14 @@ export class DevicesModel {
     if (!this.presence) throw new Error("Approving needs the owner check, which this build does not have");
     await this.presence(`approve \u201c${name}\u201d for your Cua account`);
     requireEnrolled(await relay.approve(code ?? undefined, deviceId ?? undefined));
-    await this.refresh();
+    await this.reread();
   }
 
   async rename(id: string, name: string): Promise<void> {
     const clean = this.native.appDevicesCleanName(name);
     if (!clean) throw new RangeError("name");
     await this.relay().rename(id, clean);
-    await this.refresh();
+    await this.reread();
   }
 
   /** Renames one of your machines on the relay (this machine's host setup takes the name too). */
@@ -211,18 +243,18 @@ export class DevicesModel {
     const clean = this.native.appDevicesCleanName(name);
     if (!clean) throw new RangeError("name");
     await this.relay().renameMachine(machineId, clean);
-    await this.refresh();
+    await this.reread();
   }
 
   async revoke(id: string): Promise<void> {
     await this.relay().revoke(id);
-    await this.refresh();
+    await this.reread();
   }
 
   /** Vouches for a machine that registered without an enrolled device's proof. */
   async confirmMachine(id: string): Promise<void> {
     await this.relay().confirmMachine(id);
-    await this.refresh();
+    await this.reread();
   }
 
   /** A one-time link, QR code and install commands that add another computer to the account (or to `team`). */

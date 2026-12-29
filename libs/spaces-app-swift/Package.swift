@@ -58,7 +58,6 @@ let package = Package(
                 .product(name: "Cua", package: "Cua"),
             ],
             path: "Sources/CuaSpacesStreaming",
-            exclude: ["FRICTION-rcdp.md"],
             swiftSettings: [.enableExperimentalFeature("StrictConcurrency")]
         ),
         .testTarget(

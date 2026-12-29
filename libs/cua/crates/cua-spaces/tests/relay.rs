@@ -237,6 +237,47 @@ async fn connects_through_the_relay_path_with_the_account_token_per_call() {
     assert!(wrong.space(&format!("relay:{MACHINE}")).await.is_err());
 }
 
+/// A machine id is chosen by whoever registers it, so a relay Space added
+/// again is the one known here only when it is added with the same token.
+#[tokio::test]
+async fn a_relay_space_added_again_is_another_one_unless_its_token_matches() {
+    let srv = MockServer::start(MockAuth {
+        token: Some("account-token".into()),
+        gateway: None,
+        prefix: Some(format!("/m/{MACHINE}")),
+    })
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let spaces = Spaces::builder()
+        .home(home.path())
+        .probe_timeout(Duration::from_secs(10))
+        .relay(RelayAccount::new(
+            srv.url(),
+            Arc::new(StaticToken("account-token".into())),
+        ))
+        .build();
+    let id = SpaceId::Relay {
+        machine_id: MACHINE.into(),
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for (token, same) in [
+        (Some("t1"), false),
+        (Some("t1"), true),
+        (Some("t2"), false),
+        (None, false),
+        (None, false),
+    ] {
+        spaces
+            .add(&id.to_string(), token.map(str::to_string), None)
+            .await
+            .unwrap();
+        let instance = spaces.instance_id(&id).unwrap();
+        assert_eq!(seen.last() == Some(&instance), same, "{token:?}");
+        assert!(same || !seen.contains(&instance), "{token:?}");
+        seen.push(instance);
+    }
+}
+
 /// What a relay machine reported at connect reaches the next process: the
 /// CLI lists the machine's OS without connecting first.
 #[tokio::test]

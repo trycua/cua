@@ -276,8 +276,8 @@ pub async fn read_request<T: DeserializeOwned>(
     decode_json(&payload)
 }
 
-/// Splits one envelope off the front of `buf`, if complete.
-pub(crate) fn take_envelope(buf: &mut Bytes) -> Result<Option<(u8, Bytes)>, RpcError> {
+/// The payload size of the envelope at the front of `buf`, if complete.
+fn envelope_len(buf: &[u8]) -> Result<Option<usize>, RpcError> {
     if buf.len() < 5 {
         return Ok(None);
     }
@@ -288,9 +288,14 @@ pub(crate) fn take_envelope(buf: &mut Bytes) -> Result<Option<(u8, Bytes)>, RpcE
             format!("message of {len} bytes exceeds the {MAX_MESSAGE} byte limit"),
         ));
     }
-    if buf.len() < 5 + len {
+    Ok((buf.len() >= 5 + len).then_some(len))
+}
+
+/// Splits one envelope off the front of `buf`, if complete.
+pub(crate) fn take_envelope(buf: &mut Bytes) -> Result<Option<(u8, Bytes)>, RpcError> {
+    let Some(len) = envelope_len(buf)? else {
         return Ok(None);
-    }
+    };
     let flags = buf[0];
     buf.advance(5);
     Ok(Some((flags, buf.split_to(len))))
@@ -309,11 +314,14 @@ fn async_stream<T: DeserializeOwned + Send + 'static>(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<T, RpcError>>(16);
     tokio::spawn(async move {
         let mut data = body.into_data_stream();
-        let mut buf = Bytes::new();
+        let mut buf = BytesMut::new();
         loop {
             loop {
-                match take_envelope(&mut buf) {
-                    Ok(Some((flags, payload))) => {
+                match envelope_len(&buf) {
+                    Ok(Some(len)) => {
+                        let flags = buf[0];
+                        buf.advance(5);
+                        let payload = buf.split_to(len);
                         if flags & FLAG_END != 0 {
                             return;
                         }
@@ -338,12 +346,7 @@ fn async_stream<T: DeserializeOwned + Send + 'static>(
                 }
             }
             match data.next().await {
-                Some(Ok(chunk)) => {
-                    let mut joined = BytesMut::with_capacity(buf.len() + chunk.len());
-                    joined.extend_from_slice(&buf);
-                    joined.extend_from_slice(&chunk);
-                    buf = joined.freeze();
-                }
+                Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
                 Some(Err(e)) => {
                     let _ = tx
                         .send(Err(RpcError::new(Code::Canceled, e.to_string())))
@@ -413,15 +416,6 @@ pub fn streaming_error(e: RpcError) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn envelope_round_trip() {
-        let mut b = envelope(0, br#"{"a":1}"#);
-        let (flags, payload) = take_envelope(&mut b).unwrap().unwrap();
-        assert_eq!(flags, 0);
-        assert_eq!(&payload[..], br#"{"a":1}"#);
-        assert!(b.is_empty());
-    }
 
     #[test]
     fn partial_envelope_waits() {

@@ -1,9 +1,11 @@
 import base64
 import io
+import logging
 import random
 import re
+import time
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import requests
@@ -21,13 +23,46 @@ from cua_bench.types import (
     WaitAction,
 )
 from PIL import Image
+from urllib3.exceptions import NewConnectionError
 
-DEBUG = True
+from .worker_security import find_token
+
+logger = logging.getLogger(__name__)
+
+MAX_RETRY_DELAY = 30.0
 
 
-def print_debug(msg):
-    if DEBUG:
-        print(msg)
+class WorkerRequestError(RuntimeError):
+    """The worker cannot be used: it stayed unreachable or refuses our requests."""
+
+
+class _BearerAuth(requests.auth.AuthBase):
+    """Send the worker token. As ``auth=``, so a netrc entry cannot replace it."""
+
+    def __init__(self, token: str):
+        self._token = token
+
+    def __call__(self, request):
+        request.headers["Authorization"] = f"Bearer {self._token}"
+        return request
+
+
+def _was_not_sent(error: Exception) -> bool:
+    """Whether ``error`` proves the request never reached the worker."""
+    if isinstance(error, requests.ConnectTimeout):
+        return True
+    reason = getattr(error.args[0], "reason", None) if error.args else None
+    return isinstance(error, requests.ConnectionError) and isinstance(reason, NewConnectionError)
+
+
+def _status_code(error: Exception) -> Optional[int]:
+    response = getattr(error, "response", None)
+    return None if response is None else response.status_code
+
+
+def _is_refusal(status: Optional[int]) -> bool:
+    """A 4xx answer: sending the same request again cannot help."""
+    return status is not None and 400 <= status < 500
 
 
 def pillow_to_jpg_string(img):
@@ -118,8 +153,16 @@ class CBEnvWorkerClient:
             - img_w: Image width (default: 1920)
             - img_h: Image height (default: 1080)
             - max_step: Maximum steps per episode (default: 50)
-            - max_hist: Maximum observation history length (default: 10)
+            - max_hist: Screenshots kept in the observation. Older ones are dropped
+              together with the action that followed them
             - timeout: Environment timeout in seconds (default: 300)
+            - token: Bearer token of the worker (default: OSGYM_WORKER_TOKEN, or the
+              token file of a worker on this machine)
+            - connect_timeout: Seconds to wait for a connection (default: 10)
+            - request_timeout: Seconds to wait for an answer (default: 600)
+            - max_retries: Retries after the first attempt (default: 5)
+            - retry_delay: Seconds before the first retry, doubled each time up to
+              30 seconds (default: 0.5)
     """
 
     vision_start_token = "<|vision_start|>"
@@ -146,69 +189,98 @@ class CBEnvWorkerClient:
     dynamic_img_size = True
 
     def __init__(self, env_config):
-        print_debug("[CBEnvWorkerClient] Initializing worker...")
         self.env_config = env_config
         self.server_url = env_config["server_url"]
         self.max_step = env_config["max_step"]
         self.max_hist = env_config["max_hist"]
+        if self.max_hist < 1:
+            raise ValueError("max_hist must be at least 1: the observation needs a screenshot")
         self.task_configs: List[Dict[str, Any]] = env_config["task_configs"]
         self.img_h = env_config.get("img_h", 1920)
         self.img_w = env_config.get("img_w", 1080)
         self.timeout = env_config["timeout"]
+        self.token: Optional[str] = env_config.get("token")
+        self.connect_timeout = env_config.get("connect_timeout", 10.0)
+        self.request_timeout = env_config.get("request_timeout", 600.0)
+        self.max_retries = env_config.get("max_retries", 5)
+        self.retry_delay = env_config.get("retry_delay", 0.5)
         self.env_id = None
         self.uid = None
         self.step_count = 0
         self.done = False
         self.prompt = None
-        # Set when /step answers 404: the server no longer has env_id.
-        self.env_gone = False
+
+    def _post(self, path, payload):
+        """POST once and return the decoded JSON answer, or raise RequestException."""
+        # Looked up each time: a restarted worker has a new token.
+        token = self.token or find_token(self.server_url)
+        response = requests.post(
+            f"{self.server_url}{path}",
+            json=payload,
+            auth=_BearerAuth(token) if token else None,
+            timeout=(self.connect_timeout, self.request_timeout),
+            # A redirect would send the request a second time.
+            allow_redirects=False,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def _wait_before_retry(self, attempt):
+        delay = min(self.retry_delay * 2**attempt, MAX_RETRY_DELAY)
+        time.sleep(delay * random.uniform(0.5, 1.0))
+
+    def _refused(self, error):
+        detail = getattr(error.response, "text", "")
+        return WorkerRequestError(f"Worker {self.server_url} refused the request: {error} {detail}")
 
     def reset(self):
-        ret, meta_info = self.reset_attempt()
-        while ret is None:
-            print_debug("[CBEnvWorkerClient] Reset failed, retrying...")
-            ret, meta_info = self.reset_attempt()
-        return ret, meta_info
+        """Start a new episode, retrying a bounded number of times.
+
+        A reset starts from scratch on the server, so repeating one is safe. Raises
+        WorkerRequestError when the worker refuses the request or keeps failing.
+        """
+        if not self.task_configs:
+            raise ValueError("No task configs available")
+        for attempt in range(self.max_retries + 1):
+            try:
+                return self.reset_attempt()
+            except requests.RequestException as e:
+                if _is_refusal(_status_code(e)):
+                    raise self._refused(e) from e
+                logger.warning(
+                    "Reset on %s failed (attempt %d of %d): %s",
+                    self.server_url,
+                    attempt + 1,
+                    self.max_retries + 1,
+                    e,
+                )
+                if attempt == self.max_retries:
+                    raise WorkerRequestError(
+                        f"Reset on {self.server_url} failed {attempt + 1} times: {e}"
+                    ) from e
+            self._wait_before_retry(attempt)
 
     def reset_attempt(self):
-        print_debug("[CBEnvWorkerClient] Resetting environment...")
-        if not self.task_configs:
-            print_debug("[CBEnvWorkerClient] ERROR: No task configs available")
-            return None, None
-
         # Select a random task config
         task_config = random.choice(self.task_configs)
         env_path = task_config["env_path"]
         task_index = task_config.get("task_index", 0)
         split = task_config.get("split", "train")
-        print_debug(
-            f"[CBEnvWorkerClient] Selected env_path: {env_path}, task_index: {task_index}, split: {split}"
+        logger.debug("Resetting to %s, task_index %s, split %s", env_path, task_index, split)
+
+        reset_data = self._post(
+            "/reset",
+            {
+                "env_path": env_path,
+                "task_index": task_index,
+                "split": split,
+                "timeout": self.timeout,
+            },
         )
-
-        try:
-            headers = {"Content-Type": "application/json"}
-            print_debug(f"[CBEnvWorkerClient] Sending reset request to {self.server_url}/reset")
-            reset = requests.post(
-                f"{self.server_url}/reset",
-                headers=headers,
-                json={
-                    "env_path": env_path,
-                    "task_index": task_index,
-                    "split": split,
-                    "timeout": self.timeout,
-                },
-            )
-            reset.raise_for_status()
-            reset_data = reset.json()
-            print_debug("[CBEnvWorkerClient] Reset successful, received response data")
-            jpg_string = reset_data["screenshot"]
-            instruction = reset_data["instruction"]
-            self.env_id = reset_data["env_id"]
-            print_debug(f"[CBEnvWorkerClient] Env ID assigned: {self.env_id}")
-
-        except requests.RequestException as e:
-            print_debug(f"[CBEnvWorkerClient] ERROR in reset processing: {e}")
-            return None, None
+        jpg_string = reset_data["screenshot"]
+        instruction = reset_data["instruction"]
+        self.env_id = reset_data["env_id"]
+        logger.debug("Reset done, env %s", self.env_id)
 
         jpg_string = self.check_and_resize_image(jpg_string)
         self.prompt = {
@@ -218,7 +290,6 @@ class CBEnvWorkerClient:
         self.uid = str(uuid.uuid4())
         self.step_count = 0
         self.done = False
-        self.env_gone = False
 
         obs = self.prompt_to_input_obs(self.prompt)
         ret = {"obs": obs, "done": False, "is_init": True}
@@ -233,7 +304,6 @@ class CBEnvWorkerClient:
 
     def check_and_fix_action(self, action_str):
         """Parse action string and return (normalized_str, Action object for server)."""
-        print_debug(f"[CBEnvWorkerClient ID: {self.env_id}] Processing action: {action_str}")
         fn_name, args = parse_action(action_str)
         default_action = WaitAction(seconds=1.0)
 
@@ -273,8 +343,8 @@ class CBEnvWorkerClient:
             )
 
         elif fn_name == "hotkey":
-            args_str = ",".join(args)
-            return f"hotkey({args_str})", HotkeyAction(keys=list(args))
+            keys = [str(arg) for arg in args]  # parse_action turns digits into ints
+            return f"hotkey({','.join(keys)})", HotkeyAction(keys=keys)
 
         elif fn_name == "key":
             if not check_type(args, [str]):
@@ -320,7 +390,6 @@ class CBEnvWorkerClient:
         return reward
 
     def check_and_resize_image(self, jpg_string):
-        print_debug(f"[CBEnvWorkerClient ID: {self.env_id}] Processing and resizing image...")
         img = jpg_string_to_pillow(jpg_string)
         w, h = img.size
         if self.dynamic_img_size:
@@ -332,118 +401,117 @@ class CBEnvWorkerClient:
         return jpg_string_rs
 
     def step(self, action):
-        """Run one step; if the server no longer has the env, start a new episode.
+        """Run one step.
 
-        /step answers 404 when the server no longer has env_id, for example after
-        the env's timeout passed or the worker restarted. No retry of the step can
-        succeed then, so this returns the new episode's first observation
-        (``is_init`` is True) instead.
+        If the server no longer has the env (404: its timeout passed or the worker
+        restarted), this starts a new episode and returns its first observation
+        (``is_init`` is True).
+
+        If the outcome of the step is unknown, or the grader failed, the episode ends
+        without a valid reward: ``done`` is True, ``reward`` is None and ``error`` says
+        why. Drop such an episode, never train on it. In all other answers ``error`` is
+        None.
+
+        Raises WorkerRequestError when the worker refuses the request.
         """
-        ret, meta_info = self.step_attempt(action)
-        while ret is None:
-            if self.env_gone:
-                print_debug(
-                    f"[CBEnvWorkerClient ID: {self.env_id}] Env released by the server, "
-                    "starting a new episode"
-                )
-                return self.reset()
-            print_debug(f"[CBEnvWorkerClient ID: {self.env_id}] Step failed, retrying...")
-            ret, meta_info = self.step_attempt(action)
-        return ret, meta_info
-
-    def step_attempt(self, action):
-        print_debug(
-            f"[CBEnvWorkerClient ID: {self.env_id}] Step {self.step_count + 1} with action: {action}"
-        )
         assert not self.done
         assert isinstance(action, str)
+        action_clean, action_obj = self.parse_response(action)
         prev_obs = self.prompt_to_input_obs(self.prompt)
+
         try:
-            print_debug(f"[CBEnvWorkerClient ID: {self.env_id}] Parsing action tokens...")
-            think_pattern = (
-                re.escape(self.think_start_token) + r"(.*?)" + re.escape(self.think_end_token)
-            )
-            action_pattern = (
-                re.escape(self.action_start_token) + r"(.*?)" + re.escape(self.action_end_token)
-            )
+            jpg_string, reward, done, error = self._send_step(action_obj)
+        except requests.RequestException as e:
+            status = _status_code(e)
+            if status == 404:
+                logger.info("Env %s was released by the server, starting a new one", self.env_id)
+                return self.reset()
+            if _is_refusal(status):
+                raise self._refused(e) from e
+            jpg_string, reward, done, error = None, None, True, f"step failed: {e}"
+        except (KeyError, TypeError, ValueError, OSError) as e:
+            jpg_string, reward, done, error = None, None, True, f"invalid step answer: {e!r}"
 
-            think_match = re.search(think_pattern, action)
-            action_match = re.search(action_pattern, action)
+        if error is not None:
+            logger.warning("Episode %s has no valid outcome: %s", self.uid, error)
 
-            think_str = think_match.group(1).strip() if think_match else ""
-            action_str = action_match.group(1).strip() if action_match else ""
-            print_debug(
-                f"[CBEnvWorkerClient ID: {self.env_id}] Parsed action tokens: think_str={think_str}, action_str={action_str}"
-            )
-        except Exception as e:
-            print_debug(f"[CBEnvWorkerClient ID: {self.env_id}] ERROR in action parsing: {e}")
-            return None, None
+        self.done = done
+        self.step_count += 1
+        if jpg_string is not None:
+            self.prompt["steps"] += [
+                action_clean,
+                f"{self.vision_start_token}{jpg_string}{self.vision_end_token}",
+            ]
+            # Steps alternate screenshot, action, screenshot, ...
+            del self.prompt["steps"][: -(2 * self.max_hist - 1)]
+
+        ret = {
+            "prev_obs": prev_obs,
+            "action": action_clean,
+            "obs": self.prompt_to_input_obs(self.prompt),
+            "reward": None if error is not None else self.reward_shaping(reward),
+            "done": done,
+            "is_init": False,
+            "error": error,
+        }
+        return ret, {"uid": self.uid}
+
+    def parse_response(self, response):
+        """Return (normalized response, Action object) for a model response."""
+        think_pattern = (
+            re.escape(self.think_start_token) + r"(.*?)" + re.escape(self.think_end_token)
+        )
+        action_pattern = (
+            re.escape(self.action_start_token) + r"(.*?)" + re.escape(self.action_end_token)
+        )
+        think_match = re.search(think_pattern, response)
+        action_match = re.search(action_pattern, response)
+        think_str = think_match.group(1).strip() if think_match else ""
+        action_str = action_match.group(1).strip() if action_match else ""
 
         action_str, action_obj = self.check_and_fix_action(action_str)
-        print_debug(f"[CBEnvWorkerClient ID: {self.env_id}] Normalized action: {action_str}")
-        print_debug(f"[CBEnvWorkerClient ID: {self.env_id}] Action object: {action_obj}")
-
         if self.step_count >= self.max_step:
-            print_debug(f"[CBEnvWorkerClient ID: {self.env_id}] Max steps reached, forcing done()")
-            action_obj = DoneAction()
-            action_str = "done()"
-
-        try:
-            print_debug(
-                f"[CBEnvWorkerClient ID: {self.env_id}] Sending step request to {self.server_url}/step"
-            )
-            action_dict = action_to_dict(action_obj)
-            step_ret = requests.post(
-                f"{self.server_url}/step", json={"action": action_dict, "env_id": self.env_id}
-            )
-            step_ret.raise_for_status()
-            step_data = step_ret.json()
-            print_debug(f"[CBEnvWorkerClient ID: {self.env_id}] Step request successful")
-
-            jpg_string = step_data["screenshot"]
-            reward = step_data["reward"]
-            done = step_data["done"]
-            print_debug(
-                f"[CBEnvWorkerClient ID: {self.env_id}] Step result - reward: {reward}, done: {done}"
-            )
-
-            assert isinstance(reward, (int, float))
-            assert isinstance(done, bool)
-            if isinstance(action_obj, DoneAction):
-                assert done
-            self.done = done
-        except Exception as e:
-            print_debug(f"[CBEnvWorkerClient ID: {self.env_id}] ERROR in step execution: {e}")
-            if isinstance(e, requests.HTTPError) and e.response is not None:
-                self.env_gone = e.response.status_code == 404
-            return None, None
+            logger.debug("Max steps reached on env %s, forcing done()", self.env_id)
+            action_str, action_obj = "done()", DoneAction()
 
         action_clean = (
             f"{self.think_start_token}{think_str}{self.think_end_token}"
             + f"{self.action_start_token}{action_str}{self.action_end_token}"
         )
+        return action_clean, action_obj
 
-        jpg_string = self.check_and_resize_image(jpg_string)
-        reward = self.reward_shaping(reward)
+    def _send_step(self, action_obj):
+        """Send the step and return (screenshot, reward, done, grader error).
 
-        self.step_count += 1
-        self.prompt["steps"].append(action_clean)
-        self.prompt["steps"].append(f"{self.vision_start_token}{jpg_string}{self.vision_end_token}")
-        curr_obs = self.prompt_to_input_obs(self.prompt)
+        A step clicks and types, so it is sent again only when the connection was never
+        made. After any other failure it may have run already.
+        """
+        payload = {"action": action_to_dict(action_obj), "env_id": self.env_id}
+        for attempt in range(self.max_retries + 1):
+            try:
+                data = self._post("/step", payload)
+                break
+            except requests.RequestException as e:
+                if not _was_not_sent(e) or attempt == self.max_retries:
+                    raise
+                logger.warning("Cannot connect to %s, retrying: %s", self.server_url, e)
+            self._wait_before_retry(attempt)
 
-        ret = {
-            "prev_obs": prev_obs,
-            "action": action_clean,
-            "obs": curr_obs,
-            "reward": reward,
-            "done": self.done,
-            "is_init": False,
-        }
-        meta_info = {"uid": self.uid}
-        print_debug(
-            f"[CBEnvWorkerClient ID: {self.env_id}] Step {self.step_count} completed successfully"
-        )
-        return ret, meta_info
+        done = data["done"]
+        reward = data["reward"]
+        grader_error = data.get("grader_error")
+        if not isinstance(done, bool) or (isinstance(action_obj, DoneAction) and not done):
+            raise ValueError(f"unexpected done flag {done!r}")
+        if grader_error is not None:
+            return (
+                self.check_and_resize_image(data["screenshot"]),
+                None,
+                True,
+                f"grader failed: {grader_error}",
+            )
+        if not isinstance(reward, (int, float)):
+            raise ValueError(f"unexpected reward {reward!r}")
+        return self.check_and_resize_image(data["screenshot"]), reward, done, None
 
     def render(self):
         """

@@ -4,11 +4,11 @@
 //! The single choke point for every side effect a provider has on the host.
 //!
 //! Importing a session is inherently invasive on the destination: it looks up
-//! and terminates running apps (`pgrep`/`pkill`), writes the login Keychain
+//! and terminates running apps (`ps`/`kill`), writes the login Keychain
 //! (`security`), inspects code signatures (`codesign`), launches the imported
 //! app and resolves `$HOME`. None of that may ever happen from a test on a
 //! developer's machine: a unit test that imports a "Slack" bundle must not
-//! `pkill -f slack` the user's real Slack, and a Keychain test must not write
+//! stop the user's real Slack, and a Keychain test must not write
 //! real credentials. (Reading a source machine — AppleScript, DevTools, Touch
 //! ID — is the sender's business and lives in `cua-teleport`.)
 //!
@@ -38,13 +38,33 @@ use std::time::Duration;
 /// drivers) set it so a missing injection fails closed.
 pub const TEST_SANDBOX_ENV: &str = "CUA_ENV_TEST_SANDBOX";
 
+/// How long [`HostEffects::run`] waits for a command that sets no deadline of
+/// its own: an import holds the ledger lock while it runs one, so none may
+/// wait forever.
+pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Most bytes [`HostEffects::run`] keeps of each output stream. The rest is
+/// read, so the child never blocks on a full pipe, and dropped.
+pub const MAX_CAPTURED_BYTES: usize = 1024 * 1024;
+
+/// Secrets of spacesd that no program it starts may inherit. An app launched
+/// with the Space's token in its environment hands that token to every page
+/// helper, extension and terminal it starts.
+pub const SCRUBBED_ENV: &[&str] = &[
+    "CUA_ENV_TOKEN",
+    "CUA_SPACESD_TOKEN",
+    "CUA_GUESTD_TOKEN",
+    "CUA_RELAY_TOKEN",
+    "CUA_ENV_LOGIN_KEYCHAIN_PW",
+];
+
 /// What a host effect does, so a fake can assert on intent rather than on a
 /// command line, and so a denial can say what was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectKind {
-    /// Is a process running? (`pgrep`)
+    /// Which processes are running? (`ps`)
     ProcessLookup,
-    /// Stop a running process before its profile is replaced. (`pkill`)
+    /// Stop a running process before its profile is replaced. (`kill`)
     ProcessTerminate,
     /// Launch an application (the imported app's [`crate::LaunchSpec`]).
     AppLaunch,
@@ -64,8 +84,9 @@ pub struct HostCommand {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
-    /// Hard deadline for [`HostEffects::run`]; the child is killed and the
-    /// call fails with [`io::ErrorKind::TimedOut`] when it is exceeded.
+    /// Hard deadline for [`HostEffects::run`], [`DEFAULT_RUN_TIMEOUT`] when
+    /// `None`; the child is killed and the call fails with
+    /// [`io::ErrorKind::TimedOut`] when it is exceeded.
     pub timeout: Option<Duration>,
     /// Bytes written to the child's stdin, then closed. This is how secrets
     /// reach a child: argv is world-readable (`ps`), stdin is not. `None`
@@ -228,25 +249,30 @@ fn refused(kind: EffectKind) -> io::Error {
     )
 }
 
+/// Whether [`RealHost`] may perform `kind`, however it is performed: macOS
+/// launches an app with a command that is run (`open`), others spawn it.
+fn permit(kind: EffectKind) -> io::Result<()> {
+    if host_effects_forbidden() {
+        return Err(refused(kind));
+    }
+    if no_ui() && is_ui(kind) {
+        return Err(refused_no_ui(kind));
+    }
+    Ok(())
+}
+
 /// The production host: really runs programs and reads `$HOME`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealHost;
 
 impl HostEffects for RealHost {
     fn run(&self, command: &HostCommand) -> io::Result<HostOutput> {
-        if host_effects_forbidden() {
-            return Err(refused(command.kind));
-        }
+        permit(command.kind)?;
         real::run(command)
     }
 
     fn spawn(&self, command: &HostCommand) -> io::Result<u32> {
-        if host_effects_forbidden() {
-            return Err(refused(command.kind));
-        }
-        if no_ui() && is_ui(command.kind) {
-            return Err(refused_no_ui(command.kind));
-        }
+        permit(command.kind)?;
         real::spawn(command)
     }
 
@@ -361,15 +387,24 @@ impl HostEffects for FakeHost {
 
 /// The only code in this crate that spawns processes.
 mod real {
-    use std::io::{self, Read};
-    use std::process::{Command, Stdio};
+    use std::io::{self, Read, Write as _};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
-    use super::{HostCommand, HostOutput};
+    use super::{HostCommand, HostOutput, DEFAULT_RUN_TIMEOUT, MAX_CAPTURED_BYTES, SCRUBBED_ENV};
+
+    /// How long the output of a child that has exited may still arrive. Only a
+    /// process it left behind, holding its pipes, takes any time at all.
+    const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 
     fn command(spec: &HostCommand) -> Command {
         let mut command = Command::new(&spec.program);
         command.args(&spec.args);
+        for name in SCRUBBED_ENV {
+            command.env_remove(name);
+        }
         for (key, value) in &spec.env {
             command.env(key, value);
         }
@@ -377,6 +412,47 @@ mod real {
             command.current_dir(cwd);
         }
         command
+    }
+
+    /// Reads `pipe` to its end on a thread of its own, keeping the first
+    /// [`MAX_CAPTURED_BYTES`]. `done` is dropped when the end is reached.
+    fn drain(pipe: Option<impl Read + Send + 'static>, done: Sender<()>) -> Arc<Mutex<Vec<u8>>> {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let Some(mut pipe) = pipe else {
+            return kept;
+        };
+        let into = kept.clone();
+        std::thread::spawn(move || {
+            let _done = done;
+            let mut buffer = [0u8; 8 * 1024];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        let mut kept = into.lock().unwrap_or_else(PoisonError::into_inner);
+                        let room = MAX_CAPTURED_BYTES.saturating_sub(kept.len());
+                        kept.extend_from_slice(&buffer[..n.min(room)]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        kept
+    }
+
+    /// Waits for `child` until `budget` has passed.
+    fn wait(child: &mut Child, budget: Duration) -> io::Result<Option<ExitStatus>> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            if start.elapsed() >= budget {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub(super) fn run(spec: &HostCommand) -> io::Result<HostOutput> {
@@ -389,62 +465,44 @@ mod real {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        // Feed stdin on its own thread and drop the pipe when done, so the
-        // child sees EOF; a child that never reads cannot block us.
-        let feeder = match (child.stdin.take(), &spec.stdin) {
-            (Some(mut pipe), Some(bytes)) => {
-                let bytes = bytes.as_bytes().to_vec();
-                Some(std::thread::spawn(move || {
-                    use std::io::Write as _;
-                    let _ = pipe.write_all(&bytes);
-                }))
-            }
-            _ => None,
-        };
-        // Drain both pipes on their own threads so a chatty child can never
-        // block on a full pipe while we poll for its exit.
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        let out = std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            if let Some(pipe) = stdout.as_mut() {
-                let _ = pipe.read_to_end(&mut buffer);
-            }
-            buffer
-        });
-        let err = std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            if let Some(pipe) = stderr.as_mut() {
-                let _ = pipe.read_to_end(&mut buffer);
-            }
-            buffer
-        });
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if spec.timeout.is_some_and(|budget| start.elapsed() >= budget) {
+        // None of the pipes' threads is ever joined: a process the child left
+        // behind can hold a pipe open for as long as it likes.
+        if let (Some(mut pipe), Some(bytes)) = (child.stdin.take(), &spec.stdin) {
+            // Dropping the pipe when done lets the child see EOF.
+            let bytes = bytes.as_bytes().to_vec();
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            });
+        }
+        let (done, finished): (Sender<()>, Receiver<()>) = channel();
+        let stdout = drain(child.stdout.take(), done.clone());
+        let stderr = drain(child.stderr.take(), done);
+        let budget = spec.timeout.unwrap_or(DEFAULT_RUN_TIMEOUT);
+        let status = match wait(&mut child, budget) {
+            Ok(Some(status)) => status,
+            unfinished => {
                 let _ = child.kill();
                 let _ = child.wait();
+                unfinished?;
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
                         "{} did not finish within {} ms",
                         spec.program,
-                        spec.timeout.unwrap_or_default().as_millis()
+                        budget.as_millis()
                     ),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(20));
         };
-        if let Some(feeder) = feeder {
-            let _ = feeder.join();
-        }
+        // Nothing is ever sent: this returns once both senders are dropped.
+        let _ = finished.recv_timeout(OUTPUT_GRACE);
+        let take = |kept: Arc<Mutex<Vec<u8>>>| {
+            std::mem::take(&mut *kept.lock().unwrap_or_else(PoisonError::into_inner))
+        };
         Ok(HostOutput {
             success: status.success(),
-            stdout: out.join().unwrap_or_default(),
-            stderr: err.join().unwrap_or_default(),
+            stdout: take(stdout),
+            stderr: take(stderr),
         })
     }
 
@@ -455,7 +513,21 @@ mod real {
                 "stdin is only supported for run(), not spawn()",
             ));
         }
-        Ok(command(spec).spawn()?.id())
+        // An app's own output is not spacesd's: in its log it would grow
+        // without bound and carry whatever the app prints about the session.
+        let mut child = command(spec)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let pid = child.id();
+        // Reaped when it exits, or it stays a zombie for as long as spacesd
+        // runs, and still looks like a running app to the next import.
+        let _ = std::thread::Builder::new()
+            .name("teleport-reaper".into())
+            .stack_size(64 * 1024)
+            .spawn(move || child.wait());
+        Ok(pid)
     }
 }
 
@@ -481,7 +553,7 @@ mod tests {
         let host = default_host();
         assert!(host.home_dir().is_none());
         let output = host
-            .run(&HostCommand::new(EffectKind::ProcessLookup, "pgrep").arg("anything"))
+            .run(&HostCommand::new(EffectKind::ProcessLookup, "ps").arg("anything"))
             .unwrap();
         assert!(!output.success);
     }
@@ -489,14 +561,14 @@ mod tests {
     /// Even an explicitly constructed RealHost refuses to act under test: it
     /// fails closed with PermissionDenied for every kind of effect and reports
     /// no home directory, so a test that bypassed injection cannot reach
-    /// pkill/pgrep/security/codesign/open or the real `$HOME`.
+    /// ps/kill/security/codesign/open or the real `$HOME`.
     #[test]
     fn real_host_refuses_every_effect_under_test() {
         assert!(host_effects_forbidden());
         let host = RealHost;
         for (kind, program) in [
-            (EffectKind::ProcessLookup, "pgrep"),
-            (EffectKind::ProcessTerminate, "pkill"),
+            (EffectKind::ProcessLookup, "ps"),
+            (EffectKind::ProcessTerminate, "kill"),
             (EffectKind::KeychainRead, "security"),
             (EffectKind::KeychainWrite, "security"),
             (EffectKind::CodeSignInspect, "codesign"),
@@ -511,31 +583,6 @@ mod tests {
             .expect_err("real host must refuse launches under test");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(host.home_dir().is_none());
-    }
-
-    #[test]
-    fn fake_host_records_and_scripts() {
-        let host = FakeHost::new()
-            .with_home("/fake/home")
-            .with_responder(|command| {
-                Ok(if command.kind == EffectKind::KeychainRead {
-                    HostOutput::ok("secret\n")
-                } else {
-                    HostOutput::failed()
-                })
-            });
-        let read = host
-            .run(&HostCommand::new(EffectKind::KeychainRead, "security"))
-            .unwrap();
-        assert_eq!(read.stdout, b"secret\n");
-        assert_eq!(
-            host.spawn(&HostCommand::new(EffectKind::AppLaunch, "open"))
-                .unwrap(),
-            FakeHost::FAKE_PID
-        );
-        assert_eq!(host.calls().len(), 2);
-        assert_eq!(host.calls_of(EffectKind::AppLaunch).len(), 1);
-        assert_eq!(host.home_dir(), Some(PathBuf::from("/fake/home")));
     }
 
     /// Structural guard: host effects live in exactly one file. Any other

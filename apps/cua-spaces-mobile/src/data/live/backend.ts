@@ -125,7 +125,36 @@ export function createLiveBackend(d: LiveDeps): Backend {
     }
     return c;
   };
-  const spaceOf = (id: string): SpaceMachine => {
+  /** The pool from the relay, and what the calls below look up in it. */
+  async function readDirectory() {
+    const token = await d.token();
+    const session = await d.deviceSession();
+    const rows = await d.relay.machines(token, session);
+    // The account's phones are part of the pool; not being able to list them never hides the rest.
+    const devices = await d.relay.devices(token, session).catch(() => []);
+    // The pool, by the desktop's rules (the app core): a computer is never a Space.
+    const view = directory({ machines: rows, devices, error: "", reading: false, now: now() });
+    if (!view) throw new Error("This build cannot list your Spaces yet: the app core is not linked.");
+    computersKnown = view.computers;
+    const m = mapDirectory(rows, view.computers, view.spaces);
+    machinesKnown = m.machines;
+    spaces = new Map(m.spaces.map((s) => [idOf(s), s]));
+    hosts = new Set(rows.map((r) => r.id));
+    return { view, m };
+  }
+  let looking: Promise<unknown> | null = null;
+  /**
+   * The Space, looked up on the relay when the list this launch has does not hold it: right after a start nothing is
+   * listed yet, and a Space made a moment ago is not listed yet. Without a connection that lookup fails as a lost
+   * connection, so a message waits; only a list that was read and does not have the Space says it is gone.
+   */
+  const spaceOf = async (id: string): Promise<SpaceMachine> => {
+    if (!spaces.has(id)) {
+      looking ??= readDirectory().finally(() => {
+        looking = null;
+      });
+      await looking;
+    }
     const s = spaces.get(id);
     if (!s) throw new Error("This Space is not in your list any more. Pull to refresh.");
     return s;
@@ -187,19 +216,7 @@ export function createLiveBackend(d: LiveDeps): Backend {
     kind: "live",
     capabilities,
     async listSpaces(): Promise<SpaceList> {
-      const token = await d.token();
-      const session = await d.deviceSession();
-      const rows = await d.relay.machines(token, session);
-      // The account's phones are part of the pool; not being able to list them never hides the rest.
-      const devices = await d.relay.devices(token, session).catch(() => []);
-      // The pool, by the desktop's rules (the app core): a computer is never a Space.
-      const view = directory({ machines: rows, devices, error: "", reading: false, now: now() });
-      if (!view) throw new Error("This build cannot list your Spaces yet: the app core is not linked.");
-      computersKnown = view.computers;
-      const m = mapDirectory(rows, view.computers, view.spaces);
-      machinesKnown = m.machines;
-      spaces = new Map(m.spaces.map((s) => [idOf(s), s]));
-      hosts = new Set(rows.map((r) => r.id));
+      const { view, m } = await readDirectory();
       const inputs: SpaceInput[] = [];
       let missed = 0;
       // Bounded fan-out: a few Spaces at a time, so a long list does not open a hundred calls.
@@ -248,7 +265,7 @@ export function createLiveBackend(d: LiveDeps): Backend {
       return { ...summarize(inputs, m.machines, true, missed > 0), computers: view.computers, words: { reachingLine: view.reachingLine, empty: view.empty } };
     },
     async readThread(spaceId, o): Promise<ThreadPage> {
-      const s = spaceOf(spaceId);
+      const s = await spaceOf(spaceId);
       return threadPageFromTool(
         await tool(
           s,
@@ -258,10 +275,10 @@ export function createLiveBackend(d: LiveDeps): Backend {
       );
     },
     async members(spaceId) {
-      return agentMembersFromTool(await tool(spaceOf(spaceId), "agent_members", agentMembersArgs({ spaceId, overview: true }))).members;
+      return agentMembersFromTool(await tool(await spaceOf(spaceId), "agent_members", agentMembersArgs({ spaceId, overview: true }))).members;
     },
     async post(spaceId, text, o) {
-      const s = spaceOf(spaceId);
+      const s = await spaceOf(spaceId);
       const agent = o?.agent?.replace(/^@/, "") || null;
       // A message to a running agent goes through `agent_message`: the machine records it in the thread, queues it behind the
       // turn (Queue) or interrupts the turn first (Steer), and takes the same client id twice as one message.
@@ -279,14 +296,14 @@ export function createLiveBackend(d: LiveDeps): Backend {
       const note = approve ? (o?.scope === "space" ? "Allowed for this Space" : "Approved") : "Denied";
       return threadPostFromTool(
         await tool(
-          spaceOf(spaceId),
+          await spaceOf(spaceId),
           "thread_post",
           threadPostArgs({ spaceId, text: note, answer: { approval, approve, scope: o?.scope, clientId: o?.clientId } }),
         ),
       );
     },
     async toolRows(spaceId, o) {
-      return toolRowsFromTool(await tool(spaceOf(spaceId), "thread_tool_rows", toolRowsArgs({ spaceId, cursor: o?.cursor, followMs: o?.followMs })));
+      return toolRowsFromTool(await tool(await spaceOf(spaceId), "thread_tool_rows", toolRowsArgs({ spaceId, cursor: o?.cursor, followMs: o?.followMs })));
     },
     async taskOptions() {
       const hosts = onlineHosts();
@@ -321,18 +338,27 @@ export function createLiveBackend(d: LiveDeps): Backend {
       const merged = mergeTaskOptions(parts, names);
       return { ...merged, machines: [...merged.machines, ...offline] };
     },
-    async startTask(req: TaskRequest) {
+    taskHost: () => onlineHosts()[0] ?? null,
+    async startTask(req: TaskRequest, o) {
       const w = req.where;
       try {
         let host: string | undefined;
         let r: unknown;
         if (w.kind === "space") {
-          const s = spaceOf(w.space);
+          const s = await spaceOf(w.space);
           host = s.hostId;
           r = await tool(s, "task_start", req as unknown as Record<string, unknown>);
         } else {
-          host = w.kind === "machine" ? w.machine : onlineHosts()[0];
+          // "Let Cua decide" is decided once. A computer that took the task and lost the connection before it said so knows
+          // the client id; another one would not, and would start the task a second time.
+          host = w.kind === "machine" ? w.machine : (o?.host ?? taskHosts.get(req.client_id) ?? onlineHosts()[0]);
+          if (!host) {
+            // Right after a start nothing is listed yet.
+            await readDirectory();
+            host = onlineHosts()[0];
+          }
           if (!host) throw new Error("None of your computers is online and set up to run Spaces.");
+          taskHosts.set(req.client_id, host);
           r = await hostTool(host, "task_start", req as unknown as Record<string, unknown>);
         }
         taskHosts.set(req.client_id, host);
@@ -347,13 +373,13 @@ export function createLiveBackend(d: LiveDeps): Backend {
       return taskResultFromTool(await hostTool(host, "task_status", taskStatusArgs(clientId)));
     },
     async changes(spaceId, o) {
-      return changesFromTool(await tool(spaceOf(spaceId), "space_changes", changesArgs({ spaceId, repo: o?.repo })));
+      return changesFromTool(await tool(await spaceOf(spaceId), "space_changes", changesArgs({ spaceId, repo: o?.repo })));
     },
     async fileDiff(spaceId, path, o) {
-      return fileDiffFromTool(await tool(spaceOf(spaceId), "space_file_diff", fileDiffArgs({ spaceId, path, repo: o?.repo })));
+      return fileDiffFromTool(await tool(await spaceOf(spaceId), "space_file_diff", fileDiffArgs({ spaceId, path, repo: o?.repo })));
     },
     async filePreview(spaceId, path, o) {
-      return filePreviewFromTool(await tool(spaceOf(spaceId), "space_file_preview", filePreviewArgs({ spaceId, path, repo: o?.repo, rev: o?.rev })));
+      return filePreviewFromTool(await tool(await spaceOf(spaceId), "space_file_preview", filePreviewArgs({ spaceId, path, repo: o?.repo, rev: o?.rev })));
     },
     push: {
       async status() {
@@ -374,7 +400,7 @@ export function createLiveBackend(d: LiveDeps): Backend {
       return (await d.relay.revokeAllPhones(await d.token(), await d.deviceSession())).length;
     },
     async streamTicket(spaceId): Promise<StreamTicket | null> {
-      const s = spaceOf(spaceId);
+      const s = await spaceOf(spaceId);
       const c = clientsFor(s.machine.id);
       // A ticket for looking: view only (asked for by name), short. Touching the desktop is not a ticket's to give.
       const r = await c.system
@@ -385,7 +411,7 @@ export function createLiveBackend(d: LiveDeps): Backend {
     },
     async sendInput(spaceId, a: InputAction) {
       try {
-        const s = spaceOf(spaceId);
+        const s = await spaceOf(spaceId);
         const c = clientsFor(s.machine.id).computer;
         const target = { space: CoordinateSpace.NORMALIZED };
         switch (a.type) {
@@ -441,7 +467,7 @@ export function createLiveBackend(d: LiveDeps): Backend {
       // Touching the desktop does not depend on the thread: a Space without one has no agents to pause, and a refused
       // or failed pause must not keep the person from taking the desktop.
       if (!on) return;
-      const s = spaceOf(spaceId);
+      const s = await spaceOf(spaceId);
       try {
         const members = agentMembersFromTool(await tool(s, "agent_members", threadMembersArgs({ spaceId }))).members;
         for (const m of members) if (m.status === "working") await tool(s, "agent_interrupt", { name: m.name });
@@ -450,18 +476,21 @@ export function createLiveBackend(d: LiveDeps): Backend {
       }
     },
     async stopAgent(spaceId, handle) {
-      if (handle) await tool(spaceOf(spaceId), "agent_interrupt", { name: handle });
+      if (handle) await tool(await spaceOf(spaceId), "agent_interrupt", { name: handle });
     },
     async sleep() {
       throw new Error(capabilities.why.sleep);
     },
     async share(spaceId, email, role) {
-      const s = spaceOf(spaceId);
+      const s = await spaceOf(spaceId);
       const token = await d.token();
       const sess = await d.deviceSession();
       const row = (await d.relay.machines(token, sess)).find((m) => m.id === s.machine.id);
-      const allow = new Set(row?.allow ?? []);
-      const viewers = new Set(row?.viewers ?? []);
+      // The change below replaces the whole list, and only the owner's view has the list as it is now: without it everyone
+      // else would lose access.
+      if (row?.role !== "owner") throw new Error("Could not read who this Space is shared with. Pull to refresh and try again.");
+      const allow = new Set(row.allow ?? []);
+      const viewers = new Set(row.viewers ?? []);
       if (role === "editor") {
         allow.add(email);
         viewers.delete(email);

@@ -8,60 +8,16 @@ use super::*;
 
 // ── Geometry ─────────────────────────────────────────────────────────────────
 
-/// A rectangle in niri's global logical layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl Rect {
-    fn right(&self) -> i64 {
-        i64::from(self.x) + i64::from(self.width)
-    }
-
-    fn bottom(&self) -> i64 {
-        i64::from(self.y) + i64::from(self.height)
-    }
-
-    pub fn contains(&self, x: i32, y: i32) -> bool {
-        i64::from(x) >= i64::from(self.x)
-            && i64::from(y) >= i64::from(self.y)
-            && i64::from(x) < self.right()
-            && i64::from(y) < self.bottom()
-    }
-
-    pub(super) fn inside(&self, outer: &Rect) -> bool {
-        self.x >= outer.x
-            && self.y >= outer.y
-            && self.right() <= outer.right()
-            && self.bottom() <= outer.bottom()
-    }
-
-    pub(super) fn from_f64(x: f64, y: f64, width: f64, height: f64) -> Option<Self> {
-        let (x, y, width, height) = (x.round(), y.round(), width.round(), height.round());
-        let in_i32 = |v: f64| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&v);
-        (in_i32(x) && in_i32(y) && width >= 1.0 && height >= 1.0 && in_i32(width) && in_i32(height))
-            .then_some(Self {
-                x: x as i32,
-                y: y as i32,
-                width: width as u32,
-                height: height as u32,
-            })
-            .filter(|rect| valid_dimensions(rect.width, rect.height))
-    }
-}
-
 /// What a tiled window's window capture and window-coordinate pointer input
-/// refuse with: no pixel can be proven to be the window's.
-const TILED_REFUSAL: &str = "niri does not report where a tiled window is; use get_desktop_state and a desktop-scope action (needs the display grant), or float the window";
+/// refuse with when this niri release reports no position for tiled windows:
+/// no pixel can be proven to be the window's.
+const TILED_REFUSAL: &str = "this niri release does not report where a tiled window is; upgrade niri, or use get_desktop_state and a desktop-scope action (needs the display grant), or float the window";
 
 /// Why niri reports no on-screen place for a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unplaced {
-    /// In the scrolling layout: niri does not report where the view is.
+    /// In the scrolling layout on a niri release that reports no position for
+    /// tiled windows.
     Tiled,
     /// On an inactive workspace, on no output, or the overview is open.
     NotShowing,
@@ -87,7 +43,9 @@ impl Unplaced {
     }
 }
 
-/// A floating window's place on screen, from one compositor snapshot.
+/// A window's place on screen, from one compositor snapshot. Tiled windows
+/// have one only on niri releases that report `tile_pos_in_workspace_view`
+/// for the scrolling layout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     /// The window's geometry in the global logical layout, rounded to whole
@@ -173,12 +131,11 @@ pub struct Window {
     /// focused window highest. niri reports no stacking order; this is the
     /// best available "which of a process's windows is in use".
     pub focus_rank: usize,
-    /// niri shows it: a placed floating window, or the active tiled window of
-    /// an active workspace while the overview is closed.
+    /// niri shows it: a placed window, or the active tiled window of an
+    /// active workspace while the overview is closed on releases that report
+    /// no tiled position.
     pub on_screen: bool,
     /// The window's logical size, which niri reports for tiled windows too.
-    /// Identity only: a tiled window has no position, so this is never input
-    /// or capture geometry.
     pub size: Option<(u32, u32)>,
     pub placement: Result<Placed, Unplaced>,
 }
@@ -203,9 +160,7 @@ impl Scene {
 
     fn placement(&self, window: &IpcWindow) -> Result<Placed, Unplaced> {
         let layout = window.layout.as_ref().ok_or(Unplaced::NoLayout)?;
-        if layout.pos_in_scrolling_layout.is_some() {
-            return Err(Unplaced::Tiled);
-        }
+        let tiled = layout.pos_in_scrolling_layout.is_some();
         if self.overview_open {
             return Err(Unplaced::NotShowing);
         }
@@ -214,12 +169,18 @@ impl Scene {
             .filter(|workspace| workspace.is_active)
             .ok_or(Unplaced::NotShowing)?;
         let logical = self.logical(workspace).ok_or(Unplaced::NotShowing)?;
-        if self.covered(workspace, logical) {
+        if !tiled && self.covered(workspace, logical) {
             return Err(Unplaced::Covered);
         }
-        let (tile_x, tile_y) = layout
-            .tile_pos_in_workspace_view
-            .ok_or(Unplaced::NotShowing)?;
+        let Some((tile_x, tile_y)) = layout.tile_pos_in_workspace_view else {
+            // niri reports a tiled position only while the tile intersects the
+            // workspace view; older releases report none for any tiled window.
+            return Err(if tiled && !self.reports_tiled_positions() {
+                Unplaced::Tiled
+            } else {
+                Unplaced::NotShowing
+            });
+        };
         let (offset_x, offset_y) = layout.window_offset_in_tile;
         let (width, height) = layout.window_size;
         let origin = (
@@ -245,6 +206,19 @@ impl Scene {
                 height: logical.height,
             },
             others,
+        })
+    }
+
+    /// Whether this snapshot shows a position for any tiled window. niri
+    /// reports one only while the tile intersects the workspace view, so the
+    /// absence for one window does not by itself mean the release lacks the
+    /// field (niri#4711).
+    fn reports_tiled_positions(&self) -> bool {
+        self.windows.iter().any(|window| {
+            window.layout.as_ref().is_some_and(|layout| {
+                layout.pos_in_scrolling_layout.is_some()
+                    && layout.tile_pos_in_workspace_view.is_some()
+            })
         })
     }
 
@@ -333,19 +307,6 @@ impl Scene {
     /// bounding box of every output's pointer rectangle.
     pub(super) fn pointer_space(&self) -> Result<(i32, i32, u32, u32)> {
         pointer_space_of(&self.outputs)
-    }
-
-    /// The one laid-out output. Display capture copies a single output, so
-    /// output-pixel routes need a layout where that output is the only one.
-    pub(super) fn single_output(&self) -> Result<(&IpcOutput, &IpcLogical)> {
-        match self.laid_out().as_slice() {
-            [(output, logical)] => Ok((*output, logical.checked()?)),
-            [] => bail!("niri has no enabled output"),
-            outputs => bail!(
-                "niri window capture and desktop input support a single output; this layout has {}",
-                outputs.len()
-            ),
-        }
     }
 }
 
@@ -452,6 +413,54 @@ mod tests {
             !scene.window(5).unwrap().on_screen,
             "an inactive tiled window is not proven on screen"
         );
+    }
+
+    #[test]
+    fn tiled_window_with_a_reported_position_is_placed() {
+        let scene = one_output(vec![tiled_at(5, 1, (16.0, 16.0), (402.0, 448.0))]);
+        let window = scene.window(5).unwrap();
+        assert!(window.on_screen);
+        let placed = window.placement.unwrap();
+        assert_eq!(
+            placed.rect,
+            Rect {
+                x: 16,
+                y: 16,
+                width: 402,
+                height: 448
+            }
+        );
+        assert_eq!(placed.origin, (16.0, 16.0));
+        assert!(!placed.overlapped());
+    }
+
+    #[test]
+    fn tiled_window_position_adds_the_output_origin() {
+        let scene = scene(
+            vec![tiled_at(5, 1, (16.0, 16.0), (402.0, 448.0))],
+            vec![workspace(1, "DP-2", true, None)],
+            vec![output("DP-2", 1920, 0, (2560, 1440), 1.25, "Normal")],
+            false,
+        );
+        assert_eq!(
+            placement(&scene, 5).unwrap().rect,
+            Rect {
+                x: 1936,
+                y: 16,
+                width: 402,
+                height: 448
+            }
+        );
+    }
+
+    #[test]
+    fn tiled_window_outside_the_view_is_not_showing() {
+        let scene = one_output(vec![
+            tiled_at(5, 1, (16.0, 16.0), (402.0, 448.0)),
+            tiled(6, 1, (402.0, 448.0)),
+        ]);
+        assert_eq!(placement(&scene, 6), Err(Unplaced::NotShowing));
+        assert!(!scene.window(6).unwrap().on_screen);
     }
 
     #[test]

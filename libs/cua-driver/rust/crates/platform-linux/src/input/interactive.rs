@@ -223,9 +223,14 @@ impl InteractiveInputSession {
         match event {
             InteractiveInputEvent::TextCommit { text } => {
                 if self.is_foreground() {
-                    x::type_xtest(&state.conn, state.root, &state.keymap, text)
+                    x::type_xtest(&state.conn, text)
                 } else {
-                    super::send_type_text(u64::from(self.window()?), text).map_err(x::failed)
+                    super::send_type_text(
+                        super::Request::default(),
+                        u64::from(self.window()?),
+                        text,
+                    )
+                    .map_err(x::failed)
                 }
             }
             InteractiveInputEvent::Key {
@@ -337,7 +342,8 @@ impl InteractiveInputSession {
         }
         let (window, lx, ly) = self.local(state, px, py)?;
         let held = state.held_buttons.iter().next().copied();
-        super::send_motion(u64::from(window), lx, ly, held).map_err(x::failed)
+        super::send_motion(super::Request::default(), u64::from(window), lx, ly, held)
+            .map_err(x::failed)
     }
 
     fn button_edge(
@@ -355,9 +361,9 @@ impl InteractiveInputSession {
         let (window, lx, ly) = self.local(state, px, py)?;
         let xid = u64::from(window);
         if press {
-            super::send_button_down(xid, lx, ly, button)
+            super::send_button_down(super::Request::default(), xid, lx, ly, button)
         } else {
-            super::send_button_up(xid, lx, ly, button)
+            super::send_button_up(super::Request::default(), xid, lx, ly, button)
         }
         .map_err(x::failed)
     }
@@ -381,7 +387,13 @@ impl InteractiveInputSession {
                 return x::release_keys(&state.conn, state.root, &held);
             }
             let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-            return super::send_key(u64::from(self.window()?), key, &modifiers).map_err(x::failed);
+            return super::send_key(
+                super::Request::default(),
+                u64::from(self.window()?),
+                key,
+                &modifiers,
+            )
+            .map_err(x::failed);
         }
         let (code, _) = x::key_code(&state.keymap, key)?;
         if self.is_foreground() {

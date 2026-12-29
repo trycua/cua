@@ -145,17 +145,20 @@ lume run [OPTIONS] <name>
 | <span id="lume-run--organization"></span>`--organization` |  | string | `trycua` | Organization to pull images from. |
 | <span id="lume-run--vnc"></span>`--vnc` |  | `enabled` \| `disabled` | `enabled` | VNC server policy. disabled starts the VM with no VNC listener and reports a null vncUrl. |
 | <span id="lume-run--vnc-port"></span>`--vnc-port` |  | integer | `0` | Port for the VNC server (0 picks a free port). |
-| <span id="lume-run--vnc-password"></span>`--vnc-password` |  | string |  | Password for the VNC server (default: a random passphrase). |
+| <span id="lume-run--vnc-password"></span>`--vnc-password` |  | string |  | Password for the VNC server (default: a random password). Other local users can read command arguments: prefer the LUME_VNC_PASSWORD environment variable. VNC uses only the first 8 characters. |
+| <span id="lume-run--vnc-listen"></span>`--vnc-listen` |  | `loopback` \| `all` | `loopback` | Who can reach the VNC server: loopback (this Mac only) or all (every network interface, including the guest, the LAN and VPNs). |
 | <span id="lume-run--recovery-mode"></span>`--recovery-mode` |  | boolean | `false` | For macOS VMs only, boot into recovery mode. |
 | <span id="lume-run--storage"></span>`--storage` |  | string |  | VM storage location name, or a direct path to the VM location. |
 | <span id="lume-run--disk-path"></span>`--disk-path` |  | string |  | Use this disk image instead of disk.img in the VM directory. |
 | <span id="lume-run--nvram-path"></span>`--nvram-path` |  | string |  | Use this NVRAM file instead of nvram.bin in the VM directory. |
 | <span id="lume-run--network"></span>`--network` |  | string |  | Network override for this run: nat, bridged, or bridged:&lt;interface&gt; (default: the VM's configured mode). |
+| <span id="lume-run--audio-device"></span>`--audio-device` |  | `host` \| `null-output` \| `none` | `host` | Sound device for the guest. host uses the host's audio input and output; null-output is an output-only device that discards the sound, so guest apps can play audio while nothing reaches the host speakers and there is no microphone; none attaches no sound device. |
 | <span id="lume-run--time-vsock"></span>`--time-vsock` |  | integer |  | Serve the host's UTC time to the guest on this vsock port, for guests with no clock to read at boot. Each connection receives one line, time-v1 &lt;seconds&gt; &lt;nanoseconds&gt;. Off by default. |
+| <span id="lume-run--vsock-unix"></span>`--vsock-unix` |  | string |  | Carry guest vsock connections on PORT to the host Unix stream socket at PATH, as PORT=PATH. Repeatable. Each connection opens a new connection to PATH; PATH must be an absolute path to a socket (symbolic links are refused). At most 8 connections per port at a time. |
 | <span id="lume-run--no-display"></span>`--no-display` | `-d` | boolean | `false` | Compatibility alias for --display none. |
 | <span id="lume-run--detach"></span>`--detach` |  | boolean | `false` | Run the VM in the background and return immediately. |
 | <span id="lume-run--clipboard"></span>`--clipboard` |  | boolean | `false` | Sync the clipboard both ways over SSH. Automatic with the native macOS display. |
-| <span id="lume-run--no-audio-device"></span>`--no-audio-device` |  | boolean | `false` | Leave the virtio sound device (host audio input and output) out of the VM, so the guest has no audio device. |
+| <span id="lume-run--no-audio-device"></span>`--no-audio-device` |  | boolean | `false` | Alias for --audio-device none: leave the virtio sound device out of the VM, so the guest has no audio device. Cannot be combined with --audio-device. |
 | <span id="lume-run--no-clipboard-device"></span>`--no-clipboard-device` |  | boolean | `false` | Leave the clipboard-sharing device (SPICE agent port) out of the VM and turn off clipboard sync, so the guest shares no clipboard with the host. Cannot be combined with --clipboard. |
 
 **Examples**
@@ -172,8 +175,14 @@ lume run my-vm --detach --display none --vnc disabled
 # With no audio or clipboard-sharing device
 lume run my-vm --no-audio-device --no-clipboard-device
 
+# Headless, with a silent audio output so guest apps can play media
+lume run my-vm --display none --audio-device null-output
+
 # Serve the host's time to the guest on vsock port 5000
 lume run my-vm --time-vsock 5000
+
+# Carry guest vsock port 6000 to a host Unix socket
+lume run my-vm --vsock-unix 6000=/tmp/app.sock
 ```
 
 ### `lume attach`
@@ -246,9 +255,10 @@ lume shutdown [OPTIONS] <name>
 | Flag | Short | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | <span id="lume-shutdown--user"></span>`--user` | `-u` | string | `lume` | SSH username. |
-| <span id="lume-shutdown--password"></span>`--password` | `-p` | string | `lume` | SSH and sudo password. |
+| <span id="lume-shutdown--password"></span>`--password` | `-p` | string | `lume` | SSH and sudo password. Deprecated: other local users can read it; use --password-stdin. |
 | <span id="lume-shutdown--storage"></span>`--storage` |  | string |  | VM storage location to use. |
 | <span id="lume-shutdown--timeout"></span>`--timeout` | `-t` | integer | `30` | SSH command timeout in seconds. |
+| <span id="lume-shutdown--password-stdin"></span>`--password-stdin` |  | boolean | `false` | Read the guest password as one line from standard input; prompts without echo on a terminal. |
 
 **Examples**
 
@@ -276,9 +286,10 @@ lume restart [OPTIONS] <name>
 | Flag | Short | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | <span id="lume-restart--user"></span>`--user` | `-u` | string | `lume` | SSH username. |
-| <span id="lume-restart--password"></span>`--password` | `-p` | string | `lume` | SSH and sudo password. |
+| <span id="lume-restart--password"></span>`--password` | `-p` | string | `lume` | SSH and sudo password. Deprecated: other local users can read it; use --password-stdin. |
 | <span id="lume-restart--storage"></span>`--storage` |  | string |  | VM storage location to use. |
 | <span id="lume-restart--timeout"></span>`--timeout` | `-t` | integer | `30` | SSH command timeout in seconds. |
+| <span id="lume-restart--password-stdin"></span>`--password-stdin` |  | boolean | `false` | Read the guest password as one line from standard input; prompts without echo on a terminal. |
 
 **Examples**
 
@@ -465,7 +476,8 @@ lume pull [OPTIONS] <image> [<name>]
 | <span id="lume-pull--organization"></span>`--organization` | string | `trycua` | Organization to pull from. |
 | <span id="lume-pull--storage"></span>`--storage` | string |  | VM storage location name, or a direct path to the VM location. |
 | <span id="lume-pull--username"></span>`--username` | string |  | Registry username for authentication. |
-| <span id="lume-pull--password"></span>`--password` | string |  | Registry password for authentication. |
+| <span id="lume-pull--password"></span>`--password` | string |  | Registry password for authentication. Deprecated: other local users can read it; use --password-stdin. |
+| <span id="lume-pull--password-stdin"></span>`--password-stdin` | boolean | `false` | Read the registry password as one line from standard input; prompts without echo on a terminal. Requires --username. |
 | <span id="lume-pull--force"></span>`--force` | boolean | `false` | Download again even if the image is cached. |
 | <span id="lume-pull--verbose"></span>`--verbose` | boolean | `false` | Enable verbose logging. |
 
@@ -630,9 +642,10 @@ lume ssh [OPTIONS] <name> [<command>...]
 | Flag | Short | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | <span id="lume-ssh--user"></span>`--user` | `-u` | string | `lume` | SSH username. |
-| <span id="lume-ssh--password"></span>`--password` | `-p` | string | `lume` | SSH password. |
+| <span id="lume-ssh--password"></span>`--password` | `-p` | string | `lume` | SSH password. Deprecated: other local users can read it; use --password-stdin. |
 | <span id="lume-ssh--storage"></span>`--storage` |  | string |  | Storage location name or path. |
 | <span id="lume-ssh--timeout"></span>`--timeout` | `-t` | integer | `60` | Command timeout in seconds (0 for no timeout). |
+| <span id="lume-ssh--password-stdin"></span>`--password-stdin` |  | boolean | `false` | Read the guest password as one line from standard input; prompts without echo on a terminal. |
 
 **Examples**
 
@@ -665,9 +678,10 @@ lume cp [OPTIONS] <source> <destination>
 | Flag | Short | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | <span id="lume-cp--user"></span>`--user` | `-u` | string | `lume` | SSH username. |
-| <span id="lume-cp--password"></span>`--password` | `-p` | string | `lume` | SSH password. |
+| <span id="lume-cp--password"></span>`--password` | `-p` | string | `lume` | SSH password. Deprecated: other local users can read it; use --password-stdin. |
 | <span id="lume-cp--storage"></span>`--storage` |  | string |  | Storage location name or path. |
 | <span id="lume-cp--timeout"></span>`--timeout` | `-t` | integer | `600` | Transfer timeout in seconds (0 for no timeout). |
+| <span id="lume-cp--password-stdin"></span>`--password-stdin` |  | boolean | `false` | Read the guest password as one line from standard input; prompts without echo on a terminal. |
 | <span id="lume-cp--recursive"></span>`--recursive` | `-r` | boolean | `false` | Copy directories recursively. |
 
 **Examples**

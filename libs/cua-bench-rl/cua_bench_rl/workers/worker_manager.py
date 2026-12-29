@@ -6,11 +6,13 @@ enabling parallel environment execution.
 Example:
     workers = await create_workers(
         n_workers=4,
-        allowed_ips=["127.0.0.1", "10.0.0.5"],
+        allowed_ips=["127.0.0.1"],
+        task_roots=["./tasks"],
     )
     # Each worker manages up to 2 envs, so 4 workers = 8 parallel envs
 
-    # Use workers...
+    # Use workers... CBEnvWorkerClient on this machine finds each worker's token by
+    # itself; elsewhere, pass WorkerHandle.token as "token" in its env_config.
 
     await cleanup_workers(workers)
 """
@@ -22,10 +24,12 @@ import socket
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass
-from typing import List, Optional
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence
 
 import aiohttp
+
+from . import worker_security as security
 
 
 def _find_free_ports(n: int) -> List[int]:
@@ -72,6 +76,7 @@ class WorkerHandle:
         api_url: Full URL for API requests
         output: Our end of the socket carrying the worker's stdout and stderr
         output_reader: Thread forwarding the worker's stdout and stderr to ours
+        token: Bearer token the worker requires
     """
 
     worker_id: str
@@ -80,6 +85,7 @@ class WorkerHandle:
     api_url: str
     output: Optional[socket.socket] = None
     output_reader: Optional[threading.Thread] = None
+    token: str = field(default="", repr=False)
 
     async def health_check(self, timeout: float = 5.0) -> bool:
         """Check if the worker is healthy.
@@ -134,7 +140,10 @@ async def create_workers(
     n_workers: int,
     allowed_ips: List[str],
     startup_timeout: float = 30.0,
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
+    task_roots: Optional[Sequence[str | os.PathLike]] = None,
+    allow_remote: bool = False,
+    allowed_hosts: Sequence[str] = (),
 ) -> List[WorkerHandle]:
     """Spawn N worker servers on automatically allocated free ports.
 
@@ -143,20 +152,45 @@ async def create_workers(
         allowed_ips: List of IPs allowed to access workers
         startup_timeout: Max time to wait for each worker to become healthy
         host: Host for workers to bind to
+        task_roots: Folders the workers may load tasks from (default:
+            OSGYM_TASK_ROOTS, or the working directory)
+        allow_remote: Allow a ``host`` other machines can reach
+        allowed_hosts: Host names clients may use besides loopback and ``host``
+
+    Each worker gets its own random token (``WorkerHandle.token``), or
+    OSGYM_WORKER_TOKEN if that is set.
 
     Returns:
         List of WorkerHandle objects
 
     Raises:
+        ValueError: If ``host``, ``task_roots`` or the token is not acceptable
         RuntimeError: If any worker fails to start
 
     Example:
         workers = await create_workers(
             n_workers=4,
             allowed_ips=["127.0.0.1", "10.0.0.5"],
+            host="0.0.0.0",
+            allow_remote=True,
+            allowed_hosts=["trainer.example"],
+            task_roots=["./tasks"],
         )
         # Each worker manages up to 2 envs, so 4 workers = 8 parallel envs
     """
+    security.check_bind_host(host, allow_remote)
+    roots = (
+        security.task_roots_from_env()
+        if task_roots is None
+        else security.resolve_task_roots(task_roots)
+    )
+    shared_token = os.environ.get(security.TOKEN_ENV)
+    if shared_token:
+        security.check_token_strength(shared_token)
+    connect_host = "127.0.0.1" if security.is_wildcard(host) else host
+    if ":" in connect_host:
+        connect_host = f"[{connect_host}]"
+
     handles: List[WorkerHandle] = []
 
     # Find free ports for all workers
@@ -168,7 +202,9 @@ async def create_workers(
 
         # Build environment
         env = os.environ.copy()
-        env["OSGYM_ALLOWED_IPS"] = ",".join(allowed_ips)
+        token = shared_token or security.generate_token()
+        env[security.TOKEN_ENV] = token
+        env[security.ALLOWED_IPS_ENV] = ",".join(allowed_ips)
 
         # Start worker process
         cmd = [
@@ -180,6 +216,12 @@ async def create_workers(
             "--port",
             str(port),
         ]
+        if allow_remote:
+            cmd.append("--allow-remote")
+        for root in roots:
+            cmd += ["--task-root", str(root)]
+        for allowed_host in allowed_hosts:
+            cmd += ["--allowed-host", allowed_host]
 
         output = worker_output = None
         try:
@@ -192,12 +234,13 @@ async def create_workers(
                 start_new_session=True,  # Detach from parent
             )
             worker_output.close()
-            api_url = f"http://127.0.0.1:{port}"
+            api_url = f"http://{connect_host}:{port}"
             handle = WorkerHandle(
                 worker_id=worker_id,
                 port=port,
                 process=process,
                 api_url=api_url,
+                token=token,
                 output=output,
             )
             handles.append(handle)
@@ -299,7 +342,7 @@ class WorkerPool:
     Example:
         async with WorkerPool(n_workers=4, allowed_ips=["127.0.0.1"]) as pool:
             for url in pool.urls:
-                client = CBEnvWorkerClient({ "server_url": url })
+                client = CBEnvWorkerClient({"server_url": url, ...})
                 # Use client...
     """
 
@@ -308,12 +351,18 @@ class WorkerPool:
         n_workers: int,
         allowed_ips: List[str],
         startup_timeout: float = 30.0,
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
+        task_roots: Optional[Sequence[str | os.PathLike]] = None,
+        allow_remote: bool = False,
+        allowed_hosts: Sequence[str] = (),
     ):
         self.n_workers = n_workers
         self.allowed_ips = allowed_ips
         self.startup_timeout = startup_timeout
         self.host = host
+        self.task_roots = task_roots
+        self.allow_remote = allow_remote
+        self.allowed_hosts = allowed_hosts
         self._workers: List[WorkerHandle] = []
 
     async def __aenter__(self) -> "WorkerPool":
@@ -322,6 +371,9 @@ class WorkerPool:
             allowed_ips=self.allowed_ips,
             startup_timeout=self.startup_timeout,
             host=self.host,
+            task_roots=self.task_roots,
+            allow_remote=self.allow_remote,
+            allowed_hosts=self.allowed_hosts,
         )
         return self
 

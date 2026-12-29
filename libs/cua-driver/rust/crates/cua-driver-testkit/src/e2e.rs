@@ -113,7 +113,6 @@ pub enum Scope {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverRoute {
-    CaptureScopeGate,
     AxRead,
     WindowState,
     UiaInvoke,
@@ -158,7 +157,7 @@ pub fn shared_web_route(
         action,
         targeting,
         delivery,
-        nested_inject_from_env(),
+        wayland_input_route(),
     )
 }
 
@@ -168,7 +167,7 @@ fn shared_web_route_for_environment(
     action: &str,
     targeting: Targeting,
     delivery: Delivery,
-    nested_inject: bool,
+    wayland_input: DriverRoute,
 ) -> Result<DriverRoute, String> {
     use DriverRoute as Route;
 
@@ -231,20 +230,14 @@ fn shared_web_route_for_environment(
             Ok(Route::Composite)
         }
 
-        (Platform::Linux, DisplayServer::Wayland, Targeting::Px, _) if nested_inject =>
-        {
-            Ok(Route::LinuxCuaCompositorInject)
-        }
-        (Platform::Linux, DisplayServer::Wayland, Targeting::Px, _) => {
-            Ok(Route::LinuxWaylandVirtualPointer)
-        }
+        (Platform::Linux, DisplayServer::Wayland, Targeting::Px, _) => Ok(wayland_input),
         (Platform::Linux, DisplayServer::X11, Targeting::Px, _) => {
             pointer_or_key_route(Route::LinuxXSendEvent, Route::LinuxXTest)
         }
         (Platform::Linux, DisplayServer::Wayland, Targeting::Ax, "type_text")
-            if nested_inject =>
+            if wayland_input == Route::LinuxCuaCompositorInject =>
         {
-            Ok(Route::LinuxCuaCompositorInject)
+            Ok(wayland_input)
         }
         (
             Platform::Linux,
@@ -269,13 +262,7 @@ fn shared_web_route_for_environment(
             DisplayServer::Wayland,
             Targeting::Ax,
             "right_click" | "double_click" | "press_key" | "hotkey",
-        ) if nested_inject => Ok(Route::LinuxCuaCompositorInject),
-        (
-            Platform::Linux,
-            DisplayServer::Wayland,
-            Targeting::Ax,
-            "right_click" | "double_click" | "press_key" | "hotkey",
-        ) => Ok(Route::LinuxWaylandVirtualPointer),
+        ) => Ok(wayland_input),
         (
             Platform::Linux,
             DisplayServer::X11 | DisplayServer::Wayland,
@@ -304,9 +291,8 @@ pub enum OracleKind {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalCode {
-    BringToFrontExactWindowUnverified,
     BackgroundUnavailable,
-    BackgroundOccluded,
+    TargetOccluded,
     BackgroundUipiBlocked,
     BrowserRouteUnavailable,
     BrowserRequiresSetup,
@@ -314,27 +300,20 @@ pub enum RefusalCode {
     BrowserBindingStale,
     BrowserWrongTargetRefused,
     BrowserTabNotFound,
-    BrowserRefStale,
-    BrowserInputTrustUnavailable,
     BrowserConsentRequired,
     BrowserConsentRevoked,
-    BrowserReconnectExhausted,
-    BrowserInputIncomplete,
     BrowserActionUnavailable,
-    ModifiedPointerUnavailable,
     WindowMinimized,
     ElementNotVisible,
+    AppUnresponsive,
     ForegroundUnavailable,
 }
 
 impl RefusalCode {
     pub fn from_driver_code(code: &str) -> Option<Self> {
         match code {
-            "bring_to_front_exact_window_unverified" => {
-                Some(Self::BringToFrontExactWindowUnverified)
-            }
             "background_unavailable" => Some(Self::BackgroundUnavailable),
-            "background_occluded" => Some(Self::BackgroundOccluded),
+            "target_occluded" => Some(Self::TargetOccluded),
             "background_uipi_blocked" => Some(Self::BackgroundUipiBlocked),
             "browser_route_unavailable" => Some(Self::BrowserRouteUnavailable),
             "browser_requires_setup" => Some(Self::BrowserRequiresSetup),
@@ -342,16 +321,12 @@ impl RefusalCode {
             "browser_binding_stale" => Some(Self::BrowserBindingStale),
             "browser_wrong_target_refused" => Some(Self::BrowserWrongTargetRefused),
             "browser_tab_not_found" => Some(Self::BrowserTabNotFound),
-            "browser_ref_stale" => Some(Self::BrowserRefStale),
-            "browser_input_trust_unavailable" => Some(Self::BrowserInputTrustUnavailable),
             "browser_consent_required" => Some(Self::BrowserConsentRequired),
             "browser_consent_revoked" => Some(Self::BrowserConsentRevoked),
-            "browser_reconnect_exhausted" => Some(Self::BrowserReconnectExhausted),
-            "browser_input_incomplete" => Some(Self::BrowserInputIncomplete),
             "browser_action_unavailable" => Some(Self::BrowserActionUnavailable),
-            "modified_pointer_unavailable" => Some(Self::ModifiedPointerUnavailable),
             "window_minimized" => Some(Self::WindowMinimized),
             "element_not_visible" => Some(Self::ElementNotVisible),
+            "app_unresponsive" => Some(Self::AppUnresponsive),
             "foreground_unavailable" => Some(Self::ForegroundUnavailable),
             _ => None,
         }
@@ -433,6 +408,32 @@ pub fn environment_schema_supported(schema: &str) -> bool {
 
 fn nested_inject_from_env() -> bool {
     std::env::var_os("CUA_INJECT_SOCKET").is_some()
+}
+
+/// The route of pointer and key events in this Wayland session: the nested
+/// compositor's socket, the desktop portal's libei session on GNOME and KDE, or
+/// the virtual devices of a wlroots compositor.
+pub fn wayland_input_route() -> DriverRoute {
+    wayland_input_route_for(nested_inject_from_env(), &input_backends_from_env())
+}
+
+fn wayland_input_route_for(nested_inject: bool, input_backends: &[String]) -> DriverRoute {
+    if nested_inject {
+        DriverRoute::LinuxCuaCompositorInject
+    } else if input_backends
+        .iter()
+        .any(|backend| backend == "libei-portal")
+    {
+        DriverRoute::LinuxLibei
+    } else {
+        DriverRoute::LinuxWaylandVirtualPointer
+    }
+}
+
+/// Whether the tests run in a Plasma Wayland session.
+pub fn kwin_session() -> bool {
+    DisplayServer::current() == DisplayServer::Wayland
+        && compositor_from_env().as_deref() == Some("kwin")
 }
 
 fn compositor_from_env() -> Option<String> {
@@ -592,28 +593,37 @@ impl CaseSpec {
             let exact_activation_refusal = self.delivery == Delivery::Foreground
                 && self.scope == Scope::Window
                 && self.driver_route == DriverRoute::WindowState
-                && allowed_codes == &[RefusalCode::BringToFrontExactWindowUnverified];
+                && allowed_codes == &[RefusalCode::ForegroundUnavailable];
             // A desktop pointer route that cannot carry keyboard modifier
             // state (native Wayland) must refuse a modified gesture before
             // dispatch. The fixture under the gesture is the oracle that
             // nothing reached it.
             let desktop_modifier_refusal = self.delivery == Delivery::Foreground
                 && self.scope == Scope::Desktop
-                && allowed_codes == &[RefusalCode::ModifiedPointerUnavailable];
+                && allowed_codes == &[RefusalCode::ForegroundUnavailable];
             // A coordinate-routed foreground pointer action whose target cannot
             // be brought over a covering window must refuse before dispatch.
             // The covering window's journal proves nothing leaked into it.
             let covered_target_refusal = self.delivery == Delivery::Foreground
                 && self.scope == Scope::Window
                 && self.driver_route == DriverRoute::WindowsSendInput
+                && allowed_codes == &[RefusalCode::TargetOccluded];
+            // KWin's input gate takes only points the caller verified, so a
+            // foreground pointer gesture addressed by element must refuse
+            // before the focus or the pointer moves.
+            let gated_element_refusal = self.delivery == Delivery::Foreground
+                && self.scope == Scope::Window
+                && self.targeting == Targeting::Ax
+                && self.driver_route == DriverRoute::LinuxLibei
                 && allowed_codes == &[RefusalCode::ForegroundUnavailable];
             if self.delivery != Delivery::Background
                 && !exact_activation_refusal
                 && !desktop_modifier_refusal
                 && !covered_target_refusal
+                && !gated_element_refusal
             {
                 return Err(format!(
-                    "{}: only background delivery, exact-window activation, a covered foreground target, or a desktop modified-pointer limitation may declare refusal",
+                    "{}: only background delivery, exact-window activation, a covered foreground target, an element behind an input gate, or a desktop modified-pointer limitation may declare refusal",
                     self.cell_id
                 ));
             }
@@ -622,7 +632,8 @@ impl CaseSpec {
             }
             let required_oracles: &[OracleKind] = if covered_target_refusal {
                 &[OracleKind::FixtureState, OracleKind::NoLeakedInput]
-            } else if exact_activation_refusal || desktop_modifier_refusal {
+            } else if exact_activation_refusal || desktop_modifier_refusal || gated_element_refusal
+            {
                 &[OracleKind::FixtureState]
             } else {
                 &[
@@ -1138,8 +1149,11 @@ pub fn recording_evidence(recording_dir: Option<&Path>) -> Evidence {
         });
     let artifact_dir = PathBuf::from("recordings").join(relative_dir);
     let path = |name: &str| artifact_dir.join(name).to_string_lossy().replace('\\', "/");
+    let video = read_json_value(&recording_dir.join("trajectory.json")).map_or(true, |manifest| {
+        manifest["behavior_video"]["requested"] != false
+    });
     Evidence {
-        video: Some(path("recording.mp4")),
+        video: video.then(|| path("recording.mp4")),
         trajectory: Some(path("trajectory.json")),
         screenshot: None,
         log: None,
@@ -1192,6 +1206,32 @@ pub fn validate_catalog(
     declarations: &[CaseSpec],
     results: &[CaseResult],
     artifact_root: Option<&Path>,
+    require_video: bool,
+) -> Result<ValidationSummary, Vec<String>> {
+    validate_catalog_evidence(
+        declarations,
+        results,
+        artifact_root,
+        require_video,
+        require_video,
+    )
+}
+
+/// Validate every trajectory, including state, screenshots and action truth.
+/// Video is additionally required for every row that requested a clip.
+pub fn validate_trajectory_catalog(
+    declarations: &[CaseSpec],
+    results: &[CaseResult],
+    artifact_root: Option<&Path>,
+) -> Result<ValidationSummary, Vec<String>> {
+    validate_catalog_evidence(declarations, results, artifact_root, true, false)
+}
+
+fn validate_catalog_evidence(
+    declarations: &[CaseSpec],
+    results: &[CaseResult],
+    artifact_root: Option<&Path>,
+    require_trajectory: bool,
     require_video: bool,
 ) -> Result<ValidationSummary, Vec<String>> {
     let mut errors = Vec::new();
@@ -1268,7 +1308,10 @@ pub fn validate_catalog(
             }
         }
 
-        if require_video {
+        let check_video = require_video
+            || result.evidence.video.is_some()
+            || cell_id == "window-agent-cursor-first-actions-video";
+        if require_trajectory && check_video {
             let Some(video) = result.evidence.video.as_deref() else {
                 errors.push(format!("missing video evidence: {cell_id}"));
                 continue;
@@ -1286,12 +1329,13 @@ pub fn validate_catalog(
                 }
             }
         }
-        if require_video {
+        if require_trajectory {
             match (artifact_root, recording_directory(&result.evidence)) {
                 (Some(root), Some(relative_dir)) => {
                     validate_turn_evidence(
                         &root.join(relative_dir),
                         cell_id,
+                        check_video,
                         case_requires_action_turn(&result.case),
                         result.observed_behavior,
                         &mut errors,
@@ -1365,7 +1409,7 @@ impl CatalogPolicy {
 fn case_requires_action_turn(case: &CaseSpec) -> bool {
     !matches!(
         case.driver_route,
-        DriverRoute::CaptureScopeGate | DriverRoute::AxRead | DriverRoute::WindowState
+        DriverRoute::AxRead | DriverRoute::WindowState
     ) && case.action != "screenshot"
 }
 
@@ -1380,6 +1424,7 @@ fn recording_directory(evidence: &Evidence) -> Option<&Path> {
 fn validate_turn_evidence(
     recording_dir: &Path,
     cell_id: &str,
+    check_video: bool,
     require_turn: bool,
     observed_behavior: ObservedBehavior,
     errors: &mut Vec<String>,
@@ -1389,6 +1434,11 @@ fn validate_turn_evidence(
     match read_json_value(&trajectory) {
         Ok(manifest) => {
             state_disabled = manifest["accessibility_tree"] == "disabled";
+            if (manifest["behavior_video"]["requested"] != false) != check_video {
+                errors.push(format!(
+                    "trajectory video requirement mismatch for {cell_id}"
+                ));
+            }
             if manifest["behavior_video"]["status"] != "finalized" {
                 errors.push(format!(
                     "behavioral video phase is not finalized for {cell_id}: {}",
@@ -1401,7 +1451,8 @@ fn validate_turn_evidence(
             if !matches!(
                 (started, baseline, finalized),
                 (Some(started), Some(baseline), Some(finalized))
-                    if baseline.saturating_sub(started) >= 250 && finalized >= baseline
+                    if baseline >= started && finalized >= baseline
+                        && (!check_video || baseline - started >= 250)
             ) {
                 errors.push(format!(
                     "behavioral video boundary timestamps are invalid for {cell_id}"
@@ -1503,20 +1554,21 @@ fn validate_one_turn(
             .and_then(|value| value[phase][kind]["classification"].as_str())
     };
     let tool = action.as_ref().and_then(|value| value["tool"].as_str());
-    let private_existing_profile_prepare = action.as_ref().is_some_and(|value| {
-        value["tool"].as_str() == Some("browser_prepare")
-            && value["arguments"]["strategy"]["kind"].as_str() == Some("existing_profile")
+    let private_turn = action.as_ref().is_some_and(|value| {
+        value["tool"].as_str() == Some("browser_cdp")
+            || (value["tool"].as_str() == Some("browser_prepare")
+                && value["arguments"]["strategy"]["kind"].as_str() == Some("existing_profile"))
     });
     let successful_restore = action.as_ref().is_some_and(|value| {
         value["result_summary"]
             .as_str()
-            .is_some_and(|summary| summary.starts_with("✅ bring_to_front:"))
+            .is_some_and(|summary| summary.starts_with("✅ Brought "))
     });
     let refused_minimized_action = action.as_ref().is_some_and(|value| {
         value["result_error"].as_bool() == Some(true)
             && value["result_summary"]
                 .as_str()
-                .is_some_and(|summary| summary.starts_with("refused (window_minimized):"))
+                .is_some_and(|summary| summary.starts_with("window_minimized:"))
     });
     // A call on a pid that has no window errors out and the recorder names the
     // missing window, so there is no image or tree to require.
@@ -1527,8 +1579,7 @@ fn validate_one_turn(
         .as_ref()
         .is_some_and(|value| value["after"]["state"]["status"].as_str() == Some("captured"));
     let expected_unavailable_screenshot = |phase: &str| {
-        (private_existing_profile_prepare
-            && classification(phase, "screenshot") == Some("privacy_suppressed"))
+        (private_turn && classification(phase, "screenshot") == Some("privacy_suppressed"))
             || (tool == Some("bring_to_front")
                 && ((phase == "before"
                     && classification(phase, "screenshot") == Some("target_minimized"))
@@ -1572,7 +1623,7 @@ fn validate_one_turn(
         );
     }
 
-    let state_expected = !private_existing_profile_prepare
+    let state_expected = !private_turn
         && action
             .as_ref()
             .and_then(|value| value["arguments"]["pid"].as_i64())
@@ -1643,12 +1694,10 @@ fn validate_one_turn(
             "invalid semantic-click classification for {cell_id}/{turn_name}: action does not prove a single semantic dispatch without a point"
         ));
     }
-    if action.as_ref().is_some_and(|value| {
-        matches!(
-            value["tool"].as_str(),
-            Some("click" | "double_click" | "right_click")
-        )
-    }) {
+    if action
+        .as_ref()
+        .is_some_and(cua_driver_core::recording::loader::is_recorded_click)
+    {
         let refused_before_target_resolution = action.as_ref().is_some_and(|value| {
             value["result_error"].as_bool() == Some(true)
                 && value.get("click_point").is_none()
@@ -2677,11 +2726,82 @@ mod tests {
     }
 
     #[test]
-    fn desktop_refusal_is_limited_to_the_modified_pointer_limitation() {
+    fn an_unresponsive_app_is_a_refusal_code() {
         assert_eq!(
-            RefusalCode::from_driver_code("modified_pointer_unavailable"),
-            Some(RefusalCode::ModifiedPointerUnavailable)
+            RefusalCode::from_driver_code("app_unresponsive"),
+            Some(RefusalCode::AppUnresponsive)
         );
+    }
+
+    #[test]
+    fn a_foreground_element_refusal_is_limited_to_a_gated_pointer() {
+        let gesture = |targeting, route, code| {
+            CaseSpec::delivered(
+                "gated-element-gesture",
+                "electron",
+                "chromium",
+                "right_click",
+                targeting,
+                Delivery::Foreground,
+                Scope::Window,
+                route,
+                vec![OracleKind::FixtureState],
+            )
+            .expecting_refusal(vec![code])
+            .validate()
+        };
+        let refused = RefusalCode::ForegroundUnavailable;
+        gesture(Targeting::Ax, DriverRoute::LinuxLibei, refused)
+            .expect("an element behind KWin's input gate may be declared refused");
+        for (targeting, route, code) in [
+            (Targeting::Px, DriverRoute::LinuxLibei, refused),
+            (
+                Targeting::Ax,
+                DriverRoute::LinuxWaylandVirtualPointer,
+                refused,
+            ),
+            (
+                Targeting::Ax,
+                DriverRoute::LinuxLibei,
+                RefusalCode::BackgroundUnavailable,
+            ),
+        ] {
+            assert!(gesture(targeting, route, code).is_err());
+        }
+    }
+
+    #[test]
+    fn a_covered_foreground_target_is_refused_as_occluded_without_a_leak() {
+        let drag = |route, code, oracles| {
+            CaseSpec::delivered(
+                "covered-drag",
+                "wpf",
+                "wpf",
+                "drag",
+                Targeting::Px,
+                Delivery::Foreground,
+                Scope::Window,
+                route,
+                oracles,
+            )
+            .expecting_refusal(vec![code])
+            .validate()
+        };
+        let input = DriverRoute::WindowsSendInput;
+        let occluded = RefusalCode::TargetOccluded;
+        let proof = || vec![OracleKind::FixtureState, OracleKind::NoLeakedInput];
+        drag(input, occluded, proof()).expect("a covered target may be declared refused");
+        for (route, code, oracles) in [
+            (input, RefusalCode::ForegroundUnavailable, proof()),
+            (DriverRoute::LinuxXTest, occluded, proof()),
+            (input, occluded, vec![OracleKind::FixtureState]),
+        ] {
+            assert!(drag(route, code, oracles).is_err());
+        }
+    }
+
+    #[test]
+    fn desktop_refusal_is_limited_to_the_modified_pointer_limitation() {
         let desktop_drag = |code| {
             CaseSpec::delivered(
                 "desktop-modified-drag",
@@ -2696,7 +2816,7 @@ mod tests {
             )
             .expecting_refusal(vec![code])
         };
-        let case = desktop_drag(RefusalCode::ModifiedPointerUnavailable);
+        let case = desktop_drag(RefusalCode::ForegroundUnavailable);
         case.validate()
             .expect("a desktop modified-pointer limitation may be declared");
         assert!(desktop_drag(RefusalCode::BackgroundUnavailable)
@@ -2712,7 +2832,7 @@ mod tests {
         let refused = CaseResult::evaluate(
             case.clone(),
             Observation::refused(
-                RefusalCode::ModifiedPointerUnavailable,
+                RefusalCode::ForegroundUnavailable,
                 vec![OracleKind::FixtureState],
                 "",
                 Evidence::default(),
@@ -2806,6 +2926,26 @@ mod tests {
         let (root, case, result, _) = complete_turn_fixture();
         validate_catalog(&[case], &[result], Some(root.path()), true)
             .expect("complete turn evidence should pass strict validation");
+    }
+
+    #[test]
+    fn trajectory_only_still_requires_per_turn_evidence_and_explicit_video_policy() {
+        let (root, case, mut result, turn) = complete_turn_fixture();
+        let dir = turn.parent().unwrap();
+        std::fs::remove_file(dir.join("recording.mp4")).unwrap();
+        result.evidence.video = None;
+        let cases = &[case];
+        let rows = &[result];
+        assert!(super::validate_trajectory_catalog(cases, rows, Some(root.path())).is_err());
+        let file = dir.join("trajectory.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        manifest["behavior_video"]["requested"] = false.into();
+        manifest["behavior_video"]["baseline_ready_at_unix_ms"] = 100.into();
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        super::validate_trajectory_catalog(cases, rows, Some(root.path())).unwrap();
+        assert!(validate_catalog(cases, rows, Some(root.path()), true).is_err());
+        std::fs::remove_file(turn.join("action.json")).unwrap();
+        assert!(super::validate_trajectory_catalog(cases, rows, Some(root.path())).is_err());
     }
 
     #[test]
@@ -2931,22 +3071,6 @@ mod tests {
         assert!(errors
             .iter()
             .any(|error| error.contains("missing turn evidence")));
-    }
-
-    #[test]
-    fn strict_capture_scope_gate_does_not_invent_an_action_turn() {
-        let case = CaseSpec::delivered(
-            "window-scope-gate",
-            "desktop",
-            "x11",
-            "window_scope_gate",
-            Targeting::Px,
-            Delivery::NotApplicable,
-            Scope::Window,
-            DriverRoute::CaptureScopeGate,
-            vec![OracleKind::Protocol],
-        );
-        assert!(!case_requires_action_turn(&case));
     }
 
     #[test]
@@ -3231,10 +3355,53 @@ mod tests {
         )
         .expect("rewrite non-private action");
         let errors = validate_catalog(&[case], &[result], Some(root.path()), true)
-            .expect_err("privacy suppression is limited to existing-profile consent turns");
+            .expect_err("privacy suppression is limited to private browser turns");
         assert!(errors
             .iter()
             .any(|error| error.contains("classified privacy_suppressed")));
+    }
+
+    #[test]
+    fn validator_accepts_private_browser_cdp_turn() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        std::fs::write(
+            turn.join("action.json"),
+            br#"{
+                "tool":"browser_cdp",
+                "arguments":{
+                    "method":"Runtime.evaluate"
+                }
+            }"#,
+        )
+        .expect("write private cdp action");
+        std::fs::write(
+            turn.join("evidence.json"),
+            br#"{
+                "schema":"cua-turn-evidence/v1",
+                "before":{"state":{"status":"not_applicable","classification":"no_target_pid"},"screenshot":{"status":"unavailable","classification":"privacy_suppressed"}},
+                "after":{"state":{"status":"not_applicable","classification":"no_target_pid"},"screenshot":{"status":"unavailable","classification":"privacy_suppressed"}},
+                "click":{"status":"not_applicable","classification":"no_target_pid"}
+            }"#,
+        )
+        .expect("write private cdp evidence");
+        for file in [
+            "before.png",
+            "after.png",
+            "screenshot.png",
+            "before_state.json",
+            "after_state.json",
+            "app_state.json",
+        ] {
+            std::fs::remove_file(turn.join(file)).expect("remove private visual evidence");
+        }
+
+        validate_catalog(
+            std::slice::from_ref(&case),
+            std::slice::from_ref(&result),
+            Some(root.path()),
+            true,
+        )
+        .expect("private browser_cdp turns must not persist visual state");
     }
 
     #[test]
@@ -3272,7 +3439,7 @@ mod tests {
             br#"{
                 "tool":"click",
                 "arguments":{"pid":1,"window_id":2,"element_index":3},
-                "result_summary":"refused (window_minimized): restore before retrying",
+                "result_summary":"window_minimized: the window is in the Dock. Nothing was done.",
                 "result_error":true,
                 "click_point":{"x":10,"y":20},
                 "action_truth":{"effect":"refused"}
@@ -3308,7 +3475,7 @@ mod tests {
             r#"{
                 "tool":"bring_to_front",
                 "arguments":{"pid":1,"window_id":2},
-                "result_summary":"✅ bring_to_front: pid 1 hwnd 0x2 is now foreground (was 0x1)."
+                "result_summary":"✅ Brought window 2 of pid 1 to the front."
             }"#
             .as_bytes(),
         )
@@ -3340,7 +3507,7 @@ mod tests {
             br#"{
                 "tool":"bring_to_front",
                 "arguments":{"pid":1,"window_id":2},
-                "result_summary":"bring_to_front: restore request failed"
+                "result_summary":"foreground_unavailable: window 2 of pid 1 did not come to the front."
             }"#,
         )
         .expect("write failed restore action");
@@ -3696,35 +3863,34 @@ mod tests {
     }
 
     #[test]
-    fn nested_wayland_pixel_route_is_distinct_from_stock_wayland() {
-        let stock = shared_web_route_for_environment(
-            Platform::Linux,
-            DisplayServer::Wayland,
-            "left_click",
-            Targeting::Px,
-            Delivery::Background,
-            false,
-        );
-        let nested = shared_web_route_for_environment(
-            Platform::Linux,
-            DisplayServer::Wayland,
-            "left_click",
-            Targeting::Px,
-            Delivery::Background,
-            true,
-        );
-        assert_eq!(stock, Ok(DriverRoute::LinuxWaylandVirtualPointer));
-        assert_eq!(nested, Ok(DriverRoute::LinuxCuaCompositorInject));
+    fn wayland_input_routes_follow_the_session() {
+        let backends = |list: &[&str]| list.iter().map(|b| (*b).to_owned()).collect::<Vec<_>>();
+        let stock = wayland_input_route_for(false, &backends(&["atspi", "wlr-virtual-pointer"]));
+        let portal = wayland_input_route_for(false, &backends(&["atspi", "libei-portal"]));
+        let nested = wayland_input_route_for(true, &backends(&["atspi"]));
+        assert_eq!(stock, DriverRoute::LinuxWaylandVirtualPointer);
+        assert_eq!(portal, DriverRoute::LinuxLibei);
+        assert_eq!(nested, DriverRoute::LinuxCuaCompositorInject);
 
-        let nested_text = shared_web_route_for_environment(
-            Platform::Linux,
-            DisplayServer::Wayland,
-            "type_text",
-            Targeting::Ax,
-            Delivery::Background,
-            true,
+        let route = |action, targeting, input| {
+            shared_web_route_for_environment(
+                Platform::Linux,
+                DisplayServer::Wayland,
+                action,
+                targeting,
+                Delivery::Background,
+                input,
+            )
+        };
+        for input in [stock, portal, nested] {
+            assert_eq!(route("left_click", Targeting::Px, input), Ok(input));
+            assert_eq!(route("hotkey", Targeting::Ax, input), Ok(input));
+        }
+        assert_eq!(route("type_text", Targeting::Ax, nested), Ok(nested));
+        assert_eq!(
+            route("type_text", Targeting::Ax, portal),
+            Ok(DriverRoute::LinuxAtSpiValue)
         );
-        assert_eq!(nested_text, Ok(DriverRoute::LinuxCuaCompositorInject));
     }
 
     #[test]

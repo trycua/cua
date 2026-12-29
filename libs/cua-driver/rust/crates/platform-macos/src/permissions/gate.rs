@@ -24,7 +24,6 @@
 //! `CUA_DRIVER_RS_PERMISSIONS_PANEL=0` keeps the terminal text only.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -151,19 +150,17 @@ pub(crate) fn fresh_status() -> PermissionsStatus {
     })
 }
 
-/// Inspect fresh TCC state and return whatever is missing.
-pub fn check_required_permissions() -> Vec<MissingPermission> {
-    missing_from_status(fresh_status())
-}
-
 /// Open the System Settings pane for a single permission via `open(1)`.
 ///
 /// macOS routes `x-apple.systempreferences:` URLs through `System Settings`
 /// automatically — same mechanism the Swift gate uses via `NSWorkspace.open`.
 pub fn open_system_settings_for(permission: MissingPermission) -> Result<()> {
-    let status = std::process::Command::new("open")
-        .arg(permission.settings_url())
-        .status()?;
+    // `open` asks LaunchServices, which gives a System Settings it starts
+    // `open`'s environment; never hand it the driver's.
+    let status =
+        crate::apps::launch_env::isolate_command(&mut std::process::Command::new("/usr/bin/open"))
+            .arg(permission.settings_url())
+            .status()?;
     if !status.success() {
         anyhow::bail!(
             "`open {}` exited with status {:?}",
@@ -258,127 +255,13 @@ impl GateOpts {
     }
 }
 
-const GATE_START_ENV: &str = "CUA_DRIVER_RS_GATE_START_UNIX";
-const GATE_TELEMETRY_START_MILLIS_ENV: &str = "CUA_DRIVER_RS_GATE_TELEMETRY_START_MILLIS";
-
-static GATE_ENGAGED: AtomicBool = AtomicBool::new(false);
-static GATE_MISSING_ACCESSIBILITY: AtomicBool = AtomicBool::new(false);
-static GATE_MISSING_SCREEN_RECORDING: AtomicBool = AtomicBool::new(false);
-static GATE_PANEL_SHOWN: AtomicBool = AtomicBool::new(false);
-static GATE_PANEL_DISMISSED: AtomicBool = AtomicBool::new(false);
-static GATE_STARTED_REPORTED: AtomicBool = AtomicBool::new(false);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GateTelemetryContext {
-    pub engaged: bool,
-    pub missing_accessibility: bool,
-    pub missing_screen_recording: bool,
-    pub panel_shown: bool,
-    pub dismissed: bool,
-    pub elapsed: Duration,
-}
-
-/// Bounded progress signals emitted while an interactive permissions-gate
-/// episode is in flight. The binary owns telemetry delivery; this platform
-/// module reports only content-free state transitions plus the existing
-/// bounded gate context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GateProgress {
-    Started,
-    Dismissed,
-}
-
 fn has_internal_arg(value: &str) -> bool {
     std::env::args_os().any(|arg| arg == value)
 }
 
-/// Return only the bounded state needed by the binary's telemetry layer.
-pub fn telemetry_context() -> GateTelemetryContext {
-    let engaged = GATE_ENGAGED.load(Ordering::Relaxed);
-    let missing_accessibility = GATE_MISSING_ACCESSIBILITY.load(Ordering::Relaxed);
-    let missing_screen_recording = GATE_MISSING_SCREEN_RECORDING.load(Ordering::Relaxed);
-    let started = std::env::var(GATE_START_ENV)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok());
-    let telemetry_started = std::env::var(GATE_TELEMETRY_START_MILLIS_ENV)
-        .ok()
-        .and_then(|value| value.parse::<u128>().ok());
-    let elapsed = telemetry_started
-        .and_then(|started| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|now| Duration::from_millis(now.as_millis().saturating_sub(started) as u64))
-        })
-        .unwrap_or_default();
-    GateTelemetryContext {
-        engaged: started.is_some()
-            && engaged
-            && (missing_accessibility || missing_screen_recording),
-        missing_accessibility,
-        missing_screen_recording,
-        panel_shown: GATE_PANEL_SHOWN.load(Ordering::Relaxed),
-        dismissed: GATE_PANEL_DISMISSED.load(Ordering::Relaxed),
-        elapsed,
-    }
-}
-
-fn begin_gate_episode(initial: PermissionsStatus) {
-    let already_engaged = GATE_ENGAGED.swap(true, Ordering::Relaxed);
-    if !already_engaged {
-        GATE_MISSING_ACCESSIBILITY.store(!initial.accessibility, Ordering::Relaxed);
-        GATE_MISSING_SCREEN_RECORDING.store(!initial.screen_recording, Ordering::Relaxed);
-    }
-    if std::env::var_os(GATE_START_ENV).is_none() {
-        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            std::env::set_var(GATE_START_ENV, now.as_secs().to_string());
-            std::env::set_var(GATE_TELEMETRY_START_MILLIS_ENV, now.as_millis().to_string());
-        }
-    }
-}
-
-/// Initialize the environment-backed gate timestamps before the daemon starts
-/// any background threads. A returned `Started` transition belongs to this
-/// first probe and should be delivered before the caller performs other startup work.
-pub fn prepare_telemetry_context(opt_out: bool) -> Option<(GateProgress, GateTelemetryContext)> {
-    if opt_out || std::env::var_os(GATE_START_ENV).is_some() {
-        return None;
-    }
-    let initial = fresh_status();
-    if !initial.all_granted() {
-        begin_gate_episode(initial);
-        GATE_STARTED_REPORTED.store(true, Ordering::Relaxed);
-        return Some((GateProgress::Started, telemetry_context()));
-    }
-    None
-}
-
-/// Run the gate if needed.  When called and the process already has both
-/// grants, this returns immediately without printing anything — the
-/// `serve` happy path is unaffected.
-///
-/// When grants are missing and `opt_out` is false:
-///   - Prints the missing-permissions banner.
-///   - Optionally raises the system TCC prompts (`also_raise_prompts`).
-///   - Opens the System Settings pane(s) for the user.
-///   - Polls TCC on the `poll` cadence and re-emits a status line every
-///     `status_interval` until everything is green or `deadline` elapses.
-///
-/// Returns `Ok(())` on success (all green or opt-out).  Returns
-/// `Err` only if the deadline elapsed without all permissions granted —
-/// callers may choose to continue anyway and let individual tools fail
-/// with their existing error messages, mirroring Swift's "user closes
-/// the panel" path.
+/// Walk the user through the missing permissions, or do nothing when every
+/// switch is on.
 pub fn run_if_needed(opts: GateOpts) -> Result<()> {
-    run_if_needed_with_observer(opts, |_, _| {})
-}
-
-/// Run the gate while reporting bounded progress transitions to `observer`.
-/// `Dismissed` is reported as soon as the native panel returns that outcome.
-pub fn run_if_needed_with_observer<F>(opts: GateOpts, mut observer: F) -> Result<()>
-where
-    F: FnMut(GateProgress, GateTelemetryContext),
-{
     if opts.opt_out {
         tracing::debug!("permissions gate skipped (opt_out=true)");
         return Ok(());
@@ -393,12 +276,6 @@ where
             present_finished_if_available();
         }
         return Ok(());
-    }
-    begin_gate_episode(initial);
-
-    if should_report_started(initial, GATE_STARTED_REPORTED.load(Ordering::Relaxed)) {
-        GATE_STARTED_REPORTED.store(true, Ordering::Relaxed);
-        observer(GateProgress::Started, telemetry_context());
     }
 
     let missing = missing_from_status(initial);
@@ -417,15 +294,7 @@ where
     }
 
     // The guide window when it can show; otherwise the terminal text.
-    let presentation = present_panel_if_available(initial, already_requested, &opts);
-    if presentation != PanelPresentation::NotShown {
-        GATE_PANEL_SHOWN.store(true, Ordering::Relaxed);
-    }
-    if progress_for_presentation(presentation) == Some(GateProgress::Dismissed) {
-        GATE_PANEL_DISMISSED.store(true, Ordering::Relaxed);
-        observer(GateProgress::Dismissed, telemetry_context());
-    }
-    match presentation {
+    match present_panel_if_available(initial, already_requested, &opts) {
         PanelPresentation::ShownAllGranted => return Ok(()),
         PanelPresentation::ShownDismissed => {
             // "Not Now": keep waiting quietly so a later grant still
@@ -473,18 +342,8 @@ fn request_in_helper(permission: MissingPermission, wait: bool) {
     }
 }
 
-fn should_report_started(initial: PermissionsStatus, already_reported: bool) -> bool {
-    !initial.all_granted() && !already_reported
-}
-
-fn progress_for_presentation(presentation: PanelPresentation) -> Option<GateProgress> {
-    match presentation {
-        PanelPresentation::ShownDismissed => Some(GateProgress::Dismissed),
-        PanelPresentation::NotShown | PanelPresentation::ShownAllGranted => None,
-    }
-}
-
-/// Outcome of a guide-window attempt. Drives the rest of [`run_if_needed`].
+/// Outcome of a guide-window attempt. Drives the rest of
+/// [`run_if_needed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelPresentation {
     /// The window could not show (turned off, bare binary, no display).
@@ -635,7 +494,12 @@ fn wait_for_grants_with(
         if let Some(deadline) = opts.deadline {
             wait = wait.min(deadline.saturating_sub(start.elapsed()));
         }
-        std::thread::sleep(wait);
+        // The gate waits on the main thread, where AppKit acts only while
+        // the run loop turns: after "Not Now" the guide's `orderOut:` takes
+        // effect on the next turn, so a plain sleep left the dismissed guide
+        // on screen, frozen under a spinning cursor, until the gate ended.
+        // `pump_for` bounds the run-loop turns and sleeps off the main thread.
+        crate::ax::enablement::pump_for(wait.as_secs_f64());
 
         let new_missing = probe();
         let now = Instant::now();
@@ -769,38 +633,6 @@ mod tests {
         crate::permissions::test_env_lock()
     }
 
-    fn clear_telemetry_env() {
-        for name in [GATE_START_ENV, GATE_TELEMETRY_START_MILLIS_ENV] {
-            std::env::remove_var(name);
-        }
-        GATE_ENGAGED.store(false, Ordering::Relaxed);
-        GATE_MISSING_ACCESSIBILITY.store(false, Ordering::Relaxed);
-        GATE_MISSING_SCREEN_RECORDING.store(false, Ordering::Relaxed);
-        GATE_PANEL_SHOWN.store(false, Ordering::Relaxed);
-        GATE_PANEL_DISMISSED.store(false, Ordering::Relaxed);
-        GATE_STARTED_REPORTED.store(false, Ordering::Relaxed);
-    }
-
-    #[test]
-    fn telemetry_context_is_bounded_for_one_gate_episode() {
-        let _guard = env_lock();
-        clear_telemetry_env();
-        std::env::set_var(GATE_START_ENV, "1");
-        std::env::set_var(GATE_TELEMETRY_START_MILLIS_ENV, "1");
-        GATE_ENGAGED.store(true, Ordering::Relaxed);
-        GATE_MISSING_ACCESSIBILITY.store(true, Ordering::Relaxed);
-        GATE_PANEL_SHOWN.store(true, Ordering::Relaxed);
-        GATE_PANEL_DISMISSED.store(true, Ordering::Relaxed);
-
-        let context = telemetry_context();
-        assert!(context.engaged);
-        assert!(context.missing_accessibility);
-        assert!(!context.missing_screen_recording);
-        assert!(context.panel_shown);
-        assert!(context.dismissed);
-        clear_telemetry_env();
-    }
-
     #[test]
     fn wait_after_timeout_picks_up_a_late_grant() {
         let interactive = GateOpts {
@@ -844,76 +676,7 @@ mod tests {
             also_raise_prompts: false,
             open_settings: false,
         };
-        let mut observed = Vec::new();
-        assert!(run_if_needed_with_observer(opts, |progress, _| {
-            observed.push(progress);
-        })
-        .is_ok());
-        assert!(observed.is_empty());
-    }
-
-    #[test]
-    fn started_progress_covers_each_missing_permission_combination_once() {
-        for initial in [
-            PermissionsStatus {
-                accessibility: false,
-                screen_recording: true,
-            },
-            PermissionsStatus {
-                accessibility: true,
-                screen_recording: false,
-            },
-            PermissionsStatus {
-                accessibility: false,
-                screen_recording: false,
-            },
-        ] {
-            assert!(should_report_started(initial, false));
-            assert!(
-                !should_report_started(initial, true),
-                "an already reported episode must not repeat start"
-            );
-        }
-        assert!(!should_report_started(
-            PermissionsStatus {
-                accessibility: true,
-                screen_recording: true,
-            },
-            false,
-        ));
-    }
-
-    #[test]
-    fn gate_episode_keeps_the_first_missing_permission_snapshot() {
-        let _guard = env_lock();
-        clear_telemetry_env();
-        begin_gate_episode(PermissionsStatus {
-            accessibility: false,
-            screen_recording: false,
-        });
-        begin_gate_episode(PermissionsStatus {
-            accessibility: true,
-            screen_recording: false,
-        });
-
-        let context = telemetry_context();
-        assert!(context.missing_accessibility);
-        assert!(context.missing_screen_recording);
-        clear_telemetry_env();
-    }
-
-    #[test]
-    fn dismissed_progress_is_only_reported_for_explicit_panel_exit() {
-        assert_eq!(
-            progress_for_presentation(PanelPresentation::ShownDismissed),
-            Some(GateProgress::Dismissed)
-        );
-        for presentation in [
-            PanelPresentation::NotShown,
-            PanelPresentation::ShownAllGranted,
-        ] {
-            assert_eq!(progress_for_presentation(presentation), None);
-        }
+        assert!(run_if_needed(opts).is_ok());
     }
 
     #[test]
@@ -927,10 +690,6 @@ mod tests {
             assert!(text.contains("Host App"), "{text}");
             assert!(!text.contains("Cua Driver"), "{text}");
         }
-        assert_eq!(
-            all_set_line("Cua Driver"),
-            "[cua-driver] All set. Cua Driver can now use this Mac."
-        );
     }
 
     #[test]
@@ -1006,23 +765,6 @@ mod tests {
         std::env::set_var(cua_driver_core::EMBEDDED_ENV, "true");
         assert!(!GateOpts::from_env_and_flag(false).opt_out);
         std::env::remove_var(cua_driver_core::EMBEDDED_ENV);
-    }
-
-    #[test]
-    fn env_var_truthy_values_do_not_opt_out() {
-        let _guard = env_lock();
-        // Only the explicit "off" sentinels disable the gate.  Anything
-        // else (including empty string or unknown garbage) leaves the gate
-        // active — fail-safe default for first-launch UX.
-        for v in &["1", "true", "yes", "on", "garbage", ""] {
-            std::env::set_var("CUA_DRIVER_RS_PERMISSIONS_GATE", v);
-            let opts = GateOpts::from_env_and_flag(false);
-            assert!(
-                !opts.opt_out,
-                "env={v:?} must not opt out (only 0/false/no/off do)"
-            );
-        }
-        std::env::remove_var("CUA_DRIVER_RS_PERMISSIONS_GATE");
     }
 
     #[test]

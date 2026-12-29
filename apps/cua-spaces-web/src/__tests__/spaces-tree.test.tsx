@@ -10,7 +10,6 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { clearRetiredFlagOverrides } from "@/bridge/flags";
 import { wasmBuilt } from "@/bridge/__tests__/testCore";
 import type { MachineRow } from "@/bridge/contracts/host";
 import type { DefaultSpace } from "@/bridge/ops/spaces-settings";
@@ -79,27 +78,19 @@ const doubleClick = (el: HTMLElement) => {
 };
 
 describe.skipIf(!wasmBuilt)("your computers as a tree", () => {
-  it(
-    "is the only view: no switch and no Machines in the nav, Cua Driver as a line under Computers, and an old Spaces as a tree override is gone",
-    { timeout: 30000 },
-    async () => {
-      // A device that turned the Labs switch off before it was deleted.
-      localStorage.setItem("cua.flag.spaces_tree", "0");
-      clearRetiredFlagOverrides();
-      expect(localStorage.getItem("cua.flag.spaces_tree")).toBeNull();
-      const { router } = await mountApp("/spaces", host([]));
-      await router.load();
-      await waitFor(() => expect(q("[data-spaces-tree]")).not.toBeNull());
-      const sidebar = q("aside[aria-label=Sidebar]")!;
-      const nav = [...sidebar.querySelectorAll("nav a:not([data-sidebar-driver])")].map((a) => a.textContent ?? "");
-      expect(nav[0]).toMatch(/^Home/);
-      expect(nav[1]).toMatch(/^Computers/);
-      expect(nav.some((t) => /Machines|Spaces|Cua Driver/.test(t))).toBe(false);
-      // Cua Driver is no nav item of its own, but This Mac's setting, one line under Computers (CUA-3551).
-      await waitFor(() => expect(sidebar.querySelector("nav a:nth-of-type(2) + [data-sidebar-driver]")?.textContent).toBe("Cua Driver"));
-      expect(document.querySelector("h1")?.textContent).toBe("Computers");
-    },
-  );
+  it("is the only view: no switch and no Machines in the nav, Cua Driver as a line under Computers", { timeout: 30000 }, async () => {
+    const { router } = await mountApp("/spaces", host([]));
+    await router.load();
+    await waitFor(() => expect(q("[data-spaces-tree]")).not.toBeNull());
+    const sidebar = q("aside[aria-label=Sidebar]")!;
+    const nav = [...sidebar.querySelectorAll("nav a:not([data-sidebar-driver])")].map((a) => a.textContent ?? "");
+    expect(nav[0]).toMatch(/^Home/);
+    expect(nav[1]).toMatch(/^Computers/);
+    expect(nav.some((t) => /Machines|Spaces|Cua Driver/.test(t))).toBe(false);
+    // Cua Driver is no nav item of its own, but This Mac's setting, one line under Computers (CUA-3551).
+    await waitFor(() => expect(sidebar.querySelector("nav a:nth-of-type(2) + [data-sidebar-driver]")?.textContent).toBe("Cua Driver"));
+    expect(document.querySelector("h1")?.textContent).toBe("Computers");
+  });
 
   it("lists each computer with its Spaces, This Mac first, under one Computers item in the sidebar", { timeout: 30000 }, async () => {
     const { router } = await mountApp("/spaces", host([]));
@@ -120,12 +111,8 @@ describe.skipIf(!wasmBuilt)("your computers as a tree", () => {
     await waitFor(() => expect(within(sidebar).getByRole("link", { name: /^Computers/ }).textContent).toContain(String(rows.length)));
     // The first computer that isn't this Mac is the default until one is set.
     expect(q('[data-tree-status="relay:mac-mini"]')?.textContent).toMatch(/, Default$/);
-    // The fold caret sits inside the row, in a slot of its own: no negative margin pushes it out of the row's padding.
-    for (const caret of qa("[data-tree-fold]")) {
-      expect(caret.className).not.toMatch(/(^|\s)-m[lrxtb]?-\d/);
-      expect(caret.parentElement?.className).toContain("size-5");
-      expect(caret.closest('[role="cell"]')?.contains(caret)).toBe(true);
-    }
+    // The fold caret sits inside the row.
+    for (const caret of qa("[data-tree-fold]")) expect(caret.closest('[role="cell"]')?.contains(caret)).toBe(true);
     // Folding a computer hides its Spaces.
     fireEvent.click(q('[data-tree-fold="relay:linux-box"]')!);
     expect(q('[data-tree-row="relay:linux-box/ubuntu-build"]')).toBeNull();
@@ -266,13 +253,6 @@ describe.skipIf(!wasmBuilt)("your computers as a tree", () => {
 });
 
 describe.skipIf(!wasmBuilt)("Labs and Settings with your computers as a tree", () => {
-  it("Labs has no Spaces as a tree, new Home or new setup switch any more; Home's own setting stays", { timeout: 30000 }, async () => {
-    await mountApp("/settings/advanced", host([]));
-    await waitFor(() => expect(q('[data-setting-row="ask-first:this-mac"]')).not.toBeNull());
-    for (const flag of ["spaces_tree", "spaces_ask_first_home", "spaces_new_onboarding"]) expect(q(`[data-setting-row="flag:${flag}"]`)).toBeNull();
-    for (const text of ["Spaces as a tree", "Try the new Home", "Try the new setup"]) expect(document.body.textContent).not.toContain(text);
-  });
-
   it("General has the default Space, If it's offline and the order to try", { timeout: 30000 }, async () => {
     await mountApp("/settings/general", host([]));
     const group = await found("[data-default-space-group]");

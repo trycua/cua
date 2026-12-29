@@ -65,7 +65,7 @@ cua host [OPTIONS] <COMMAND>
 
 ### `cua host setup`
 
-Set this computer up for unattended access: install cua-spacesd as a service that joins the cua.ai relay as your account (default) or serves on a direct ip:port. By default it shares this computer's desktop and, on a computer set up for the first time through the relay, provides Spaces to your devices (a host in your pool: `cua run` jobs and `--on auto` Spaces can run here, within its limits). `--share` picks what it shares: `desktop`, `spaces` (its own desktop stays private), `both` or `none`; `cua host config` changes it later. A computer set up before keeps what it provides. Running it again with the same options changes nothing (a stopped service starts again).
+Set this computer up for unattended access: install cua-spacesd as a service that joins the cua.ai relay as your account (default) or serves on a direct ip:port. By default it shares this computer's desktop and, on a computer set up for the first time through the relay, provides Spaces to your devices (a host in your pool: `cua run` jobs and `--on auto` Spaces can run here, within its limits). `--share` picks what it shares: `desktop`, `spaces` (its own desktop stays private), `both` or `none`; `cua host config` changes it later. A computer set up before keeps its name and what it provides (pass `--name` with `--rename` to change its name). Running it again with the same options changes nothing (a stopped service starts again).
 
 ```text output
 cua host setup [OPTIONS]
@@ -74,13 +74,14 @@ cua host setup [OPTIONS]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="cua-host-setup--pair"></span>`--pair` | string |  | Join with a one-time pairing code (or add-machine link) made in the Cua Spaces app or with `cua host pair`, instead of signing in here. The computer joins the account (or team) that made it. |
-| <span id="cua-host-setup--name"></span>`--name` | string |  | Display name (default: the host name). |
+| <span id="cua-host-setup--name"></span>`--name` | string |  | Display name for this computer in Cua Spaces (default: this computer's name, or its current name when already set up). Sets this machine's own identity on the relay, not a remote computer or a Space created elsewhere. |
 | <span id="cua-host-setup--allow"></span>`--allow` | string |  | Also allow this account (id or email). Repeatable. |
 | <span id="cua-host-setup--driver-bin"></span>`--driver-bin` | path |  | cua-spacesd binary (default $CUA_SPACESD_BIN, a bundled one, or the release download). |
 | <span id="cua-host-setup--runner"></span>`--runner` | string | `auto` | auto \| systemd \| launchd \| app-helper \| windows-task \| process. On a Mac with the Cua Spaces app, auto is app-helper: the service runs as the app's own login item ("Cua Spaces"). |
 | <span id="cua-host-setup--share"></span>`--share` | `desktop` \| `spaces` \| `both` \| `none` |  | What this computer shares: its own desktop (screen, input, shell, files), the Spaces it creates for your enrolled devices (Lume macOS VMs, Docker Linux containers), both, or neither (refused). Default: the desktop, plus Spaces on a new relay setup; a computer set up before keeps what it provides. |
 | <span id="cua-host-setup--max-spaces"></span>`--max-spaces` | integer |  | Provided Spaces at once (default 4; 0: no limit). |
 | <span id="cua-host-setup--remote"></span>`--remote` | boolean | `false` | When sign-in is needed, use a device code to approve it in a browser on another computer. The account session is not saved. |
+| <span id="cua-host-setup--rename"></span>`--rename` | boolean | `false` | Allow `--name` to rename this computer when it is already set up with a different display name. Without it, `cua host setup` refuses to change an existing host's name so running setup on the wrong machine does not rename it. |
 | <span id="cua-host-setup--dedicated"></span>`--dedicated` | boolean | `false` | This computer exists only for Cua work (a cloud instance made for it; `cua cloud add aws` sets its hosts up this way): jobs may run in its own Space (`kind = "machine"`), with its GPU and drivers as they are. Never on a computer you also use: there jobs run in macOS VMs or containers. |
 
 **Examples**
@@ -92,8 +93,11 @@ cua host setup
 # Share this desktop only
 cua host setup --share desktop
 
-# A spare computer: do not share its desktop, run Spaces for your devices
+# A spare computer: run on that computer; do not share its desktop, run Spaces
 cua host setup --share spaces --name "Mac mini (spare)"
+
+# Rename this computer after it is already set up
+cua host setup --name "Mac mini (lab)" --rename
 
 # Add this computer with a one-time code from the Cua Spaces app (Add a computer) or `cua host pair`: no sign-in needed here
 cua host setup --pair K7QM-4XPB-2RHD

@@ -17,8 +17,6 @@ afterEach(() => {
 });
 
 const SENTENCE = "You have 5 of 5 computers in use at once on Pro. Close one or upgrade to Teams.";
-// What an older relay still says; the core reads both wordings.
-const OLD_SENTENCE = "You're using 5 of 5 live sessions on Pro. Close one or upgrade to Teams.";
 
 /** A core that answers `relayUsage.planLimit`, `upgrade.link` and
  * `telemetry.planLimit` the way the real one does. */
@@ -106,12 +104,5 @@ describe("PlanLimitToastAction", () => {
     await act(() => new Promise((r) => setTimeout(r, 10)));
     act(() => toastError("Couldn't open the Space")(new Error("timed out")));
     expect(document.querySelector("[data-toast-action]")).toBeNull();
-  });
-
-  it("the older relay's wording gets the same Upgrade", async () => {
-    mount();
-    await act(() => new Promise((r) => setTimeout(r, 10)));
-    act(() => toastError("Couldn't open the Space")(new Error(OLD_SENTENCE)));
-    expect(document.querySelector("[data-toast-action]")?.textContent).toBe("Upgrade");
   });
 });

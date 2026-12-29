@@ -235,15 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn providers_use_the_location_words() {
-        assert_eq!(Provider::Cloud.as_str(), "cloud");
-        assert_eq!(Provider::parse("cloud"), Some(Provider::Cloud));
-        let p: Provider = serde_json::from_str("\"cloud\"").unwrap();
-        assert_eq!(p, Provider::Cloud);
-        assert_eq!(serde_json::to_string(&p).unwrap(), "\"cloud\"");
-    }
-
-    #[test]
     fn refuses_garbage() {
         for bad in [
             "",

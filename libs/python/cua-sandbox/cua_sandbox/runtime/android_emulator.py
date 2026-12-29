@@ -7,6 +7,10 @@ Follows the docker-android pattern:
   4. Waits for `sys.boot_completed == 1` via ADB
   5. Supports APK installation via ADB
 
+An AVD belongs to Cua only when its directory holds the ownership record that
+:meth:`AndroidEmulatorRuntime.start` writes. No other AVD is ever wiped or
+overwritten, nor is one that a saved or running sandbox still uses.
+
 On Apple Silicon Macs, uses ARM64 system images with HVF acceleration.
 On x86_64 hosts, uses x86_64 system images with KVM/HAXM.
 """
@@ -14,26 +18,103 @@ On x86_64 hosts, uses x86_64 system images with KVM/HAXM.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import platform as _plat
 import shutil
 import socket
+import stat
 import subprocess
-from pathlib import Path
-from typing import Optional
+import tempfile
+import time
+import urllib.request
+import zipfile
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import IO, Optional
+from urllib.parse import urlsplit
 
-from cua_sandbox._paths import cua_home
+from cua_sandbox import sandbox_state
+from cua_sandbox._atomic import atomic_file, publish, staging_dir
+from cua_sandbox._download import STALL_TIMEOUT, save_response
+from cua_sandbox._emulator_discovery import (
+    EmulatorEndpoint,
+    find_endpoint,
+    running_avds,
+)
+from cua_sandbox._names import validate_sandbox_name
+from cua_sandbox._paths import cua_home, home_tag
+from cua_sandbox.builder.windows_unattend import download_file
 from cua_sandbox.image import Image
+from cua_sandbox.runtime._twa_manifest import (
+    BUBBLEWRAP_VERSION,
+    validate_manifest_url,
+    validate_package_id,
+    validate_signing_key,
+    validate_twa_manifest,
+)
 from cua_sandbox.runtime.base import Runtime, RuntimeInfo
 
 logger = logging.getLogger(__name__)
+
+#: Holds the keystore password for keytool's ``-storepass:env``.
+_KEYSTORE_PASSWORD_ENV = "CUA_PWA_KEYSTORE_PASSWORD"
 
 # ── SDK paths ────────────────────────────────────────────────────────────────
 
 _SDK_ROOT = cua_home() / "android-sdk"
 _AVD_HOME = cua_home() / "android-avd"
-_CMDLINE_TOOLS_VERSION = "11076708"  # Latest as of 2024
+
+#: Android command-line tools 12.0, and the file name part and SHA-256 of
+#: ``commandlinetools-<part>-<version>_latest.zip`` for each host system. The
+#: digests are of the files whose SHA-1 and size Google lists in
+#: https://dl.google.com/android/repository/repository2-3.xml. Update them with
+#: the version.
+_CMDLINE_TOOLS_VERSION = "11076708"
+_CMDLINE_TOOLS = {
+    "darwin": ("mac", "7bc5c72ba0275c80a8f19684fb92793b83a6b5c94d4d179fc5988930282d7e64"),
+    "linux": ("linux", "2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258"),
+    "windows": ("win", "4d6931209eebb1bfb7c7e8b240a6a3cb3ab24479ea294f3539429574b1eec862"),
+}
+
+#: ``package.json`` and ``package-lock.json`` of the pinned Bubblewrap. The lock
+#: has the SHA-512 of every package. Update it with ``BUBBLEWRAP_VERSION``.
+_BUBBLEWRAP_LOCK_DIR = Path(__file__).parent / "bubblewrap"
+#: Bubblewrap depends on releases of extract-zip and file-type with known
+#: vulnerabilities, so ``package.json`` overrides them. Their fixed replacements
+#: have another API; each (file, old code, new code) here moves a caller to it.
+_BUBBLEWRAP_EDITS = (
+    # extract-zip has no fixed release. Its replacement returns a promise and is
+    # native code. Only Bubblewrap's own JDK and SDK installers unzip, and we
+    # never run those, so load it on use.
+    (
+        "@bubblewrap/core/dist/lib/util.js",
+        'const extractZip = require("extract-zip");\n',
+        "",
+    ),
+    (
+        "@bubblewrap/core/dist/lib/util.js",
+        "const extractZipPromise = (0, util_1.promisify)(extractZip);",
+        'const extractZipPromise = (...args) => require("extract-zip").extract(...args);',
+    ),
+    # Detects the format of every icon.
+    (
+        "@jimp/core/dist/utils/image-bitmap.js",
+        "_fileType.default.fromBuffer(buffer)",
+        "_fileType.default.fileTypeFromBuffer(buffer)",
+    ),
+)
+#: The Gradle that Bubblewrap's project template downloads to build the APK, as published at
+#: https://services.gradle.org/distributions/gradle-8.11.1-bin.zip.sha256
+_BUBBLEWRAP_GRADLE = "gradle-8.11.1-bin.zip"
+_BUBBLEWRAP_GRADLE_SHA256 = "f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6"
+
+#: Seconds one adb command may take while the device boots.
+_ADB_TIMEOUT = 10
+#: Seconds starting the adb server may take.
+_ADB_START_TIMEOUT = 30
 
 
 def _java_env() -> dict:
@@ -80,6 +161,74 @@ def _sdk_path() -> Path:
     return _SDK_ROOT
 
 
+def _extract_zip(archive: Path, dest: Path) -> None:
+    """Unpack ``archive`` into ``dest``. Refuses the whole archive when one of
+    its members is a link or could land outside ``dest``."""
+    with zipfile.ZipFile(archive) as zf:
+        for member in zf.infolist():
+            # Checked as it is in the archive: zipfile cleans up `filename`.
+            name = member.orig_filename
+            windows = PureWindowsPath(name)
+            if (
+                not name
+                or "\0" in name
+                or "\\" in name
+                or PurePosixPath(name).is_absolute()
+                or windows.drive
+                or ".." in windows.parts
+                or stat.S_ISLNK(member.external_attr >> 16)
+            ):
+                raise RuntimeError(f"Refusing to unpack {archive.name}: unsafe member {name!r}")
+        zf.extractall(dest)
+
+
+def _publish_dir(staged: Path, dest: Path, marker: Path) -> None:
+    """Give the finished directory ``staged`` the name ``dest``.
+
+    ``marker`` is a relative path that every complete directory has. A ``dest``
+    without it is an unfinished install and is replaced; one with it was put
+    there by another process meanwhile and is kept.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if (dest / marker).exists():
+            return
+        if os.path.lexists(dest):
+            dest.rename(staged.with_name(f"{staged.name}.replaced"))
+        staged.rename(dest)
+    except OSError:
+        if not (dest / marker).exists():
+            raise
+
+
+def _install_cmdline_tools(sdk: Path, sdkmanager: str) -> None:
+    """Install the pinned command-line tools as ``cmdline-tools/latest``.
+
+    They run on this machine, so nothing is unpacked before its SHA-256 matched,
+    and the final name only appears once everything is in place.
+    """
+    system = _plat.system().lower()
+    if system not in _CMDLINE_TOOLS:
+        raise RuntimeError(f"Android SDK auto-install not supported on {system}.")
+    part, sha256 = _CMDLINE_TOOLS[system]
+    name = f"commandlinetools-{part}-{_CMDLINE_TOOLS_VERSION}_latest.zip"
+    marker = Path("bin") / sdkmanager
+    with staging_dir(sdk, ".cmdline-tools-") as staging:
+        archive = download_file(
+            f"https://dl.google.com/android/repository/{name}",
+            staging / name,
+            "Android command-line tools",
+            sha256=sha256,
+        )
+        _extract_zip(archive, staging / "unpacked")
+        tools = staging / "unpacked" / "cmdline-tools"
+        if not (tools / marker).is_file():
+            raise RuntimeError(f"{sdkmanager} not found in {name}")
+        for script in (tools / "bin").iterdir():  # zipfile drops the file modes
+            script.chmod(0o755)
+        _publish_dir(tools, sdk / "cmdline-tools" / "latest", marker)
+
+
 def _ensure_sdk() -> Path:
     """Ensure Android SDK command-line tools, emulator, and platform-tools are installed."""
     sdk = _sdk_path()
@@ -95,41 +244,8 @@ def _ensure_sdk() -> Path:
         return sdk
 
     logger.info(f"Android SDK not found. Installing to {sdk} ...")
-    sdk.mkdir(parents=True, exist_ok=True)
-
-    # Download command-line tools
     if not sdkmanager_bin.exists():
-        system = _plat.system().lower()
-        if system == "darwin":
-            tools_url = f"https://dl.google.com/android/repository/commandlinetools-mac-{_CMDLINE_TOOLS_VERSION}_latest.zip"
-        elif system == "linux":
-            tools_url = f"https://dl.google.com/android/repository/commandlinetools-linux-{_CMDLINE_TOOLS_VERSION}_latest.zip"
-        elif system == "windows":
-            tools_url = f"https://dl.google.com/android/repository/commandlinetools-win-{_CMDLINE_TOOLS_VERSION}_latest.zip"
-        else:
-            raise RuntimeError(f"Android SDK auto-install not supported on {system}.")
-
-        import urllib.request
-        import zipfile
-
-        zip_path = sdk / "cmdline-tools.zip"
-        logger.info("Downloading Android command-line tools ...")
-        urllib.request.urlretrieve(tools_url, str(zip_path))
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(sdk / "cmdline-tools")
-        # Move to expected path
-        extracted = sdk / "cmdline-tools" / "cmdline-tools"
-        dest = sdk / "cmdline-tools" / "latest"
-        if extracted.exists() and not dest.exists():
-            extracted.rename(dest)
-        zip_path.unlink()
-        # Ensure scripts are executable
-        for f in (sdk / "cmdline-tools" / "latest" / "bin").iterdir():
-            f.chmod(0o755)
-
-    sdkmanager_bin = sdk / "cmdline-tools" / "latest" / "bin" / f"sdkmanager{_bat}"
-    if not sdkmanager_bin.exists():
-        raise RuntimeError(f"sdkmanager not found at {sdkmanager_bin}")
+        _install_cmdline_tools(sdk, sdkmanager_bin.name)
 
     env = _java_env()
 
@@ -215,12 +331,278 @@ def _find_bin(sdk: Path, name: str) -> str:
     raise FileNotFoundError(f"{name} not found in SDK at {sdk}")
 
 
+def _port_open(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _reachable_from_network(port: int) -> bool:
+    """Whether ``port`` answers on an outward-facing IPv4 or IPv6 address."""
+    for family, remote in (
+        (socket.AF_INET, "192.0.2.1"),
+        (socket.AF_INET6, "2001:db8::1"),
+    ):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect((remote, 9))  # picks the route's address, sends nothing
+                address = s.getsockname()[0]
+        except OSError:
+            continue  # no route for this address family
+        if address != "::1" and not address.startswith("127.") and _port_open(address, port):
+            return True
+    return False
+
+
+def _avd_on_console(adb: str, console_port: int) -> Optional[str]:
+    """Name of the AVD running on ``console_port``, or None when nothing listens."""
+    if not _port_open("127.0.0.1", console_port):
+        return None
+    serial = f"emulator-{console_port}"
+    result = subprocess.run(
+        [adb, "-s", serial, "emu", "avd", "name"], capture_output=True, text=True, timeout=10
+    )
+    lines = result.stdout.split()
+    if result.returncode != 0 or not lines or lines[0].startswith("KO"):
+        if not _port_open("127.0.0.1", console_port):
+            return None  # it exited while we asked
+        raise RuntimeError(
+            f"Could not identify the emulator on {serial}: {result.stderr or result.stdout}"
+        )
+    return lines[0]
+
+
+def _avd_path_on_console(adb: str, console_port: int) -> Optional[Path]:
+    """Directory of the AVD running on ``console_port``, or None when unavailable."""
+    serial = f"emulator-{console_port}"
+    result = subprocess.run(
+        [adb, "-s", serial, "emu", "avd", "path"], capture_output=True, text=True, timeout=10
+    )
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if (
+        result.returncode != 0
+        or not lines
+        or lines[0].startswith("KO")
+        or lines[0] == "OK"
+        or lines[-1].startswith("KO")
+    ):
+        return None
+    path = Path(lines[0])
+    return path if path.is_absolute() else None
+
+
+#: The ownership record in the directory of each AVD this runtime creates.
+OWNER_FILE = ".cua-sandbox.json"
+
+
+def _avd_dir(name: str) -> Path:
+    return _AVD_HOME / f"{validate_sandbox_name(name)}.avd"
+
+
+def _same_path(a: str | Path, b: str | Path) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _owns_avd(name: str) -> bool:
+    """Whether this cua home created the AVD ``name``.
+
+    The emulator opens the directory that ``<name>.ini`` names, so that has to
+    be the one with the record.
+    """
+    directory = _avd_dir(name)
+    if directory.is_symlink():
+        return False
+    try:
+        record = json.loads((directory / OWNER_FILE).read_text())
+        ini = directory.with_suffix(".ini").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return False
+    paths = [line[5:].strip() for line in ini.splitlines() if line.startswith("path=")]
+    return (
+        isinstance(record, dict)
+        and (record.get("name"), record.get("home")) == (name, home_tag())
+        and len(paths) == 1
+        and _same_path(paths[0], directory)
+    )
+
+
+def _claim_avd(name: str) -> None:
+    """Record that this cua home has just created the AVD ``name``."""
+    with atomic_file(_avd_dir(name) / OWNER_FILE) as record:
+        record.write_text(json.dumps({"name": name, "home": home_tag()}))
+    if not _owns_avd(name):
+        raise RuntimeError(f"avdmanager did not create the AVD {name!r} in {_AVD_HOME}")
+
+
+def _reusable_avd(name: str, env: dict) -> bool:
+    """Whether there is an AVD ``name`` to wipe and use again; False when the
+    name is free.
+
+    Raises ``RuntimeError`` when the name is taken: by an AVD that cua did not
+    create, or by a sandbox that still exists.
+    """
+    directory = _avd_dir(name)
+    if sandbox_state._state_path(name).exists():
+        raise RuntimeError(
+            f"A sandbox named {name!r} already exists; delete it first with "
+            f"Sandbox.delete({name!r}), or use another name"
+        )
+    if not any(os.path.lexists(p) for p in (directory, directory.with_suffix(".ini"))):
+        return False
+    if not _owns_avd(name):
+        raise RuntimeError(
+            f"An Android virtual device named {name!r} already exists in {_AVD_HOME} and has no "
+            "record that cua created it (an older cua kept none), so it is not wiped; use another "
+            "name, or delete it yourself if you do not need it"
+        )
+    for console_port, running in running_avds(env).items():
+        if _same_path(running, directory) and _port_open("127.0.0.1", console_port):
+            raise RuntimeError(
+                f"The Android sandbox {name!r} is running (emulator-{console_port}); "
+                "stop it first, or use another name"
+            )
+    return True
+
+
+def _adapt_bubblewrap(modules: Path) -> None:
+    """Make the packages in ``modules`` call the APIs of the versions the lock overrides."""
+    for name, old, new in _BUBBLEWRAP_EDITS:
+        path = modules / name
+        text = path.read_text(encoding="utf-8")
+        if text.count(old) != 1:
+            raise RuntimeError(f"bubblewrap's {name} does not have the expected code: {old}")
+        path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def _pin_gradle(core: Path) -> None:
+    """Make every project of the Bubblewrap at ``core`` check the Gradle it downloads."""
+    properties = core / "template_project" / "gradle" / "wrapper" / "gradle-wrapper.properties"
+    text = properties.read_text(encoding="utf-8")
+    url = f"distributionUrl=https\\://services.gradle.org/distributions/{_BUBBLEWRAP_GRADLE}"
+    if url not in text.splitlines() or "distributionSha256Sum" in text:
+        raise RuntimeError(f"bubblewrap does not use the pinned {_BUBBLEWRAP_GRADLE}")
+    properties.write_text(
+        f"{text.rstrip()}\ndistributionSha256Sum={_BUBBLEWRAP_GRADLE_SHA256}\n", encoding="utf-8"
+    )
+
+
+def _bubblewrap_bin(npm: str, env: dict) -> Path:
+    """The pinned Bubblewrap CLI, installed under the cua home on first use.
+
+    A ``bubblewrap`` found on PATH is not used: the manifest checks are written
+    for the templates of one exact release. ``npm ci`` installs exactly the
+    packages of the lockfile next to this module and checks each one against its
+    digest there. The directory is named after those pins and gets that name only once
+    complete, so an install made from other pins is never used.
+    """
+    lock = [(_BUBBLEWRAP_LOCK_DIR / n).read_bytes() for n in ("package.json", "package-lock.json")]
+    edits = json.dumps(_BUBBLEWRAP_EDITS).encode()
+    pins = hashlib.sha256(
+        b"\0".join([*lock, _BUBBLEWRAP_GRADLE_SHA256.encode(), edits])
+    ).hexdigest()
+    root = cua_home() / "bubblewrap" / f"{BUBBLEWRAP_VERSION}-{pins[:16]}"
+    ext = ".cmd" if _plat.system().lower() == "windows" else ""
+    binary = Path("node_modules") / ".bin" / f"bubblewrap{ext}"
+    if (root / binary).exists():
+        return root / binary
+
+    logger.info(f"Installing @bubblewrap/cli@{BUBBLEWRAP_VERSION} ...")
+    with staging_dir(root.parent, "install-") as staging:
+        install = staging / "bubblewrap"
+        install.mkdir()
+        (install / "package.json").write_bytes(lock[0])
+        (install / "package-lock.json").write_bytes(lock[1])
+        _run_step(
+            "Installing bubblewrap (npm ci)",
+            [
+                npm,
+                "ci",
+                "--prefix",
+                str(install),
+                "--ignore-scripts",
+                # Refuse a Node.js the packages do not run on, instead of warning.
+                "--engine-strict",
+                "--no-audit",
+                "--no-fund",
+            ],
+            env=env,
+            timeout=300,
+        )
+        packages = install / "node_modules" / "@bubblewrap"
+        for package in ("cli", "core"):
+            meta = json.loads((packages / package / "package.json").read_text(encoding="utf-8"))
+            if meta.get("version") != BUBBLEWRAP_VERSION:
+                raise RuntimeError(
+                    f"npm installed @bubblewrap/{package} {meta.get('version')}, "
+                    f"expected {BUBBLEWRAP_VERSION}"
+                )
+        if not (install / binary).exists():
+            raise RuntimeError(f"bubblewrap {BUBBLEWRAP_VERSION} has no {binary}")
+        _adapt_bubblewrap(install / "node_modules")
+        _pin_gradle(packages / "core")
+        _publish_dir(install, root, binary)
+    return root / binary
+
+
+def _run_step(what: str, cmd: list[str], *, env: dict, timeout: float) -> str:
+    """Run a build step and return its stdout. Raises ``RuntimeError`` when it
+    fails or does not finish."""
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, errors="replace", env=env, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{what} did not finish within {timeout:.0f}s") from error
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip() or "no output"
+        raise RuntimeError(f"{what} failed with exit code {result.returncode}: {detail}")
+    return result.stdout or ""
+
+
+def _check_apk_url(url: str) -> None:
+    """Require https. http is for a loopback server, and only when opted in."""
+    parts = urlsplit(url)
+    if parts.scheme.lower() == "https":
+        return
+    if (
+        parts.scheme.lower() == "http"
+        and parts.hostname in ("localhost", "127.0.0.1", "::1")
+        and os.environ.get("CUA_ALLOW_LOCALHOST_HTTP_APK") == "1"
+    ):
+        return
+    raise ValueError(
+        f"Refusing to download an APK over an insecure connection: {url}. Use https:// "
+        "(for a server on this machine, set CUA_ALLOW_LOCALHOST_HTTP_APK=1)."
+    )
+
+
+class _SecureRedirects(urllib.request.HTTPRedirectHandler):
+    """Checks every redirect target, and never leaves https once on it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_apk_url(newurl)
+        # The localhost opt-in is for URLs the caller chose, not for a remote server.
+        if req.type == "https" and urlsplit(newurl).scheme.lower() != "https":
+            raise ValueError(f"Refusing an insecure redirect from {req.full_url} to {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class AndroidEmulatorRuntime(Runtime):
     """Android emulator runtime using the official Android SDK.
 
     Creates an AVD and launches the Android emulator, following the
     docker-android pattern. Uses ADB for boot detection, APK install,
     and shell commands.
+
+    ``start()`` gives every sandbox an empty device. It wipes and reuses an AVD
+    that an earlier, deleted or ephemeral sandbox of the same name left behind,
+    and raises ``RuntimeError`` when the name is taken by anything else.
+
+    The emulator's gRPC service listens on loopback only and requires the token
+    it generates at launch. ``grpc_port`` asks for a fixed port; by default the
+    emulator picks a free one from console port + 3000 up.
     """
 
     def __init__(
@@ -248,12 +630,13 @@ class AndroidEmulatorRuntime(Runtime):
         self.headless = headless
         self.grpc_port = grpc_port
         self._proc: Optional[subprocess.Popen] = None
+        self._errors: Optional[IO[bytes]] = None
         self._avd_name: Optional[str] = None
         self._sdk: Optional[Path] = None
 
     async def start(self, image: Image, name: str, **opts) -> RuntimeInfo:
+        validate_sandbox_name(name)
         self._sdk = _ensure_sdk()
-        self._avd_name = name
 
         # Resolve port lazily so callers don't need to pick one
         if self.adb_port is None:
@@ -278,15 +661,16 @@ class AndroidEmulatorRuntime(Runtime):
         env["ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL"] = "10"
 
         # Create AVD if it doesn't exist
-        avd_dir = _AVD_HOME / f"{name}.avd"
-        if not avd_dir.exists():
+        reused_avd = _reusable_avd(name, env)
+        self._avd_name = name
+        if not reused_avd:
             logger.info(f"Creating AVD '{name}' with {package} ...")
             result = subprocess.run(
                 [
                     avdmanager,
                     "create",
                     "avd",
-                    "--force",
+                    # No --force: that would overwrite an AVD created meanwhile.
                     "--name",
                     name,
                     "--abi",
@@ -304,10 +688,17 @@ class AndroidEmulatorRuntime(Runtime):
             )
             if result.returncode != 0:
                 raise RuntimeError(f"AVD creation failed: {result.stderr}\n{result.stdout}")
+            _claim_avd(name)
             logger.info(f"AVD '{name}' created.")
 
         # Start ADB server
-        subprocess.run([adb, "start-server"], capture_output=True, env=env)
+        await asyncio.to_thread(
+            subprocess.run,
+            [adb, "start-server"],
+            capture_output=True,
+            env=env,
+            timeout=_ADB_START_TIMEOUT,
+        )
 
         # Launch emulator
         cmd = [
@@ -329,65 +720,133 @@ class AndroidEmulatorRuntime(Runtime):
         if self.no_boot_anim:
             cmd.append("-no-boot-anim")
 
-        # gRPC service: defaults to console_port+3000 if not specified
-        resolved_grpc_port = self.grpc_port or (self.adb_port - 1 + 3000)
-        cmd += ["-grpc", str(resolved_grpc_port)]
+        if reused_avd:
+            # A new sandbox must not see the apps and data of an earlier one
+            # that had the same name.
+            cmd.append("-wipe-data")
 
+        # -grpc <port> on its own listens on every interface without
+        # authentication. With a token the emulator stays on loopback.
+        cmd.append("-grpc-use-token")
+        if self.grpc_port is not None:
+            cmd += ["-grpc", str(self.grpc_port)]
+
+        launched_at = time.time() - 2  # tolerate coarse file timestamps
         logger.info(f"Starting Android emulator: {' '.join(cmd)}")
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
+        # A file: the emulator would block on a full pipe that nobody reads.
+        self._errors = tempfile.TemporaryFile()
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=self._errors,
+                env=env,
+            )
+        except BaseException:
+            self._close_errors()
+            raise
 
-        # Brief check that it didn't crash immediately
-        await asyncio.sleep(3)
-        if self._proc.poll() is not None:
-            stderr = self._proc.stderr.read().decode() if self._proc.stderr else ""
-            raise RuntimeError(f"Emulator crashed on launch: {stderr}")
+        try:
+            endpoint = await self._wait_for_endpoint(env, launched_at)
+            info = RuntimeInfo(
+                host="localhost",
+                api_port=self.adb_port,
+                name=name,
+                environment="android",
+                grpc_port=endpoint.grpc_port,
+            )
 
-        info = RuntimeInfo(
-            host="localhost",
-            api_port=self.adb_port,
-            name=name,
-            environment="android",
-            grpc_port=resolved_grpc_port,
-        )
-
-        # Install APKs from image layers
-        await self.is_ready(info)
-        await self._apply_layers(image, adb, env)
-
+            # Install APKs from image layers
+            await self.is_ready(info)
+            await self._apply_layers(image, adb, env)
+        except BaseException:
+            try:
+                self._stop(name)
+            except Exception:
+                logger.exception(f"Failed to stop Android emulator '{name}' after a failed start")
+            raise
         return info
 
+    def _read_errors(self) -> str:
+        """What the emulator wrote to stderr."""
+        if self._errors is None:
+            return ""
+        self._errors.seek(0)
+        return self._errors.read().decode(errors="replace")
+
+    def _close_errors(self) -> None:
+        errors, self._errors = self._errors, None
+        if errors is not None:
+            errors.close()
+
+    async def _wait_for_endpoint(
+        self, env: dict, launched_at: float, timeout: float = 120
+    ) -> EmulatorEndpoint:
+        """Wait until the emulator advertises its token-protected gRPC service."""
+        console_port = self.adb_port - 1
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._proc.poll() is not None:
+                raise RuntimeError(f"Emulator crashed on launch: {self._read_errors()}")
+            endpoint = find_endpoint(console_port, env=env, not_before=launched_at)
+            if endpoint:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"emulator-{console_port} did not advertise a gRPC access token within "
+                    f"{timeout:.0f}s; refusing to use it unauthenticated. Update the Android "
+                    "emulator with: sdkmanager emulator"
+                )
+            await asyncio.sleep(0.5)
+
+        if self.grpc_port is not None and endpoint.grpc_port != self.grpc_port:
+            raise RuntimeError(
+                f"Emulator serves gRPC on port {endpoint.grpc_port}, not {self.grpc_port}"
+            )
+        if await asyncio.to_thread(_reachable_from_network, endpoint.grpc_port):
+            raise RuntimeError(
+                f"Emulator gRPC port {endpoint.grpc_port} is reachable from the network; "
+                "it must listen on loopback only"
+            )
+        logger.info(
+            f"Android emulator pid={endpoint.pid} serial=emulator-{console_port} "
+            f"grpc_port={endpoint.grpc_port}"
+        )
+        return endpoint
+
     async def _apply_layers(self, image: Image, adb: str, env: dict) -> None:
-        """Apply image layers post-boot (APK installs, shell commands, etc.)."""
+        """Apply the env, files and layers of ``image`` after boot. Raises on the
+        first step that fails, so that :meth:`start` never returns a device that
+        is missing one."""
         serial = f"emulator-{self.adb_port - 1}"
+
+        def run_adb(what: str, *args: str, timeout: float) -> str:
+            return _run_step(what, [adb, "-s", serial, *args], env=env, timeout=timeout)
 
         # Write image env vars to a persistent file so every subsequent
         # adb shell command (including those from the transport) can source it.
         if image._env:
             import re
             import shlex
-            import tempfile
 
             lines = []
             for k, v in image._env:
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                     raise ValueError(f"Invalid environment variable name: {k!r}")
                 lines.append(f"export {k}={shlex.quote(v)}")
-            exports = "\n".join(lines) + "\n"
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".sh", delete=False) as f:
-                f.write(exports)
-                tmp_path = f.name
-            subprocess.run(
-                [adb, "-s", serial, "push", tmp_path, "/data/local/tmp/.cua_env"],
-                capture_output=True,
-                env=env,
-                timeout=10,
-            )
-            Path(tmp_path).unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                exports = Path(tmp) / "cua_env"
+                exports.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+                run_adb(
+                    "Setting the environment variables",
+                    "push",
+                    str(exports),
+                    "/data/local/tmp/.cua_env",
+                    timeout=10,
+                )
+
+        for src, dst in image._files:
+            run_adb(f"Copying {src} to {dst}", "push", src, dst, timeout=120)
 
         for layer in image._layers:
             lt = layer["type"]
@@ -395,18 +854,7 @@ class AndroidEmulatorRuntime(Runtime):
                 for apk in layer["packages"]:
                     # Download URL-based APKs
                     local_apk = await self._resolve_apk(apk)
-                    logger.info(f"Installing APK: {local_apk}")
-                    result = subprocess.run(
-                        [adb, "-s", serial, "install", "-r", str(local_apk)],
-                        capture_output=True,
-                        text=True,
-                        env=env,
-                        timeout=120,
-                    )
-                    if result.returncode != 0:
-                        logger.warning(f"APK install failed: {result.stderr}")
-                    else:
-                        logger.info(f"APK installed: {result.stdout.strip()}")
+                    self._install_apk(run_adb, local_apk)
             elif lt == "pwa_install":
                 manifest_url = layer["manifest_url"]
                 pkg = layer.get("package_name")
@@ -427,21 +875,9 @@ class AndroidEmulatorRuntime(Runtime):
                     )
 
                 logger.info(
-                    f"PWA APK built ({builder}): {apk_path}\n"
-                    f"  SHA-256 fingerprint: {fingerprint}"
+                    f"PWA APK built ({builder}): {apk_path}\n  SHA-256 fingerprint: {fingerprint}"
                 )
-                logger.info(f"Installing PWA APK: {apk_path}")
-                result = subprocess.run(
-                    [adb, "-s", serial, "install", "-r", str(apk_path)],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=120,
-                )
-                if result.returncode != 0:
-                    logger.warning(f"PWA APK install failed: {result.stderr}")
-                else:
-                    logger.info(f"PWA APK installed: {result.stdout.strip()}")
+                self._install_apk(run_adb, apk_path)
 
                 # For bubblewrap TWA, set Chrome flags.  pwa2apk doesn't need this.
                 if builder == "bubblewrap":
@@ -456,25 +892,22 @@ class AndroidEmulatorRuntime(Runtime):
                         f'--disable-digital-asset-link-verification-for-url="{origin}"\' '
                         "> /data/local/tmp/chrome-command-line",
                     ]:
-                        subprocess.run(
-                            [adb, "-s", serial, "shell", cmd],
-                            capture_output=True,
-                            env=env,
-                            timeout=10,
-                        )
+                        run_adb("Setting the Chrome flags of the PWA", "shell", cmd, timeout=10)
             elif lt == "run":
                 cmd = layer["command"]
                 logger.info(f"Running: {cmd}")
-                subprocess.run(
-                    [adb, "-s", serial, "shell", cmd],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=60,
-                )
-            elif lt == "pip_install":
-                # pip install via termux or similar — skip for now
-                logger.warning("pip_install not supported on Android emulator, skipping")
+                run_adb(f"The run step {cmd!r}", "shell", cmd, timeout=60)
+            else:
+                raise ValueError(f"{lt} is not supported on the Android emulator")
+
+    @staticmethod
+    def _install_apk(run_adb: Callable[..., str], apk: Path) -> None:
+        logger.info(f"Installing APK: {apk}")
+        what = f"Installing {Path(apk).name}"
+        output = run_adb(what, "install", "-r", str(apk), timeout=120)
+        # Some adb versions report a refused install on stdout and still exit with 0.
+        if "Failure [" in output:
+            raise RuntimeError(f"{what} failed: {output.strip()}")
 
     @staticmethod
     async def _build_pwa_apk(
@@ -486,7 +919,7 @@ class AndroidEmulatorRuntime(Runtime):
     ) -> tuple[Path, str]:
         """Build a signed APK from a PWA manifest URL using Bubblewrap.
 
-        Auto-installs bubblewrap if not on PATH and auto-configures
+        Installs a pinned bubblewrap on first use and auto-configures
         ``~/.bubblewrap/config.json`` from the already-known JDK and SDK paths,
         so no manual interactive setup is required.
 
@@ -494,9 +927,12 @@ class AndroidEmulatorRuntime(Runtime):
         is the colon-separated hex digest of the signing certificate — ready to
         embed in the server's ``/.well-known/assetlinks.json``.
         """
-        import hashlib
         import json as _json
         from urllib.parse import urlparse
+
+        validate_manifest_url(manifest_url)
+        if package_name:
+            validate_package_id(package_name)
 
         env = _java_env()
         java_home = env.get("JAVA_HOME", "")
@@ -513,35 +949,21 @@ class AndroidEmulatorRuntime(Runtime):
         jdk_bin = Path(java_home) / "bin" if java_home else Path(".")
         keytool = str(jdk_bin / "keytool") if (jdk_bin / "keytool").exists() else "keytool"
 
-        # ── 1. Ensure bubblewrap CLI is on PATH ──────────────────────────────
+        # -- 1. Ensure the pinned bubblewrap CLI is installed
         # Augment PATH with common Homebrew node locations so shutil.which finds them
         # even when the process was launched without a login shell.
         extra_node_paths = ["/opt/homebrew/bin", "/usr/local/bin"]
         augmented_path = os.pathsep.join(extra_node_paths) + os.pathsep + env.get("PATH", "")
         env["PATH"] = augmented_path
 
-        bw = shutil.which("bubblewrap", path=augmented_path)
-        if not bw:
-            node = shutil.which("node", path=augmented_path)
-            npm = shutil.which("npm", path=augmented_path)
-            if not node or not npm:
-                raise RuntimeError(
-                    "node/npm not found on PATH; required for pwa_install.\n"
-                    "Install Node.js: https://nodejs.org/"
-                )
-            logger.info("Installing @bubblewrap/cli …")
-            subprocess.run(
-                [npm, "install", "-g", "@bubblewrap/cli"],
-                check=True,
-                capture_output=True,
-                timeout=300,
+        node = shutil.which("node", path=augmented_path)
+        npm = shutil.which("npm", path=augmented_path)
+        if not node or not npm:
+            raise RuntimeError(
+                "node/npm not found on PATH; required for pwa_install.\n"
+                "Install Node.js 22.12 or newer: https://nodejs.org/"
             )
-            bw = shutil.which("bubblewrap")
-            if not bw:
-                raise RuntimeError(
-                    "bubblewrap still not found after npm install -g @bubblewrap/cli.\n"
-                    "Ensure npm global bin is on PATH."
-                )
+        bw = _bubblewrap_bin(npm, env)
 
         # ── 2. Auto-configure ~/.bubblewrap/config.json ──────────────────────
         # bubblewrap expects jdkPath to be the .jdk bundle root on macOS
@@ -607,27 +1029,20 @@ class AndroidEmulatorRuntime(Runtime):
             host = urlparse(manifest_url).hostname or ""
             parts = [p for p in reversed(host.split(".")) if p]
             # Sanitize each part: replace non-alphanumeric/underscore chars with _,
-            # prefix with _ if starts with a digit (invalid Java identifier start).
+            # prefix with p if it does not start with a letter (Android requires one).
             sanitized = []
             for part in parts:
                 part = re.sub(r"[^a-zA-Z0-9_]", "_", part)
-                if part and part[0].isdigit():
-                    part = "_" + part
-                if part:
-                    sanitized.append(part)
-            package_name = ".".join(sanitized) if sanitized else "com.cua.pwa"
+                if not part[0].isalpha():
+                    part = "p" + part
+                sanitized.append(part)
+            if len(sanitized) < 2:
+                sanitized = ["com", "cua", *(sanitized or ["pwa"])]
+            package_name = ".".join(sanitized)
+            validate_package_id(package_name)
 
-        cache_key = hashlib.sha256(f"{manifest_url}|{package_name}".encode()).hexdigest()[:12]
-        cache_dir = cua_home() / "cua-sandbox" / "pwa-cache" / cache_key
-        fingerprint_file = cache_dir / "sha256.fingerprint"
-        signed_apk = cache_dir / "app-release-signed.apk"
-
-        if signed_apk.exists() and fingerprint_file.exists():
-            fingerprint = fingerprint_file.read_text().strip()
-            logger.info(f"Using cached PWA APK: {signed_apk}  fingerprint: {fingerprint}")
-            return signed_apk, fingerprint
-
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        pwa_cache = cua_home() / "cua-sandbox" / "pwa-cache"
+        app_key = hashlib.sha256(f"{manifest_url}|{package_name}".encode()).hexdigest()[:12]
 
         # ── 4. Resolve keystore ──────────────────────────────────────────────
         if keystore_path:
@@ -635,16 +1050,24 @@ class AndroidEmulatorRuntime(Runtime):
             if not keystore.exists():
                 raise RuntimeError(f"Keystore not found: {keystore}")
         else:
-            keystore = cache_dir / "android.keystore"
-            if not keystore.exists():
-                logger.info("Generating signing keystore …")
-                subprocess.run(
+            # One per app, kept apart from the builds so that updates install.
+            keystore = pwa_cache / app_key / "android.keystore"
+        # Bubblewrap hands both to a shell. Forward slashes also work on Windows.
+        validate_signing_key({"path": keystore.as_posix(), "alias": keystore_alias})
+        # Any local user can read a command line, so keytool gets the password
+        # from its environment.
+        keytool_env = {**env, _KEYSTORE_PASSWORD_ENV: keystore_password}
+        if not keystore_path and not keystore.exists():
+            logger.info("Generating signing keystore ...")
+            with staging_dir(keystore.parent, "keystore-") as staging:
+                partial = staging / keystore.name
+                result = subprocess.run(
                     [
                         keytool,
                         "-genkeypair",
                         "-v",
                         "-keystore",
-                        str(keystore),
+                        str(partial),
                         "-alias",
                         keystore_alias,
                         "-keyalg",
@@ -653,17 +1076,21 @@ class AndroidEmulatorRuntime(Runtime):
                         "2048",
                         "-validity",
                         "10000",
-                        "-storepass",
-                        keystore_password,
-                        "-keypass",
-                        keystore_password,
+                        "-storepass:env",
+                        _KEYSTORE_PASSWORD_ENV,
+                        "-keypass:env",
+                        _KEYSTORE_PASSWORD_ENV,
                         "-dname",
                         "CN=CUA PWA, OU=Dev, O=CUA, L=SF, S=CA, C=US",
                     ],
-                    check=True,
                     capture_output=True,
+                    text=True,
+                    env=keytool_env,
                     timeout=30,
                 )
+                if result.returncode != 0:
+                    raise RuntimeError(f"keytool failed: {result.stdout}{result.stderr}")
+                publish(partial, keystore)
 
         # ── 5. Extract SHA-256 fingerprint from the keystore ─────────────────
         fp_result = subprocess.run(
@@ -675,11 +1102,12 @@ class AndroidEmulatorRuntime(Runtime):
                 str(keystore),
                 "-alias",
                 keystore_alias,
-                "-storepass",
-                keystore_password,
+                "-storepass:env",
+                _KEYSTORE_PASSWORD_ENV,
             ],
             capture_output=True,
             text=True,
+            env=keytool_env,
             timeout=15,
         )
         fingerprint = ""
@@ -687,18 +1115,29 @@ class AndroidEmulatorRuntime(Runtime):
             if "SHA256:" in line:
                 fingerprint = line.split("SHA256:", 1)[1].strip()
                 break
-        if not fingerprint:
+        if fp_result.returncode != 0 or not fingerprint:
             raise RuntimeError(
-                f"Could not extract SHA-256 fingerprint from keystore.\nkeytool output:\n{fp_result.stdout}"
+                "Could not extract SHA-256 fingerprint from keystore.\n"
+                f"keytool output:\n{fp_result.stdout}{fp_result.stderr}"
             )
-        fingerprint_file.write_text(fingerprint)
         logger.info(f"Keystore SHA-256 fingerprint: {fingerprint}")
+
+        # The signing key is part of the build: an APK that another key signed
+        # is never a cache hit.
+        cache_key = hashlib.sha256(
+            f"{manifest_url}|{package_name}|{fingerprint}".encode()
+        ).hexdigest()[:12]
+        cache_dir = pwa_cache / cache_key
+        signed_apk = cache_dir / "app-release-signed.apk"
+        if signed_apk.exists():
+            logger.info(f"Using cached PWA APK: {signed_apk}  fingerprint: {fingerprint}")
+            return signed_apk, fingerprint
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
         # ── 6. Generate twa-manifest.json via _bw_init.js ────────────────────
         bw_init_js = Path(__file__).parent / "_bw_init.js"
-        node = shutil.which("node", path=augmented_path)
-        if not node:
-            raise RuntimeError("node not found on PATH; required for pwa_install")
+        twa_manifest = cache_dir / "twa-manifest.json"
+        twa_manifest.unlink(missing_ok=True)
 
         logger.info(f"Generating twa-manifest.json for {manifest_url} …")
         init_result = subprocess.run(
@@ -708,22 +1147,27 @@ class AndroidEmulatorRuntime(Runtime):
                 manifest_url,
                 str(cache_dir),
                 package_name,
-                str(keystore),
+                keystore.as_posix(),
                 keystore_alias,
-                keystore_password,
             ],
             capture_output=True,
             text=True,
-            env=env,
+            env={**env, "BUBBLEWRAP_NODE_MODULES": str(bw.parent.parent)},
             timeout=60,
         )
         if init_result.returncode != 0:
             raise RuntimeError(f"_bw_init.js failed for {manifest_url}:\n{init_result.stderr}")
+        # The website controls these values and Gradle runs what they render to.
+        # Check them again here, on the file bubblewrap is about to read.
+        fetch_url = manifest_url.replace("10.0.2.2", "127.0.0.1").replace("10.0.3.2", "127.0.0.1")
+        validate_twa_manifest(
+            _json.loads(twa_manifest.read_text(encoding="utf-8")), [manifest_url, fetch_url]
+        )
 
         # ── 7. bubblewrap update → Android project ───────────────────────────
         logger.info("Running bubblewrap update (generates Android project) …")
         update_result = subprocess.run(
-            [bw, "update", "--skipPwaValidation"],
+            [str(bw), "update", "--skipPwaValidation"],
             capture_output=True,
             text=True,
             cwd=str(cache_dir),
@@ -746,7 +1190,7 @@ class AndroidEmulatorRuntime(Runtime):
         }
         logger.info("Running bubblewrap build …")
         build_result = subprocess.run(
-            [bw, "build"],
+            [str(bw), "build"],
             capture_output=True,
             text=True,
             cwd=str(cache_dir),
@@ -756,32 +1200,39 @@ class AndroidEmulatorRuntime(Runtime):
         if build_result.returncode != 0:
             raise RuntimeError(f"bubblewrap build failed:\n{build_result.stderr}")
 
-        apks = list(cache_dir.rglob("*.apk"))
-        if not apks:
+        # The project also holds unsigned and unaligned APKs, which do not install.
+        if not signed_apk.is_file():
             raise RuntimeError(
-                f"bubblewrap build succeeded but no .apk found in {cache_dir}\n"
+                f"bubblewrap build succeeded but left no signed APK at {signed_apk}\n"
                 f"stdout: {build_result.stdout}"
             )
-        logger.info(f"PWA APK built: {apks[0]}")
-        return apks[0], fingerprint
+        logger.info(f"PWA APK built: {signed_apk}")
+        return signed_apk, fingerprint
 
     @staticmethod
     async def _resolve_apk(apk_path: str) -> Path:
-        """If apk_path is a URL, download it. Otherwise return as-is."""
-        if apk_path.startswith(("http://", "https://")):
-            import hashlib
-            import urllib.request
+        """If apk_path is a URL, download it over https. Otherwise return as-is."""
+        if not apk_path.lower().startswith(("http://", "https://")):
+            return Path(apk_path)
 
-            cache = cua_home() / "cua-sandbox" / "apk-cache"
-            cache.mkdir(parents=True, exist_ok=True)
-            filename = apk_path.rsplit("/", 1)[-1].split("?")[0]
-            url_hash = hashlib.sha256(apk_path.encode()).hexdigest()[:8]
-            local = cache / f"{url_hash}_{filename}"
-            if not local.exists():
-                logger.info(f"Downloading APK: {apk_path}")
-                urllib.request.urlretrieve(apk_path, str(local))
-            return local
-        return Path(apk_path)
+        import re
+
+        _check_apk_url(apk_path)
+
+        cache = cua_home() / "cua-sandbox" / "apk-cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        filename = re.sub(r"[^A-Za-z0-9._-]", "_", apk_path.rsplit("/", 1)[-1].split("?")[0])
+        url_hash = hashlib.sha256(apk_path.encode()).hexdigest()[:8]
+        local = cache / f"{url_hash}_{filename}"
+        if not local.exists():
+            logger.info(f"Downloading APK: {apk_path}")
+            opener = urllib.request.build_opener(_SecureRedirects)
+            with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                partial = Path(tmp) / "download"
+                with opener.open(apk_path, timeout=STALL_TIMEOUT) as response:
+                    save_response(response, partial)
+                partial.replace(local)
+        return local
 
     async def is_ready(self, info: RuntimeInfo, timeout: float = 300) -> bool:
         """Wait for `sys.boot_completed == 1` via ADB, like docker-android."""
@@ -791,20 +1242,28 @@ class AndroidEmulatorRuntime(Runtime):
         env = os.environ.copy()
         env["ANDROID_SDK_ROOT"] = str(sdk)
 
+        async def _adb_shell(command: str) -> Optional[str]:
+            """The output of ``command``, or None when the device does not answer
+            yet: adb hangs on a device that is only half booted."""
+            try:
+                result = await asyncio.to_thread(
+                    subprocess.run,
+                    [adb, "-s", serial, "shell", command],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=_ADB_TIMEOUT,
+                )
+            except subprocess.TimeoutExpired:
+                return None
+            return result.stdout.strip()
+
         logger.info(f"Waiting for Android boot (timeout={timeout}s) ...")
 
         # First wait for ADB device
         deadline = asyncio.get_event_loop().time() + timeout
         while asyncio.get_event_loop().time() < deadline:
-            result = subprocess.run(
-                [adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=10,
-            )
-            value = result.stdout.strip()
-            if value == "1":
+            if await _adb_shell("getprop sys.boot_completed") == "1":
                 logger.info(f"Android emulator {info.name} boot completed.")
 
                 # Disable animations for faster interaction (docker-android pattern)
@@ -813,11 +1272,7 @@ class AndroidEmulatorRuntime(Runtime):
                     "settings put global transition_animation_scale 0.0",
                     "settings put global animator_duration_scale 0.0",
                 ]:
-                    subprocess.run(
-                        [adb, "-s", serial, "shell", prop],
-                        capture_output=True,
-                        env=env,
-                    )
+                    await _adb_shell(prop)
 
                 return True
             await asyncio.sleep(5)
@@ -827,8 +1282,6 @@ class AndroidEmulatorRuntime(Runtime):
     async def list(self) -> list[dict]:
         """List known Android emulator sandboxes from state files, checking if alive."""
         import subprocess
-
-        from cua_sandbox import sandbox_state
 
         states = [s for s in sandbox_state.list_all() if s.get("runtime_type") == "androidemulator"]
         result = []
@@ -862,25 +1315,81 @@ class AndroidEmulatorRuntime(Runtime):
         return result
 
     async def stop(self, name: str) -> None:
-        if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-            self._proc = None
+        """Stop the emulator of sandbox ``name``; raise if it keeps running."""
+        await asyncio.to_thread(self._stop, name)
 
-        # Also try ADB kill
-        try:
-            sdk = self._sdk or _sdk_path()
-            adb = _find_bin(sdk, "adb")
-            subprocess.run(
-                [adb, "-s", f"emulator-{self.adb_port - 1}", "emu", "kill"],
-                capture_output=True,
-                timeout=10,
+    def _stop(self, name: str) -> None:
+        validate_sandbox_name(name)
+        sdk = self._sdk
+        if self._avd_name == name and self.adb_port is not None:
+            console_port = self.adb_port - 1
+        else:
+            # Started by another runtime object or process.
+            state = sandbox_state.load(name) or {}
+            serial = state.get("adb_serial") or ""
+            if serial.startswith("emulator-"):
+                console_port = int(serial.removeprefix("emulator-"))
+            elif state.get("api_port"):
+                console_port = int(state["api_port"]) - 1
+            else:
+                raise RuntimeError(f"No record of which Android emulator runs sandbox '{name}'")
+            if state.get("sdk_root"):
+                sdk = Path(state["sdk_root"])
+
+        if self._avd_name == name and self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=15)
+            self._proc = None
+            self._close_errors()
+
+        if not _port_open("127.0.0.1", console_port):
+            return
+
+        # Still listening: another process started it, or the launcher left the
+        # emulator behind. The port may also belong to a different emulator by
+        # now, so ask for its AVD before stopping it.
+        serial = f"emulator-{console_port}"
+        adb = _find_bin(sdk or _sdk_path(), "adb")
+        running = _avd_on_console(adb, console_port)
+        if running is None:
+            return
+        if running != name:
+            logger.info(f"{serial} now runs AVD '{running}'; '{name}' has already stopped")
+            return
+        expected_dir = _avd_dir(name)
+        directory = running_avds().get(console_port)
+        if directory is None:
+            directory = _avd_path_on_console(adb, console_port)
+        if directory is None:
+            if not _port_open("127.0.0.1", console_port):
+                return
+            raise RuntimeError(
+                f"Refusing to stop {serial}: could not verify the AVD directory of '{name}'"
             )
-        except Exception:
-            pass
+        if not _same_path(directory, expected_dir):
+            logger.info(f"{serial} runs {directory}, not the AVD of sandbox '{name}'")
+            return
+        if not _owns_avd(name):
+            raise RuntimeError(
+                f"Refusing to stop {serial}: AVD '{name}' in {_AVD_HOME} has no record "
+                "that cua created it"
+            )
+        result = subprocess.run(
+            [adb, "-s", serial, "emu", "kill"], capture_output=True, text=True, timeout=10
+        )
+        deadline = time.monotonic() + 30
+        while _port_open("127.0.0.1", console_port):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Android emulator '{name}' ({serial}) did not stop: "
+                    f"{(result.stderr or result.stdout).strip() or 'still running after 30s'}"
+                )
+            time.sleep(0.5)
 
     async def take_screenshot(self) -> bytes:
         """Take a screenshot via ADB screencap."""

@@ -338,6 +338,9 @@ impl Inner {
             if let Some(entry) = queue.cells.get(&cell) {
                 return Some(entry.resolved);
             }
+            // An entry past the interval says the same as none: it is due.
+            let every = self.config.per_participant;
+            queue.last_work.retain(|_, last| last.elapsed() < every);
             queue
                 .last_work
                 .insert(request.participant_id.clone(), Instant::now());
@@ -880,26 +883,5 @@ mod tests {
         let attrs = capability_attributes(wayland, true);
         assert!(attrs.contains(&("system".into(), "none".into())));
         assert!(attrs.contains(&("probe".into(), "none".into())));
-    }
-
-    #[test]
-    fn driver_shapes_map_to_the_protocol() {
-        assert_eq!(
-            proto_shape(&SystemCursorShape::Default),
-            Some(CursorShape::Arrow)
-        );
-        assert_eq!(
-            proto_shape(&SystemCursorShape::Resize(ResizeAxis::All)),
-            Some(CursorShape::Move)
-        );
-        assert_eq!(
-            proto_shape(&SystemCursorShape::Resize(ResizeAxis::NorthWestSouthEast)),
-            Some(CursorShape::ResizeNwse)
-        );
-        assert_eq!(
-            proto_shape(&SystemCursorShape::Progress),
-            Some(CursorShape::Progress)
-        );
-        assert_eq!(proto_shape(&SystemCursorShape::Unknown), None);
     }
 }

@@ -38,7 +38,7 @@ In this case, back up all the Windows image files from the folder `src/win-arena
 
 ### Logs
 
-You can troubleshoot any errors occurring during the preparation phase of the golden image (`./run-local --prepare-image true`), by looking at the logs under [src/win-arena-container/vm/setup/ps_script_log.txt](../src/win-arena-container/vm/setup/ps_script_log.txt).
+You can troubleshoot any errors occurring during the preparation phase of the golden image (`./run-local --prepare-image true`), by looking at `C:\Users\Public\ps_script_log.txt` inside the Windows VM (open it through the browser desktop). The setup folder is mounted read-only, so the VM does not write its logs to the host.
 
 Logs of the Python server running on the Windows 11 VM can instead be found under: [src/win-arena-container/vm/setup/server/server.log](../src/win-arena-container/vm/setup/server/server.log)
 

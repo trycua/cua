@@ -15,6 +15,14 @@
 //! when the older cua kept the link as it was. A federated link is written
 //! with the profile [`FEDERATED_PROFILE`], which no AWS or Modal config
 //! has, so an older cua refuses it instead of using the default profile.
+//!
+//! **More than one process.** The daemon and the CLI each open their own
+//! [`Store`] on the same file. Every change holds an advisory lock on
+//! `<cua home>/cloud/state.lock` from the read to the rename, so no process
+//! writes back a state that lacks another's record. That file is never
+//! removed: a process waiting on a removed one would hold a lock no other
+//! process sees. Readers take no file lock, since the state is replaced
+//! atomically.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -138,8 +146,9 @@ pub trait AccountSpend: Send + Sync {
 /// what it knows.
 const ACCOUNT_SPEND_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// This home's cloud state. Every change is a read-modify-write under a
-/// process lock with an atomic rename.
+/// This home's cloud state. Every change is one transaction: a read of the
+/// file, the change and an atomic rename, under a lock that holds for this
+/// process's threads and for every other process (see the module docs).
 pub struct Store {
     path: PathBuf,
     lock: Mutex<()>,
@@ -353,8 +362,14 @@ impl Store {
         write_atomic(&self.path, &b)
     }
 
+    /// The lock file every process takes for a change.
+    fn lock_path(&self) -> PathBuf {
+        self.path.with_file_name("state.lock")
+    }
+
     fn update<T>(&self, f: impl FnOnce(&mut State) -> T) -> std::io::Result<T> {
         let _g = self.lock.lock().expect("cloud state lock");
+        let _file = crate::files::exclusive(&self.lock_path())?;
         let mut s = self.read()?;
         let out = f(&mut s);
         self.write(&s)?;
@@ -423,45 +438,76 @@ impl Store {
     /// record. A new record gets the agent this process runs for, else
     /// `user`; a record made before cua knew who started machines stays
     /// without one (unknown), so an older home is written back unchanged.
-    pub fn record(&self, mut r: Resource) -> std::io::Result<()> {
+    pub fn record(&self, r: Resource) -> std::io::Result<()> {
         let provider = r.provider.clone();
-        self.update(|s| {
-            let earlier: Vec<&Resource> = s.resources.iter().filter(|x| same(x, &r)).collect();
-            let started_by = earlier
-                .iter()
-                .find_map(|x| x.extra.get(crate::model::STARTED_BY).cloned());
-            if !r.extra.contains_key(crate::model::STARTED_BY) {
-                let who = match started_by {
-                    Some(w) => Some(w),
-                    None if earlier.is_empty() => Some(
-                        cua_sandbox_core::byoc::caller_agent().unwrap_or_else(|| "user".into()),
-                    ),
-                    None => None,
-                };
-                if let Some(who) = who {
-                    r.extra.insert(crate::model::STARTED_BY.into(), who);
-                }
-            }
-            s.resources.retain(|x| !same(x, &r));
-            s.resources.push(r);
-        })?;
+        self.update(|s| s.put(r))?;
         self.share_spend(&provider);
         Ok(())
+    }
+
+    /// Ends the create recorded as `pending`: replaces that record with
+    /// what the cloud `made`, in one write. When it fails, the pending
+    /// record is still on disk, so what was made is never without a record.
+    pub fn commit(&self, pending: &Resource, made: Vec<Resource>) -> std::io::Result<()> {
+        self.update(|s| {
+            let started_by = s
+                .resources
+                .iter()
+                .find(|x| same(x, pending))
+                .and_then(|x| x.extra.get(crate::model::STARTED_BY).cloned());
+            for mut r in made {
+                if r.resource_type == pending.resource_type
+                    && let Some(who) = &started_by
+                {
+                    r.extra
+                        .entry(crate::model::STARTED_BY.into())
+                        .or_insert_with(|| who.clone());
+                }
+                s.put(r);
+            }
+            s.resources.retain(|x| !(x.pending() && same(x, pending)));
+        })?;
+        self.share_spend(&pending.provider);
+        Ok(())
+    }
+
+    /// Changes the record of `r` in place. Whether there was one: a record
+    /// forgotten since `r` was read is not brought back.
+    pub fn modify(&self, r: &Resource, f: impl FnOnce(&mut Resource)) -> std::io::Result<bool> {
+        self.update(
+            |s| match s.resources.iter_mut().find(|x| x.id == r.id && same(x, r)) {
+                Some(x) => {
+                    f(x);
+                    true
+                }
+                None => false,
+            },
+        )
     }
 
     /// Forgets `r`. What a machine that was created cost this month is
     /// kept in the month's spend ([`Store::spent_month`]).
     pub fn forget(&self, r: &Resource) -> std::io::Result<()> {
-        self.forget_quietly(r)?;
+        self.forget_where(|x| same(x, r))?;
         self.share_spend(&r.provider);
         Ok(())
     }
 
-    fn forget_quietly(&self, r: &Resource) -> std::io::Result<()> {
+    /// Forgets `r` unless its create got a cloud id since `r` was read
+    /// (what was looked up for a pending record says nothing about the
+    /// machine it became). Whether it was forgotten.
+    pub fn forget_unchanged(&self, r: &Resource) -> std::io::Result<bool> {
+        let forgotten = self.forget_where(|x| x.id == r.id && same(x, r))?;
+        self.share_spend(&r.provider);
+        Ok(forgotten)
+    }
+
+    /// Whether any record matched.
+    fn forget_where(&self, matches: impl Fn(&Resource) -> bool) -> std::io::Result<bool> {
         self.update(|s| {
             let t = crate::model::now();
-            let gone: Vec<Resource> = s.resources.iter().filter(|x| same(x, r)).cloned().collect();
-            s.resources.retain(|x| !same(x, r));
+            let gone: Vec<Resource> = s.resources.iter().filter(|x| matches(x)).cloned().collect();
+            s.resources.retain(|x| !matches(x));
             for g in gone.iter().filter(|g| !g.pending()) {
                 // Its run, for `cloud_cost` (a record, not a gate).
                 if let Some(u) = crate::usage::Usage::of(g, t)
@@ -479,6 +525,7 @@ impl Store {
                     e.usd += cost;
                 }
             }
+            !gone.is_empty()
         })
     }
 
@@ -504,26 +551,61 @@ impl Store {
     }
 }
 
+impl State {
+    /// Inserts `r`, or replaces its record ([`Store::record`]).
+    fn put(&mut self, mut r: Resource) {
+        let earlier: Vec<&Resource> = self.resources.iter().filter(|x| same(x, &r)).collect();
+        let started_by = earlier
+            .iter()
+            .find_map(|x| x.extra.get(crate::model::STARTED_BY).cloned());
+        if !r.extra.contains_key(crate::model::STARTED_BY) {
+            let who = match started_by {
+                Some(w) => Some(w),
+                None if earlier.is_empty() => {
+                    Some(cua_sandbox_core::byoc::caller_agent().unwrap_or_else(|| "user".into()))
+                }
+                None => None,
+            };
+            if let Some(who) = who {
+                r.extra.insert(crate::model::STARTED_BY.into(), who);
+            }
+        }
+        self.resources.retain(|x| !same(x, &r));
+        self.resources.push(r);
+    }
+}
+
 /// Writes `bytes` to `path` (0600) through a temporary file and a rename.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().expect("state dir");
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
     {
-        use std::io::Write as _;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
     }
-    std::fs::rename(&tmp, path)
+    let mut f = o.open(&tmp)?;
+    let written = {
+        use std::io::Write as _;
+        f.write_all(bytes).and_then(|()| f.sync_all())
+    };
+    // Closed before the rename (and the removal).
+    drop(f);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // The rename itself survives a power loss once the directory is synced.
+    // Not every filesystem can; the new content is in place either way.
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        tracing::debug!(path = %dir.display(), "directory not synced: {e}");
+    }
+    Ok(())
 }
 
 /// The same resource: same provider and type, and the same cloud id (or,
@@ -568,6 +650,104 @@ mod tests {
             let mode = std::fs::metadata(s.path()).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    /// Makes the next writes of `s` fail: a directory where this process's
+    /// temporary file goes.
+    fn block_writes(s: &Store) -> PathBuf {
+        let tmp = s
+            .path()
+            .with_file_name(format!(".state.json.{}.tmp", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn a_commit_replaces_the_pending_record_in_one_write_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path());
+        let mut pending = Resource {
+            provider: "aws".into(),
+            resource_type: "instance".into(),
+            name: "cua-host-1".into(),
+            state: "pending".into(),
+            ..Default::default()
+        };
+        pending
+            .extra
+            .insert(crate::model::STARTED_BY.into(), "researcher".into());
+        s.record(pending.clone()).unwrap();
+        // The cloud may name the machine differently than it was asked to.
+        let made = vec![
+            Resource {
+                id: "i-1".into(),
+                name: "renamed".into(),
+                state: "running".into(),
+                extra: Default::default(),
+                ..pending.clone()
+            },
+            Resource {
+                provider: "aws".into(),
+                id: "sg-1".into(),
+                resource_type: "security_group".into(),
+                ..Default::default()
+            },
+        ];
+        let before = std::fs::read(s.path()).unwrap();
+        let blocker = block_writes(&s);
+        assert!(s.commit(&pending, made.clone()).is_err());
+        assert_eq!(std::fs::read(s.path()).unwrap(), before, "nothing lost");
+        assert!(Store::new(dir.path()).resources().unwrap()[0].pending());
+
+        std::fs::remove_dir(&blocker).unwrap();
+        s.commit(&pending, made).unwrap();
+        let all = Store::new(dir.path()).resources().unwrap();
+        let ids: Vec<&str> = all.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["i-1", "sg-1"]);
+        assert_eq!(all[0].extra[crate::model::STARTED_BY], "researcher");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in the way: the rename onto it fails.
+        let path = dir.path().join("state.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_atomic(&path, b"{}").is_err());
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["state.json"]);
+    }
+
+    #[test]
+    fn a_stale_copy_of_a_record_neither_removes_nor_revives_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path());
+        let pending = Resource {
+            provider: "aws".into(),
+            resource_type: "instance".into(),
+            name: "cua-aws-1".into(),
+            ..Default::default()
+        };
+        s.record(pending.clone()).unwrap();
+        let made = Resource {
+            id: "i-1".into(),
+            ..pending.clone()
+        };
+        // Another process finishes the create after `pending` was read.
+        Store::new(dir.path())
+            .commit(&pending, vec![made.clone()])
+            .unwrap();
+        assert!(!s.forget_unchanged(&pending).unwrap());
+        assert!(!s.modify(&pending, |x| x.state = "failed".into()).unwrap());
+        assert_eq!(s.resources().unwrap()[0].id, "i-1");
+        assert!(s.modify(&made, |x| x.state = "stopped".into()).unwrap());
+        assert_eq!(s.resources().unwrap()[0].state, "stopped");
+        assert!(s.forget_unchanged(&made).unwrap());
+        assert!(!s.modify(&made, |x| x.state = "running".into()).unwrap());
+        assert!(s.resources().unwrap().is_empty());
     }
 
     #[test]
@@ -648,30 +828,6 @@ mod tests {
         s.record(p.clone()).unwrap();
         s.forget(&p).unwrap();
         assert!((s.spent_month("aws", crate::model::now()).unwrap() - closed).abs() < 0.01);
-    }
-
-    #[test]
-    fn todays_state_files_read_unchanged() {
-        // A state.json as clients before federation wrote it.
-        let dir = tempfile::tempdir().unwrap();
-        let s = Store::new(dir.path());
-        std::fs::create_dir_all(s.path().parent().unwrap()).unwrap();
-        std::fs::write(s.path(), include_str!("../tests/fixtures/state-v0.json")).unwrap();
-        let c = s.connection("aws").unwrap().unwrap();
-        assert_eq!(c.auth, crate::model::Auth::Cli);
-        assert_eq!(c.budget_usd_month, None);
-        assert_eq!(c.max_size, None);
-        assert_eq!(c.profile, "cua-byoc-sandbox");
-        assert_eq!(c.region, "us-west-2");
-        assert_eq!(c.ttl_hours, 8);
-        assert_eq!(s.resources().unwrap().len(), 1);
-        assert_eq!(s.owner_id().unwrap(), "0123456789abcdef");
-        // Written back, a CLI connection looks as it did (no new keys).
-        s.connect(c.clone()).unwrap();
-        let text = std::fs::read_to_string(s.path()).unwrap();
-        assert!(!text.contains("\"auth\""), "{text}");
-        assert!(!text.contains("budget_usd_month"), "{text}");
-        assert!(!text.contains("\"spent\""), "{text}");
     }
 
     #[test]

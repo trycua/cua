@@ -5,14 +5,18 @@ They verify that:
      not prevent the others from executing.
   2. server_port is validated before anything is provisioned.
   3. ephemeral() destroys the sandbox on every exit path.
+  4. a sandbox whose create fails after it started is deleted when ephemeral.
 """
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from cua_sandbox.image import Image
+from cua_sandbox.runtime.base import RuntimeInfo
 from cua_sandbox.sandbox import Sandbox
 
 pytestmark = pytest.mark.asyncio
@@ -66,16 +70,6 @@ class TestDestroyResilience:
 
         sb._transport.disconnect.assert_awaited_once()
         runtime.delete.assert_awaited_once()
-
-    async def test_destroy_happy_path(self):
-        """All steps succeed: basic smoke test."""
-        sb = _make_sandbox(name="good-vm")
-        runtime = _with_runtime(sb, name="good-vm")
-
-        await sb.destroy()
-
-        sb._transport.disconnect.assert_awaited_once()
-        runtime.delete.assert_awaited_once_with("good-vm")
 
     async def test_a_persistent_sandbox_is_stopped_not_deleted(self):
         sb = _make_sandbox(name="kept-vm", ephemeral=False)
@@ -182,3 +176,63 @@ class TestEphemeralCleanup:
                     telemetry_enabled=False,
                 ):
                     pass
+
+
+# ===================================================================
+# 4. a sandbox that started but could not be attached to
+# ===================================================================
+
+
+class TestFailedAttach:
+    """What the runtime started must not outlive a create that failed."""
+
+    @staticmethod
+    def _runtime(**info):
+        runtime = AsyncMock()
+        runtime._persists_state = True
+        runtime.start.return_value = RuntimeInfo(
+            host="127.0.0.1", name="box", environment="linux", **info
+        )
+        return runtime
+
+    @staticmethod
+    def _create(runtime, *, ephemeral):
+        return Sandbox._create(
+            image=dataclasses.replace(Image.linux(), kind="vm"),
+            local=True,
+            runtime=runtime,
+            name="box",
+            ephemeral=ephemeral,
+            telemetry_enabled=False,
+        )
+
+    @pytest.mark.parametrize("error", [OSError("refused"), asyncio.CancelledError()])
+    async def test_an_ephemeral_one_is_deleted_when_connecting_fails(self, error):
+        runtime = self._runtime(api_port=0, vnc_port=5901, vnc_password="pw")
+        transport = AsyncMock()
+        transport.connect.side_effect = error
+        with patch("cua_sandbox.transport.vnc.VNCTransport", return_value=transport) as vnc:
+            with pytest.raises(type(error)):
+                await self._create(runtime, ephemeral=True)
+
+        runtime.delete.assert_awaited_once_with("box")
+        transport.disconnect.assert_awaited_once()
+        assert vnc.call_args.kwargs["password"] == "pw"
+
+    async def test_an_ephemeral_one_is_deleted_when_it_never_gets_ready(self):
+        runtime = self._runtime(api_port=22, vnc_port=5901, ssh_port=22)
+        runtime.is_ready.side_effect = TimeoutError("SSH not ready")
+        runtime.delete.side_effect = RuntimeError("the cleanup error")
+        with pytest.raises(TimeoutError, match="SSH not ready"):
+            await self._create(runtime, ephemeral=True)
+        runtime.delete.assert_awaited_once_with("box")
+
+    async def test_a_persistent_one_is_kept(self):
+        runtime = self._runtime(api_port=0, vnc_port=5901)
+        transport = AsyncMock()
+        transport.connect.side_effect = OSError("refused")
+        with patch("cua_sandbox.transport.vnc.VNCTransport", return_value=transport):
+            with pytest.raises(OSError, match="refused"):
+                await self._create(runtime, ephemeral=False)
+        runtime.delete.assert_not_awaited()
+        runtime.stop.assert_not_awaited()

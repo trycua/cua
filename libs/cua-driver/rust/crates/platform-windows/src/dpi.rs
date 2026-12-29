@@ -9,9 +9,12 @@
 //! Windows capture and input code. A thread's context applies only to that
 //! thread: the host process and its own threads keep theirs.
 
+use windows::core::BOOL;
+use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows::Win32::UI::HiDpi::{
-    AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AreDpiAwarenessContextsEqual, GetDpiForMonitor, GetThreadDpiAwarenessContext,
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 
 /// Configure the current Cua-owned thread to use the physical-pixel coordinate
@@ -62,6 +65,46 @@ pub fn current_thread_uses_per_monitor_v2() -> bool {
         )
         .as_bool()
     }
+}
+
+/// One display monitor in physical pixels.
+pub(crate) struct Monitor {
+    /// Left, top, right, bottom.
+    pub(crate) bounds: (i32, i32, i32, i32),
+    /// Physical pixels per logical pixel.
+    pub(crate) scale: f64,
+}
+
+/// Every monitor of the desktop.
+pub(crate) fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let monitors = &mut *(data.0 as *mut Vec<Monitor>);
+        if let Some(rect) = rect.as_ref() {
+            let (mut dpi, mut dpi_y) = (0, 0);
+            let known = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+            monitors.push(Monitor {
+                bounds: (rect.left, rect.top, rect.right, rect.bottom),
+                scale: known.map_or(1.0, |()| f64::from(dpi) / 96.0),
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut monitors: Vec<Monitor> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut monitors as *mut Vec<Monitor> as isize),
+        );
+    }
+    monitors
 }
 
 #[cfg(test)]

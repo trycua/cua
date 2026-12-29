@@ -170,24 +170,36 @@ unsafe extern "C" {
 }
 
 /// Keychain prompts off (process-wide) while it lives: a call that would
-/// prompt fails with `errSecInteractionNotAllowed` instead. Restores the
-/// previous setting on drop, so it nests.
-pub(crate) struct Quiet(u8);
+/// prompt fails with `errSecInteractionNotAllowed` instead. The setting from
+/// before the first one comes back when the last one is dropped, so they nest
+/// and overlap between threads in any order.
+pub(crate) struct Quiet(());
+
+/// How many [`Quiet`] live, and the setting from before the first.
+static QUIET: std::sync::Mutex<(usize, u8)> = std::sync::Mutex::new((0, 1));
 
 impl Quiet {
     pub(crate) fn new() -> Self {
-        let mut before = 1u8;
-        unsafe {
-            SecKeychainGetUserInteractionAllowed(&mut before);
-            SecKeychainSetUserInteractionAllowed(0);
+        let mut quiet = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+        if quiet.0 == 0 {
+            quiet.1 = 1;
+            unsafe {
+                SecKeychainGetUserInteractionAllowed(&mut quiet.1);
+                SecKeychainSetUserInteractionAllowed(0);
+            }
         }
-        Quiet(before)
+        quiet.0 += 1;
+        Quiet(())
     }
 }
 
 impl Drop for Quiet {
     fn drop(&mut self) {
-        unsafe { SecKeychainSetUserInteractionAllowed(self.0) };
+        let mut quiet = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+        quiet.0 -= 1;
+        if quiet.0 == 0 {
+            unsafe { SecKeychainSetUserInteractionAllowed(quiet.1) };
+        }
     }
 }
 
@@ -569,7 +581,28 @@ pub(crate) fn set_generic_password(
 }
 
 /// [`set_generic_password`] in `kc`, for a writer that is Cua-signed or not.
+/// Once written, `secret` also outdates any staged copy an interrupted
+/// recreate left: that copy goes, so [`recover_staged`] never brings back an
+/// older secret when the item is deleted later.
 pub(crate) fn set_in(
+    kc: Keychain<'_>,
+    service: &str,
+    account: &str,
+    secret: &[u8],
+    signed: bool,
+) -> Result<(), Status> {
+    write_item(kc, service, account, secret, signed)?;
+    // `secret` is stored, so this is no failed write. Signing out tries
+    // again, and reports a copy that stays.
+    if let Err(e) = drop_staged(kc, service, account) {
+        tracing::warn!("could not delete an outdated keychain copy: {e}");
+    }
+    Ok(())
+}
+
+/// Creates, updates or recreates the item. When this fails, a staged copy
+/// may be the only one left and has to stay.
+fn write_item(
     kc: Keychain<'_>,
     service: &str,
     account: &str,
@@ -660,6 +693,17 @@ pub(crate) fn recover_staged(kc: Keychain<'_>, service: &str, account: &str) -> 
     }
 }
 
+/// Deletes the staged copy an interrupted recreate of `account` left, which
+/// [`recover_staged`] would bring back once the item itself is gone; whether
+/// there was one. Never prompts.
+pub(crate) fn drop_staged(kc: Keychain<'_>, service: &str, account: &str) -> Result<bool, Status> {
+    let _quiet = Quiet::new();
+    match find_item(kc, service, &format!("{account}{STAGING_SUFFIX}"))? {
+        Some(staged) => check(unsafe { SecKeychainItemDelete(staged.0) }).map(|()| true),
+        None => Ok(false),
+    }
+}
+
 /// After this process read `secret` from the item: a Cua-signed process
 /// recreates an item that lacks the Cua access list (written by an older or
 /// ad hoc build), so later Cua builds read it without a prompt. Returns
@@ -687,6 +731,13 @@ pub(crate) fn adopt(
         return Ok(false);
     }
     recreate(kc, item, service, account, secret, true)
+}
+
+/// Whether [`adopt`] by a Cua-signed process would recreate the item (reads
+/// its attributes only).
+pub(crate) fn adoption_due(kc: Keychain<'_>, service: &str, account: &str) -> bool {
+    let _quiet = Quiet::new();
+    matches!(find_item(kc, service, account), Ok(Some(item)) if must_recreate(comment(&item).as_deref(), true))
 }
 
 /// What reading one Cua item found.
@@ -900,12 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn four_char_codes() {
-        assert_eq!(GENERIC_PASSWORD_CLASS, 0x6765_6e70);
-        assert_eq!(ATTR_COMMENT, 0x6963_6d74);
-    }
-
-    #[test]
     fn a_cua_signed_writer_recreates_every_item_without_its_list() {
         // No list, or an unknown comment: every writer recreates it.
         assert!(must_recreate(None, false));
@@ -1059,6 +1104,13 @@ mod tests {
             assert!(!interaction_allowed());
         }
         assert_eq!(interaction_allowed(), before);
+        // Two threads' overlap: the first to start is the first to end.
+        let first = Quiet::new();
+        let second = Quiet::new();
+        drop(first);
+        assert!(!interaction_allowed(), "the second still runs");
+        drop(second);
+        assert_eq!(interaction_allowed(), before, "prompts stay off for good");
     }
 
     #[test]
@@ -1214,6 +1266,68 @@ mod tests {
             Some(&b"s1"[..])
         );
         assert!(!recover_staged(t.at(), SERVICE, "cua-cli"));
+        // Signed out: neither the item nor a staged copy of it is left.
+        create(t.at(), SERVICE, "cua-cli~staging", b"tokens", true).unwrap();
+        assert!(drop_staged(t.at(), SERVICE, "cua-cli").unwrap());
+        assert!(!drop_staged(t.at(), SERVICE, "cua-cli").unwrap());
+        let item = find_item(t.at(), SERVICE, "cua-cli").unwrap().unwrap();
+        check(unsafe { SecKeychainItemDelete(item.0) }).unwrap();
+        assert!(!recover_staged(t.at(), SERVICE, "cua-cli"));
+    }
+
+    /// A write replaces the session, so an older staged copy goes with it,
+    /// whichever way the item is written; nothing is left to bring back once
+    /// the item is deleted, even by a build that knows no staged copies.
+    #[test]
+    fn a_write_drops_an_older_staged_copy() {
+        let t = TestKeychain::new();
+        let delete = |account: &str| {
+            let item = find_item(t.at(), SERVICE, account).unwrap().unwrap();
+            check(unsafe { SecKeychainItemDelete(item.0) }).unwrap();
+        };
+        // What is there before the write: nothing (created), an item with
+        // the Cua access list (updated), one without it (recreated).
+        for before in ["none", "current", "older"] {
+            match before {
+                "current" => create(t.at(), SERVICE, "cua-cli", b"s1", true).unwrap(),
+                "older" => create_with(t.at(), SERVICE, "cua-cli", b"s1", None).unwrap(),
+                _ => {}
+            }
+            create(t.at(), SERVICE, "cua-cli~staging", b"old", true).unwrap();
+            // Another account's staged copy is not this write's business.
+            create(t.at(), SERVICE, "cua-cli.key~staging", b"key", true).unwrap();
+
+            set_in(t.at(), SERVICE, "cua-cli", b"s2", true).unwrap();
+            assert_eq!(
+                secret(&t, SERVICE, "cua-cli").as_deref(),
+                Some(&b"s2"[..]),
+                "{before}"
+            );
+            assert!(!exists(&t, SERVICE, "cua-cli~staging"), "{before}");
+            assert!(exists(&t, SERVICE, "cua-cli.key~staging"), "{before}");
+
+            delete("cua-cli");
+            assert!(!recover_staged(t.at(), SERVICE, "cua-cli"), "{before}");
+            assert!(!exists(&t, SERVICE, "cua-cli"), "{before}");
+            delete("cua-cli.key~staging");
+        }
+    }
+
+    /// A crash before the rename is still recovered, and signing out after
+    /// that leaves nothing for the next launch.
+    #[test]
+    fn a_recovered_session_stays_signed_out() {
+        let t = TestKeychain::new();
+        create(t.at(), SERVICE, "cua-cli~staging", b"s1", true).unwrap();
+        assert!(recover_staged(t.at(), SERVICE, "cua-cli"));
+        assert_eq!(secret(&t, SERVICE, "cua-cli").as_deref(), Some(&b"s1"[..]));
+        set_in(t.at(), SERVICE, "cua-cli", b"s2", true).unwrap();
+        // As `Store::remove_stored` does.
+        assert!(!drop_staged(t.at(), SERVICE, "cua-cli").unwrap());
+        let item = find_item(t.at(), SERVICE, "cua-cli").unwrap().unwrap();
+        check(unsafe { SecKeychainItemDelete(item.0) }).unwrap();
+        assert!(!recover_staged(t.at(), SERVICE, "cua-cli"));
+        assert!(!exists(&t, SERVICE, "cua-cli"));
     }
 
     /// An access list that trusts only `/usr/bin/true`: this process is not

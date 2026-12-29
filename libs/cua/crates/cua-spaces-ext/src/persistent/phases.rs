@@ -173,12 +173,10 @@ fn record(run: &str, phase: &str, ms: u64, cold: bool, harness: &str) {
     {
         let keep: Vec<&str> = text.lines().rev().take(2000).collect();
         let kept = keep.into_iter().rev().collect::<Vec<_>>().join("\n");
-        let _ = std::fs::write(&path, format!("{kept}\n"));
+        let _ = cua_home::write_private(&path, format!("{kept}\n").as_bytes());
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
+    if let Ok(mut f) =
+        cua_home::open_private(&path, std::fs::OpenOptions::new().create(true).append(true))
     {
         let _ = writeln!(f, "{line}");
     }

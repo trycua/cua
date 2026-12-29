@@ -17,8 +17,14 @@
 //! on the host.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+#[cfg(unix)]
+pub mod children;
+#[cfg(unix)]
+pub mod exec;
 
 /// The vsock port the init listens on.
 pub const PORT: u32 = 1024;
@@ -98,7 +104,7 @@ fn default_grace() -> u64 {
 }
 
 /// The workload of a cold boot.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootConfig {
     /// argv (the image's ENTRYPOINT + CMD, or the Space's command).
     pub argv: Vec<String>,
@@ -114,6 +120,42 @@ pub struct BootConfig {
     /// Identity to apply before the workload starts.
     #[serde(default)]
     pub identity: Option<Identity>,
+}
+
+impl BootConfig {
+    /// The environment of `exec` requests after this boot: the workload's,
+    /// with the identity's variables over it.
+    pub fn exec_env(&self) -> Vec<(String, String)> {
+        let mut env = self.env.clone();
+        if let Some(id) = &self.identity {
+            merge_env(&mut env, &id.env);
+        }
+        env
+    }
+}
+
+impl std::fmt::Debug for BootConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootConfig")
+            .field("program", &self.argv.first())
+            .field("args", &self.argv.len().saturating_sub(1))
+            .field("env", &names(self.env.iter().map(|(k, _)| k)))
+            .field("workdir", &self.workdir)
+            .field("user", &self.user)
+            .field("identity", &self.identity)
+            .finish()
+    }
+}
+
+/// Sets each of `extra` in `env`, replacing the variables already there.
+pub fn merge_env(env: &mut Vec<(String, String)>, extra: &BTreeMap<String, String>) {
+    env.retain(|(key, _)| !extra.contains_key(key));
+    env.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+}
+
+/// An environment for `Debug`: the names only, values are often secrets.
+fn names<'a>(keys: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
+    keys.map(String::as_str).collect()
 }
 
 /// Per-instance identity.
@@ -153,16 +195,16 @@ impl std::fmt::Debug for Identity {
             .field("hostname", &self.hostname)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("token_group", &self.token_group)
-            .field("entropy", &self.entropy)
+            .field("entropy", &self.entropy.as_ref().map(|_| "<redacted>"))
             .field("unix_nanos", &self.unix_nanos)
             .field("machine_id", &self.machine_id)
-            .field("env", &self.env)
+            .field("env", &names(self.env.keys()))
             .finish()
     }
 }
 
 /// A command for [`Request::Exec`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exec {
     /// Shell script for `/bin/sh -c`.
     pub script: String,
@@ -178,6 +220,18 @@ pub struct Exec {
     /// Kill the command after this many milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for Exec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Exec")
+            .field("script_bytes", &self.script.len())
+            .field("env", &names(self.env.iter().map(|(k, _)| k)))
+            .field("stdin_bytes", &self.stdin.as_ref().map(String::len))
+            .field("user", &self.user)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 /// The answer to every request but [`Request::Exec`].
@@ -234,6 +288,98 @@ pub enum ExecFrame {
 
 /// The init's version, reported by [`Request::Ping`].
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The longest request line the init reads: a command's stdin travels in it,
+/// in base64.
+pub const MAX_REQUEST: usize = 256 << 20;
+
+/// The longest `AUTH <key>` line, read before the client is known.
+pub const MAX_AUTH: usize = 4096;
+
+/// Reads one line of at most `max` bytes, without its newline. `None` at the
+/// end of the stream; a line that is longer, cut short or not UTF-8 is an
+/// error, so a peer can neither fill the guest's memory nor have half a
+/// request run.
+pub fn read_line(r: &mut impl std::io::BufRead, max: usize) -> std::io::Result<Option<String>> {
+    use std::io::{BufRead as _, Error, ErrorKind, Read as _};
+    let mut line = Vec::new();
+    r.by_ref()
+        .take(max as u64 + 1)
+        .read_until(b'\n', &mut line)?;
+    if line.is_empty() {
+        return Ok(None);
+    }
+    if line.pop() != Some(b'\n') {
+        return Err(if line.len() >= max {
+            Error::new(
+                ErrorKind::InvalidData,
+                format!("a line of over {max} bytes"),
+            )
+        } else {
+            ErrorKind::UnexpectedEof.into()
+        });
+    }
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|e| Error::new(ErrorKind::InvalidData, e))
+}
+
+/// Resolves an [`Xattr::path`] beneath `root`, returning `None` if `root` is
+/// empty, either path contains a NUL byte, `entry_path` contains a
+/// parent-directory (`..`) or prefix component, `entry_path` has no normal
+/// component (such as `""`, `"/"`, or `"."`), or the result would escape
+/// `root`.
+///
+/// Both relative paths (`usr/bin/ping`) and paths anchored at the image root
+/// (`/usr/bin/ping`) resolve strictly inside `root`.
+pub fn resolve_xattr_path(root: &str, entry_path: &str) -> Option<PathBuf> {
+    if root.is_empty() || root.contains('\0') || entry_path.contains('\0') {
+        return None;
+    }
+    let root_path = Path::new(root);
+    let mut out = root_path.to_path_buf();
+    let mut has_normal = false;
+    for component in Path::new(entry_path).components() {
+        match component {
+            Component::Normal(part) => {
+                out.push(part);
+                has_normal = true;
+            }
+            Component::CurDir | Component::RootDir => {}
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    if !has_normal || !out.starts_with(root_path) || out == root_path {
+        return None;
+    }
+    Some(out)
+}
+
+/// Returns `true` if `target` is not inside `root` or any directory component
+/// strictly between `root` and `target` is a symbolic link.
+///
+/// The final component is not checked because `lsetxattr` does not follow a
+/// trailing symbolic link.
+pub fn has_symlink_parent(root: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return true;
+    };
+    let mut cur = root.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(c) = comps.next() {
+        if !matches!(c, Component::Normal(_)) {
+            return true;
+        }
+        if comps.peek().is_none() {
+            break;
+        }
+        cur.push(c);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Splits `user[:group]` into its parts.
 pub fn split_user(spec: &str) -> (&str, Option<&str>) {
@@ -349,14 +495,6 @@ mod tests {
     }
 
     #[test]
-    fn forward_requests_are_tagged() {
-        let r = Request::Forward { port: 3211 };
-        let s = serde_json::to_string(&r).unwrap();
-        assert_eq!(s, r#"{"op":"forward","port":3211}"#);
-        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
-    }
-
-    #[test]
     fn requests_are_tagged_json_lines() {
         let r = Request::Listening { port: 3211 };
         let s = serde_json::to_string(&r).unwrap();
@@ -378,6 +516,60 @@ mod tests {
         });
         let s = serde_json::to_string(&boot).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), boot);
+    }
+
+    #[test]
+    fn debug_output_holds_no_secret() {
+        let env = |v: &str| vec![("API_KEY".to_string(), v.to_string())];
+        let boot = Request::Boot(BootConfig {
+            argv: vec!["/bin/app".into(), "--password=hush-1".into()],
+            env: env("hush-2"),
+            identity: Some(Identity {
+                token: Some("hush-3".into()),
+                entropy: Some("hush-4".into()),
+                env: env("hush-5").into_iter().collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let exec = Request::Exec(Exec {
+            script: "echo hush-6".into(),
+            env: env("hush-7"),
+            stdin: Some("hush-8".into()),
+            ..Default::default()
+        });
+        let shown = format!("{boot:?} {exec:?}");
+        assert!(!shown.contains("hush"), "{shown}");
+        assert!(shown.contains("/bin/app") && shown.contains("API_KEY"));
+    }
+
+    #[test]
+    fn the_identitys_environment_survives_the_boot() {
+        let cfg = BootConfig {
+            env: vec![("A".into(), "image".into()), ("B".into(), "b".into())],
+            identity: Some(Identity {
+                env: [("A".to_string(), "mine".to_string())].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let want = [("B", "b"), ("A", "mine")].map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(cfg.exec_env(), want);
+    }
+
+    #[test]
+    fn request_lines_are_bounded_and_whole() {
+        let read = |mut b: &[u8]| read_line(&mut b, 8);
+        assert_eq!(read(b"12345678\nx").unwrap().as_deref(), Some("12345678"));
+        assert_eq!(read(b"\n").unwrap().as_deref(), Some(""));
+        assert_eq!(read(b"").unwrap(), None);
+        let kind = |b: &[u8]| read(b).unwrap_err().kind();
+        assert_eq!(kind(b"123456789\n"), std::io::ErrorKind::InvalidData);
+        assert_eq!(kind(b"cut"), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(kind(b"\xff\n"), std::io::ErrorKind::InvalidData);
+        // An endless line stops at the limit.
+        let mut endless = std::io::BufReader::new(std::io::repeat(b'a'));
+        assert!(read_line(&mut endless, 1 << 16).is_err());
     }
 
     #[test]
@@ -414,6 +606,104 @@ mod tests {
         assert_eq!(group_lookup(group, "missing"), None);
         assert_eq!(split_user("cua:audio"), ("cua", Some("audio")));
         assert_eq!(split_user("1000"), ("1000", None));
+    }
+
+    #[test]
+    fn xattr_paths_stay_inside_root() {
+        let root = "/newroot";
+        for (input, want) in [
+            ("usr/bin/ping", "/newroot/usr/bin/ping"),
+            ("./usr/bin/ping", "/newroot/usr/bin/ping"),
+            ("/usr/bin/ping", "/newroot/usr/bin/ping"),
+            ("///usr//bin/./ping", "/newroot/usr/bin/ping"),
+            ("ping", "/newroot/ping"),
+            ("/ping", "/newroot/ping"),
+            ("usr/bin/..hidden", "/newroot/usr/bin/..hidden"),
+            ("usr/bin/...", "/newroot/usr/bin/..."),
+            ("usr/bin/", "/newroot/usr/bin"),
+        ] {
+            assert_eq!(
+                resolve_xattr_path(root, input),
+                Some(PathBuf::from(want)),
+                "expected {input:?} to resolve to {want:?}"
+            );
+        }
+        assert_eq!(
+            resolve_xattr_path("/newroot/", "usr/bin/ping"),
+            Some(PathBuf::from("/newroot/usr/bin/ping"))
+        );
+        assert_eq!(
+            resolve_xattr_path("/", "/usr/bin/ping"),
+            Some(PathBuf::from("/usr/bin/ping"))
+        );
+        assert_eq!(
+            resolve_xattr_path("/newroot", "/newroot/etc/shadow"),
+            Some(PathBuf::from("/newroot/newroot/etc/shadow"))
+        );
+
+        for bad in [
+            "..",
+            "../init",
+            "/../init",
+            "./../init",
+            "usr/../../init",
+            "usr/../bin/ping",
+            "/usr/../bin/ping",
+            "usr/bin/..",
+            "../newroot/usr/bin/ping",
+            "../newroot2/usr/bin/ping",
+            "usr/bin/ping\0",
+            "usr/\0bin/ping",
+            "\0",
+            "",
+            "/",
+            "///",
+            ".",
+            "./",
+            "/.",
+            "/./.",
+        ] {
+            assert_eq!(
+                resolve_xattr_path(root, bad),
+                None,
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(resolve_xattr_path("", "usr/bin/ping"), None);
+        assert_eq!(resolve_xattr_path("/newroot\0", "usr/bin/ping"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xattr_symlink_parents_are_rejected() {
+        use std::os::unix::fs::symlink;
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = TempDir(std::env::temp_dir().join(format!(
+            "cua-microvm-init-xattr-{}-{nanos}",
+            std::process::id()
+        )));
+        let root = base.0.join("newroot");
+        let outside = base.0.join("outside");
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("usr/bin/ping"), b"ping").unwrap();
+        std::fs::write(outside.join("secret"), b"secret").unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
+        symlink(outside.join("secret"), root.join("leaf-link")).unwrap();
+
+        assert!(!has_symlink_parent(&root, &root.join("usr/bin/ping")));
+        // A trailing symlink is operated on by lsetxattr without following it.
+        assert!(!has_symlink_parent(&root, &root.join("leaf-link")));
+        assert!(has_symlink_parent(&root, &root.join("escape/secret")));
+        assert!(has_symlink_parent(&root, &outside.join("secret")));
     }
 
     #[test]

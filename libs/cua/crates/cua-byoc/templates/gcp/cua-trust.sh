@@ -28,12 +28,12 @@
 #
 # Usage (Google Cloud Shell, or anywhere gcloud is signed in with rights to
 # manage IAM in the project):
-#   bash cua-trust.sh --project <project-id> --account <cua-account> [--issuer-host oidc.cua.ai]
+#   bash cua-trust.sh --project <project-id> --account <cua-account> --issuer-host <issuer-host>
 set -euo pipefail
 
 PROJECT=""
 ACCOUNT=""
-ISSUER_HOST="oidc.cua.ai"
+ISSUER_HOST=""
 POOL="cua"
 PROVIDER="cua"
 ROLE="cuaSpaces"
@@ -57,7 +57,7 @@ PERMISSIONS=(
 )
 
 usage() {
-  echo "usage: bash cua-trust.sh --project <project-id> --account <cua-account> [--issuer-host <host>]" >&2
+  echo "usage: bash cua-trust.sh --project <project-id> --account <cua-account> --issuer-host <host>" >&2
   exit 2
 }
 
@@ -76,7 +76,7 @@ if [ -z "$PROJECT" ]; then
 fi
 [ -n "$PROJECT" ] || { echo "no project: pass --project <project-id>" >&2; exit 2; }
 [[ "$ACCOUNT" =~ ^[A-Za-z0-9_-]{6,64}$ ]] || { echo "--account is your Cua account's issuer id (Cua's link has it)" >&2; exit 2; }
-[[ "$ISSUER_HOST" =~ ^[a-z0-9.-]+(:[0-9]+)?$ ]] || { echo "--issuer-host is a host name" >&2; exit 2; }
+[[ "$ISSUER_HOST" =~ ^[a-z0-9.-]+(:[0-9]+)?$ ]] || { echo "--issuer-host is required (a host name)" >&2; exit 2; }
 
 ISSUER="https://${ISSUER_HOST}/a/${ACCOUNT}"
 NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')"

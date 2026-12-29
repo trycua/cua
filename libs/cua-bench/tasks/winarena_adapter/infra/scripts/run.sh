@@ -20,15 +20,16 @@ mount_server=true
 container_name="winarena"
 browser_port=8006
 rdp_port=3390
+bind_address="127.0.0.1" # noVNC and RDP have no password
 start_client=true
 agent="navi"
 model="gpt-4-vision-preview"
 som_origin="oss"
 a11y_backend="uia"
 gpu_enabled=false
-OPENAI_API_KEY=""
-AZURE_API_KEY=""
-AZURE_ENDPOINT=""
+openai_api_key=""
+azure_api_key=""
+azure_endpoint=""
 
 # Parse the command line arguments
 while [[ $# -gt 0 ]]; do
@@ -85,6 +86,13 @@ while [[ $# -gt 0 ]]; do
             rdp_port="$2"
             shift 2
             ;;
+        --bind-address)
+            if [[ $# -lt 2 ]]; then
+                log_error_exit "--bind-address requires an IP address argument"
+            fi
+            bind_address="$2"
+            shift 2
+            ;;
         --start-client)
             start_client=$2
             shift 2
@@ -110,15 +118,15 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --openai-api-key)
-            OPENAI_API_KEY="$2"
+            openai_api_key="$2"
             shift 2
             ;;
         --azure-api-key)
-            AZURE_API_KEY="$2"
+            azure_api_key="$2"
             shift 2
             ;;
         --azure-endpoint)
-            AZURE_ENDPOINT="$2"
+            azure_endpoint="$2"
             shift 2
             ;;
         --mode)
@@ -141,15 +149,16 @@ while [[ $# -gt 0 ]]; do
             echo "  --mount-server <true/false> : Mount the server directory. Applies only for --mode dev. (default: true)"
             echo "  --browser-port <port> : Port to expose for connecting to the VM using browser (default: 8006)"
             echo "  --rdp-port <port> : Port to expose for connecting to the VM using RDP (default: 3390)"
+            echo "  --bind-address <ip> : Host address to publish the browser and RDP ports on; they have no password (default: 127.0.0.1)"
             echo "  --start-client <true/false> : Whether to start the arena client process (default: true)"
             echo "  --agent <navi> : Agent to use for the arena container (default: navi)"
             echo "  --model <model>: The model to use (default: gpt-4-vision-preview, available options are: gpt-4o-mini, gpt-4-vision-preview, gpt-4o, gpt-4-1106-vision-preview)"
             echo "  --som-origin <som_origin>: The SoM (Set-of-Mark) origin to use (default: oss, available options are: oss, a11y, mixed-oss, omni, mixed-omni)"
             echo "  --a11y-backend <a11y_backend>: The a11y accessibility backend to use (default: uia, available options are: uia, win32)"
             echo "  --gpu-enabled <true/false> : Enable GPU support (default: false)"
-            echo "  --openai-api-key <key> : The OpenAI API key"
-            echo "  --azure-api-key <key> : The Azure OpenAI API key"
-            echo "  --azure-endpoint <url> : The Azure OpenAI Endpoint"
+            echo "  --openai-api-key <key> : The OpenAI API key (prefer the OPENAI_API_KEY environment variable: arguments are visible in the process list)"
+            echo "  --azure-api-key <key> : The Azure OpenAI API key (prefer the AZURE_API_KEY environment variable)"
+            echo "  --azure-endpoint <url> : The Azure OpenAI Endpoint (or the AZURE_ENDPOINT environment variable)"
             echo "  --mode <dev/azure> : Mode (default: azure)"
             exit 0
             ;;
@@ -160,6 +169,102 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+is_valid_ipv4() {
+    local ip="$1"
+    local re='^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$'
+    [[ "$ip" != *$'\n'* && "$ip" =~ $re ]] || return 1
+    local IFS='.'
+    local -a octets
+    read -r -a octets <<< "$ip"
+    (( ${#octets[@]} == 4 && 10#${octets[0]} <= 255 && 10#${octets[1]} <= 255 && 10#${octets[2]} <= 255 && 10#${octets[3]} <= 255 ))
+}
+
+is_valid_ipv6() {
+    local ip="$1"
+    local allowed='^[0-9A-Fa-f:.]+$'
+    [[ -n "$ip" && "$ip" != *$'\n'* && "$ip" == *:* && "$ip" =~ $allowed ]] || return 1
+    [[ "$ip" != *:::* ]] || return 1
+    if [[ "$ip" == :* && "$ip" != ::* ]]; then
+        return 1
+    fi
+    if [[ "$ip" == *: && "$ip" != *:: ]]; then
+        return 1
+    fi
+
+    local without_cc="${ip#*::}"
+    local has_cc=0
+    local left="$ip"
+    local right=""
+    if [[ "$without_cc" != "$ip" ]]; then
+        [[ "$without_cc" != *::* ]] || return 1
+        has_cc=1
+        left="${ip%%::*}"
+        right="$without_cc"
+    fi
+
+    local hex_re='^[0-9A-Fa-f]{1,4}$'
+    local count=0
+    local side_idx side is_last_side i part
+    for side_idx in 0 1; do
+        if (( side_idx == 0 )); then
+            side="$left"
+            is_last_side=$(( has_cc == 0 ))
+        else
+            side="$right"
+            is_last_side=1
+        fi
+        [[ -z "$side" ]] && continue
+        local IFS=':'
+        local -a parts
+        read -r -a parts <<< "$side"
+        for (( i = 0; i < ${#parts[@]}; i++ )); do
+            part="${parts[$i]}"
+            if [[ "$part" == *.* ]]; then
+                if (( ! is_last_side || i != ${#parts[@]} - 1 )); then
+                    return 1
+                fi
+                is_valid_ipv4 "$part" || return 1
+                count=$(( count + 2 ))
+            else
+                [[ "$part" =~ $hex_re ]] || return 1
+                count=$(( count + 1 ))
+            fi
+        done
+    done
+
+    if (( has_cc )); then
+        (( count < 8 ))
+    else
+        (( count == 8 ))
+    fi
+}
+
+if [[ -z "$bind_address" ]]; then
+    log_error_exit "--bind-address cannot be empty; pass an IPv4 or IPv6 address (default: 127.0.0.1)"
+elif is_valid_ipv4 "$bind_address"; then
+    bind_host="$bind_address"
+    bind_is_loopback=false
+    if [[ "$bind_address" == 127.* ]]; then
+        bind_is_loopback=true
+    fi
+elif is_valid_ipv6 "$bind_address"; then
+    bind_host="[${bind_address}]"
+    bind_is_loopback=false
+    ipv6_loopback_re='^[0:]*:0*1$'
+    if [[ "$bind_address" =~ $ipv6_loopback_re ]]; then
+        bind_is_loopback=true
+    fi
+else
+    log_error_exit "--bind-address must be a valid IPv4 or IPv6 address, got: $bind_address"
+fi
+
+# Keys given as options win as a set; otherwise they come from the environment
+if [[ -n "$openai_api_key" || -n "$azure_api_key" || -n "$azure_endpoint" ]]; then
+    OPENAI_API_KEY="$openai_api_key"
+    AZURE_API_KEY="$azure_api_key"
+    AZURE_ENDPOINT="$azure_endpoint"
+fi
+
 # Static parameters
 if [ "$mode" = "dev" ]; then # Only for dev mode
   winarena_image_name="winarena-$mode"
@@ -167,7 +272,7 @@ else
   winarena_image_name="winarena"
 fi
 
-winarena_image_tag="latest" 
+winarena_image_tag="latest"
 winarena_full_image_name="trycua/$winarena_image_name"
 
 # Check if Docker daemon is running
@@ -176,7 +281,7 @@ if ! docker info >/dev/null 2>&1; then
 fi
 
 # Check if the container image exists
-if ! docker images | grep -q -e $winarena_full_image_name; then
+if ! docker images | grep -q -e "$winarena_full_image_name"; then
     echo "Docker image $winarena_full_image_name not found."
     if [ "$skip_build" = true ]; then
         log_error_exit "The 'skip_build' flag is set to true, but the image $winarena_full_image_name was not found. To build the image, set 'skip_build' to false, or pull the latest image from the registry using: docker pull $winarena_full_image_name:$winarena_image_tag"
@@ -192,10 +297,10 @@ server_mount_path="$SCRIPT_DIR/../src/win-arena-container/vm/setup"
 client_mount_path="$SCRIPT_DIR/../src/win-arena-container/client"
 
 # Solve absolute path
-vm_setup_image_path=$(getrealpath $vm_setup_image_path)
-vm_storage_mount_path=$(getrealpath $vm_storage_mount_path)
-server_mount_path=$(getrealpath $server_mount_path)
-client_mount_path=$(getrealpath $client_mount_path)
+vm_setup_image_path=$(getrealpath "$vm_setup_image_path")
+vm_storage_mount_path=$(getrealpath "$vm_storage_mount_path")
+server_mount_path=$(getrealpath "$server_mount_path")
+client_mount_path=$(getrealpath "$client_mount_path")
 
 echo "Using VM Setup Image path: $vm_setup_image_path"
 echo "Using VM storage mount path: $vm_storage_mount_path"
@@ -210,125 +315,139 @@ fi
 
 # Check if at least one key has been set: OPENAI_API_KEY or both AZURE_API_KEY and AZURE_ENDPOINT
 if [[ -z "$OPENAI_API_KEY" && (-z "$AZURE_API_KEY" || -z "$AZURE_ENDPOINT") ]]; then
-    log_error_exit "Either OPENAI_API_KEY must be set or both AZURE_API_KEY and AZURE_ENDPOINT must be set: $1"
+    log_error_exit "Either OPENAI_API_KEY must be set or both AZURE_API_KEY and AZURE_ENDPOINT must be set, as options or in the environment"
 fi
 
 # Function to build container image
 build_container_image() {
     echo "Building Container Image..."
-    source "$SCRIPT_DIR/build-container-image.sh" --mode $mode
+    source "$SCRIPT_DIR/build-container-image.sh" --mode "$mode"
+}
+
+# Print a command, quoted so that it can be pasted into a shell
+print_command() {
+    printf '%q ' "$@"
+    printf '\n'
 }
 
 # Function to invoke Docker container
 invoke_docker_container() {
-    docker_command="docker run"
+    local docker_args=(run)
 
     # Add interactive and TTY flags
     if [ -t 1 ]; then
-        docker_command+=" -it"
+        docker_args+=(-it)
     fi
 
     # Ensure the container is removed after it exits
-    docker_command+=" --rm"
+    docker_args+=(--rm)
+
+    if [ "$bind_is_loopback" != true ]; then
+        echo "Warning: publishing the VM desktop and RDP on ${bind_address}. They have no password; anyone who can reach this address controls the VM."
+    fi
 
     # Map ports from the container to the host
-    docker_command+=" -p ${browser_port}:8006"
-    docker_command+=" -p ${rdp_port}:3389"
+    docker_args+=(-p "${bind_host}:${browser_port}:8006")
+    docker_args+=(-p "${bind_host}:${rdp_port}:3389")
 
     # Set the container name
-    docker_command+=" --name $container_name"
+    docker_args+=(--name "$container_name")
 
     # Set the platform
-    docker_command+=" --platform linux/amd64"
+    docker_args+=(--platform linux/amd64)
 
     # Add KVM
     if [ "$use_kvm" = true ]; then
-        docker_command+=" --device=/dev/kvm"
+        docker_args+=(--device=/dev/kvm)
     else
-        docker_command+=" -e KVM=N"
+        docker_args+=(-e KVM=N)
     fi
 
     # Set the RAM size
-    docker_command+=" -e RAM_SIZE=$ram_size"
+    docker_args+=(-e "RAM_SIZE=$ram_size")
 
     # Set the CPU cores
-    docker_command+=" -e CPU_CORES=$cpu_cores"
+    docker_args+=(-e "CPU_CORES=$cpu_cores")
 
     # Mount the setup image
     if [ "$prepare_image" = true ]; then
-        docker_command+=" --mount type=bind,source=${vm_setup_image_path}/setup.iso,target=/custom.iso"
+        docker_args+=(--mount "type=bind,source=${vm_setup_image_path}/setup.iso,target=/custom.iso,readonly")
     fi
 
     # Mount the storage for the VM - makes the VM persistent
     if [ "$mount_vm_storage" = true ]; then
-        docker_command+=" -v ${vm_storage_mount_path}/.:/storage"
+        docker_args+=(-v "${vm_storage_mount_path}/.:/storage")
     fi
 
-    # Mount the shared directory between host and the Windows VM
+    # Share the setup scripts with the Windows VM, which only reads them
     if [ "$mount_server" = true ]; then
-        docker_command+=" -v ${server_mount_path}/.:/shared"
+        docker_args+=(-v "${server_mount_path}/.:/shared:ro")
     fi
 
-    # Mount the directory for the client process
+    # Mount the directory for the client process, which writes its results there
     if [ "$mount_client" = true ]; then
-        docker_command+=" -v ${client_mount_path}/.:/client"
+        docker_args+=(-v "${client_mount_path}/.:/client")
     fi
 
     # Add network capabilities and set the stop timeout
-    docker_command+=" --cap-add NET_ADMIN --stop-timeout 120"
+    docker_args+=(--cap-add NET_ADMIN --stop-timeout 120)
 
     # Set the entrypoint to /bin/bash
-    docker_command+=" --entrypoint /bin/bash"
+    docker_args+=(--entrypoint /bin/bash)
 
     # Check if gpu is available if nvidia-container-toolkit is installed
     if [ "$gpu_enabled" = true ] && [ "$(command -v nvidia-smi)" ]; then
-        docker_command+=" --gpus all"
+        docker_args+=(--gpus all)
     fi
 
-    # OpenAI API Key priotitized over Azure API Key
+    # OpenAI API Key prioritized over Azure API Key. Only the names go on the
+    # command line: docker reads the values from its environment, so they are
+    # neither printed below nor visible in the process list.
     if [ -n "$OPENAI_API_KEY" ]; then
-        docker_command+=" -e OPENAI_API_KEY=$OPENAI_API_KEY"
+        export OPENAI_API_KEY
+        docker_args+=(-e OPENAI_API_KEY)
     else
-        if [ -n "$AZURE_API_KEY" ]; then
-            docker_command+=" -e AZURE_API_KEY=$AZURE_API_KEY"
-        fi
-
-        if [ -n "$AZURE_ENDPOINT" ]; then
-            docker_command+=" -e AZURE_ENDPOINT=$AZURE_ENDPOINT"
-        fi
+        export AZURE_API_KEY AZURE_ENDPOINT
+        docker_args+=(-e AZURE_API_KEY -e AZURE_ENDPOINT)
     fi
 
     # Add the image name with tag
-    docker_command+=" $winarena_full_image_name:$winarena_image_tag"
-    
+    docker_args+=("$winarena_full_image_name:$winarena_image_tag")
+
     # Set the entrypoint arguments
-    entrypoint_args=" -c './entry.sh --prepare-image $prepare_image --start-client $start_client --agent $agent --model $model --som-origin $som_origin --a11y-backend $a11y_backend'"
-    if [ "$interactive" = true ]; then
-        entrypoint_args=""
+    if [ "$interactive" != true ]; then
+        docker_args+=(
+            ./entry.sh
+            --prepare-image "$prepare_image"
+            --start-client "$start_client"
+            --agent "$agent"
+            --model "$model"
+            --som-origin "$som_origin"
+            --a11y-backend "$a11y_backend"
+        )
     fi
-    docker_command+=$entrypoint_args
 
     echo "Invoking Docker Container with the command:"
-    echo "$docker_command"
+    print_command docker "${docker_args[@]}"
 
-    eval $docker_command
+    docker "${docker_args[@]}"
 }
 
 # if connect is true, attach to an existing container
 if [ "$connect" = true ]; then
     echo "Connecting to existing container $container_name..."
-    
-    docker_exec_command="docker exec"
+
+    docker_exec_args=(exec)
     # Add interactive and TTY flags
     if [ -t 1 ]; then
-        docker_exec_command+=" -it"
+        docker_exec_args+=(-it)
     fi
 
-    docker_exec_command+=" $container_name /bin/bash"
+    docker_exec_args+=("$container_name" /bin/bash)
     echo "Invoking docker exec with the command:"
-    echo "$docker_exec_command"
+    print_command docker "${docker_exec_args[@]}"
 
-    eval $docker_exec_command
+    docker "${docker_exec_args[@]}"
     exit 0
 fi
 

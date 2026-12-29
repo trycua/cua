@@ -14,21 +14,22 @@ use cua_driver_testkit::e2e::{
     OracleKind, Scope, Targeting,
 };
 use cua_driver_testkit::{ax, Driver, McpDriver, ToolResponse};
-use cursor_overlay::{BADGE_CURSOR_GAP, BADGE_HEIGHT, BADGE_MAX_WIDTH};
+use cursor_overlay::{BADGE_CENTER_X, BADGE_HEIGHT, BADGE_MAX_WIDTH, BADGE_TOP};
 use image::RgbaImage;
 
 const CELL_ID: &str = "desktop-agent-cursor-showcase-px";
 const SESSION: &str = "Cursor showcase";
-// MoveTo anchors the artwork `POINTER_ANCHOR_OFFSET` points from the requested
-// coordinate at 45 degrees so the cursor tip lands on it. Each axis moves by
-// that offset over sqrt(2), and the session badge follows the anchor.
-const CURSOR_ANCHOR_OFFSET_PER_AXIS: f64 =
-    cursor_overlay::POINTER_ANCHOR_OFFSET * std::f64::consts::FRAC_1_SQRT_2;
-const POINTER_ORACLE_RADIUS: f64 = 24.0;
+/// Tool used to position the cursor before reading the showcase pixel oracle.
+const CURSOR_ORACLE_MOVE_TOOL: &str = "hover";
+/// Centre of the arrow, in points from the requested coordinate its tip is on.
+const POINTER_CENTRE: (f64, f64) = (5.0, 13.0);
+/// The arrow is 24 points across and 28 high. This radius includes its outline
+/// and still ends one point above the badge.
+const POINTER_ORACLE_RADIUS: f64 = 20.0;
 const BADGE_CURSOR_EXCLUSION: f64 = 34.0;
 /// Fewest changed pixels that count as the pointer, and as the badge, in their
-/// oracle regions. A resting pointer changes about 200 pixels and the smallest
-/// badge (its chips alone) several hundred, so neither threshold is close.
+/// oracle regions. A resting pointer changes about 200 pixels and a badge's
+/// outer wings several hundred, so neither threshold is close.
 const MIN_POINTER_PIXELS: usize = 12;
 const MIN_BADGE_PIXELS: usize = 24;
 /// Least chroma (max minus min channel) an overlay pixel has. Every session
@@ -53,6 +54,8 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
     execute_case(case, |evidence| {
         let mut driver = spawn_driver();
         *evidence = recording_evidence(driver.recording_dir());
+        // Started before the cursor moves: the badge it must see soon fades.
+        let mut screen = wayland_session().then(spawn_screen_reader);
 
         // Capture the empty desktop before declaring the explicit session.
         // `start_session` may revive and materialize the session-owned overlay
@@ -70,7 +73,7 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
 
         // The showcase asserts the session badge at rest, which only the
         // verbose badge mode draws; minimal (the default) shows no badge
-        // until a foreground moment or a key combo.
+        // on a single cursor.
         call_ok(
             &mut driver,
             "set_config",
@@ -84,23 +87,37 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
                 "session": SESSION
             }),
         );
+        #[cfg(target_os = "macos")]
+        let desktop_shot = {
+            let shot = driver.call(
+                "get_desktop_state",
+                serde_json::json!({
+                    "session": SESSION
+                }),
+            );
+            assert!(
+                !shot.is_error(),
+                "get_desktop_state failed: {}",
+                shot.text()
+            );
+            let structured = shot.structured();
+            let shot_w = structured["screenshot_width"]
+                .as_f64()
+                .expect("get_desktop_state missing screenshot_width");
+            let shot_h = structured["screenshot_height"]
+                .as_f64()
+                .expect("get_desktop_state missing screenshot_height");
+            assert!(
+                shot_w > 0.0 && shot_h > 0.0,
+                "get_desktop_state returned invalid screenshot size: {structured}"
+            );
+            (shot_w, shot_h)
+        };
 
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
-            serde_json::json!({
-                "session": SESSION,
-                "enabled": true
-            }),
-        );
-        call_ok(
-            &mut driver,
-            "set_agent_cursor_motion",
-            serde_json::json!({
-                "session": SESSION,
-                "glide_duration_ms": 420,
-                "idle_hide_ms": 0
-            }),
+            "set_agent_cursor",
+            serde_json::json!({"session": SESSION, "enabled": true}),
         );
 
         let center_x = width * 0.55;
@@ -109,20 +126,34 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
 
         call_ok(
             &mut driver,
-            "move_cursor",
+            CURSOR_ORACLE_MOVE_TOOL,
             serde_json::json!({
                 "session": SESSION,
                 "x": center_x - 180.0,
                 "y": center_y - 80.0
             }),
         );
-        // move_cursor waits for the configured glide, but X11/Wayland capture
-        // still needs a compositor round-trip before the overlay is guaranteed
-        // to appear in the driver-owned screenshot. The badge remains fully
-        // visible for two seconds, so this settle stays inside that window.
+        // Cursor motion is non-blocking, so give the glide and compositor
+        // round-trip time to land before capturing the oracle frame.
         settle(900);
+        // On macOS the pixel oracle reads a recorded `hover` turn's
+        // `after.png`. Because the initial `hover` returns immediately
+        // while the glide is still starting, issue a zero-distance
+        // follow-up move after the settle so the newest `after.png` captures
+        // the landed cursor and badge.
+        #[cfg(target_os = "macos")]
+        call_ok(
+            &mut driver,
+            CURSOR_ORACLE_MOVE_TOOL,
+            serde_json::json!({
+                "session": SESSION,
+                "x": center_x - 180.0,
+                "y": center_y - 80.0
+            }),
+        );
 
-        let cursor_png = capture_cursor_oracle_png(&mut driver, width, height);
+        let cursor_png =
+            capture_cursor_oracle_png(screen.as_mut().unwrap_or(&mut driver), width, height);
         let cursor_frame = image::load_from_memory(&cursor_png)
             .expect("decode cursor desktop screenshot")
             .to_rgba8();
@@ -153,14 +184,23 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
             height,
         );
 
+        // On macOS, desktop-scope pointer actions take coordinates in the
+        // session's latest `get_desktop_state` screenshot pixel frame.
+        #[cfg(target_os = "macos")]
+        let desktop_point =
+            |x: f64, y: f64| (x * desktop_shot.0 / width, y * desktop_shot.1 / height);
+        #[cfg(not(target_os = "macos"))]
+        let desktop_point = |x: f64, y: f64| (x, y);
+        let (desktop_center_x, desktop_center_y) = desktop_point(center_x, center_y);
+
         call_ok(
             &mut driver,
             "click",
             serde_json::json!({
                 "session": SESSION,
                 "target": {"kind": "desktop", "display_id": "primary"},
-                "x": center_x,
-                "y": center_y,
+                "x": desktop_center_x,
+                "y": desktop_center_y,
                 "delivery_mode": "foreground"
             }),
         );
@@ -180,11 +220,16 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
             // keyboard focus. niri reports that and types nothing, where
             // other compositors accept text that reaches no one.
             assert!(
-                typed.is_error()
-                    && typed
-                        .text()
-                        .starts_with("foreground_unavailable: no niri window has keyboard focus"),
+                typed.is_error() && typed.text().starts_with("foreground_unavailable:"),
                 "type_text on the empty niri desktop did not refuse exactly: {}",
+                typed.text()
+            );
+        } else if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
+            // cua-compositor types into the client that holds its keyboard
+            // focus, and the empty desktop has none, so it refuses.
+            assert!(
+                typed.is_error() && typed.text().starts_with("foreground_unavailable:"),
+                "type_text on the empty cua-compositor desktop did not refuse exactly: {}",
                 typed.text()
             );
         } else {
@@ -198,8 +243,8 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
             serde_json::json!({
                 "session": SESSION,
                 "target": {"kind": "desktop", "display_id": "primary"},
-                "x": center_x,
-                "y": center_y,
+                "x": desktop_center_x,
+                "y": desktop_center_y,
                 "direction": "down",
                 "amount": 4,
                 "delivery_mode": "foreground"
@@ -207,16 +252,18 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
         );
         settle(900);
 
+        let (drag_from_x, drag_from_y) = desktop_point(center_x - 90.0, center_y + 80.0);
+        let (drag_to_x, drag_to_y) = desktop_point(center_x + 120.0, center_y + 20.0);
         call_ok(
             &mut driver,
             "drag",
             serde_json::json!({
                 "session": SESSION,
                 "target": {"kind": "desktop", "display_id": "primary"},
-                "from_x": center_x - 90.0,
-                "from_y": center_y + 80.0,
-                "to_x": center_x + 120.0,
-                "to_y": center_y + 20.0,
+                "from_x": drag_from_x,
+                "from_y": drag_from_y,
+                "to_x": drag_to_x,
+                "to_y": drag_to_y,
                 "duration_ms": 700,
                 "steps": 28,
                 "delivery_mode": "foreground"
@@ -276,7 +323,7 @@ impl FirstAction {
 /// A declared session's first recorded actions, a keyboard action, a semantic
 /// accessibility action and a coordinate action, each show its agent cursor
 /// in the recorded MP4, and the first one shows the session badge with it.
-/// No `move_cursor` comes first: the keyboard action is the cursor's first
+/// No `hover` comes first: the keyboard action is the cursor's first
 /// placement.
 #[test]
 #[ignore]
@@ -325,13 +372,8 @@ fn session_first_actions_show_pointer_and_badge_in_the_video() {
         );
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
+            "set_agent_cursor",
             serde_json::json!({"session": session, "enabled": true}),
-        );
-        call_ok(
-            &mut driver,
-            "set_agent_cursor_motion",
-            serde_json::json!({"session": session, "glide_duration_ms": 420, "idle_hide_ms": 0}),
         );
         let before = agent_cursor_state(&mut driver, &session);
         assert!(
@@ -407,7 +449,7 @@ fn session_first_actions_show_pointer_and_badge_in_the_video() {
         let parking = parking_point((screen_width, screen_height), &places);
         call_ok(
             &mut driver,
-            "move_cursor",
+            "hover",
             serde_json::json!({"session": session, "x": parking.0, "y": parking.1}),
         );
         settle(ACTION_DWELL_MS);
@@ -515,16 +557,13 @@ fn parking_point((width, height): (f64, f64), places: &[(f64, f64)]) -> (f64, f6
 /// pointer square and the badge band below it, with the badge at full width.
 fn overlay_footprints_overlap(a: (f64, f64), b: (f64, f64)) -> bool {
     let footprint = |(x, y): (f64, f64)| {
-        let (anchor_x, anchor_y) = (
-            x + CURSOR_ANCHOR_OFFSET_PER_AXIS,
-            y + CURSOR_ANCHOR_OFFSET_PER_AXIS,
-        );
-        let half_width = POINTER_ORACLE_RADIUS.max(f64::from(BADGE_MAX_WIDTH) * 0.5);
+        let badge_x = x + f64::from(BADGE_CENTER_X);
+        let half_width = f64::from(BADGE_MAX_WIDTH) * 0.5;
         [
-            anchor_x - half_width,
-            anchor_y - POINTER_ORACLE_RADIUS,
-            anchor_x + half_width,
-            anchor_y + f64::from(BADGE_CURSOR_GAP + BADGE_HEIGHT),
+            badge_x - half_width,
+            y + POINTER_CENTRE.1 - POINTER_ORACLE_RADIUS,
+            badge_x + half_width,
+            y + f64::from(BADGE_TOP + BADGE_HEIGHT),
         ]
     };
     let ([ax0, ay0, ax1, ay1], [bx0, by0, bx1, by1]) = (footprint(a), footprint(b));
@@ -809,7 +848,7 @@ fn keyboard_first_session_places_its_cursor_on_the_target_window() {
         );
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
+            "set_agent_cursor",
             serde_json::json!({"session": session, "enabled": true}),
         );
         let before = agent_cursor_state(&mut driver, &session);
@@ -904,7 +943,7 @@ fn session_cursor_follows_a_desktop_scope_keyboard_first_action() {
         );
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
+            "set_agent_cursor",
             serde_json::json!({"session": session, "enabled": true}),
         );
         let before = agent_cursor_state(&mut driver, &session);
@@ -1189,6 +1228,7 @@ struct PixelRect {
 
 #[derive(Clone, Copy, Debug)]
 struct CursorOracleRegions {
+    /// Centre of `pointer`.
     anchor: (i64, i64),
     scale_x: f64,
     pointer: PixelRect,
@@ -1206,13 +1246,11 @@ fn cursor_oracle_regions(
 ) -> CursorOracleRegions {
     let scale_x = f64::from(image_width) / logical_width;
     let scale_y = f64::from(image_height) / logical_height;
-    let anchor_x = (logical_x + CURSOR_ANCHOR_OFFSET_PER_AXIS) * scale_x;
-    let anchor_y = (logical_y + CURSOR_ANCHOR_OFFSET_PER_AXIS) * scale_y;
+    let anchor_x = (logical_x + POINTER_CENTRE.0) * scale_x;
+    let anchor_y = (logical_y + POINTER_CENTRE.1) * scale_y;
 
-    // The production artwork is 42 points across. A 24-point radius includes
-    // its outline while remaining one logical point above the badge. Floor the
-    // pointer bottom and ceil the badge top so fractional and unequal scales
-    // cannot round the two regions onto the same pixel row.
+    // Floor the pointer bottom and ceil the badge top so fractional and
+    // unequal scales cannot round the two regions onto the same pixel row.
     let pointer = PixelRect {
         x0: (anchor_x - POINTER_ORACLE_RADIUS * scale_x).floor() as i64,
         y0: (anchor_y - POINTER_ORACLE_RADIUS * scale_y).floor() as i64,
@@ -1221,22 +1259,21 @@ fn cursor_oracle_regions(
     };
     let badge_half_width = f64::from(BADGE_MAX_WIDTH) * 0.5 * scale_x;
     let badge_exclusion = BADGE_CURSOR_EXCLUSION * scale_x;
-    let badge_top = (anchor_y + f64::from(BADGE_CURSOR_GAP) * scale_y).ceil() as i64;
-    let badge_bottom =
-        (anchor_y + f64::from(BADGE_CURSOR_GAP + BADGE_HEIGHT) * scale_y).ceil() as i64;
-    // Ignore the center corridor where the pointer's lower edge or glow could
-    // overlap the pill. Requiring changed pixels in the badge's outer wings
+    let badge_x = (logical_x + f64::from(BADGE_CENTER_X)) * scale_x;
+    let badge_top = ((logical_y + f64::from(BADGE_TOP)) * scale_y).ceil() as i64;
+    let badge_bottom = ((logical_y + f64::from(BADGE_TOP + BADGE_HEIGHT)) * scale_y).ceil() as i64;
+    // Ignore the center corridor below the pointer. Requiring changed pixels in the badge's outer wings
     // makes this an independent badge assertion.
     let badge_left = PixelRect {
-        x0: (anchor_x - badge_half_width).floor() as i64,
+        x0: (badge_x - badge_half_width).floor() as i64,
         y0: badge_top,
-        x1: (anchor_x - badge_exclusion).floor() as i64,
+        x1: (badge_x - badge_exclusion).floor() as i64,
         y1: badge_bottom,
     };
     let badge_right = PixelRect {
-        x0: (anchor_x + badge_exclusion).ceil() as i64,
+        x0: (badge_x + badge_exclusion).ceil() as i64,
         y0: badge_top,
-        x1: (anchor_x + badge_half_width).ceil() as i64,
+        x1: (badge_x + badge_half_width).ceil() as i64,
         y1: badge_bottom,
     };
 
@@ -1294,16 +1331,11 @@ fn assert_driver_capture_excludes_overlay(
 ) {
     let (driver_png, _, _, report) = capture_desktop_png_with_report(driver);
     let status = report["status"].as_str().unwrap_or("missing");
-    if wayland_session() {
-        assert_eq!(
-            status, "not_excluded",
-            "a Wayland desktop capture must report that it could not exclude the overlay: \
-             {report}"
-        );
-        return;
-    }
-    assert_eq!(
-        status, "excluded",
+    // Only some Wayland compositors can leave the overlay out. Wherever one
+    // can not, the capture must say so, and must not say so elsewhere.
+    let admits_overlay = wayland_session() && status == "not_excluded";
+    assert!(
+        admits_overlay || status == "excluded",
         "desktop capture did not exclude the agent cursor overlay: {report}"
     );
     let driver_frame = image::load_from_memory(&driver_png)
@@ -1334,6 +1366,13 @@ fn assert_driver_capture_excludes_overlay(
         overlay_pixels >= 36,
         "the cursor oracle no longer shows the overlay ({overlay_pixels} pixels)"
     );
+    if admits_overlay {
+        assert!(
+            desktop_pixels < overlay_pixels,
+            "driver desktop capture is free of the overlay it reports: {report}"
+        );
+        return;
+    }
     assert!(
         desktop_pixels * 10 >= overlay_pixels * 9,
         "driver desktop capture still shows the agent cursor overlay: only {desktop_pixels} \
@@ -1428,9 +1467,10 @@ fn capture_desktop_png_with_report(
 fn capture_cursor_oracle_png(driver: &mut McpDriver, width: f64, height: f64) -> Vec<u8> {
     #[cfg(target_os = "linux")]
     {
-        // Native Wayland has no X11 DISPLAY to hand to x11grab. The driver's
-        // display capture is the composed-screen oracle for that lane; keep
-        // ffmpeg only for the canonical X11 path where it is available.
+        // Native Wayland has no X11 DISPLAY to hand to x11grab. The display
+        // capture of the screen reader, another driver than the one under test,
+        // is the composed-screen oracle for that lane; keep ffmpeg only for the
+        // canonical X11 path where it is available.
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             return capture_desktop_png(driver).0;
         }
@@ -1483,56 +1523,85 @@ fn capture_cursor_oracle_png(driver: &mut McpDriver, width: f64, height: f64) ->
 
     // Only the Driver holds Screen Recording permission on the macOS lanes.
     // Its per-turn recording capture deliberately keeps the overlay, so the
-    // move's post-action screenshot is what a user saw.
+    // post-settle move's screenshot is what a user saw.
     #[cfg(target_os = "macos")]
     {
         let _ = (width, height);
-        recorded_turn_screenshot(driver, "move_cursor")
+        recorded_turn_screenshot(driver, CURSOR_ORACLE_MOVE_TOOL, 2)
     }
 }
 
-/// The newest recorded turn's post-action screenshot for `tool`.
+/// The newest recorded turn's post-action screenshot for `tool`, waiting until
+/// at least `min_matches` turns for `tool` have been recorded so a follow-up
+/// turn never reads an earlier turn's `after.png`.
 #[cfg(target_os = "macos")]
-fn recorded_turn_screenshot(driver: &McpDriver, tool: &str) -> Vec<u8> {
+fn recorded_turn_screenshot(driver: &McpDriver, tool: &str, min_matches: usize) -> Vec<u8> {
     let recording_dir = driver
         .recording_dir()
         .expect("showcase recording directory")
         .to_path_buf();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let mut turns: Vec<_> = std::fs::read_dir(&recording_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("turn-"))
-            })
-            .collect();
-        turns.sort();
-        for turn in turns.iter().rev() {
-            let Ok(action) = std::fs::read(turn.join("action.json")) else {
-                continue;
-            };
-            let Ok(action) = serde_json::from_slice::<serde_json::Value>(&action) else {
-                continue;
-            };
-            if action["tool"].as_str() != Some(tool) {
-                continue;
-            }
-            if let Ok(png) = std::fs::read(turn.join("after.png")) {
-                return png;
+        match read_recorded_turn_screenshot(&recording_dir, tool, min_matches) {
+            Ok(png) => return png,
+            Err(reason) => {
+                assert!(std::time::Instant::now() < deadline, "{reason}");
+                settle(100);
             }
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no recorded {tool} turn with an after.png under {}",
-            recording_dir.display()
-        );
-        settle(100);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn read_recorded_turn_screenshot(
+    recording_dir: &Path,
+    tool: &str,
+    min_matches: usize,
+) -> Result<Vec<u8>, String> {
+    let mut turns: Vec<_> = std::fs::read_dir(recording_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("turn-"))
+        })
+        .collect();
+    turns.sort();
+    let mut recorded_tools = Vec::new();
+    let mut matching = Vec::new();
+    for turn in turns {
+        let recorded = std::fs::read(turn.join("action.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|action| action["tool"].as_str().map(str::to_owned));
+        if let Some(name) = recorded {
+            if name == tool {
+                matching.push(turn);
+            }
+            recorded_tools.push(name);
+        }
+    }
+    let Some(latest) = matching.last().filter(|_| matching.len() >= min_matches) else {
+        return Err(format!(
+            "found {} recorded {tool} turn(s) (need >= {min_matches}) under {}; \
+             recorded action.json tools: {recorded_tools:?}",
+            matching.len(),
+            recording_dir.display(),
+        ));
+    };
+    let after_path = latest.join("after.png");
+    std::fs::read(&after_path).map_err(|error| {
+        format!(
+            "found {} recorded {tool} turn(s) (need >= {min_matches}) under {}, \
+             but failed to read latest turn screenshot {}: {error}",
+            matching.len(),
+            recording_dir.display(),
+            after_path.display(),
+        )
+    })
 }
 
 fn call_ok(driver: &mut McpDriver, tool: &str, arguments: serde_json::Value) {
@@ -1553,6 +1622,13 @@ fn niri_session() -> bool {
 
 fn settle(milliseconds: u64) {
     std::thread::sleep(Duration::from_millis(milliseconds));
+}
+
+/// A second driver, without an overlay of its own, to see what a user sees in a
+/// Wayland session: KWin leaves the windows of the process that asks out of its
+/// captures, and grants them to no other program.
+fn spawn_screen_reader() -> McpDriver {
+    McpDriver::spawn_unrecorded().expect("start the driver that reads the screen")
 }
 
 fn spawn_driver() -> McpDriver {
@@ -1597,10 +1673,8 @@ fn platform_route() -> DriverRoute {
 
 #[cfg(target_os = "linux")]
 fn platform_route() -> DriverRoute {
-    if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
-        DriverRoute::LinuxCuaCompositorInject
-    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        DriverRoute::LinuxWaylandVirtualPointer
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        cua_driver_testkit::e2e::wayland_input_route()
     } else {
         DriverRoute::LinuxXTest
     }
@@ -1616,17 +1690,17 @@ mod pixel_oracle_tests {
 
     #[test]
     fn accepts_colocated_pointer_and_badge_at_1x() {
-        assert_colocated_overlay(400, 300, 400.0, 300.0, (211, 161));
+        assert_colocated_overlay(400, 300, 400.0, 300.0, (205, 163));
     }
 
     #[test]
     fn accepts_colocated_pointer_and_badge_at_2x() {
-        assert_colocated_overlay(800, 600, 400.0, 300.0, (423, 323));
+        assert_colocated_overlay(800, 600, 400.0, 300.0, (410, 326));
     }
 
     #[test]
     fn accepts_colocated_pointer_and_badge_at_fractional_unequal_scale() {
-        assert_colocated_overlay(500, 525, 400.0, 300.0, (264, 282));
+        assert_colocated_overlay(500, 525, 400.0, 300.0, (256, 285));
     }
 
     #[test]
@@ -1921,5 +1995,105 @@ mod pixel_oracle_tests {
                 image.put_pixel(x, y, Rgba([94, 192, 232, 255]));
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_recorded_turn(root: &Path, name: &str, tool: &str, after_png: Option<&[u8]>) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("create recorded turn dir");
+        std::fs::write(
+            dir.join("action.json"),
+            serde_json::json!({ "tool": tool }).to_string(),
+        )
+        .expect("write action.json");
+        if let Some(bytes) = after_png {
+            std::fs::write(dir.join("after.png"), bytes).expect("write after.png");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recorded_turn_screenshot_reads_latest_matching_after_png() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        write_recorded_turn(dir.path(), "turn-00001", "set_agent_cursor", Some(b"other"));
+        write_recorded_turn(
+            dir.path(),
+            "turn-00002",
+            CURSOR_ORACLE_MOVE_TOOL,
+            Some(b"first"),
+        );
+        write_recorded_turn(
+            dir.path(),
+            "turn-00003",
+            CURSOR_ORACLE_MOVE_TOOL,
+            Some(b"second"),
+        );
+
+        let bytes = read_recorded_turn_screenshot(dir.path(), CURSOR_ORACLE_MOVE_TOOL, 2)
+            .expect("read second hover after.png");
+        assert_eq!(bytes, b"second");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recorded_turn_screenshot_reports_recorded_tools_when_too_few_match() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        write_recorded_turn(
+            dir.path(),
+            "turn-00001",
+            CURSOR_ORACLE_MOVE_TOOL,
+            Some(b"first"),
+        );
+        write_recorded_turn(dir.path(), "turn-00002", "set_agent_cursor", None);
+
+        let missing_click = read_recorded_turn_screenshot(dir.path(), "click", 2).unwrap_err();
+        assert!(
+            missing_click.contains("found 0 recorded click turn(s) (need >= 2)")
+                && missing_click.contains("[\"hover\", \"set_agent_cursor\"]")
+                && !missing_click.contains("after.png"),
+            "{missing_click}"
+        );
+
+        let one_hover =
+            read_recorded_turn_screenshot(dir.path(), CURSOR_ORACLE_MOVE_TOOL, 2).unwrap_err();
+        assert!(
+            one_hover.contains("found 1 recorded hover turn(s) (need >= 2)")
+                && one_hover.contains("[\"hover\", \"set_agent_cursor\"]"),
+            "{one_hover}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recorded_turn_screenshot_reports_missing_and_unreadable_after_png() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        write_recorded_turn(
+            dir.path(),
+            "turn-00001",
+            CURSOR_ORACLE_MOVE_TOOL,
+            Some(b"first"),
+        );
+        write_recorded_turn(dir.path(), "turn-00002", CURSOR_ORACLE_MOVE_TOOL, None);
+
+        let missing =
+            read_recorded_turn_screenshot(dir.path(), CURSOR_ORACLE_MOVE_TOOL, 2).unwrap_err();
+        assert!(
+            missing.contains("found 2 recorded hover turn(s) (need >= 2)")
+                && missing.contains("turn-00002")
+                && missing.contains("after.png")
+                && !missing.contains("recorded action.json tools"),
+            "{missing}"
+        );
+
+        std::fs::create_dir(dir.path().join("turn-00002/after.png"))
+            .expect("create unreadable after.png directory");
+        let unreadable =
+            read_recorded_turn_screenshot(dir.path(), CURSOR_ORACLE_MOVE_TOOL, 2).unwrap_err();
+        assert!(
+            unreadable.contains("found 2 recorded hover turn(s) (need >= 2)")
+                && unreadable.contains("turn-00002")
+                && unreadable.contains("after.png"),
+            "{unreadable}"
+        );
     }
 }

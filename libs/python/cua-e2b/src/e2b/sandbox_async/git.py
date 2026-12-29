@@ -1,12 +1,19 @@
 """`sandbox.git`: e2b's git helper, as `git` commands in the sandbox (run
-with `commands.run`, so failures raise `CommandExitException`)."""
+with `commands.run`, so failures raise `CommandExitException`).
+
+A username and password never go on a command line, where every process of the
+sandbox could read them: the shell reads them from its stdin and git asks a
+credential helper for them, which exists for that one command and that one
+host. They are written to a git config or credential store only where the
+caller asks for that."""
 
 from __future__ import annotations
 
+import secrets
 import shlex
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional
-from urllib.parse import quote, urlsplit, urlunsplit
+from typing import Dict, List, Literal, Optional, Tuple
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 GitResetMode = Literal["soft", "mixed", "hard", "merge", "keep"]
 
@@ -138,22 +145,38 @@ def parse_status(porcelain: str) -> GitStatus:
     return st
 
 
-def _with_credentials(url: str, username: Optional[str], password: Optional[str]) -> str:
-    if not username and not password:
-        return url
+def _split_credentials(url: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """An http(s) URL without the user and password in it, and those."""
     parts = urlsplit(url)
-    if parts.scheme not in ("http", "https"):
-        raise ValueError("git credentials need an http(s) URL")
+    userinfo, at, host = parts.netloc.rpartition("@")
+    if parts.scheme not in ("http", "https") or not at:
+        return url, None, None
+    username, _, password = userinfo.partition(":")
+    clean = urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+    return clean, unquote(username) or None, unquote(password) or None
+
+
+def _join_credentials(url: str, username: Optional[str], password: Optional[str]) -> str:
+    parts = urlsplit(url)
     auth = quote(username or "", safe="") + (":" + quote(password, safe="") if password else "")
     return urlunsplit(
-        (
-            parts.scheme,
-            f"{auth}@{parts.hostname}" + (f":{parts.port}" if parts.port else ""),
-            parts.path,
-            parts.query,
-            parts.fragment,
-        )
+        (parts.scheme, f"{auth}@{parts.netloc}", parts.path, parts.query, parts.fragment)
     )
+
+
+def _lines(*values: Optional[str]) -> str:
+    """`values` as the lines a command reads from its stdin."""
+    for v in values:
+        if v and any(c in v for c in "\n\r\0"):
+            raise ValueError("git credentials cannot contain line breaks or NUL")
+    return "".join(f"{v or ''}\n" for v in values)
+
+
+# A credential helper that answers from its environment.
+_HELPER = (
+    '!f() { test "$1" = get || exit 0; '
+    """printf 'username=%s\\npassword=%s\\n' "$CUA_GIT_USERNAME" "$CUA_GIT_PASSWORD"; }; f"""
+)
 
 
 class Git:
@@ -183,6 +206,68 @@ class Git:
             request_timeout=request_timeout,
         )
 
+    async def _git_with_auth(
+        self,
+        args: List[str],
+        url: str,
+        username: Optional[str],
+        password: Optional[str],
+        path=None,
+        envs=None,
+        user=None,
+        cwd=None,
+        timeout=None,
+        request_timeout=None,
+    ):
+        """`_git`, logging in to the host of `url` as `username`."""
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https"):
+            raise ValueError("git credentials need an http(s) URL")
+        helper = f"credential.{parts.scheme}://{parts.netloc}.helper"
+        # The empty value drops the configured helpers, which would answer
+        # first and would store what this one says.
+        argv = ["git", "-c", f"{helper}=", "-c", f"{helper}={_HELPER}"]
+        argv += [*(["-C", path] if path else []), *args]
+        return await self._commands._run_with_input(
+            "IFS= read -r CUA_GIT_USERNAME && IFS= read -r CUA_GIT_PASSWORD || exit 1\n"
+            "export CUA_GIT_USERNAME CUA_GIT_PASSWORD\n"
+            f"exec {shlex.join(argv)} </dev/null",
+            _lines(username, password),
+            envs={"GIT_TERMINAL_PROMPT": "0", **(envs or {})},
+            user=user,
+            cwd=cwd,
+            timeout=timeout if timeout is not None else 60,
+            request_timeout=request_timeout,
+        )
+
+    async def _store_url(
+        self, path, name, url, envs=None, user=None, cwd=None, timeout=None, request_timeout=None
+    ):
+        """`git remote set-url` for a URL with a password in it. git takes the
+        value on its command line only, so it writes a placeholder to a copy
+        of the config (under git's own lock) and the shell fills in the URL."""
+        mark = f"cua-url-{secrets.token_hex(8)}"
+        value = '"' + url.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        key = shlex.quote(f"remote.{name}.url")
+        return await self._commands._run_with_input(
+            "umask 077\n"
+            "IFS= read -r url || exit 1\n"
+            f"cd -- {shlex.quote(path)} && cfg=$(git rev-parse --git-common-dir)/config || exit 1\n"
+            '(set -C; : > "$cfg.lock") || exit 1\n'
+            """trap 'rm -f -- "$cfg.lock"' EXIT\n"""
+            'cat -- "$cfg" > "$cfg.lock" || exit 1\n'
+            f'git config --file "$cfg.lock" {key} {mark} || exit 1\n'
+            'text=$(cat -- "$cfg.lock") || exit 1\n'
+            f"""printf '%s%s%s\\n' "${{text%%{mark}*}}" "$url" "${{text#*{mark}}}" > "$cfg.lock" """
+            '&& mv -f -- "$cfg.lock" "$cfg"',
+            _lines(value),
+            envs=envs,
+            user=user,
+            cwd=cwd,
+            timeout=timeout if timeout is not None else 60,
+            request_timeout=request_timeout,
+        )
+
     async def clone(
         self,
         url: str,
@@ -198,19 +283,26 @@ class Git:
         request_timeout=None,
         dangerously_store_credentials: bool = False,
     ):
-        args = ["clone", _with_credentials(url, username, password)]
+        clean, url_username, url_password = _split_credentials(url)
+        if not (username or password):
+            username, password = url_username, url_password
+        args = ["clone", clean]
         if branch:
             args += ["--branch", branch, "--single-branch"]
         if depth:
             args += ["--depth", str(depth)]
         if path:
             args.append(path)
-        r = await self._git(args, None, envs, user, cwd, timeout, request_timeout)
-        if (username or password) and not dangerously_store_credentials:
-            repo = path or url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
-            await self._git(
-                ["remote", "set-url", "origin", url],
-                repo,
+        if not (username or password):
+            return await self._git(args, None, envs, user, cwd, timeout, request_timeout)
+        r = await self._git_with_auth(
+            args, clean, username, password, None, envs, user, cwd, timeout, request_timeout
+        )
+        if dangerously_store_credentials:
+            await self._store_url(
+                path or clean.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"),
+                "origin",
+                _join_credentials(clean, username, password),
                 envs,
                 user,
                 cwd,
@@ -251,18 +343,21 @@ class Git:
         timeout=None,
         request_timeout=None,
     ):
+        clean, username, password = _split_credentials(url)
         if (
             overwrite
             and await self.remote_get(path, name, envs, user, cwd, timeout, request_timeout)
             is not None
         ):
             r = await self._git(
-                ["remote", "set-url", name, url], path, envs, user, cwd, timeout, request_timeout
+                ["remote", "set-url", name, clean], path, envs, user, cwd, timeout, request_timeout
             )
         else:
             r = await self._git(
-                ["remote", "add", name, url], path, envs, user, cwd, timeout, request_timeout
+                ["remote", "add", name, clean], path, envs, user, cwd, timeout, request_timeout
             )
+        if username or password:
+            await self._store_url(path, name, url, envs, user, cwd, timeout, request_timeout)
         if fetch:
             r = await self._git(["fetch", name], path, envs, user, cwd, timeout, request_timeout)
         return r
@@ -460,8 +555,12 @@ class Git:
         url = await self.remote_get(path, remote, envs, user, cwd, timeout, request_timeout)
         if not url:
             raise ValueError(f"remote {remote!r} not found")
-        return await self._git(
-            [op, _with_credentials(url, username, password), *extra],
+        clean, _, _ = _split_credentials(url)
+        return await self._git_with_auth(
+            [op, clean, *extra],
+            clean,
+            username,
+            password,
             path,
             envs,
             user,
@@ -601,12 +700,14 @@ class Git:
         timeout=None,
         request_timeout=None,
     ):
+        _lines(protocol, host, username, password)  # refused before anything is configured
         await self.set_config(
             "credential.helper", "store", "global", None, envs, user, cwd, timeout, request_timeout
         )
         line = f"protocol={protocol}\nhost={host}\nusername={username}\npassword={password}\n\n"
-        return await self._commands.run(
-            "git credential approve <<'CUA_EOF'\n" + line + "CUA_EOF",
+        return await self._commands._run_with_input(
+            "git credential approve",  # reads up to the empty line
+            line,
             envs=envs,
             user=user,
             cwd=cwd,

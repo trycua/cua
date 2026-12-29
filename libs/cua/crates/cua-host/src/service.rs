@@ -711,8 +711,8 @@ pub fn windows_task_xml(spec: &ServiceSpec, user: &str, task_name: &str) -> Stri
 // ---------------------------------------------------------------- runners
 
 /// Windows: start console helpers (schtasks, reg) without a console window;
-/// the Spaces app calls them from a GUI process.
-fn no_window(cmd: &mut Command) -> &mut Command {
+/// the Spaces app calls them from a GUI process (#7641).
+pub fn no_window(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -738,6 +738,55 @@ fn run(cmd: &mut Command) -> Result<String> {
     } else {
         Err(Error::Service(format!("{shown} failed: {}", text.trim())))
     }
+}
+
+/// `cmd`'s exit status and standard output, killing it after `timeout`: for
+/// helpers that ask a daemon of their own and hang when it does.
+pub(crate) fn output_within(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = no_window(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Read aside: a child with more to say than a pipe holds waits for a
+    // reader before it exits.
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = out.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(read);
+        });
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let timed_out = || std::io::Error::from(std::io::ErrorKind::TimedOut);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(timed_out());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    // What it printed is there by now, unless a child of its own holds the
+    // pipe open.
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let stdout = rx
+        .recv_timeout(left.max(std::time::Duration::from_millis(200)))
+        .map_err(|_| timed_out())??;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 fn write_file(path: &Path, content: &str) -> Result<()> {
@@ -1194,7 +1243,7 @@ pub(crate) fn launchd_restart(
 
 /// Ends and deletes the pre-rename task, if any (best effort).
 fn remove_legacy_task() {
-    let query = Command::new("schtasks")
+    let query = no_window(&mut Command::new("schtasks"))
         .args(["/Query", "/TN", LEGACY_WINDOWS_TASK_NAME])
         .output();
     if query.is_ok_and(|o| o.status.success()) {
@@ -1333,10 +1382,8 @@ impl WindowsTask {
         task_xml(&self.task()).map(|xml| self.names.owns(&xml))
     }
 
-    fn kill_home_driver(&self) {
-        for pid in windows_procs::pids_of(&self.home_driver()) {
-            let _ = run(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]));
-        }
+    fn kill_home_driver(&self) -> Result<()> {
+        stop_windows_program(&self.home_driver())
     }
 }
 
@@ -1425,7 +1472,7 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
 impl WindowsTask {
     fn start_run_entry(&self) -> Result<()> {
-        let _ = self.stop();
+        self.stop()?;
         let spec = self.spec()?;
         let (program, line) = windows_start_now(&spec, &system_root());
         let spawn = |flags: u32| {
@@ -1512,8 +1559,18 @@ impl ServiceManager for WindowsTask {
                     crate::cli()
                 )));
             }
-            let _ = run(Command::new("schtasks").args(["/End", "/TN", &self.task()]));
-            return run(Command::new("schtasks").args(["/Run", "/TN", &self.task()])).map(drop);
+            // `/End` stops only the task's own process (conhost): cmd.exe and
+            // the driver under it can stay alive holding the ports, causing
+            // the restarted task to exit right back to Ready (CUA-1749, #9842).
+            // Wait for verified prior driver processes to exit before running
+            // `/Run` so the new instance cannot race them on sockets/lockfiles.
+            return restart_windows_task_with(
+                || {
+                    let _ = run(Command::new("schtasks").args(["/End", "/TN", &self.task()]));
+                },
+                || self.kill_home_driver(),
+                || run(Command::new("schtasks").args(["/Run", "/TN", &self.task()])).map(drop),
+            );
         }
         self.start_run_entry()
     }
@@ -1527,13 +1584,12 @@ impl ServiceManager for WindowsTask {
             // and the driver under it keep running, holding the ports, so a
             // setup again moved to other ports and its new driver never
             // started (CUA-1749, CUA-3513).
-            self.kill_home_driver();
-            return ended.map(drop);
+            let killed = self.kill_home_driver();
+            ended.map(drop)?;
+            return killed;
         }
         if let Ok(spec) = self.spec() {
-            for pid in windows_procs::pids_of(&spec.program) {
-                let _ = run(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]));
-            }
+            return stop_windows_program(&spec.program);
         }
         Ok(())
     }
@@ -1558,11 +1614,10 @@ impl ServiceManager for WindowsTask {
         // and the driver under it keep running, the driver still online and
         // cmd.exe holding driver.log open, so ~/.cua/host could not be
         // removed (CUA-1749).
-        for pid in program
-            .map(|p| windows_procs::pids_of(&p))
-            .unwrap_or_default()
+        if let Some(p) = program
+            && let Err(e) = stop_windows_program(&p)
         {
-            let _ = run(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]));
+            tracing::warn!(error = %e, "host driver did not exit before timeout during uninstall");
         }
         let _ = std::fs::remove_file(&self.xml_path);
         remove_legacy_task();
@@ -1595,10 +1650,12 @@ impl ServiceManager for WindowsTask {
             let _ = run(Command::new("reg").args(["delete", WINDOWS_RUN_KEY, "/v", &name, "/f"]));
             retired.push(name);
         }
-        if !retired.is_empty() {
+        if !retired.is_empty()
+            && let Err(e) = self.kill_home_driver()
+        {
             // The driver the old task or entry started is this home's own
-            // (`owns` checked its path); the new one starts it again.
-            self.kill_home_driver();
+            // (`owns` checked its path); warn if it outlived the wait.
+            tracing::warn!(error = %e, "retired host driver did not exit before timeout");
         }
         retired
     }
@@ -1629,52 +1686,273 @@ impl ServiceManager for WindowsTask {
         .output();
         let (installed, text) = match out {
             Ok(o) if o.status.success() && self.task_is_ours() != Some(false) => {
-                (true, String::from_utf8_lossy(&o.stdout).to_string())
+                (true, console_text(&o.stdout))
             }
             _ => (false, String::new()),
         };
-        ServiceState {
-            installed,
-            running: text.contains("Running"),
-            kind: "windows-task".into(),
-            detail: text.trim().to_string(),
-        }
+        let pids = if installed {
+            windows_procs::pids_of(&self.home_driver())
+        } else {
+            Vec::new()
+        };
+        windows_task_state(installed, &text, &pids)
     }
     fn port_free(&self, addr: std::net::SocketAddr, transport: crate::ports::Transport) -> bool {
         crate::ports::os_port_free(addr, transport)
     }
 }
 
+/// Whether a scheduled-task-backed Windows host is running, decided from
+/// this home's own driver PIDs rather than `schtasks`'s localized status word
+/// (which can also report `Ready` when the detached driver is alive).
+fn windows_task_state(installed: bool, schtasks_output: &str, pids: &[u32]) -> ServiceState {
+    let trimmed = schtasks_output.trim();
+    let detail = if installed {
+        if trimmed.is_empty() {
+            format!("pids {pids:?}")
+        } else {
+            format!("{trimmed}; pids {pids:?}")
+        }
+    } else {
+        trimmed.to_string()
+    };
+    ServiceState {
+        installed,
+        running: installed && !pids.is_empty(),
+        kind: "windows-task".into(),
+        detail,
+    }
+}
+
+/// A driver process pinned by PID and OS creation timestamp so termination and
+/// exit polling cannot affect an unrelated process after PID reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedProcess {
+    pid: u32,
+    creation_time: u64,
+}
+
+const DRIVER_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DRIVER_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Terminate each verified `targets` process (skipping `pid <= 1`) and wait
+/// with a bounded poll until all of them have exited. Returns the subset still
+/// alive if `timeout` elapses first.
+fn terminate_and_wait_with(
+    targets: &[TrackedProcess],
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+    mut terminate: impl FnMut(TrackedProcess),
+    mut is_alive: impl FnMut(TrackedProcess) -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::result::Result<(), Vec<TrackedProcess>> {
+    let mut remaining: Vec<TrackedProcess> =
+        targets.iter().copied().filter(|p| p.pid > 1).collect();
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    for proc in &remaining {
+        terminate(*proc);
+    }
+    let max_polls = if poll.is_zero() {
+        0
+    } else {
+        usize::try_from(timeout.as_nanos().div_ceil(poll.as_nanos())).unwrap_or(usize::MAX)
+    };
+    for attempt in 0..=max_polls {
+        remaining.retain(|proc| is_alive(*proc));
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if attempt < max_polls {
+            sleep(poll);
+        }
+    }
+    Err(remaining)
+}
+
+fn restart_windows_task_with(
+    end_task: impl FnOnce(),
+    stop_driver: impl FnOnce() -> Result<()>,
+    run_task: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    end_task();
+    stop_driver()?;
+    run_task()
+}
+
+/// Executable paths belonging to one Windows host driver install: the active
+/// binary plus the `.old` aside path [`crate::driver::aside_path`] that
+/// [`crate::driver::install_to`] renames a running executable to on Windows.
+fn windows_driver_targets(program: &Path) -> Vec<PathBuf> {
+    let aside = crate::driver::aside_path(program);
+    if aside == program {
+        vec![program.to_path_buf()]
+    } else {
+        vec![program.to_path_buf(), aside]
+    }
+}
+
+fn stop_windows_program(program: &Path) -> Result<()> {
+    let programs = windows_driver_targets(program);
+    let targets = windows_procs::tracked_of(&programs);
+    terminate_and_wait_with(
+        &targets,
+        DRIVER_EXIT_TIMEOUT,
+        DRIVER_EXIT_POLL,
+        |proc| windows_procs::terminate_verified(&programs, proc),
+        |proc| windows_procs::is_verified_alive(&programs, proc),
+        std::thread::sleep,
+    )
+    .map_err(|remaining| {
+        let pids: Vec<u32> = remaining.into_iter().map(|p| p.pid).collect();
+        Error::Service(format!(
+            "previous host driver did not exit within {} s (pids {pids:?})",
+            DRIVER_EXIT_TIMEOUT.as_secs()
+        ))
+    })
+}
+
 /// Running processes by executable path (the logon entry has no pidfile:
 /// the driver it starts at logon is not our child).
 mod windows_procs {
-    use std::path::Path;
+    use super::TrackedProcess;
+    use std::path::{Path, PathBuf};
+
+    /// Normalizes a Windows path for case- and separator-insensitive comparison
+    /// against `QueryFullProcessImageNameW` (which returns Win32 paths without
+    /// verbatim `\\?\` prefixes).
+    #[cfg(any(windows, test))]
+    pub(super) fn normalize_path(raw: &str) -> String {
+        // `envs/staging` joins into a Windows path with a forward slash;
+        // Windows reports the image with backslashes (CUA-3512).
+        let mut s = raw.replace('/', "\\");
+        if s.as_bytes()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+        {
+            s = format!(r"\\{}", &s[8..]);
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
+        }
+        s.to_lowercase()
+    }
+
+    /// Collects normalized full paths and basenames for `programs` plus their
+    /// canonicalized targets (resolving 8.3 short paths and junctions).
+    /// Matching both `.exe` and `.old` basenames catches a running driver
+    /// renamed aside on Windows, where `PROCESSENTRY32W.szExeFile` retains the
+    /// launch basename while `QueryFullProcessImageNameW` reports the renamed
+    /// path.
+    #[cfg(any(windows, test))]
+    pub(super) fn matchers(
+        programs: &[PathBuf],
+        canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut paths = Vec::new();
+        let mut names = Vec::new();
+        let mut push_one = |p: &Path| {
+            let norm = normalize_path(&p.to_string_lossy());
+            if !norm.is_empty() && !paths.contains(&norm) {
+                if let Some(name) = norm.rsplit('\\').next()
+                    && !name.is_empty()
+                    && !names.iter().any(|existing| existing == name)
+                {
+                    names.push(name.to_string());
+                }
+                paths.push(norm);
+            }
+        };
+        for program in programs {
+            push_one(program);
+            if let Some(canon) = canonicalize(program) {
+                push_one(&canon);
+            }
+        }
+        (paths, names)
+    }
 
     #[cfg(windows)]
-    pub fn pids_of(program: &Path) -> Vec<u32> {
+    unsafe fn image_matches(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        want_paths: &[String],
+    ) -> bool {
+        use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+
+        let mut buf = vec![0u16; 32_768];
+        let mut n = buf.len() as u32;
+        // SAFETY: `handle` is an open process handle with query access and
+        // `buf` is valid for `n` UTF-16 code units.
+        unsafe {
+            QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut n) != 0
+                && want_paths.contains(&normalize_path(&String::from_utf16_lossy(
+                    &buf[..n as usize],
+                )))
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe fn process_creation_time(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `handle` is an open process handle with query access and all
+        // four `FILETIME` out-pointers are valid and aligned.
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
+        if ok == 0 {
+            return None;
+        }
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        (ticks != 0).then_some(ticks)
+    }
+
+    /// When `pid` was created (`FILETIME` ticks), while it runs.
+    #[cfg(windows)]
+    pub fn creation_time_of(pid: u32) -> Option<u64> {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: opens `pid`, asks two questions about it and closes it.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut code = 0u32;
+            let running =
+                GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE.cast_unsigned();
+            let created = process_creation_time(h);
+            CloseHandle(h);
+            created.filter(|_| running)
+        }
+    }
+
+    #[cfg(windows)]
+    fn for_each_matching_process(
+        programs: &[PathBuf],
+        mut visit: impl FnMut(u32, windows_sys::Win32::Foundation::HANDLE),
+    ) {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         };
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
-        // `envs/staging` joins into a Windows path with a forward slash;
-        // Windows reports the image with backslashes. Compare both with
-        // backslashes, so the staging home's driver is found (CUA-3512).
-        let want = program.to_string_lossy().replace('/', "\\").to_lowercase();
-        let want_name = program
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        let mut out = vec![];
+        let (want_paths, want_names) = matchers(programs, |p| std::fs::canonicalize(p).ok());
         // SAFETY: plain Win32 calls on handles we own and close; buffers
         // are sized and their lengths passed.
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE {
-                return out;
+                return;
             }
             let mut e: PROCESSENTRY32W = std::mem::zeroed();
             e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -1686,18 +1964,11 @@ mod windows_procs {
                     .position(|&c| c == 0)
                     .unwrap_or(e.szExeFile.len());
                 let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase();
-                if name == want_name {
+                if want_names.contains(&name) {
                     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
                     if !h.is_null() {
-                        let mut buf = [0u16; 1024];
-                        let mut n = buf.len() as u32;
-                        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0
-                            && String::from_utf16_lossy(&buf[..n as usize])
-                                .replace('/', "\\")
-                                .to_lowercase()
-                                == want
-                        {
-                            out.push(e.th32ProcessID);
+                        if image_matches(h, &want_paths) {
+                            visit(e.th32ProcessID, h);
                         }
                         CloseHandle(h);
                     }
@@ -1706,12 +1977,121 @@ mod windows_procs {
             }
             CloseHandle(snap);
         }
+    }
+
+    #[cfg(windows)]
+    pub fn pids_of(program: &Path) -> Vec<u32> {
+        let programs = [program.to_path_buf()];
+        let mut out = vec![];
+        for_each_matching_process(&programs, |pid, _| out.push(pid));
         out
+    }
+
+    #[cfg(windows)]
+    pub fn tracked_of(programs: &[PathBuf]) -> Vec<TrackedProcess> {
+        let mut out = vec![];
+        for_each_matching_process(programs, |pid, h| {
+            // SAFETY: `h` is an open handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
+            if pid > 1
+                && let Some(creation_time) = unsafe { process_creation_time(h) }
+            {
+                out.push(TrackedProcess { pid, creation_time });
+            }
+        });
+        out
+    }
+
+    #[cfg(windows)]
+    pub fn terminate_verified(programs: &[PathBuf], proc: TrackedProcess) {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            TerminateProcess, WaitForSingleObject,
+        };
+        if proc.pid <= 1 {
+            return;
+        }
+        let (want_paths, _) = matchers(programs, |p| std::fs::canonicalize(p).ok());
+        // SAFETY: opens `proc.pid` once, re-verifies image path and creation
+        // time on that pinned handle before calling `TerminateProcess` so PID
+        // reuse cannot redirect termination, and closes the handle afterward.
+        unsafe {
+            let h = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                0,
+                proc.pid,
+            );
+            if h.is_null() {
+                return;
+            }
+            let same = image_matches(h, &want_paths)
+                && process_creation_time(h) == Some(proc.creation_time);
+            if same && WaitForSingleObject(h, 0) == WAIT_TIMEOUT {
+                let _ = TerminateProcess(h, 1);
+            }
+            CloseHandle(h);
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn is_verified_alive(programs: &[PathBuf], proc: TrackedProcess) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        if proc.pid <= 1 {
+            return false;
+        }
+        let (want_paths, _) = matchers(programs, |p| std::fs::canonicalize(p).ok());
+        // SAFETY: opens `proc.pid`, verifies image path and creation time so a
+        // recycled PID counts as exited, and closes the handle before returning.
+        unsafe {
+            let h = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                proc.pid,
+            );
+            if !h.is_null() {
+                let alive = image_matches(h, &want_paths)
+                    && process_creation_time(h) == Some(proc.creation_time)
+                    && WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                CloseHandle(h);
+                return alive;
+            }
+            // If `PROCESS_SYNCHRONIZE` is denied (e.g. an elevated driver),
+            // fall back to query-only so an unkillable still-running driver is
+            // not treated as exited before `schtasks /Run`.
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, proc.pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut exit_code = 0u32;
+            let alive = image_matches(h, &want_paths)
+                && process_creation_time(h) == Some(proc.creation_time)
+                && (GetExitCodeProcess(h, &mut exit_code) == 0
+                    || exit_code == STILL_ACTIVE.cast_unsigned());
+            CloseHandle(h);
+            alive
+        }
     }
 
     #[cfg(not(windows))]
     pub fn pids_of(_program: &Path) -> Vec<u32> {
         vec![]
+    }
+
+    #[cfg(not(windows))]
+    pub fn tracked_of(_programs: &[PathBuf]) -> Vec<TrackedProcess> {
+        vec![]
+    }
+
+    #[cfg(not(windows))]
+    pub fn terminate_verified(_programs: &[PathBuf], _proc: TrackedProcess) {}
+
+    #[cfg(not(windows))]
+    pub fn is_verified_alive(_programs: &[PathBuf], _proc: TrackedProcess) -> bool {
+        false
     }
 }
 
@@ -1781,12 +2161,104 @@ impl ProcessRunner {
     fn pid_path(&self) -> PathBuf {
         self.dir.join("driver.pid")
     }
+    /// The driver's pid, while the process that has it is the one `start`
+    /// started. The pidfile outlives a reboot, a restart of the container and
+    /// a crash of the driver, and by then the number is another program's:
+    /// signalling it stopped whatever that was. In a container it can be pid
+    /// 1, whose "group" is every process there is.
     fn pid(&self) -> Option<u32> {
-        std::fs::read_to_string(self.pid_path())
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        let file = std::fs::read_to_string(self.pid_path()).ok()?;
+        let mut lines = file.lines().map(str::trim);
+        let pid: u32 = lines.next()?.parse().ok()?;
+        if pid <= 1 || i32::try_from(pid).is_err() {
+            return None;
+        }
+        let ours = match lines.next().filter(|l| !l.is_empty()) {
+            Some(started) => process_identity(pid).as_deref() == Some(started),
+            // Written before the start time was: told by what it runs.
+            None => self
+                .spec()
+                .is_ok_and(|spec| process_runs(pid, &spec.program)),
+        };
+        ours.then_some(pid)
+    }
+
+    fn spec(&self) -> Result<ServiceSpec> {
+        serde_json::from_slice(&std::fs::read(self.spec_path())?)
+            .map_err(|e| Error::Service(format!("service.json: {e}")))
+    }
+}
+
+/// When the process `pid` started, as the system tells it: with the pid, it
+/// names one process for good. `None` when there is none.
+fn process_identity(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Field 22, counted from the state (field 3) after the comm.
+        let ticks = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(19)?
+            .to_string();
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        Some(format!("{ticks} {}", boot.trim()).trim().to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: all zeroes is a valid `proc_bsdinfo`, and the size passed
+        // is the buffer's.
+        let (n, info) = unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let n = libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            );
+            (n == size, info)
+        };
+        n.then(|| format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec))
+    }
+    #[cfg(windows)]
+    {
+        windows_procs::creation_time_of(pid).map(|t| t.to_string())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether the process `pid` was started as `program`.
+fn process_runs(pid: u32, program: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| {
+            // The first two: a script runs as `<interpreter> <script>`.
+            line.split(|b| *b == 0)
+                .take(2)
+                .any(|arg| arg == program.as_os_str().as_bytes())
+        })
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        output_within(
+            Command::new("ps").args(["-ww", "-o", "command=", "-p", &pid.to_string()]),
+            std::time::Duration::from_secs(5),
+        )
+        .is_ok_and(|o| {
+            String::from_utf8_lossy(&o.stdout).contains(program.to_string_lossy().as_ref())
+        })
+    }
+    #[cfg(windows)]
+    {
+        windows_procs::pids_of(program).contains(&pid)
     }
 }
 
@@ -1815,6 +2287,12 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// [`process_alive`], where it can tell; [`ProcessRunner::pid`] already found
+/// the process on Windows.
+fn process_running(pid: u32) -> bool {
+    cfg!(windows) || process_alive(pid)
+}
+
 impl ServiceManager for ProcessRunner {
     fn kind(&self) -> RunnerKind {
         RunnerKind::Process
@@ -1829,8 +2307,7 @@ impl ServiceManager for ProcessRunner {
     }
     fn start(&self) -> Result<()> {
         let _ = self.stop();
-        let spec: ServiceSpec = serde_json::from_slice(&std::fs::read(self.spec_path())?)
-            .map_err(|e| Error::Service(format!("service.json: {e}")))?;
+        let spec = self.spec()?;
         if let Some(parent) = spec.log_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1850,12 +2327,19 @@ impl ServiceManager for ProcessRunner {
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| Error::Service(format!("start {}: {e}", spec.program.display())))?;
-        std::fs::write(self.pid_path(), child.id().to_string())?;
+        let id = process_identity(child.id()).unwrap_or_default();
+        if let Err(e) =
+            crate::host::write_secret(&self.pid_path(), &format!("{}\n{id}\n", child.id()))
+        {
+            // Without the pidfile nothing could stop it again.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
         // Reap it from a thread so it never lingers as a zombie of ours.
-        let mut child = child;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -1863,6 +2347,8 @@ impl ServiceManager for ProcessRunner {
     }
     fn stop(&self) -> Result<()> {
         let Some(pid) = self.pid() else {
+            // Gone, and what may have its number now is not ours.
+            let _ = std::fs::remove_file(self.pid_path());
             return Ok(());
         };
         #[cfg(unix)]
@@ -1902,7 +2388,7 @@ impl ServiceManager for ProcessRunner {
         }
         #[cfg(not(unix))]
         {
-            let _ = Command::new("taskkill")
+            let _ = no_window(&mut Command::new("taskkill"))
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .output();
         }
@@ -1918,7 +2404,7 @@ impl ServiceManager for ProcessRunner {
         let pid = self.pid();
         ServiceState {
             installed: self.spec_path().exists(),
-            running: pid.is_some_and(process_alive),
+            running: pid.is_some_and(process_running),
             kind: "process".into(),
             detail: pid.map(|p| format!("pid {p}")).unwrap_or_default(),
         }
@@ -2841,6 +3327,255 @@ mod tests {
     }
 
     #[test]
+    fn windows_driver_targets_include_aside_path() {
+        let targets =
+            windows_driver_targets(Path::new(r"C:\Users\Ada\.cua\host\bin\cua-spacesd.exe"));
+        assert_eq!(
+            targets,
+            vec![
+                PathBuf::from(r"C:\Users\Ada\.cua\host\bin\cua-spacesd.exe"),
+                PathBuf::from(r"C:\Users\Ada\.cua\host\bin\cua-spacesd.old"),
+            ]
+        );
+        // Already `.old` is not duplicated.
+        let same = windows_driver_targets(Path::new(r"C:\Users\Ada\.cua\host\bin\cua-spacesd.old"));
+        assert_eq!(same.len(), 1);
+    }
+
+    #[test]
+    fn windows_program_matchers_normalize_verbatim_canonical_and_aside_paths() {
+        use super::windows_procs::{matchers, normalize_path};
+
+        assert_eq!(
+            normalize_path(r"\\?\C:\Users\Ada\.cua/envs/staging\host\bin\Cua-Spacesd.exe"),
+            r"c:\users\ada\.cua\envs\staging\host\bin\cua-spacesd.exe"
+        );
+        assert_eq!(
+            normalize_path(r"\\?\UNC\FileSrv\Share\cua-spacesd.exe"),
+            r"\\filesrv\share\cua-spacesd.exe"
+        );
+        assert_eq!(
+            normalize_path(r"\\?\unc\FileSrv\Share\cua-spacesd.exe"),
+            r"\\filesrv\share\cua-spacesd.exe"
+        );
+
+        let programs =
+            windows_driver_targets(Path::new(r"C:\Users\JANE~1\.cua/host\bin\cua-spacesd.exe"));
+        let (paths, names) = matchers(&programs, |p| {
+            let s = p.to_string_lossy();
+            s.contains("JANE~1")
+                .then(|| PathBuf::from(format!(r"\\?\{}", s.replace("JANE~1", "Jane Doe"))))
+        });
+        assert!(paths.contains(&r"c:\users\jane~1\.cua\host\bin\cua-spacesd.exe".to_string()));
+        assert!(paths.contains(&r"c:\users\jane doe\.cua\host\bin\cua-spacesd.exe".to_string()));
+        assert!(paths.contains(&r"c:\users\jane~1\.cua\host\bin\cua-spacesd.old".to_string()));
+        assert!(paths.contains(&r"c:\users\jane doe\.cua\host\bin\cua-spacesd.old".to_string()));
+        assert_eq!(names, vec!["cua-spacesd.exe", "cua-spacesd.old"]);
+    }
+
+    #[test]
+    fn windows_task_state_uses_driver_pids() {
+        let ready_but_alive =
+            windows_task_state(true, r#""\Cua\SpacesdHost","N/A","Ready""#, &[4242]);
+        assert!(ready_but_alive.installed);
+        assert!(ready_but_alive.running);
+        assert!(ready_but_alive.detail.contains("Ready"));
+        assert!(ready_but_alive.detail.contains("4242"));
+
+        let running_text_no_pid =
+            windows_task_state(true, r#""\Cua\SpacesdHost","N/A","Running""#, &[]);
+        assert!(running_text_no_pid.installed);
+        assert!(!running_text_no_pid.running);
+        assert!(running_text_no_pid.detail.contains("pids []"));
+
+        let localized_alive =
+            windows_task_state(true, r#""\Cua\SpacesdHost","N/A","実行中""#, &[1234]);
+        assert!(localized_alive.running);
+        assert!(localized_alive.detail.contains("1234"));
+
+        let not_installed = windows_task_state(false, "", &[1234]);
+        assert!(!not_installed.installed);
+        assert!(!not_installed.running);
+    }
+
+    #[test]
+    fn windows_task_restart_waits_for_prior_driver_exit_before_run() {
+        use super::{TrackedProcess, restart_windows_task_with, terminate_and_wait_with};
+        use std::cell::RefCell;
+        use std::time::Duration;
+
+        let events = RefCell::new(Vec::<String>::new());
+        let proc = TrackedProcess {
+            pid: 4242,
+            creation_time: 99_001,
+        };
+        let mut polls = 0usize;
+        restart_windows_task_with(
+            || events.borrow_mut().push("end".into()),
+            || {
+                terminate_and_wait_with(
+                    &[proc],
+                    Duration::from_millis(200),
+                    Duration::from_millis(50),
+                    |p| {
+                        events
+                            .borrow_mut()
+                            .push(format!("terminate:{}@{}", p.pid, p.creation_time))
+                    },
+                    |p| {
+                        polls += 1;
+                        events
+                            .borrow_mut()
+                            .push(format!("poll:{}@{}", p.pid, p.creation_time));
+                        polls < 3
+                    },
+                    |d| {
+                        events
+                            .borrow_mut()
+                            .push(format!("sleep:{}ms", d.as_millis()))
+                    },
+                )
+                .map_err(|_| Error::Service("timeout".into()))
+            },
+            || {
+                events.borrow_mut().push("run".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "end",
+                "terminate:4242@99001",
+                "poll:4242@99001",
+                "sleep:50ms",
+                "poll:4242@99001",
+                "sleep:50ms",
+                "poll:4242@99001",
+                "run",
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_task_restart_aborts_before_run_when_driver_does_not_exit() {
+        use super::{TrackedProcess, restart_windows_task_with, terminate_and_wait_with};
+        use std::cell::RefCell;
+        use std::time::Duration;
+
+        let events = RefCell::new(Vec::<String>::new());
+        let exiting = TrackedProcess {
+            pid: 4242,
+            creation_time: 11,
+        };
+        let stuck = TrackedProcess {
+            pid: 5353,
+            creation_time: 22,
+        };
+        let mut sleeps = 0usize;
+        let err = restart_windows_task_with(
+            || events.borrow_mut().push("end".into()),
+            || {
+                terminate_and_wait_with(
+                    &[exiting, stuck],
+                    Duration::from_millis(100),
+                    Duration::from_millis(50),
+                    |p| events.borrow_mut().push(format!("terminate:{}", p.pid)),
+                    |p| {
+                        events.borrow_mut().push(format!("poll:{}", p.pid));
+                        p.pid == 5353
+                    },
+                    |_| sleeps += 1,
+                )
+                .map_err(|remaining| {
+                    assert_eq!(remaining, vec![stuck]);
+                    Error::Service(format!("still alive: {remaining:?}"))
+                })
+            },
+            || {
+                events.borrow_mut().push("run".into());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("5353"), "{err}");
+        assert_eq!(sleeps, 2);
+        // `4242` is not re-polled once it exited, and `run` is never called.
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "end",
+                "terminate:4242",
+                "terminate:5353",
+                "poll:4242",
+                "poll:5353",
+                "poll:5353",
+                "poll:5353",
+            ]
+        );
+    }
+
+    #[test]
+    fn terminate_and_wait_skips_invalid_pids_and_immediate_exit() {
+        use super::{TrackedProcess, terminate_and_wait_with};
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let calls = Cell::new(0usize);
+        let bump = || calls.set(calls.get() + 1);
+        terminate_and_wait_with(
+            &[],
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+            |_| bump(),
+            |_| {
+                bump();
+                true
+            },
+            |_| bump(),
+        )
+        .unwrap();
+        terminate_and_wait_with(
+            &[
+                TrackedProcess {
+                    pid: 0,
+                    creation_time: 1,
+                },
+                TrackedProcess {
+                    pid: 1,
+                    creation_time: 2,
+                },
+            ],
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+            |_| bump(),
+            |_| {
+                bump();
+                true
+            },
+            |_| bump(),
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+
+        let mut sleeps = 0usize;
+        terminate_and_wait_with(
+            &[TrackedProcess {
+                pid: 7000,
+                creation_time: 3,
+            }],
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+            |_| bump(),
+            |_| false,
+            |_| sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!((calls.get(), sleeps), (1, 0));
+    }
+
+    #[test]
     fn runner_names_round_trip() {
         for k in [
             RunnerKind::Auto,
@@ -3177,6 +3912,96 @@ mod tests {
         runner.uninstall().unwrap();
         let state = runner.state();
         assert!(!state.installed && !state.running, "{state:?}");
+    }
+
+    /// A pidfile left from before a reboot or a container restart names a
+    /// process that is not the driver (or no real one): it is never
+    /// signalled and never reads as the host running.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_pidfile_never_stops_another_process() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ProcessRunner {
+            dir: dir.path().to_path_buf(),
+        };
+        runner
+            .install(&ServiceSpec {
+                program: "/opt/cua/cua-spacesd".into(),
+                working_dir: dir.path().into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Leads its own group, as a shell's job or a daemon does.
+        let mut bystander = Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = bystander.id();
+        for text in [format!("{pid}"), format!("{pid}\n1.000001\n")] {
+            std::fs::write(runner.pid_path(), &text).unwrap();
+            assert!(!runner.state().running, "{text:?}");
+            runner.stop().unwrap();
+            assert!(!runner.pid_path().exists());
+        }
+        let exited = bystander.try_wait().unwrap();
+        bystander.kill().unwrap();
+        bystander.wait().unwrap();
+        assert!(exited.is_none(), "another program was stopped");
+        // Numbers `kill` reads as "my group", "everything" and "a group":
+        // only asked about, in case this ever regresses.
+        for text in ["0", "1", "4294967295", "-1", ""] {
+            std::fs::write(runner.pid_path(), text).unwrap();
+            assert_eq!(runner.pid(), None, "{text:?}");
+        }
+    }
+
+    /// A driver started by a version that wrote only its pid is still
+    /// stopped by this one.
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_from_an_older_pidfile_is_still_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ProcessRunner {
+            dir: dir.path().to_path_buf(),
+        };
+        runner
+            .install(&ServiceSpec {
+                program: "/bin/sleep".into(),
+                args: vec!["60".into()],
+                log_path: dir.path().join("driver.log"),
+                working_dir: dir.path().into(),
+                ..Default::default()
+            })
+            .unwrap();
+        runner.start().unwrap();
+        let pid = runner.pid().expect("started");
+        std::fs::write(runner.pid_path(), pid.to_string()).unwrap();
+        assert!(runner.state().running);
+        runner.stop().unwrap();
+        assert!(!process_alive(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_hangs_is_given_up() {
+        let start = std::time::Instant::now();
+        let e = output_within(
+            Command::new("/bin/sleep").arg("30"),
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        // More than a pipe holds, and all of it is read.
+        let out = output_within(
+            Command::new("/bin/sh").args(["-c", "head -c 300000 /dev/zero"]),
+            std::time::Duration::from_secs(20),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 300_000);
     }
 
     /// What the driver starts in its process group (the host's cua

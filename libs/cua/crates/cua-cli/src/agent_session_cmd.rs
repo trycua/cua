@@ -226,9 +226,14 @@ pub(crate) fn start_params(
     }))
 }
 
-/// `local` (this machine's coordinator) unless `--on` names the pool.
+/// `local` (this machine's coordinator) unless `--on` names the pool, or the
+/// session attaches a durable Space (durable Spaces live in the pool).
 fn target_of_start(a: &RunArgs) -> Result<&'static str, CuaError> {
-    Ok(crate::runs::target_of(a.on.as_deref())?.0)
+    let (target, _) = crate::runs::target_of(a.on.as_deref())?;
+    if a.on.is_none() && !matches!(a.sandbox.trim(), "" | "auto") {
+        return Ok("pool");
+    }
+    Ok(target)
 }
 
 /// Asks the coordinator that has session `name`: this machine's, else the
@@ -661,6 +666,24 @@ mod tests {
         assert_eq!(target_of_start(&a).unwrap(), "pool");
         assert_eq!(
             target_of_start(&args(&["--durable", "auto", "pi", "x"])).unwrap(),
+            "local"
+        );
+        // Attaching a durable Space routes to the pool (where durable Spaces
+        // live) even when `--on` is omitted; an explicit `--on local` is kept.
+        assert_eq!(
+            target_of_start(&args(&["--durable", "research", "pi", "x"])).unwrap(),
+            "pool"
+        );
+        assert_eq!(
+            target_of_start(&args(&[
+                "--durable",
+                "research",
+                "pi",
+                "x",
+                "--on",
+                "local"
+            ]))
+            .unwrap(),
             "local"
         );
     }

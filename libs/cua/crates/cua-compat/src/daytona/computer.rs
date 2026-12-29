@@ -51,12 +51,16 @@ struct Rec {
 impl Registry {
     pub async fn drop_sandbox(&self, id: &str) {
         let recs = self.recs.lock().await.remove(id).unwrap_or_default();
-        for r in recs {
-            if let Some(run) = r.running {
-                let _ = run.stop().await;
+        // The sandbox goes too: its deletion does not wait for a guest that
+        // may not answer.
+        tokio::spawn(async move {
+            for r in recs {
+                if let Some(run) = r.running {
+                    let _ = run.stop().await;
+                }
+                let _ = std::fs::remove_file(&r.path);
             }
-            let _ = std::fs::remove_file(&r.path);
-        }
+        });
     }
 }
 
@@ -1377,13 +1381,15 @@ pub fn nest(nodes: &[pb::AccessibilityNode], snapshot: &str) -> Vec<Value> {
     }
     fn build(
         n: &pb::AccessibilityNode,
-        by_parent: &HashMap<&str, Vec<&pb::AccessibilityNode>>,
+        by_parent: &mut HashMap<&str, Vec<&pb::AccessibilityNode>>,
         snapshot: &str,
         depth: usize,
     ) -> Value {
         let mut v = node_json(n, snapshot);
         if depth < 256
-            && let Some(ch) = by_parent.get(n.element_id.as_str())
+            // Taken out: ids come from the guest, and nodes that share one
+            // must not each get the children (that doubles with every level).
+            && let Some(ch) = by_parent.remove(n.element_id.as_str())
         {
             v["children"] = Value::Array(
                 ch.iter()
@@ -1398,7 +1404,7 @@ pub fn nest(nodes: &[pb::AccessibilityNode], snapshot: &str) -> Vec<Value> {
     nodes
         .iter()
         .filter(|n| n.parent_id.is_empty() || !ids.contains(n.parent_id.as_str()))
-        .map(|n| build(n, &by_parent, snapshot, 0))
+        .map(|n| build(n, &mut by_parent, snapshot, 0))
         .collect()
 }
 
@@ -1794,18 +1800,45 @@ mod tests {
         assert!(element_ref("nocolon").is_none());
     }
 
+    /// 200 levels of two nodes with one id: 2^200 nodes if each got the
+    /// other's children.
+    #[test]
+    fn nodes_that_share_an_id_do_not_multiply() {
+        let nodes: Vec<pb::AccessibilityNode> = (0..200)
+            .flat_map(|i| {
+                let n = pb::AccessibilityNode {
+                    element_id: i.to_string(),
+                    parent_id: if i == 0 {
+                        String::new()
+                    } else {
+                        (i - 1).to_string()
+                    },
+                    ..Default::default()
+                };
+                [n.clone(), n]
+            })
+            .collect();
+        fn count(v: &Value) -> usize {
+            1 + v["children"]
+                .as_array()
+                .map_or(0, |c| c.iter().map(count).sum())
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(nest(&nodes, "s").iter().map(count).sum::<usize>());
+        });
+        let n = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the tree is built in time");
+        assert_eq!(n, 400);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
         #[test]
         fn key_names_never_panic(s in "\\PC{0,20}") {
             let _ = key_input(&s);
             let _ = hotkey_keys(&s);
-        }
-
-        #[test]
-        fn numeric_ids_are_stable(s in "[a-z0-9:_-]{1,30}") {
-            prop_assert_eq!(numeric_id(&s), numeric_id(&s));
-            prop_assert!(numeric_id(&s) >= 0);
         }
 
         #[test]

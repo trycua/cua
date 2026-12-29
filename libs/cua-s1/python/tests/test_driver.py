@@ -56,6 +56,18 @@ def test_find_window_rejects_ambiguous_and_missing_targets():
     assert driver.find_window(pid=10, window_id=21)["window_id"] == 21
 
 
+def test_find_window_matches_a_large_id_sent_as_a_decimal_string():
+    # cua-driver sends ids above 2**53 - 1 as strings (#5617).
+    large = 8150598731930175945
+    driver = StubDriver(
+        [{"pid": 10, "window_id": str(large), "title": "Form", "is_on_screen": True}]
+    )
+
+    window = driver.find_window(pid=10, window_id=large)
+
+    assert window["window_id"] == large
+
+
 def test_snapshot_requires_a_unique_fresh_element_token():
     planned = Element("Edit", "Email", index=4)
     target = WindowTarget(10, 20)

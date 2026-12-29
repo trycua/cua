@@ -55,7 +55,9 @@ pub fn check_new_machine(
                 conn.provider
             )));
         }
-        if spent + usd_per_hour > budget {
+        // Written so that a price or a total that is no number refuses too.
+        let within = spent + usd_per_hour <= budget;
+        if !within {
             return Err(Error::Cloud(format!(
                 "refused: one hour of this machine (${usd_per_hour:.2}) would pass {title}'s \
                  budget of ${budget:.2} this month (about ${spent:.2} spent). Pick a cheaper \
@@ -104,17 +106,21 @@ pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// The hourly price recorded for `r`, when there is a usable one.
+pub(crate) fn usd_per_hour(r: &crate::Resource) -> Option<f64> {
+    r.extra
+        .get("usd_per_hour")
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &f64| v.is_finite() && *v > 0.0)
+}
+
 /// What `r` cost this month up to `now`: its hourly price times how long
 /// it ran since the month started (to its expiry, when that came first).
 pub fn cost_this_month(r: &crate::Resource, now: u64) -> f64 {
     if !matches!(r.resource_type.as_str(), "instance" | "sandbox") {
         return 0.0;
     }
-    let usd: f64 = r
-        .extra
-        .get("usd_per_hour")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0);
+    let usd = usd_per_hour(r).unwrap_or(0.0);
     let from = r.created.max(month_start(now));
     let to = if r.expires > 0 {
         now.min(r.expires)
@@ -131,11 +137,7 @@ pub fn cost_so_far(r: &crate::Resource, now: u64) -> f64 {
     if !matches!(r.resource_type.as_str(), "instance" | "sandbox") || r.created == 0 {
         return 0.0;
     }
-    let usd: f64 = r
-        .extra
-        .get("usd_per_hour")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0);
+    let usd = usd_per_hour(r).unwrap_or(0.0);
     let to = if r.expires > 0 {
         now.min(r.expires)
     } else {
@@ -148,6 +150,29 @@ pub fn cost_so_far(r: &crate::Resource, now: u64) -> f64 {
 mod tests {
     use super::*;
     use crate::model::MaxSize;
+
+    #[test]
+    fn a_price_that_is_no_number_never_lifts_the_budget() {
+        let conn = Connection {
+            provider: "aws".into(),
+            budget_usd_month: Some(10.0),
+            ..Default::default()
+        };
+        let check = |price, spent| check_new_machine(&conn, "AWS", None, None, price, spent);
+        assert!(check(1.0, 1.0).is_ok());
+        assert!(check(f64::NAN, 1.0).is_err());
+        assert!(check(1.0, f64::NAN).is_err());
+        let mut r = crate::Resource {
+            resource_type: "instance".into(),
+            created: 1,
+            ..Default::default()
+        };
+        for bad in ["NaN", "inf", "-5"] {
+            r.extra.insert("usd_per_hour".into(), bad.into());
+            assert_eq!(cost_this_month(&r, 7200), 0.0, "{bad}");
+            assert_eq!(cost_so_far(&r, 7200), 0.0, "{bad}");
+        }
+    }
 
     fn conn() -> Connection {
         Connection {

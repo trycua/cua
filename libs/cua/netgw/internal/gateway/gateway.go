@@ -14,11 +14,12 @@
 // pkg/virtualnetwork/virtualnetwork.go and pkg/virtualnetwork/services.go.
 // Changes by Cua: the stack's TCP and UDP handlers are the policy-checked
 // forwarders of this package (no NAT table, no ICMP forwarder, no HTTP
-// API; port forwards come from the configuration only), its DNS service is this package's filtering
-// resolver, and DHCP is optional.
+// API; port forwards come from the configuration only), its DNS service is
+// this package's filtering resolver, DHCP is optional, and one VM's port
+// (port.go) takes the place of the switch.
 
 // Package gateway is the Cua network gateway: a user-mode network (gVisor's
-// netstack, through gvisor-tap-vsock's switch, link and DHCP) for one VM,
+// netstack, through gvisor-tap-vsock's link and DHCP) for one VM,
 // where every connection the guest opens is checked against the rules
 // (policy package) before the gateway dials it from the host.
 package gateway
@@ -30,10 +31,10 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	log "github.com/sirupsen/logrus"
@@ -55,7 +56,7 @@ import (
 type Gateway struct {
 	cfg     *config.Config
 	stack   *stack.Stack
-	sw      *tap.Switch
+	port    *port
 	rules   *policy.Store
 	events  *events.Sink
 	network policy.Network
@@ -63,16 +64,23 @@ type Gateway struct {
 	dns     *resolver
 	// The names the resolver answered for each address ([bindings]).
 	bound *bindings
-	ports *forwarder.PortsForwarder
-	pool  *tap.IPPool
+	// The listeners of the published ports.
+	forwards []net.Listener
+	pool     *tap.IPPool
 	// The VM's tree (nil: none): its running members, by tree address.
 	tree *tree.Peers
+	// closed is closed by Close.
+	closed    chan struct{}
+	closeOnce sync.Once
 
 	// HostLoopback is where a connection to the host address goes when a
 	// rule allows it (127.0.0.1; tests change it).
 	HostLoopback netip.Addr
 
 	dialTimeout time.Duration
+	// dial opens the outbound side of a connection or flow (tests change
+	// it).
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // New builds the network of cfg. The rules are checked on every new
@@ -116,9 +124,8 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 	if err != nil {
 		return nil, fmt.Errorf("link: %w", err)
 	}
-	sw := tap.NewSwitch(false)
-	link.Connect(sw)
-	sw.Connect(link)
+	device := &port{link: link}
+	link.Connect(device)
 
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
@@ -151,7 +158,7 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 	g := &Gateway{
 		cfg:    cfg,
 		stack:  s,
-		sw:     sw,
+		port:   device,
 		rules:  rules,
 		events: sink,
 		network: policy.Network{
@@ -159,14 +166,18 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 			HostIP:    hostIP,
 			HostAddrs: hostAddrs(),
 		},
-		conns:        newRegistry(),
+		conns:        newRegistry(maxFlows),
 		bound:        newBindings(),
 		pool:         pool,
+		closed:       make(chan struct{}),
 		HostLoopback: netip.MustParseAddr("127.0.0.1"),
 		dialTimeout:  time.Duration(cfg.TCPConnectTimeoutSecs) * time.Second,
+		dial:         (&net.Dialer{}).DialContext,
 	}
 	if cfg.Tree != nil {
 		g.tree = tree.Open(cfg.Tree.Peers)
+		// A member that left the tree is no longer reachable.
+		g.tree.OnChange(func() { g.recheck(rules.Current()) })
 	}
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, g.tcpForwarder().HandlePacket)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, g.udpForwarder().HandlePacket)
@@ -175,12 +186,10 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 	if g.dns, err = newResolver(g); err != nil {
 		return nil, fmt.Errorf("dns: %w", err)
 	}
-	if len(cfg.Forwards) > 0 {
-		g.ports = forwarder.NewPortsForwarder(s)
-		for _, f := range cfg.Forwards {
-			if err := g.ports.Expose(types.TCP, f.Host, f.Guest); err != nil {
-				return nil, fmt.Errorf("forward %s: %w", f.Host, err)
-			}
+	for _, f := range cfg.Forwards {
+		if err := g.publish(f.Host, netip.MustParseAddrPort(f.Guest)); err != nil {
+			g.Close()
+			return nil, fmt.Errorf("forward %s: %w", f.Host, err)
 		}
 	}
 	if cfg.DHCP {
@@ -196,7 +205,7 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 			return nil, fmt.Errorf("dhcp: %w", err)
 		}
 		go func() {
-			if err := srv.Serve(); err != nil {
+			if err := srv.Serve(); err != nil && !g.isClosed() {
 				log.Errorf("dhcp: %v", err)
 			}
 		}()
@@ -241,41 +250,102 @@ func (g *Gateway) treeSocket(dst netip.Addr) (string, bool) {
 	return g.tree.Socket(dst)
 }
 
-// Close stops the published ports.
+// Close stops the published ports, the open connections and flows, and the
+// network itself.
 func (g *Gateway) Close() error {
-	if g.ports != nil {
-		return g.ports.Close()
+	g.closeOnce.Do(func() { close(g.closed) })
+	var errs []error
+	for _, ln := range g.forwards {
+		if err := ln.Close(); !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	for _, fl := range g.conns.snapshot() {
+		fl.end()
+	}
+	g.stack.Close()
+	return errors.Join(errs...)
+}
+
+// isClosed reports whether Close was called.
+func (g *Gateway) isClosed() bool {
+	select {
+	case <-g.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 // AcceptVfkit serves a Virtualization.framework file-handle device.
 func (g *Gateway) AcceptVfkit(ctx context.Context, conn net.Conn) error {
-	return g.sw.Accept(ctx, conn, types.VfkitProtocol)
+	return g.port.serve(ctx, conn, false)
 }
 
 // AcceptQemu serves a QEMU -netdev stream connection.
 func (g *Gateway) AcceptQemu(ctx context.Context, conn net.Conn) error {
-	return g.sw.Accept(ctx, conn, types.QemuProtocol)
+	return g.port.serve(ctx, conn, true)
 }
 
-// decide is the rules' answer, with an event when they refuse.
-func (g *Gateway) decide(proto policy.Proto, dst netip.Addr, port uint16) policy.Verdict {
-	v := g.rules.Current().DecideNamed(&g.network, proto, dst, port, g.bound.names(dst))
-	if !v.Accept {
-		g.events.Emit(events.Blocked, v.Reason, string(proto), netip.AddrPortFrom(dst, port))
-		log.Debugf("refused %s %s: %s", proto, netip.AddrPortFrom(dst, port), v.Reason)
+// judge is the answer of rules f for fl: for the names its address was
+// bound to when it opened, and for those it is bound to now. What the rules
+// allow in the tree's range goes to a running member of this VM's tree
+// only, over TCP, never to the host's network.
+func (g *Gateway) judge(f *policy.File, fl *flow) policy.Verdict {
+	names := append(slices.Clone(fl.names), g.bound.names(fl.dst)...)
+	v := f.DecideNamed(&g.network, fl.proto, fl.dst, fl.port, names)
+	if v.Accept && tree.Range.Contains(fl.dst) {
+		if fl.proto != policy.TCP {
+			return policy.Verdict{Reason: tree.ReasonTCPOnly}
+		}
+		if _, ok := g.treeSocket(fl.dst); !ok {
+			return policy.Verdict{Reason: tree.ReasonOtherTree}
+		}
 	}
 	return v
 }
 
-// recheck closes the open connections the new rules refuse.
+// decide is the answer of the rules in force, with an event when they
+// refuse.
+func (g *Gateway) decide(fl *flow) policy.Verdict {
+	v := g.judge(g.rules.Current(), fl)
+	if !v.Accept {
+		g.refused(fl, v.Reason)
+	}
+	return v
+}
+
+func (g *Gateway) refused(fl *flow, reason string) {
+	g.events.Emit(events.Blocked, reason, string(fl.proto), netip.AddrPortFrom(fl.dst, fl.port))
+	log.Debugf("refused %s %s: %s", fl.proto, netip.AddrPortFrom(fl.dst, fl.port), reason)
+}
+
+// admit registers fl, which the rules just allowed, before anything is
+// dialled for it. False: the VM is at its limit, or the rules changed.
+//
+// From here on no change of rules misses fl. The store puts new rules in
+// force first and calls recheck second, so new rules are either the ones a
+// later decide reads, or their recheck finds fl registered and closes it
+// (cancelling its dial).
+func (g *Gateway) admit(fl *flow) bool {
+	if !g.conns.add(fl) {
+		g.refused(fl, policy.ReasonFlowLimit)
+		return false
+	}
+	if !g.decide(fl).Accept {
+		fl.end()
+		return false
+	}
+	return true
+}
+
+// recheck closes the connections and flows the new rules refuse, those
+// still being dialled included.
 func (g *Gateway) recheck(f *policy.File) {
-	for _, c := range g.conns.snapshot() {
-		v := f.DecideNamed(&g.network, c.proto, c.dst, c.port, g.bound.names(c.dst))
-		if !v.Accept {
-			g.events.Emit(events.Blocked, v.Reason, string(c.proto), netip.AddrPortFrom(c.dst, c.port))
-			c.close()
+	for _, fl := range g.conns.snapshot() {
+		if v := g.judge(f, fl); !v.Accept {
+			g.refused(fl, v.Reason)
+			fl.end()
 		}
 	}
 }

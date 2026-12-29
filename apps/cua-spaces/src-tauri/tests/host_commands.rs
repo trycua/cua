@@ -223,27 +223,6 @@ async fn an_unreachable_backend_reads_as_not_configured_with_the_reason() {
     assert_eq!(status.error.as_deref(), Some("relay unreachable"));
 }
 
-#[test]
-fn host_status_converts_from_any_contract_shaped_status() {
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Other {
-        configured: bool,
-        machine_id: String,
-        sharing: bool,
-        extra_field: u8,
-    }
-    let view = HostStatusView::from_serializable(&Other {
-        configured: true,
-        machine_id: "m".into(),
-        sharing: true,
-        extra_field: 1,
-    })
-    .unwrap();
-    assert!(view.configured && view.sharing);
-    assert_eq!(view.machine_id.as_deref(), Some("m"));
-}
-
 /// The real `cua-host` backend the app wires in, against cua-host's fake
 /// relay and fake service manager (temp home; nothing is installed).
 #[tokio::test]

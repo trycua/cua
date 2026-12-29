@@ -22,7 +22,8 @@ import subprocess
 import sys
 import textwrap
 from typing import Any, Callable, Iterable, Mapping, Sequence
-from urllib.error import HTTPError
+from time import sleep
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -148,6 +149,11 @@ class ConventionalEntry:
 PULL_COMMITS_ENDPOINT_CAP = 250
 MAX_COMPARE_PAGES = 100
 
+GET_ATTEMPTS = 5
+GET_BACKOFF_SECONDS = 2.0
+TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
 class GitHubClient:
     """Small GitHub REST client with explicit, testable endpoints."""
 
@@ -168,12 +174,27 @@ class GitHubClient:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        try:
-            with urlopen(request, timeout=30) as response:
-                return json.load(response)
-        except HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")
-            raise ReleaseError(f"GitHub API GET {path} failed: {error.code} {detail}") from error
+        # GET is idempotent, so ride out transient GitHub 5xx, 429 and network
+        # errors instead of failing a whole release over one flaky response.
+        for attempt in range(GET_ATTEMPTS):
+            last = attempt == GET_ATTEMPTS - 1
+            try:
+                with urlopen(request, timeout=30) as response:
+                    return json.load(response)
+            except HTTPError as error:
+                detail = error.read().decode("utf-8", errors="replace")
+                if error.code in TRANSIENT_STATUSES and not last:
+                    sleep(GET_BACKOFF_SECONDS * 2**attempt)
+                    continue
+                raise ReleaseError(
+                    f"GitHub API GET {path} failed: {error.code} {detail}"
+                ) from error
+            except (URLError, TimeoutError) as error:
+                if not last:
+                    sleep(GET_BACKOFF_SECONDS * 2**attempt)
+                    continue
+                raise ReleaseError(f"GitHub API GET {path} failed: {error}") from error
+        raise AssertionError("unreachable")
 
     def send(self, method: str, path: str, payload: Mapping[str, Any]) -> Any:
         request = Request(
@@ -577,6 +598,11 @@ def pull_commit_email_logins(github: Any, repository: str, number: int) -> dict[
         commits = fetch(repository, number)
     except (ReleaseError, OSError, ValueError):
         return {}
+    return commit_email_logins(commits)
+
+
+def commit_email_logins(commits: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+    """Map each commit email GitHub links to an account in commits-API items."""
     logins: dict[str, str] = {}
     for item in commits:
         commit = item.get("commit") or {}
@@ -675,11 +701,13 @@ def resolve_login(
     email: str,
     linked_login: str = "",
     github: Any = None,
+    email_logins: Mapping[str, str] | None = None,
 ) -> str | None:
     return (
         linked_login
         or _normalized_map(config, "coauthorOverrides").get(f"{name.strip()} <{email}>".lower())
         or login_from_email(email, _normalized_map(config, "identityOverrides"))
+        or (email_logins or {}).get(email)
         or lookup_email_login(github, email)
         or None
     )
@@ -699,9 +727,15 @@ def unsigned_cla_contributors(
     ignored = _normalized_set(config, "ignoredCoauthorEmails")
     unsigned: dict[str, set[int]] = defaultdict(set)
 
-    def add(number: int, name: str, email: str, linked_login: str = "") -> None:
+    def add(
+        number: int,
+        name: str,
+        email: str,
+        linked_login: str = "",
+        email_logins: Mapping[str, str] | None = None,
+    ) -> None:
         email = email.strip().lower()
-        login = resolve_login(config, name, email, linked_login, github)
+        login = resolve_login(config, name, email, linked_login, github, email_logins)
         if email in ignored or (login and (is_bot(login, bots) or login.lower() in signed)):
             return
         person = f"@{login}" if login else f"{name.strip()} <{email}> (no GitHub login)"
@@ -712,6 +746,10 @@ def unsigned_cla_contributors(
     ) -> set[int]:
         add(number, "", "", str((source.get("user") or {}).get("login") or ""))
         sources = set(source_pull_numbers(str(source.get("body") or ""), repository))
+        items = list(items)
+        # A trailer email that a commit in this pull request links to an account
+        # is that account, as in release attribution.
+        email_logins = commit_email_logins(items)
         for item in items:
             commit = item.get("commit") or {}
             author = commit.get("author") or {}
@@ -721,7 +759,7 @@ def unsigned_cla_contributors(
             )
             message = str(commit.get("message") or "")
             for match in COAUTHOR_RE.finditer(message):
-                add(number, match.group("name"), match.group("email"))
+                add(number, match.group("name"), match.group("email"), "", email_logins)
             sources.update(source_pull_numbers(message, repository))
         return sources
 

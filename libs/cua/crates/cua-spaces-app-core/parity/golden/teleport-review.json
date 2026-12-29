@@ -374,7 +374,7 @@
         "planSensitive": [],
         "report": null,
         "review": {
-          "canConfirm": true,
+          "canConfirm": false,
           "items": [
             "install:Slack 4.41.105",
             "state:Workspace settings",
@@ -399,6 +399,78 @@
         "step": "consent"
       },
       "picker": "acknowledge-relay-plaintext"
+    },
+    {
+      "frame": {
+        "canPlan": true,
+        "entry": "slack",
+        "error": null,
+        "move": "app_with_state",
+        "permille": 0,
+        "planSensitive": [],
+        "report": null,
+        "review": {
+          "canConfirm": false,
+          "items": [
+            "install:Slack 4.41.105",
+            "state:Workspace settings",
+            "secret:Sign-in cookies (secret)"
+          ],
+          "leavesText": "15 MB leaves this Mac",
+          "needsAcknowledgement": true,
+          "needsRelayPlaintextAcknowledgement": true,
+          "title": "Teleport Slack to Aurora",
+          "warnings": [
+            "Slack signs out on this Mac while the Space holds the session.",
+            "this Space predates end-to-end sealing; the Cua relay could read these secrets. Send anyway?"
+          ]
+        },
+        "sections": [
+          "Recent: Slack",
+          "Apps: Visual Studio Code",
+          "Not available: Figma"
+        ],
+        "selectedId": "slack",
+        "sensitive": [],
+        "step": "consent"
+      },
+      "picker": "confirm"
+    },
+    {
+      "frame": {
+        "canPlan": true,
+        "entry": "slack",
+        "error": null,
+        "move": "app_with_state",
+        "permille": 0,
+        "planSensitive": [],
+        "report": null,
+        "review": {
+          "canConfirm": true,
+          "items": [
+            "install:Slack 4.41.105",
+            "state:Workspace settings",
+            "secret:Sign-in cookies (secret)"
+          ],
+          "leavesText": "15 MB leaves this Mac",
+          "needsAcknowledgement": true,
+          "needsRelayPlaintextAcknowledgement": true,
+          "title": "Teleport Slack to Aurora",
+          "warnings": [
+            "Slack signs out on this Mac while the Space holds the session.",
+            "this Space predates end-to-end sealing; the Cua relay could read these secrets. Send anyway?"
+          ]
+        },
+        "sections": [
+          "Recent: Slack",
+          "Apps: Visual Studio Code",
+          "Not available: Figma"
+        ],
+        "selectedId": "slack",
+        "sensitive": [],
+        "step": "consent"
+      },
+      "picker": "domains-loaded"
     },
     {
       "frame": {
@@ -549,6 +621,9 @@
         "acknowledgeRelayPlaintext": true,
         "acknowledgeSensitive": true,
         "approved": true,
+        "cookieDomains": [
+          "slack.com"
+        ],
         "saveToKeyvault": false
       }
     },

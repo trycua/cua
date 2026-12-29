@@ -7,17 +7,15 @@
 //! button; below it, "Or have your agent do it" holds the prompt that hands
 //! the same job to a coding agent (read-only, with Copy prompt).
 //!
-//! - AWS trusts Cua through OIDC: no key is copied or stored. The button
-//!   opens AWS (`cloud_connect` with `auth: "oidc"` answers `needs-trust`
-//!   and the page to open), the person comes back with the account id, and
-//!   the check proves the link (`check: true`).
-//! - Hetzner links with an API token. The token never enters this module:
-//!   the shell keeps it in its own secure field and tells the sheet only
-//!   whether one is entered, as the older sheet ([`crate::cloud_connect`])
-//!   does.
+//! - AWS uses the sign-in on this computer (`~/.aws`, SSO or environment).
+//! - Hetzner links with an API token kept in this computer's credential store.
+//!   The token never enters this module: the shell keeps it in its own secure
+//!   field and tells the sheet only whether one is entered, as the older sheet
+//!   ([`crate::cloud_connect`]) does.
 //! - Modal uses the sign-in `modal token new` leaves on this computer.
-//! - Google Cloud and Azure show their sheet, marked "Coming soon": Cua's
-//!   sign-in for them is not built, so nothing is faked.
+//! - Google Cloud shows "Coming soon" in the app (connect via
+//!   `cua cloud connect gcp`), and Azure is unavailable while local CLI sign-in
+//!   is not supported (Cua's hosted OIDC issuer has been retired).
 
 use serde::{Deserialize, Serialize};
 
@@ -237,7 +235,7 @@ pub enum CloudSheetAction {
 pub struct CloudSheetTarget {
     /// `aws`, `hetzner`, `modal`.
     pub provider: String,
-    /// `oidc` for AWS; empty: the cloud's own sign-in.
+    /// Empty: the cloud's own sign-in (or local token).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub auth: String,
     /// AWS region or Hetzner location.
@@ -371,21 +369,18 @@ pub struct CloudSheetView {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// AWS: Cua's own sign-in (OIDC).
-    Oidc,
     /// An API token (Hetzner).
     Token,
-    /// The sign-in on this computer (Modal).
+    /// The sign-in on this computer (AWS, Modal).
     Local,
-    /// Not built yet.
+    /// Not available in the app sheet yet (GCP, Azure).
     Soon,
 }
 
 fn kind_of(id: &str) -> Option<Kind> {
     Some(match id {
-        "aws" => Kind::Oidc,
+        "aws" | "modal" => Kind::Local,
         "hetzner" => Kind::Token,
-        "modal" => Kind::Local,
         "gcp" | "azure" => Kind::Soon,
         _ => return None,
     })
@@ -393,8 +388,16 @@ fn kind_of(id: &str) -> Option<Kind> {
 
 fn auth_word(id: &str) -> &'static str {
     match id {
-        "aws" | "gcp" | "azure" => "OIDC",
+        "aws" | "gcp" | "azure" => "CLI",
         _ => "API token",
+    }
+}
+
+fn soon_label(id: &str) -> &'static str {
+    if id == "azure" {
+        "Unavailable"
+    } else {
+        "Coming soon"
     }
 }
 
@@ -511,11 +514,6 @@ pub fn parse_budget(text: &str) -> Option<f64> {
     (d.is_finite() && d > 0.0 && d <= 1_000_000.0).then_some(d)
 }
 
-fn account_ok(text: &str) -> bool {
-    let t = text.trim();
-    t.len() == 12 && t.chars().all(|c| c.is_ascii_digit())
-}
-
 fn busy(s: &CloudSheetState) -> bool {
     matches!(
         s.phase,
@@ -540,10 +538,6 @@ fn ready(input: &CloudSheetInput, s: &CloudSheetState) -> bool {
     }
     match kind {
         Kind::Soon => false,
-        Kind::Oidc => match s.phase {
-            CloudSheetPhase::Trust { .. } => account_ok(&s.account_id),
-            _ => true,
-        },
         Kind::Token => s.token_entered || found(input, id),
         Kind::Local => found(input, id),
     }
@@ -594,17 +588,7 @@ pub fn cloud_sheet_reduce(
             edit(&mut s);
         }
         CloudSheetAction::Press if ready(input, &s) => {
-            let kind = s.cloud.as_deref().and_then(kind_of);
-            s.phase = match (kind, &s.phase) {
-                (Some(Kind::Oidc), CloudSheetPhase::Trust { open, paste, .. }) => {
-                    CloudSheetPhase::Checking {
-                        open: open.clone(),
-                        paste: paste.clone(),
-                    }
-                }
-                (Some(Kind::Oidc), _) if !s.limits => CloudSheetPhase::Opening,
-                _ => CloudSheetPhase::Connecting,
-            };
+            s.phase = CloudSheetPhase::Connecting;
         }
         CloudSheetAction::Answered(a) if busy(&s) => {
             s.phase = match a.status.as_str() {
@@ -802,7 +786,7 @@ pub fn cloud_sheet_view(input: &CloudSheetInput, state: &CloudSheetState) -> Clo
                 logo: (*id).into(),
                 auth: auth_word(id).into(),
                 note: if kind_of(id) == Some(Kind::Soon) {
-                    "Coming soon".into()
+                    soon_label(id).into()
                 } else {
                     String::new()
                 },
@@ -833,74 +817,44 @@ pub fn cloud_sheet_view(input: &CloudSheetInput, state: &CloudSheetState) -> Clo
     let soon = kind == Kind::Soon;
     // An agent can't raise limits, so the limits sheet has no prompt.
     let no_prompt = soon || state.limits;
-    let no_error = String::new();
-    let trust_phase = match &state.phase {
-        CloudSheetPhase::Trust { open, paste, error } => Some((open, paste, error)),
-        CloudSheetPhase::Checking { open, paste } => Some((open, paste, &no_error)),
-        _ => None,
-    };
-    let in_trust = kind == Kind::Oidc && trust_phase.is_some();
-
-    let mut fields = vec![];
-    if !in_trust {
-        fields.push(field_place(id, state));
-        fields.push(field_budget(state));
-        if id != "modal" {
-            fields.push(field_size(state));
-        }
-        if kind == Kind::Token && !state.limits {
-            fields.push(CloudSheetField {
-                id: "token".into(),
-                label: "API token".into(),
-                kind: "secret".into(),
-                value: String::new(),
-                placeholder: if found(input, id) {
-                    "Using the token on this machine".into()
-                } else {
-                    "Project token (Read & Write)".into()
-                },
-                options: vec![],
-            });
-        }
-    } else {
+    let mut fields = vec![field_place(id, state), field_budget(state)];
+    if id != "modal" {
+        fields.push(field_size(state));
+    }
+    if kind == Kind::Token && !state.limits {
         fields.push(CloudSheetField {
-            id: "account".into(),
-            label: "AWS account ID".into(),
-            kind: "text".into(),
-            value: state.account_id.clone(),
-            placeholder: "12 digits".into(),
+            id: "token".into(),
+            label: "API token".into(),
+            kind: "secret".into(),
+            value: String::new(),
+            placeholder: if found(input, id) {
+                "Using the token on this machine".into()
+            } else {
+                "Project token (Read & Write)".into()
+            },
             options: vec![],
         });
     }
-
-    let (open_url, paste, error_in_trust) = match trust_phase {
-        Some((o, p, e)) => (o.clone(), p.clone(), e.clone()),
-        None => (String::new(), String::new(), String::new()),
-    };
-    let trust = in_trust.then(|| CloudTrustStep {
-        text: if open_url.is_empty() {
-            "The link is recorded. Enter the 12-digit account ID (top right of the AWS console), and Cua checks it.".into()
-        } else {
-            "AWS opens signed in to your account. Create the stack there. When it shows CREATE_COMPLETE, enter the 12-digit account ID (top right of the AWS console), and Cua checks it.".into()
-        },
-        open_label: "Open AWS console".into(),
-        copy_label: if paste.is_empty() { String::new() } else { "Copy command".into() },
-        open_url,
-        paste,
-    });
+    let trust = None;
 
     let intro = match kind {
         _ if state.limits => {
             "Cua stops creating machines at the budget. Machines that already run are left alone."
                 .to_string()
         }
-        Kind::Oidc => "Cua signs in to AWS on its own each time; there's no key to copy or store.".to_string(),
-        Kind::Token => "Hetzner has no OIDC, so it takes an API token. Cua keeps it on this machine and uses it only for your Spaces.".to_string(),
-        Kind::Local => "Modal uses the sign-in on this machine. Cua keeps no copy of it.".to_string(),
-        Kind::Soon => format!("Cua signs in to {name} on its own each time. This arrives in a later update."),
+        Kind::Token => "Hetzner uses an API token. Cua keeps it on this machine and uses it only for your Spaces.".to_string(),
+        Kind::Local => format!("{name} uses the sign-in on this machine. Cua keeps no copy of it."),
+        Kind::Soon if id == "azure" => {
+            "Cua's hosted OIDC issuer has been retired, and Azure CLI sign-in is not supported yet."
+                .to_string()
+        }
+        Kind::Soon => format!("Connect {name} from the CLI with `cua cloud connect {id}`. App setup arrives in a later update."),
     };
     let note = match kind {
         Kind::Token => "Revoke it any time in the Hetzner console.".to_string(),
+        Kind::Local if !found(input, id) && id == "aws" => {
+            "No AWS sign-in on this machine. Run `aws sso login` or configure `~/.aws`, then come back.".to_string()
+        }
         Kind::Local if !found(input, id) => {
             "No Modal sign-in on this machine. Run `modal token new`, then come back.".to_string()
         }
@@ -910,15 +864,8 @@ pub fn cloud_sheet_view(input: &CloudSheetInput, state: &CloudSheetState) -> Clo
 
     let primary_label = match (kind, &state.phase) {
         (_, CloudSheetPhase::Connecting) if state.limits => "Saving…",
-        (Kind::Oidc, CloudSheetPhase::Trust { .. }) if state.limits => "Check connection",
-        (_, _) if state.limits && !matches!(state.phase, CloudSheetPhase::Checking { .. }) => {
-            "Save"
-        }
-        (Kind::Oidc, CloudSheetPhase::Opening) => "Opening…",
-        (Kind::Oidc, CloudSheetPhase::Checking { .. }) => "Checking…",
-        (Kind::Oidc, CloudSheetPhase::Trust { .. }) => "Check connection",
-        (Kind::Oidc, _) => "Open AWS console",
-        (Kind::Soon, _) => "Coming soon",
+        (_, _) if state.limits => "Save",
+        (Kind::Soon, _) => soon_label(id),
         (_, CloudSheetPhase::Connecting) => "Connecting…",
         _ => "Connect",
     };
@@ -928,33 +875,6 @@ pub fn cloud_sheet_view(input: &CloudSheetInput, state: &CloudSheetState) -> Clo
         let place = Some(state.place.trim().to_string()).filter(|p| !p.is_empty());
         let size = Some(state.max_size.trim().to_string()).filter(|m| !m.is_empty());
         budget.and_then(|b| match (&state.phase, kind) {
-            (CloudSheetPhase::Opening, Kind::Oidc) => Some(CloudSheetTarget {
-                provider: id.into(),
-                auth: "oidc".into(),
-                region: place.clone(),
-                budget_usd_month: b,
-                max_size: size.clone(),
-                ..Default::default()
-            }),
-            (CloudSheetPhase::Checking { .. }, Kind::Oidc) => Some(CloudSheetTarget {
-                provider: id.into(),
-                auth: "oidc".into(),
-                region: place.clone(),
-                budget_usd_month: b,
-                max_size: size.clone(),
-                account_id: Some(state.account_id.trim().to_string()),
-                check: true,
-                ..Default::default()
-            }),
-            (CloudSheetPhase::Connecting, Kind::Oidc) => Some(CloudSheetTarget {
-                provider: id.into(),
-                auth: "oidc".into(),
-                region: place.clone(),
-                budget_usd_month: b,
-                max_size: size.clone(),
-                check: true,
-                ..Default::default()
-            }),
             (CloudSheetPhase::Connecting, Kind::Token) => Some(CloudSheetTarget {
                 provider: id.into(),
                 region: place.clone(),
@@ -965,8 +885,10 @@ pub fn cloud_sheet_view(input: &CloudSheetInput, state: &CloudSheetState) -> Clo
             }),
             (CloudSheetPhase::Connecting, Kind::Local) => Some(CloudSheetTarget {
                 provider: id.into(),
-                environment: place.clone(),
+                region: if id == "modal" { None } else { place.clone() },
+                environment: if id == "modal" { place.clone() } else { None },
                 budget_usd_month: b,
+                max_size: if id == "modal" { None } else { size.clone() },
                 ..Default::default()
             }),
             _ => None,
@@ -977,8 +899,7 @@ pub fn cloud_sheet_view(input: &CloudSheetInput, state: &CloudSheetState) -> Clo
         CloudSheetPhase::Failed { error } => Some(error.clone()),
         CloudSheetPhase::Trust { error, .. } if !error.is_empty() => Some(error.clone()),
         _ => None,
-    }
-    .or_else(|| Some(error_in_trust).filter(|e| !e.is_empty()));
+    };
 
     CloudSheetView {
         stage: "cloud".into(),
@@ -1041,6 +962,11 @@ mod tests {
         CloudSheetInput {
             providers: vec![
                 CloudSheetProvider {
+                    name: "aws".into(),
+                    found: true,
+                    ..Default::default()
+                },
+                CloudSheetProvider {
                     name: "modal".into(),
                     found: true,
                     ..Default::default()
@@ -1069,9 +995,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("AWS", "OIDC", ""),
-                ("Google Cloud", "OIDC", "Coming soon"),
-                ("Microsoft Azure", "OIDC", "Coming soon"),
+                ("AWS", "CLI", ""),
+                ("Google Cloud", "CLI", "Coming soon"),
+                ("Microsoft Azure", "CLI", "Unavailable"),
                 ("Hetzner", "API token", ""),
                 ("Modal", "API token", ""),
             ]
@@ -1116,11 +1042,11 @@ mod tests {
             "Connect my AWS account to Cua Spaces: region eu-west-1, $350 monthly budget, machines up to 8 vCPU and 32 GB."
         ));
         assert_eq!(v.note, SAFETY_NOTE);
-        assert_eq!(v.primary_label, "Open AWS console");
+        assert_eq!(v.primary_label, "Connect");
     }
 
     #[test]
-    fn aws_walks_open_account_check_connected() {
+    fn aws_connects_with_local_cli_sign_in() {
         let s = run(
             &cloud_sheet_initial(&input(), None, false),
             CloudSheetAction::Choose { id: "aws".into() },
@@ -1133,39 +1059,14 @@ mod tests {
             (
                 t.provider.as_str(),
                 t.auth.as_str(),
+                t.region.as_deref(),
                 t.budget_usd_month,
                 t.check
             ),
-            ("aws", "oidc", 200.0, false)
+            ("aws", "", Some("us-west-2"), 200.0, false)
         );
         assert_eq!(t.max_size.as_deref(), Some("4x16"));
-        assert_eq!(t.account_id, None);
-        let s = run(
-            &s,
-            CloudSheetAction::Answered(CloudSheetAnswer {
-                status: "needs-trust".into(),
-                open: "https://console.aws.amazon.com/cloudformation/quickcreate".into(),
-                ..Default::default()
-            }),
-        );
-        let v = cloud_sheet_view(&input(), &s);
-        assert!(v.trust.is_some() && v.request.is_none());
-        assert_eq!(v.fields[0].id, "account");
-        assert!(!v.primary_enabled);
-        let s = run(
-            &s,
-            CloudSheetAction::SetAccountId {
-                text: "210987654321".into(),
-            },
-        );
-        assert!(cloud_sheet_view(&input(), &s).primary_enabled);
-        let s = run(&s, CloudSheetAction::Press);
-        let t = cloud_sheet_view(&input(), &s).request.unwrap();
-        assert_eq!(
-            (t.account_id.as_deref(), t.check),
-            (Some("210987654321"), true)
-        );
-        // A failed check keeps the page and says why.
+        assert!(t.environment.is_none() && t.account_id.is_none());
         let failed = run(
             &s,
             CloudSheetAction::Answered(CloudSheetAnswer {
@@ -1179,7 +1080,7 @@ mod tests {
             v.error.as_deref(),
             Some("permissions: ec2:RunInstances was denied")
         );
-        assert!(v.trust.is_some() && v.primary_enabled);
+        assert!(v.trust.is_none() && v.primary_enabled);
         let done = run(
             &s,
             CloudSheetAction::Answered(CloudSheetAnswer {
@@ -1188,6 +1089,13 @@ mod tests {
             }),
         );
         assert!(cloud_sheet_view(&input(), &done).done);
+
+        // Without an AWS sign-in on this machine, Connect is disabled and the note says how.
+        let none = CloudSheetInput::default();
+        let s = cloud_sheet_initial(&none, Some("aws"), false);
+        let v = cloud_sheet_view(&none, &s);
+        assert!(!v.primary_enabled);
+        assert!(v.note.contains("aws sso login"), "{}", v.note);
     }
 
     #[test]
@@ -1263,14 +1171,14 @@ mod tests {
     }
 
     #[test]
-    fn google_cloud_and_azure_say_coming_soon_and_do_nothing() {
-        for id in ["gcp", "azure"] {
+    fn google_cloud_and_azure_are_disabled_and_do_nothing() {
+        for (id, label) in [("gcp", "Coming soon"), ("azure", "Unavailable")] {
             let s = run(
                 &cloud_sheet_initial(&input(), None, false),
                 CloudSheetAction::Choose { id: id.into() },
             );
             let v = cloud_sheet_view(&input(), &s);
-            assert_eq!(v.primary_label, "Coming soon");
+            assert_eq!(v.primary_label, label);
             assert!(!v.primary_enabled && v.prompt.is_empty() && v.request.is_none());
             let pressed = run(&s, CloudSheetAction::Press);
             assert_eq!(pressed.phase, CloudSheetPhase::Idle);
@@ -1321,7 +1229,7 @@ mod tests {
         let t = cloud_sheet_view(&i, &s).request.unwrap();
         assert_eq!(
             (t.auth.as_str(), t.budget_usd_month, t.check),
-            ("oidc", 400.0, true)
+            ("", 400.0, false)
         );
         assert_eq!(t.account_id, None);
         let done = cloud_sheet_reduce(

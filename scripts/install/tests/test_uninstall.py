@@ -7,6 +7,7 @@ refuses anything outside the sandbox. Nothing here touches the real home
 folder, /Applications, the real Keychain or a real service.
 """
 
+import contextlib
 import http.server
 import os
 import shlex
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -24,13 +26,13 @@ SCRIPT = HERE / "uninstall.sh"
 # Real utilities the script needs; everything else is a fake or absent.
 REAL_TOOLS = (
     "awk", "cat", "cmp", "curl", "cut", "dirname", "env", "grep", "head", "kill", "ls", "mkdir",
-    "mktemp", "printf", "readlink", "rmdir", "sed", "sort", "tr", "wc", "bash",
+    "mktemp", "od", "printf", "readlink", "rmdir", "sed", "sort", "tr", "wc", "bash",
 )
 
 FAKE_CUA = """#!/bin/sh
 printf 'cua[%s]: %s\\n' "${CUA_HOME:-}" "$*" >>"$FAKE_CALLS"
 case "$*" in
-"--version") echo "cua 1.2.3 (test)" ;;
+"--version") echo "cua 0.31.28 (test)" ;;
 "sandbox ls --local --no-size")
     if [ -f "$FAKE_SPACES" ]; then cat "$FAKE_SPACES"; else echo "No sandboxes found."; fi
     ;;
@@ -100,9 +102,12 @@ class Sandbox:
         # Records every sleep: the timeout watchdog must never park a long one.
         write_executable(self.bin / "sleep", "#!/bin/sh\nprintf 'sleep: %s\\n' \"$*\" >>\"$FAKE_CALLS\"\nexec " + shlex.quote(shutil.which("sleep")) + " \"$@\"\n")
         write_executable(self.bin / "id", '#!/bin/sh\nif [ "${1:-}" = -u ]; then echo "${FAKE_UID:-1000}"; fi\n')
-        write_executable(self.bin / "pgrep", "#!/bin/sh\nexit 1\n")
+        # No process is seen unless a test adds one: `sys/proc` is empty, lsof silent.
+        write_executable(self.bin / "lsof", "#!/bin/sh\nexit 1\n")
+        write_executable(self.bin / "ps", "#!/bin/sh\necho 'Mon Dec 28 10:00:00 2026'\n")
+        (self.root / "sys" / "proc").mkdir(parents=True)
         for name in (
-            "pkill", "launchctl", "systemctl", "security", "osascript", "defaults", "umount",
+            "pkill", "killall", "launchctl", "systemctl", "security", "osascript", "defaults", "umount",
             "diskutil", "pkgutil", "apt-get", "sudo", "secret-tool", "fusermount", "tccutil",
         ):
             self.fake_recording(name)
@@ -505,14 +510,19 @@ class UninstallMacTest(unittest.TestCase):
         installed_mac(box)
         running = box.root / "app-running"
         running.write_text("")
-        write_executable(box.bin / "pgrep", f'#!/bin/sh\n[ -f {shlex.quote(str(running))} ]\n')
+        app = box.home / "Applications/Cua Spaces.app/Contents/MacOS/CuaSpacesMac"
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        write_executable(box.bin / "lsof", f'#!/bin/sh\n[ -f {shlex.quote(str(running))} ] && '
+                         f'printf "%s\\n" p{child.pid} ftxt {shlex.quote("n" + str(app))}\n')
         write_executable(box.bin / "osascript", f'#!/bin/sh\nprintf "osascript: %s\\n" "$*" >>"$FAKE_CALLS"\nrm -f {shlex.quote(str(running))}\n')
         result = box.run("--yes", "--prefix", str(box.home))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         quit_at = box.index('osascript: -e tell application id "com.trycua.spaces.macos" to quit')
         self.assertGreaterEqual(quit_at, 0, box.call_log())
         self.assertLess(quit_at, box.index("daemon stop"))
-        self.assertEqual(box.index("pkill"), -1)
+        self.assertIsNone(child.poll(), "an app that quit when asked needs no signal")
 
     def test_nothing_is_deleted_without_asking_when_there_is_no_terminal(self):
         box = self.box()
@@ -545,6 +555,76 @@ class UninstallMacTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(box.exists(".local/bin/cua"))
         self.assertFalse(box.exists(".cua/config.toml"))
+
+    def test_standalone_cua_v1_is_preserved_and_not_invoked_for_teardown(self):
+        for ver in ("1.0.0-preview.1", "1.0.0"):
+            with self.subTest(version=ver):
+                box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Darwin")
+                v1_calls = box.root / "v1-calls.log"
+                v1_calls.write_text("")
+                v1_body = (
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >>{shlex.quote(str(v1_calls))}\n'
+                    f'if [ "${{1:-}}" = --version ]; then echo "cua {ver}"; exit 0; fi\n'
+                    "exit 0\n"
+                )
+                # Replace the default 0.x fake on PATH with standalone cua >= 1.0 as well.
+                write_executable(box.bin / "cua", v1_body)
+                cua_path = box.put(".local/bin/cua", v1_body, 0o755)
+                box.put(".cua/config.toml", "x\n")
+                box.put(".cua/host/config.json", "{}\n")
+                result = box.run("--yes")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(cua_path.exists())
+                self.assertEqual(cua_path.read_text(), v1_body)
+                self.assertFalse(box.exists(".cua/config.toml"))
+                self.assertFalse(box.exists(".cua/host"))
+                # Only --version probing is permitted; no Spaces teardown commands run.
+                invoked = [line for line in v1_calls.read_text().splitlines() if line]
+                self.assertTrue(all(line == "--version" for line in invoked), invoked)
+
+    def test_standalone_cua_v1_is_preserved_while_cua_spaces_is_used_and_removed(self):
+        box = self.box()
+        v1_calls = box.root / "v1-calls.log"
+        v1_calls.write_text("")
+        v1_body = (
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >>{shlex.quote(str(v1_calls))}\n'
+            'if [ "${1:-}" = --version ]; then echo "cua 1.0.0-preview.1"; exit 0; fi\n'
+            "exit 0\n"
+        )
+        write_executable(box.bin / "cua", v1_body)
+        cua_path = box.put(".local/bin/cua", v1_body, 0o755)
+        spaces_path = box.put(".local/bin/cua-spaces", FAKE_CUA, 0o755)
+        box.put(".cua/host/config.json", "{}\n")
+        result = box.run("--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(cua_path.exists())
+        self.assertEqual(cua_path.read_text(), v1_body)
+        self.assertFalse(spaces_path.exists())
+        self.assertGreaterEqual(box.index("host remove --force --uninstalling"), 0, box.call_log())
+        invoked = [line for line in v1_calls.read_text().splitlines() if line]
+        self.assertTrue(all(line == "--version" for line in invoked), invoked)
+
+    def test_cua_symlink_to_cua_spaces_is_removed_even_when_dangling(self):
+        # Live relative symlink `cua -> cua-spaces`.
+        box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Darwin")
+        spaces = box.put(".local/bin/cua-spaces", FAKE_CUA, 0o755)
+        link = box.home / ".local/bin/cua"
+        link.symlink_to("cua-spaces")
+        result = box.run("--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(link.is_symlink())
+        self.assertFalse(spaces.exists())
+
+        # Dangling relative symlink `cua -> cua-spaces` with nothing else installed.
+        box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Darwin")
+        (box.home / ".local/bin").mkdir(parents=True)
+        dangling = box.home / ".local/bin/cua"
+        dangling.symlink_to("cua-spaces")
+        result = box.run("--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(dangling.is_symlink())
 
     def test_the_path_line_stays_while_cua_driver_lives_in_the_same_folder(self):
         box = self.box()
@@ -719,6 +799,167 @@ class OtherToolsTest(unittest.TestCase):
         self.assertFalse(self.log.exists())
 
 
+class ProcessStopTest(unittest.TestCase):
+    """Only processes that run an installed program are stopped. The processes
+    here are real; the others name Cua's folders in their command line."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def spawn(self, *command, **kw):
+        child = subprocess.Popen([str(c) for c in command], stdout=subprocess.PIPE, **kw)
+        # Reaped as it exits, as launchd or init would: a zombie still answers `kill -0`.
+        reaper = threading.Thread(target=child.wait, daemon=True)
+        reaper.start()
+
+        def stop():
+            with contextlib.suppress(ProcessLookupError):
+                child.kill()
+            reaper.join(10)
+            child.stdout.close()
+
+        self.addCleanup(stop)
+        return child, reaper
+
+    def bystander(self, *arguments):
+        code = "import time; print('up', flush=True); time.sleep(120)"
+        child, _ = self.spawn(sys.executable, "-c", code, *arguments)
+        child.stdout.readline()
+        return child
+
+    def program(self, path):
+        """A real program at PATH that runs until it is stopped. Compiled, because
+        macOS kills a copy of a system program as soon as it starts."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        subprocess.run(["cc", "-x", "c", "-", "-o", str(path)], check=True, text=True,
+                       input="#include <unistd.h>\nint main(void) { sleep(120); return 0; }\n")
+        return path
+
+    def assert_stopped(self, spawned, message):
+        spawned[1].join(10)
+        self.assertFalse(spawned[1].is_alive(), message)
+
+    def finish(self, box, result, bystanders):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for child in bystanders:
+            self.assertIsNone(child.poll(), f"stopped an unrelated process: {child.args}")
+        self.assertEqual(box.index("pkill"), -1)
+        self.assertEqual(box.index("killall"), -1)
+
+    def keep_host_folder(self, box):
+        # `cua host remove` that could not finish: the driver and its folder are still there.
+        write_executable(box.home / ".local/bin/cua", FAKE_CUA.replace(' rm -rf "${CUA_HOME:-$HOME/.cua}/host" ;;', " exit 1 ;;"))
+        shutil.copy(box.home / ".local/bin/cua", box.bin / "cua")
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("cc"), "real lsof and ps on macOS, and a C compiler")
+    def test_macos_stops_the_installed_programs_and_nothing_that_mentions_them(self):
+        for shell in shells():
+            with self.subTest(shell=shell):
+                box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Darwin", shell=shell)
+                installed_mac(box)
+                self.keep_host_folder(box)
+                for tool, real in (("lsof", "/usr/sbin/lsof"), ("ps", "/bin/ps")):
+                    (box.bin / tool).unlink()
+                    (box.bin / tool).symlink_to(real)
+                # The app does not answer a request to quit; without osascript there is none to wait for.
+                (box.bin / "osascript").unlink()
+                driver = self.program(box.home / ".cua/host/bin/cua-spacesd")
+                app = self.program(box.home / "Applications/Cua Spaces.app/Contents/MacOS/CuaSpacesMac")
+                elsewhere = self.program(box.root / "elsewhere/Cua Spaces.app/Contents/MacOS/CuaSpacesMac")
+                running = [self.spawn(driver), self.spawn(app)]
+                bystanders = [
+                    self.bystander(str(driver.parent) + "/", str(driver)),
+                    self.bystander(str(app)),
+                    # Calls itself by the program's path.
+                    self.spawn(app, "120", executable="/bin/sleep")[0],
+                    self.spawn(elsewhere)[0],
+                ]
+                time.sleep(0.5)
+                for child in [spawned[0] for spawned in running] + bystanders:
+                    self.assertIsNone(child.poll(), f"not running before the uninstall: {child.args}")
+                result = box.run("--yes", "--prefix", str(box.home))
+                self.finish(box, result, bystanders)
+                self.assert_stopped(running[0], "the host driver still runs")
+                self.assert_stopped(running[1], "the app still runs")
+
+    def linux_box(self, shell="/bin/sh"):
+        box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Linux", shell=shell)
+        box.cli()
+        self.keep_host_folder(box)
+        box.put(".cua/host/config.json", "{}\n")
+        return box
+
+    def proc(self, box, pid, exe, environ="", started=4242):
+        """What Linux shows of a process: its program, start time and environment."""
+        entry = box.sys / "proc" / str(pid)
+        entry.mkdir()
+        (entry / "exe").symlink_to(exe)
+        (entry / "stat").write_text(f"{pid} (a (b) c) S 1 " + "0 " * 17 + f"{started} 0 0\n")
+        (entry / "environ").write_text(environ)
+
+    def test_linux_stops_the_installed_programs_and_nothing_that_mentions_them(self):
+        for shell in shells():
+            with self.subTest(shell=shell):
+                box = self.linux_box(shell)
+                driver = box.put(".cua/host/bin/cua-spacesd", "driver\n", 0o755)
+                appimage = box.home / ".local/bin/cua-spaces-app"
+                appimage.write_bytes(b"\x7fELF\x02\x01\x01\x00AI\x02rest")
+                deb = box.put_sys("opt/Cua Spaces/cua-spaces", "app\n", 0o755)
+                running = []
+                for exe, environ in (
+                    (driver, ""),
+                    (str(driver) + " (deleted)", ""),
+                    (deb, ""),
+                    ("/tmp/.mount_CuaXyz/cua-spaces", f"A=b\0APPIMAGE={appimage}\0C=d\0"),
+                ):
+                    running.append((exe, self.spawn("sleep", "120")))
+                    self.proc(box, running[-1][1][0].pid, exe, environ)
+                bystanders = []
+                for exe, environ in (
+                    ("/usr/bin/vim", f"APPIMAGE={appimage}\0"),
+                    (str(driver) + "-notes", ""),
+                    ("/tmp/.mount_Other/cua-spaces", "APPIMAGE=/opt/other/cua-spaces-app\0"),
+                    ("/tmp/.mount_Other/cua-spaces", ""),
+                ):
+                    bystanders.append(self.bystander(str(driver.parent) + "/", str(deb)))
+                    self.proc(box, bystanders[-1].pid, exe, environ)
+                result = box.run("--yes")
+                self.finish(box, result, bystanders)
+                for exe, spawned in running:
+                    self.assert_stopped(spawned, f"{exe} still runs")
+
+    def test_processes_that_cannot_be_identified_are_left_alone(self):
+        box = self.linux_box()
+        driver = box.put(".cua/host/bin/cua-spacesd", "driver\n", 0o755)
+        child = self.bystander(str(driver))
+        (box.sys / "proc").rmdir()
+        result = box.run("--yes")
+        self.finish(box, result, [child])
+        self.assertIn("cannot tell whether a program in", result.stderr)
+
+    def test_a_signal_needs_the_same_process_and_never_goes_to_a_group(self):
+        """signal_processes on its own, with a `kill` that only records."""
+        box = self.linux_box()
+        program = box.put("program", "x\n", 0o755)
+        for pid in (1, 4000000):
+            self.proc(box, pid, program)
+        functions = SCRIPT.read_text().removesuffix('main "$@"\n')
+        self.assertNotEqual(functions, SCRIPT.read_text())
+        script = box.root / "functions.sh"
+        script.write_text(functions + "\n".join((
+            'kill() { printf "%s\\n" "$*" >>"$FAKE_CALLS"; }',
+            "detect_platform",
+            f"signal_processes TERM '{chr(10).join(f'{line}|{program}' for line in ('1|4242', '0|4242', '-1|4242', '|4242', 'x|4242', '4000000|1', '4000000|'))}'",
+            f"signal_processes TERM '4000000|4242|{program}-other'",
+            f"signal_processes TERM '4000000|4242|{program}'",
+        )) + "\n")
+        result = subprocess.run([box.shell, str(script)], env=box.env, text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(box.call_log(), ["-s TERM 4000000"])
+
+
 class UninstallLinuxTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -726,9 +967,10 @@ class UninstallLinuxTest(unittest.TestCase):
 
     def installed(self, box):
         box.cli()
-        box.put(".local/bin/cua-spaces", "appimage\n", 0o755)
-        box.put(".local/share/applications/cua-spaces.desktop", "[Desktop Entry]\nName=Cua Spaces\nExec=cua-spaces\n")
-        box.put(".config/autostart/cua-spaces.desktop", "[Desktop Entry]\nName=Cua Spaces\nExec=cua-spaces --hidden\n")
+        box.put(".local/bin/cua-spaces", FAKE_CUA, 0o755)
+        box.put(".local/bin/cua-spaces-app", "appimage\n", 0o755)
+        box.put(".local/share/applications/cua-spaces.desktop", "[Desktop Entry]\nName=Cua Spaces\nExec=cua-spaces-app\n")
+        box.put(".config/autostart/cua-spaces.desktop", "[Desktop Entry]\nName=Cua Spaces\nExec=cua-spaces-app --hidden\n")
         box.put(".config/autostart/other.desktop", "[Desktop Entry]\nName=Other\nExec=other\n")
         box.put(".config/systemd/user/cua-spacesd-host.service", "[Unit]\n")
         box.put(".config/Cua Spaces/settings.json", "{}\n")
@@ -745,7 +987,8 @@ class UninstallLinuxTest(unittest.TestCase):
                 self.installed(box)
                 result = box.run("--yes", "--prefix", str(box.home / "nowhere"))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                for gone in (".local/bin/cua", ".local/bin/cua-spaces", ".local/share/applications/cua-spaces.desktop",
+                for gone in (".local/bin/cua", ".local/bin/cua-spaces", ".local/bin/cua-spaces-app",
+                             ".local/share/applications/cua-spaces.desktop",
                              ".config/autostart/cua-spaces.desktop", ".config/systemd/user/cua-spacesd-host.service",
                              ".config/Cua Spaces", ".local/share/cua-spaces", ".cua/host", ".cua/credentials.json"):
                     self.assertFalse(box.exists(gone), gone)
@@ -754,6 +997,78 @@ class UninstallLinuxTest(unittest.TestCase):
                 self.assertEqual((box.home / ".bashrc").read_text(), "")
                 self.assertGreaterEqual(box.index("systemctl: --user disable --now cua-spacesd-host"), 0)
                 self.assertGreaterEqual(box.index("host remove --force --uninstalling"), 0)
+
+    def test_removes_legacy_appimage_at_cua_spaces(self):
+        box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Linux")
+        legacy = box.home / ".local/bin/cua-spaces"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_bytes(b"\x7fELF\x02\x01\x01\x00AI\x02payload")
+        legacy.chmod(0o755)
+        result = box.run("--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Cua Spaces app:", result.stdout)
+        self.assertNotIn("cua CLI:", result.stdout)
+        self.assertFalse(legacy.exists())
+
+    def test_unrelated_cua_spaces_is_not_executed_by_app_check_or_deleted(self):
+        # Executable unrelated script: is_linux_app_bin must neither execute nor
+        # match it, and uninstall.sh must leave it untouched without running teardown.
+        box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Linux")
+        marker = box.root / "executed.marker"
+        calls = box.root / "unrelated.calls"
+        script_body = (
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >>{shlex.quote(str(calls))}\n'
+            f'if [ "${{1:-}}" != --version ]; then : >{shlex.quote(str(marker))}; fi\n'
+            'echo "unrelated-tool 2.0"\n'
+        )
+        unrelated = box.put(".local/bin/cua-spaces", script_body, 0o755)
+        # Verify is_linux_app_bin directly does not invoke the script at all.
+        helper = box.root / "check_app_bin.sh"
+        src = SCRIPT.read_text(encoding="utf-8")
+        lines = src.splitlines()
+        extracted = []
+        for fn in ("has()", "is_appimage()", "is_linux_app_bin()"):
+            start = next(i for i, line in enumerate(lines) if line.startswith(fn))
+            if "}" in lines[start]:
+                extracted.append(lines[start])
+                continue
+            end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+            extracted.extend(lines[start:end + 1])
+        helper.write_text("\n".join(extracted) + "\n", encoding="utf-8")
+        probe = subprocess.run(
+            ["/bin/sh", "-c", f'. {shlex.quote(str(helper))}; is_linux_app_bin {shlex.quote(str(unrelated))}'],
+            env=box.env, text=True, capture_output=True, check=False,
+        )
+        self.assertNotEqual(probe.returncode, 0)
+        self.assertFalse(calls.exists(), "is_linux_app_bin must not execute cua-spaces")
+
+        box.put(".cua/config.toml", "x\n")
+        result = box.run("--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(unrelated.read_text(), script_body)
+        self.assertFalse(marker.exists())
+        self.assertNotIn("Cua Spaces app:", result.stdout)
+        self.assertFalse(box.exists(".cua/config.toml"))
+
+        # Broken symlink and non-executable file at ~/.local/bin/cua-spaces are
+        # neither executed nor deleted.
+        for kind in ("broken_symlink", "non_executable"):
+            with self.subTest(kind=kind):
+                box2 = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Linux")
+                target = box2.home / ".local/bin/cua-spaces"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "broken_symlink":
+                    target.symlink_to("/nonexistent/unrelated-tool")
+                else:
+                    target.write_text("#!/bin/sh\nexit 0\n")
+                    target.chmod(0o644)
+                box2.put(".cua/config.toml", "x\n")
+                res = box2.run("--yes")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertTrue(box2.exists(".local/bin/cua-spaces"))
+                self.assertNotIn("Cua Spaces app:", res.stdout)
 
     def test_the_deb_is_removed_with_apt_as_root(self):
         box = Sandbox(self.tmp.name, "Linux")

@@ -11019,8 +11019,8 @@ export type AppApproveSheetState = {
      */
     error?: string,
     /**
-     * The last code the relay saw expired: offers approving the waiting
-     * device of this name by id instead (see [`code_expired_fallback`]).
+     * The last code the relay saw expired: offers approving this
+     * waiting device by id instead (see [`code_expired_fallback`]).
      * Typing a new code clears it.
      */
     codeExpired: boolean
@@ -12236,7 +12236,7 @@ export type AppMachinePageRow = {
      */
     os: string,
     /**
-     * `local` (this machine) or `relay`.
+     * `local` (this machine), `relay`, or `direct`.
      */
     via: string,
     /**

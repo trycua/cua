@@ -10,11 +10,11 @@
 //! an idle Mac (no one touching the keyboard or mouse) hits this as soon as
 //! the idle timer fires.
 //!
-//! Each tool call holds an IOKit `PreventUserIdleDisplaySleep` assertion (the
-//! one `caffeinate -d` and video players take) until no tool has run for the
-//! idle window. It only stops the *idle* timer: it never wakes a sleeping
-//! display, dismisses the screen saver, or gets past a lock or password, and
-//! the user can still sleep or lock the Mac by hand.
+//! Tool activity holds an IOKit `PreventUserIdleDisplaySleep` assertion (the
+//! one `caffeinate -d` and video players take) for the idle window. Passive
+//! permission checks do not renew it. It only stops the *idle* timer: it never
+//! wakes a sleeping display, dismisses the screen saver, or gets past a lock
+//! or password, and the user can still sleep or lock the Mac by hand.
 //!
 //! The idle display-sleep path dims the display first, and loginwindow can
 //! lock on that dim (`kLWLockFromDisplayDim`) without the screen saver ever
@@ -26,12 +26,24 @@
 //!
 //! `CUA_DRIVER_KEEP_DISPLAY_AWAKE` sets the idle window in seconds (default
 //! 600); `0`, `off` or `false` turns the guard off.
+//!
+//! A display that is already off stays off under the guard, and while it is
+//! off WindowServer lists no active display, so a display capture has nothing
+//! to read (`captureImage(in:)` then completes with neither an image nor an
+//! error, which the `screencapturekit` Swift bridge traps on). [`wake_for_capture`]
+//! declares user activity to turn the display on before such a capture, and
+//! refuses with [`DisplayAsleep`] when it stays off. A display that comes on
+//! shows the login shield first: on an unlocked Mac the capture waits for it to
+//! drop, on a locked one it captures the lock screen.
 
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use core_foundation::base::TCFType;
 use core_foundation::string::{CFString, CFStringRef};
+use core_graphics::display::CGDisplay;
+use cua_driver_core::tool_activity::IdleHold;
+
+use crate::events::AxWait;
 
 /// Environment variable that tunes or disables the guard.
 pub const KEEP_DISPLAY_AWAKE_ENV: &str = "CUA_DRIVER_KEEP_DISPLAY_AWAKE";
@@ -39,10 +51,20 @@ pub const KEEP_DISPLAY_AWAKE_ENV: &str = "CUA_DRIVER_KEEP_DISPLAY_AWAKE";
 /// How long the display stays awake after the last tool call by default.
 pub const DEFAULT_IDLE_WINDOW: Duration = Duration::from_secs(600);
 
+/// Refusal code of a display capture while the display stays off.
+pub const DISPLAY_ASLEEP: &str = "display_asleep";
+
+const WAKE_WAIT: Duration = Duration::from_secs(3);
+const SHIELD_WAIT: Duration = Duration::from_millis(1500);
+/// The compositor fades the shield out after the session reads unlocked. Nothing
+/// reports the end of that fade.
+const SHIELD_FADE: Duration = Duration::from_millis(500);
+
 type IOPMAssertionID = u32;
 type IOReturn = i32;
 const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
 const K_IO_RETURN_SUCCESS: IOReturn = 0;
+const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
 
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {
@@ -52,7 +74,83 @@ extern "C" {
         assertion_name: CFStringRef,
         assertion_id: *mut IOPMAssertionID,
     ) -> IOReturn;
+    fn IOPMAssertionDeclareUserActivity(
+        assertion_name: CFStringRef,
+        user_type: u32,
+        assertion_id: *mut IOPMAssertionID,
+    ) -> IOReturn;
     fn IOPMAssertionRelease(assertion_id: IOPMAssertionID) -> IOReturn;
+}
+
+/// The main display stayed off, so there is nothing to capture.
+#[derive(Debug)]
+pub struct DisplayAsleep;
+
+impl std::fmt::Display for DisplayAsleep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{DISPLAY_ASLEEP}: the display is off and did not turn on within {} s, so \
+             there is no screen to capture; wake the Mac, then retry",
+            WAKE_WAIT.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for DisplayAsleep {}
+
+/// Turn the display on for a display capture when it is off.
+///
+/// Costs two WindowServer reads when the display is on. When it is off this
+/// declares local user activity, as a key press would, waits up to
+/// [`WAKE_WAIT`] for an active display, then up to [`SHIELD_WAIT`] for an
+/// unlocked session to drop the login shield and [`SHIELD_FADE`] for the
+/// desktop to fade in.
+pub fn wake_for_capture() -> Result<(), DisplayAsleep> {
+    if !display_off() {
+        return Ok(());
+    }
+    // The screen and session notifications wake both waits.
+    crate::session::install_screen_lock_observer();
+    let wait = AxWait::for_displays();
+    declare_user_activity();
+    if wait
+        .until(WAKE_WAIT, |_| (!display_off()).then_some(()))
+        .is_none()
+    {
+        return Err(DisplayAsleep);
+    }
+    if wait
+        .until(SHIELD_WAIT, |_| {
+            (!crate::session::screen_locked_fresh()).then_some(())
+        })
+        .is_some()
+    {
+        std::thread::sleep(SHIELD_FADE);
+    }
+    Ok(())
+}
+
+fn display_off() -> bool {
+    !CGDisplay::active_display_count().is_ok_and(|count| count > 0) || CGDisplay::main().is_asleep()
+}
+
+fn declare_user_activity() {
+    let name = CFString::from_static_string("Cua Driver: capture the display");
+    let mut id: IOPMAssertionID = 0;
+    let status = unsafe {
+        IOPMAssertionDeclareUserActivity(
+            name.as_concrete_TypeRef(),
+            K_IOPM_USER_ACTIVE_LOCAL,
+            &mut id,
+        )
+    };
+    if status == K_IO_RETURN_SUCCESS {
+        tracing::debug!("declared user activity to wake the display");
+        unsafe { IOPMAssertionRelease(id) };
+    } else {
+        tracing::warn!("could not wake the display: IOPMAssertionDeclareUserActivity {status}");
+    }
 }
 
 /// Parse the env value into the idle window, or `None` when disabled.
@@ -76,12 +174,7 @@ pub fn idle_window_from_env(value: Option<&str>) -> Option<Duration> {
     }
 }
 
-struct Guard {
-    assertion: IOPMAssertionID,
-    last_activity: Instant,
-}
-
-static GUARD: Mutex<Option<Guard>> = Mutex::new(None);
+static ASSERTION: IdleHold<IOPMAssertionID> = IdleHold::new();
 
 /// Register the guard as the registry's tool-activity hook, unless the env
 /// turns it off. Safe to call more than once.
@@ -96,64 +189,17 @@ pub fn install() {
 
 /// Hold the assertion now and keep it until `idle` passes with no activity.
 pub fn note_activity(idle: Duration) {
-    let mut guard = GUARD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(held) = guard.as_mut() {
-        held.last_activity = Instant::now();
-        return;
-    }
-    let Some(assertion) = create_assertion() else {
-        return;
-    };
-    *guard = Some(Guard {
-        assertion,
-        last_activity: Instant::now(),
-    });
-    drop(guard);
-    let spawned = std::thread::Builder::new()
-        .name("cua-display-awake".into())
-        .spawn(move || release_when_idle(idle));
-    if spawned.is_err() {
-        release_now();
-    }
+    ASSERTION.note(
+        idle,
+        "cua-display-awake",
+        create_assertion,
+        release_assertion,
+    );
 }
 
-fn release_when_idle(idle: Duration) {
-    loop {
-        let wait = {
-            let guard = GUARD
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(held) = guard.as_ref() else {
-                return;
-            };
-            remaining(held.last_activity.elapsed(), idle)
-        };
-        match wait {
-            Some(wait) => std::thread::sleep(wait),
-            None => {
-                release_now();
-                return;
-            }
-        }
-    }
-}
-
-/// Time left before release, or `None` once the idle window has passed.
-fn remaining(elapsed: Duration, idle: Duration) -> Option<Duration> {
-    idle.checked_sub(elapsed).filter(|left| !left.is_zero())
-}
-
-fn release_now() {
-    let held = GUARD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
-    if let Some(held) = held {
-        unsafe { IOPMAssertionRelease(held.assertion) };
-        tracing::debug!("display-awake guard released");
-    }
+fn release_assertion(assertion: IOPMAssertionID) {
+    unsafe { IOPMAssertionRelease(assertion) };
+    tracing::debug!("display-awake guard released");
 }
 
 fn create_assertion() -> Option<IOPMAssertionID> {
@@ -201,17 +247,6 @@ mod tests {
             idle_window_from_env(Some("soon")),
             Some(DEFAULT_IDLE_WINDOW)
         );
-    }
-
-    #[test]
-    fn release_waits_for_the_full_idle_window() {
-        let idle = Duration::from_secs(600);
-        assert_eq!(
-            remaining(Duration::from_secs(100), idle),
-            Some(Duration::from_secs(500))
-        );
-        assert_eq!(remaining(idle, idle), None);
-        assert_eq!(remaining(Duration::from_secs(700), idle), None);
     }
 
     /// Holding and releasing the real assertion works and leaves nothing

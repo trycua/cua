@@ -31,6 +31,15 @@ on:
       mem:
         type: string
         default: "4G"
+      spacesd_source:
+        description: "cua-spacesd source for the windows image"
+        type: choice
+        options: [local, release]
+        default: local
+      spacesd_version:
+        description: "Release version when spacesd_source=release"
+        type: string
+        default: latest
   # cd-images-spacesd-release.yml (stage=publish) on every cua-spacesd release.
   workflow_call:
     inputs:
@@ -43,6 +52,12 @@ on:
       mem:
         type: string
         default: "4G"
+      spacesd_source:
+        type: string
+        default: local
+      spacesd_version:
+        type: string
+        default: latest
 
 permissions:
   contents: read
@@ -55,21 +70,72 @@ env:
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_TIMEOUT: "120"
   CARGO_HTTP_MULTIPLEXING: "false"
-  CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "4"
-  CARGO_PROFILE_RELEASE_DEBUG: "0"
   STAGE: ${{ inputs.stage || 'probe' }}
   BASE: ${{ inputs.base || 'ghcr.io/trycua/windows@sha256:a2966dac6c68a60f67addcc2c23db40ca1048a37616b1d6d39abc25dab9ce1f4' }}
   MEM: ${{ inputs.mem || '4G' }}
 
 jobs:
+  meta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      spacesd_source: ${{ steps.meta.outputs.spacesd_source }}
+      spacesd_version: ${{ steps.meta.outputs.spacesd_version }}
+    steps:
+      - id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_STAGE: ${{ inputs.stage }}
+          INPUT_SOURCE: ${{ inputs.spacesd_source }}
+          INPUT_VERSION: ${{ inputs.spacesd_version }}
+        run: |
+          set -euo pipefail
+          stage="${INPUT_STAGE:-probe}"
+          case "$stage" in
+            probe|build|publish) ;;
+            *) echo "::error::unknown stage: $stage (want probe, build or publish)"; exit 1 ;;
+          esac
+          source="${INPUT_SOURCE:-local}"
+          case "$source" in
+            local|release) ;;
+            *) echo "::error::unknown spacesd_source: $source (want local or release)"; exit 1 ;;
+          esac
+          version="${INPUT_VERSION:-latest}"
+          version="${version#cua-spacesd-v}"; version="${version#v}"
+          if [ "$stage" != probe ] && [ "$source" = release ]; then
+            if [ "$version" = latest ]; then
+              version="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq '[.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("cua-spacesd-v")))][0].tag_name // ""')"
+              version="${version#cua-spacesd-v}"
+              [ -n "$version" ] || { echo "::error::no published cua-spacesd-v* release"; exit 1; }
+            fi
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $version"; exit 1; }
+            state="$(gh release view "cua-spacesd-v$version" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease -q '.isDraft or .isPrerelease')"
+            [ "$state" = false ] || { echo "::error::cua-spacesd-v$version is not a published release"; exit 1; }
+            assets="$(gh release view "cua-spacesd-v$version" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            for asset in cua-spacesd-x86_64-pc-windows-msvc.exe cua-spacesd-x86_64-pc-windows-msvc.exe.sha256; do
+              grep -qx "$asset" <<<"$assets" \
+                || { echo "::error::cua-spacesd-v$version has no $asset"; exit 1; }
+            done
+          fi
+          {
+            echo "spacesd_source=$source"
+            echo "spacesd_version=$version"
+          } | tee -a "$GITHUB_OUTPUT"
+
   bins:
+    needs: meta
     if: (inputs.stage || 'probe') != 'probe'
     runs-on: windows-latest
     timeout-minutes: 90
     env:
       TARGET: x86_64-pc-windows-msvc
+      SPACESD_SOURCE: ${{ needs.meta.outputs.spacesd_source }}
+      SPACESD_VERSION: ${{ needs.meta.outputs.spacesd_version }}
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "4"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
       # The runner's CMake 4 refuses audiopus_sys's bundled Opus
       # (cmake_minimum_required < 3.5) without this.
@@ -80,24 +146,75 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Install protoc
+        if: env.SPACESD_SOURCE == 'local'
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - if: env.SPACESD_SOURCE == 'local'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: x86_64-pc-windows-msvc
-      - uses: ./.github/actions/rust-cache
+      - if: env.SPACESD_SOURCE == 'local'
+        uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-spacesd -> target"
           shared-key: libs-cua-spacesd-release
       - name: Build cua-spacesd.exe
+        if: env.SPACESD_SOURCE == 'local'
         working-directory: libs/cua-spacesd
         run: cargo build --locked --release --target "$TARGET" -p cua-spacesd --bin cua-spacesd
+      - name: Download released cua-spacesd.exe
+        if: env.SPACESD_SOURCE == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=.github/scripts/retry.sh
+          . "$GITHUB_WORKSPACE/.github/scripts/retry.sh"
+          mkdir -p dist
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          dl_dir="$tmp"
+          if command -v cygpath >/dev/null 2>&1; then dl_dir="$(cygpath -m "$tmp")"; fi
+          tag="cua-spacesd-v$SPACESD_VERSION"
+          asset="cua-spacesd-x86_64-pc-windows-msvc.exe"
+          retry gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$dl_dir" \
+            -p "$asset" -p "$asset.sha256" --clobber
+          want="$(tr -d '\r' <"$tmp/$asset.sha256" | awk -v f="$asset" 'NF == 2 && ($2 == f || $2 == "*" f) { print $1; count++ } END { if (count != 1) exit 1 }')"
+          got="$(cd "$tmp" && sha256sum -b "$asset" | awk '{print $1}')"
+          [ -n "$want" ] && [ "$want" = "$got" ] || {
+            echo "::error::sha256 mismatch for $asset: expected ${want:-empty}, got $got"
+            exit 1
+          }
+          cp "$tmp/$asset" dist/cua-spacesd.exe
+      - name: Verify Authenticode signature
+        if: env.SPACESD_SOURCE == 'release' && github.repository == 'trycua/cua'
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath "dist/cua-spacesd.exe" -ErrorAction Stop
+          $sig | Format-List Status, StatusMessage, SignerCertificate
+          if ($sig.Status -ne 'Valid') { throw "invalid Authenticode signature: $($sig.StatusMessage)" }
+          $cn = if ($sig.SignerCertificate) {
+            $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+          }
+          if ($cn -cne 'Cua AI, Inc.') {
+            throw "unexpected Authenticode signer: $($sig.SignerCertificate.Subject)"
+          }
       - name: Stage
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp "libs/cua-spacesd/target/$TARGET/release/cua-spacesd.exe" dist/
+          if [ "$SPACESD_SOURCE" = local ]; then
+            cp "libs/cua-spacesd/target/$TARGET/release/cua-spacesd.exe" dist/
+          fi
           ./dist/cua-spacesd.exe build-info >dist/cua-spacesd-build-info.json
           cat dist/cua-spacesd-build-info.json
+          if [ "$SPACESD_SOURCE" = release ]; then
+            got="$(pwsh -NoProfile -Command '(Get-Content dist/cua-spacesd-build-info.json -Raw | ConvertFrom-Json).version' | tr -d '\r')"
+            [ "$got" = "$SPACESD_VERSION" ] || {
+              echo "::error::cua-spacesd release $SPACESD_VERSION reported version $got"
+              exit 1
+            }
+          fi
       # Informational: the same doctor and fixtures on the hosted Windows
       # runner (a Hyper-V VM with a desktop session), minutes before the image
       # boots. The gate is the strict doctor in the image job.
@@ -134,6 +251,7 @@ jobs:
           retention-days: 7
 
   cli:
+    needs: meta
     if: (inputs.stage || 'probe') != 'probe'
     runs-on: ubuntu-24.04
     steps:
@@ -143,13 +261,18 @@ jobs:
         with:
           packages: >-
             protobuf-compiler libprotobuf-dev
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
+          # The Linux and Omarchy image jobs build this same Linux CLI.
+          shared-key: libs-cua-image-cli
+          save-if: "false"
       - name: Build the cua CLI
         working-directory: libs/cua
-        run: cargo build --release --locked -p cua-cli --features byoc
+        run: cargo build --release --locked -p cua-cli --features byoc --jobs 4 --color always --config profile.release.debug=0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cua-cli-linux-amd64
@@ -161,8 +284,8 @@ jobs:
   # command runs locally on a KVM host:
   #   cua images release libs/images/windows-2022 --var bin=DIR [--publish --promote]
   image:
-    needs: [bins, cli]
-    if: ${{ !cancelled() && needs.bins.result != 'failure' && needs.cli.result != 'failure' }}
+    needs: [meta, bins, cli]
+    if: ${{ !cancelled() && needs.meta.result == 'success' && ((inputs.stage || 'probe') == 'probe' || (needs.bins.result == 'success' && needs.cli.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     permissions:
@@ -179,7 +302,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-utils qemu-system-x86 ovmf
           "$GITHUB_WORKSPACE/scripts/images/enable-kvm.sh" --require
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
           go install oras.land/oras/cmd/oras@v1.3.0
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
@@ -187,6 +310,7 @@ jobs:
           sudo docker image prune -af >/dev/null 2>&1 || true
           df -h /
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: env.STAGE != 'probe'
         with:
           name: cua-cli-linux-amd64
           path: ${{ runner.temp }}/cli
@@ -266,7 +390,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-utils qemu-system-x86 ovmf
           "$GITHUB_WORKSPACE/scripts/images/enable-kvm.sh" --require
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -309,7 +433,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Install crane and oras
         run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install oras.land/oras/cmd/oras@v1.3.0
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

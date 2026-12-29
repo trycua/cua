@@ -13,7 +13,10 @@ use base64::Engine as _;
 use tokio::sync::mpsc;
 
 use crate::error::{Result, VmmError};
-use crate::exec::{ExecChunk, ExecOutput, ExecRequest, GuestExec, shell_quote};
+use crate::exec::{
+    ExecChunk, ExecOutput, ExecRequest, GuestExec, MAX_COLLECTED_OUTPUT, collect_output,
+    shell_quote,
+};
 
 /// [`GuestExec`] over `lume ssh`. Stdin is not supported (`lume ssh` does
 /// not forward it).
@@ -92,8 +95,56 @@ struct Deframer {
     marker: Vec<u8>,
     /// Bytes not yet forwarded because they may start the marker.
     held: Vec<u8>,
-    /// Everything after the marker, once seen.
-    trailer: Option<Vec<u8>>,
+    /// What follows the marker, once seen.
+    trailer: Option<Trailer>,
+}
+
+/// The exit code and stderr after the marker, decoded as they arrive: stderr
+/// can be as large as the guest likes.
+#[derive(Default)]
+struct Trailer {
+    /// The exit code's text, up to its closing `\x1e`.
+    code: Vec<u8>,
+    code_ended: bool,
+    /// Base64 that does not make a whole group of four yet.
+    group: Vec<u8>,
+    /// Padding or something that is not base64 came: nothing follows.
+    ended: bool,
+    /// Decoded stderr nobody took yet.
+    stderr: Vec<u8>,
+}
+
+impl Trailer {
+    /// The longest text that can be an exit code.
+    const MAX_CODE: usize = 32;
+
+    fn feed(&mut self, mut data: &[u8]) {
+        if !self.code_ended {
+            let end = data.iter().position(|b| *b == 0x1e);
+            let code = &data[..end.unwrap_or(data.len())];
+            let room = Self::MAX_CODE.saturating_sub(self.code.len());
+            self.code.extend_from_slice(&code[..code.len().min(room)]);
+            let Some(end) = end else { return };
+            self.code_ended = true;
+            data = &data[end + 1..];
+        }
+        if self.ended || self.code().is_none() {
+            return;
+        }
+        self.group
+            .extend(data.iter().filter(|b| !b.is_ascii_whitespace()));
+        let rest = self.group.split_off(self.group.len() / 4 * 4);
+        let whole = std::mem::replace(&mut self.group, rest);
+        self.ended = whole.last() == Some(&b'=');
+        match base64::engine::general_purpose::STANDARD.decode(whole) {
+            Ok(bytes) => self.stderr.extend(bytes),
+            Err(_) => self.ended = true,
+        }
+    }
+
+    fn code(&self) -> Option<i64> {
+        std::str::from_utf8(&self.code).ok()?.trim().parse().ok()
+    }
 }
 
 impl Deframer {
@@ -111,14 +162,14 @@ impl Deframer {
     /// Feeds stdout bytes; returns what can be forwarded now.
     fn feed(&mut self, data: &[u8]) -> Vec<u8> {
         if let Some(t) = self.trailer.as_mut() {
-            t.extend_from_slice(data);
+            t.feed(data);
             return Vec::new();
         }
         self.held.extend_from_slice(data);
         if let Some(at) = find(&self.held, &self.marker) {
-            let trailer = self.held.split_off(at + self.marker.len());
+            let after = self.held.split_off(at + self.marker.len());
             self.held.truncate(at);
-            self.trailer = Some(trailer);
+            self.trailer.insert(Trailer::default()).feed(&after);
             return std::mem::take(&mut self.held);
         }
         // Keep the longest suffix that is a prefix of the marker.
@@ -130,22 +181,19 @@ impl Deframer {
         std::mem::replace(&mut self.held, rest)
     }
 
-    /// At EOF: the unforwarded stdout, and the parsed trailer
-    /// (exit code, stderr) when the marker was seen.
+    /// The command's stderr that arrived since the last call.
+    fn take_stderr(&mut self) -> Vec<u8> {
+        self.trailer
+            .as_mut()
+            .map(|t| std::mem::take(&mut t.stderr))
+            .unwrap_or_default()
+    }
+
+    /// At EOF: the unforwarded stdout, and the exit code with the stderr
+    /// nobody took, when the marker was seen.
     fn finish(self) -> (Vec<u8>, Option<(i64, Vec<u8>)>) {
-        let Some(trailer) = self.trailer else {
-            return (self.held, None);
-        };
-        let text = String::from_utf8_lossy(&trailer);
-        let (code, b64) = text.split_once('\u{1e}').unwrap_or((&text, ""));
-        let Ok(code) = code.trim().parse::<i64>() else {
-            return (self.held, None);
-        };
-        let clean: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        let stderr = base64::engine::general_purpose::STANDARD
-            .decode(clean)
-            .unwrap_or_default();
-        (self.held, Some((code, stderr)))
+        let trailer = self.trailer.and_then(|t| Some((t.code()?, t.stderr)));
+        (self.held, trailer)
     }
 }
 
@@ -156,21 +204,14 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 #[async_trait]
 impl GuestExec for LumeSshExec {
     async fn exec(&self, req: ExecRequest) -> Result<ExecOutput> {
-        let (tx, mut rx) = mpsc::channel(64);
-        let run = self.exec_streaming(req, tx);
-        let collect = async {
-            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-            while let Some(c) = rx.recv().await {
-                match c {
-                    ExecChunk::Stdout(b) => stdout.extend(b),
-                    ExecChunk::Stderr(b) => stderr.extend(b),
-                }
-            }
-            (stdout, stderr)
-        };
-        let (code, (stdout, stderr)) = tokio::join!(run, collect);
+        let (tx, rx) = mpsc::channel(16);
+        // Too much output ends the command: its future is dropped.
+        let (exit_code, (stdout, stderr)) = tokio::try_join!(
+            self.exec_streaming(req, tx),
+            collect_output(rx, MAX_COLLECTED_OUTPUT)
+        )?;
         Ok(ExecOutput {
-            exit_code: code?,
+            exit_code,
             stdout,
             stderr,
         })
@@ -190,30 +231,36 @@ impl GuestExec for LumeSshExec {
             .cloned()
             .chain(self.argv(&req, &nonce))
             .collect();
-        let (raw_tx, mut raw_rx) = mpsc::channel::<ExecChunk>(64);
-        let program = self.program.clone();
-        let timeout = req.timeout;
-        let run = tokio::spawn(async move {
-            crate::exec::run_streaming(&program, &argv, None, timeout, raw_tx).await
-        });
-        let mut de = Deframer::new(&nonce);
-        while let Some(chunk) = raw_rx.recv().await {
-            match chunk {
-                ExecChunk::Stdout(b) => {
-                    let out = de.feed(&b);
-                    if !out.is_empty() && sink.send(ExecChunk::Stdout(out)).await.is_err() {
-                        break;
+        let (raw_tx, raw_rx) = mpsc::channel::<ExecChunk>(16);
+        // In this task: a caller that gives up drops, and so ends, `lume ssh`.
+        let run = crate::exec::run_streaming(&self.program, &argv, None, req.timeout, raw_tx);
+        // Owns `raw_rx`: once the caller takes no more output, the command's
+        // is discarded instead of blocking it.
+        let forward = async {
+            let mut raw_rx = raw_rx;
+            let mut de = Deframer::new(&nonce);
+            while let Some(chunk) = raw_rx.recv().await {
+                let (out, err) = match chunk {
+                    ExecChunk::Stdout(b) => {
+                        let out = de.feed(&b);
+                        (out, de.take_stderr())
+                    }
+                    // lume's own diagnostics (connection failures).
+                    ExecChunk::Stderr(b) => (Vec::new(), b),
+                };
+                for (bytes, wrap) in [
+                    (out, ExecChunk::Stdout as fn(Vec<u8>) -> ExecChunk),
+                    (err, ExecChunk::Stderr),
+                ] {
+                    if !bytes.is_empty() && sink.send(wrap(bytes)).await.is_err() {
+                        return de;
                     }
                 }
-                // lume's own diagnostics (connection failures).
-                ExecChunk::Stderr(b) => {
-                    let _ = sink.send(ExecChunk::Stderr(b)).await;
-                }
             }
-        }
-        let code = run
-            .await
-            .map_err(|e| VmmError::Other(format!("lume ssh: {e}")))??;
+            de
+        };
+        let (code, de) = tokio::join!(run, forward);
+        let code = code?;
         let (rest, trailer) = de.finish();
         if !rest.is_empty() {
             let _ = sink.send(ExecChunk::Stdout(rest)).await;
@@ -307,6 +354,88 @@ mod tests {
         assert_eq!(out.exit_code, 4);
         assert_eq!(out.stdout_str(), "out\n");
         assert_eq!(out.stderr_str(), "it's set\n");
+    }
+
+    #[test]
+    fn stderr_is_decoded_as_it_arrives() {
+        let mut de = Deframer::new("n1");
+        assert_eq!(de.feed(b"out\x1eCUA-EXEC-n1\x1e7\x1eZXJ"), b"out");
+        assert_eq!(de.take_stderr(), b"");
+        assert_eq!(de.feed(b"yb3\nI"), b"");
+        assert_eq!(de.take_stderr(), b"err");
+        de.feed(b"=\n\n");
+        assert_eq!(de.finish(), (vec![], Some((7, b"or".to_vec()))));
+    }
+
+    /// A guest that prints without end must not fill the host's memory, on
+    /// either stream.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collected_output_has_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = LumeSshExec::new(fake_lume(dir.path()), "cua-e2e-vm");
+        for to in ["", " >&2"] {
+            let req = ExecRequest::sh(format!("head -c 70000000 /dev/zero{to}"))
+                .timeout(Duration::from_secs(120));
+            let err = e.exec(req).await.expect_err("more than the limit");
+            assert!(err.to_string().contains("too large"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_caller_that_gives_up_ends_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let lume = dir.path().join("lume");
+        std::fs::write(
+            &lume,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lume, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = LumeSshExec::new(lume.display().to_string(), "vm");
+        let exec = e.exec(ExecRequest::sh("true"));
+        let pid = async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let pid = tokio::select! {
+            r = exec => panic!("ended by itself: {r:?}"),
+            pid = pid => pid,
+        };
+        for _ in 0..250 {
+            if !crate::host::pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("`lume ssh` outlived its caller");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_nobody_takes_does_not_block_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = LumeSshExec::new(fake_lume(dir.path()), "cua-e2e-vm");
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let run = e.exec_streaming(ExecRequest::sh("head -c 20000000 /dev/zero"), tx);
+        tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("the command ends")
+            .unwrap();
     }
 
     /// Opens the FIFO for writing without blocking: with no reader yet the

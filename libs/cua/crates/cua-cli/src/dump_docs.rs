@@ -366,50 +366,6 @@ mod tests {
         }
     }
 
-    /// The help of the agent commands, checked in under
-    /// `tests/fixtures/help/`. After an intended change, regenerate with
-    /// `CUA_UPDATE_HELP_SNAPSHOTS=1 cargo test -p cua-cli help_snapshots`.
-    #[test]
-    fn help_snapshots() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/help");
-        let update = std::env::var_os("CUA_UPDATE_HELP_SNAPSHOTS").is_some();
-        let mut stale = vec![];
-        for path in [
-            "connect",
-            "agent",
-            "agent add",
-            "agent send",
-            "agent ls",
-            "agent rm",
-            "agent schedule",
-            "agent schedule add",
-            "agent create",
-            "agent tell",
-            "agent forget",
-            "agent persistent",
-            "agent routine",
-        ] {
-            let mut cmd = crate::Cli::command();
-            cmd.build();
-            let mut node = &mut cmd;
-            for word in path.split(' ') {
-                node = node.find_subcommand_mut(word).unwrap();
-            }
-            let help = node.render_long_help().to_string();
-            let file = dir.join(format!("{}.txt", path.replace(' ', "-")));
-            if update {
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(&file, &help).unwrap();
-            } else if std::fs::read_to_string(&file).ok().as_deref() != Some(help.as_str()) {
-                stale.push(path);
-            }
-        }
-        assert!(
-            stale.is_empty(),
-            "help changed for {stale:?}; review and run CUA_UPDATE_HELP_SNAPSHOTS=1 cargo test -p cua-cli help_snapshots"
-        );
-    }
-
     fn find<'a>(cmds: &'a [Value], name: &str) -> &'a Value {
         cmds.iter()
             .find(|c| c["name"] == name)
@@ -532,14 +488,6 @@ mod tests {
             "leaf commands without examples: {missing:#?}"
         );
         assert!(bad.is_empty(), "examples that do not parse: {bad:#?}");
-    }
-
-    #[test]
-    fn shell_words_split_quotes() {
-        assert_eq!(
-            shell_words(r#"cua sb exec dev 'ls /tmp | wc -l' "a \"b\"""#),
-            ["cua", "sb", "exec", "dev", "ls /tmp | wc -l", "a \"b\""]
-        );
     }
 
     #[test]

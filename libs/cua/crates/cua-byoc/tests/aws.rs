@@ -865,3 +865,116 @@ async fn a_vpc_made_twice_at_once_keeps_the_lowest_and_deletes_the_other() {
     drop(a);
     assert_eq!(calls_to(&s, "DeleteVpc").len(), 1);
 }
+
+/// Custom `--tag` entries on a pool host are attached only to the EC2 instance
+/// and its root EBS volume, not to the primary network interface, the shared
+/// pool security group, or Cua's shared VPC resources (VPC, subnets, route
+/// table and internet gateway). Matches the `cua cloud add aws --tag` contract.
+#[tokio::test]
+async fn custom_host_tags_apply_only_to_instance_and_volume() {
+    let (url, s) = fake().await;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    let mut tags = model::tags("owner1", "host:aws-1", "", 1_900_000_000);
+    tags.insert(model::tag::ROLE.into(), model::ROLE_HOST.into());
+    for (k, v) in cua_byoc::hosts::user_tags(&["team=ml".into(), "cost-center=42".into()]).unwrap()
+    {
+        tags.entry(k).or_insert(v);
+    }
+    let host = ProvisionSpec {
+        name: "cua-host-aws-1-abcdef".into(),
+        machine_type: "c7i.large".into(),
+        disk_gb: 60,
+        user_data: "#!/bin/bash\n".into(),
+        tags,
+        arch: "amd64".into(),
+        peer_ports: Some((0, 65535)),
+        role: model::ROLE_HOST.into(),
+        ..Default::default()
+    };
+    let made = aws.provision(&conn(), &host).await.unwrap();
+    let types: Vec<_> = made.iter().map(|r| r.resource_type.as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            "instance",
+            "security_group",
+            "vpc",
+            "internet_gateway",
+            "route_table",
+            "subnet",
+        ]
+    );
+
+    let run = calls_to(&s, "RunInstances").pop().unwrap();
+    let mut spec_types: Vec<String> = (1..)
+        .map_while(|n| {
+            run.get(&format!("TagSpecification.{n}.ResourceType"))
+                .cloned()
+        })
+        .collect();
+    spec_types.sort();
+    assert_eq!(spec_types, ["instance", "volume"]);
+    for resource in ["instance", "volume"] {
+        let got = spec_tags(&run, resource);
+        assert_eq!(
+            got.get("team").map(String::as_str),
+            Some("ml"),
+            "{resource}"
+        );
+        assert_eq!(
+            got.get("cost-center").map(String::as_str),
+            Some("42"),
+            "{resource}"
+        );
+        assert_eq!(got.get("cua-managed").map(String::as_str), Some("true"));
+    }
+    assert_eq!(made[0].tags.get("team").map(String::as_str), Some("ml"));
+    assert_eq!(
+        made[0].tags.get("cost-center").map(String::as_str),
+        Some("42")
+    );
+
+    for shared in &made[1..] {
+        assert!(model::is_ours(&shared.tags, "owner1"), "{shared:?}");
+        for k in ["team", "cost-center"] {
+            assert!(
+                !shared.tags.contains_key(k),
+                "{} must not carry custom tag {k}: {:?}",
+                shared.resource_type,
+                shared.tags
+            );
+        }
+    }
+
+    let acct = s.lock().unwrap();
+    for (label, t) in acct
+        .groups
+        .values()
+        .map(|g| ("security_group", &g.2))
+        .chain(acct.vpcs.values().map(|v| ("vpc", &v.2)))
+        .chain(acct.igws.values().map(|g| ("internet_gateway", &g.1)))
+        .chain(acct.rts.values().map(|r| ("route_table", &r.tags)))
+        .chain(acct.subnets.values().map(|sn| ("subnet", &sn.3)))
+    {
+        for k in ["team", "cost-center"] {
+            assert!(!t.contains_key(k), "{label} carried custom tag {k}: {t:?}");
+        }
+    }
+    for call in &acct.calls {
+        if matches!(
+            call["Action"].as_str(),
+            "CreateSecurityGroup"
+                | "AuthorizeSecurityGroupIngress"
+                | "CreateVpc"
+                | "CreateInternetGateway"
+                | "CreateRouteTable"
+                | "CreateSubnet"
+        ) {
+            assert!(
+                !call.values().any(|v| v == "team" || v == "cost-center"),
+                "{} must not send custom tags: {call:?}",
+                call["Action"]
+            );
+        }
+    }
+}

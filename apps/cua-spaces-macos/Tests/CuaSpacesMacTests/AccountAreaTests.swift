@@ -41,14 +41,6 @@ struct AccountAreaTests {
         #expect(lines(AppModel.accountMenu(plan: "", signedIn: false, authMode: "none")) == ["Settings"])
     }
 
-    @Test func aFixtureModelReadsItsOwnFacts() {
-        let m = ViewModelTests().makeModel()
-        #expect(m.accountAuthMode == "none", "no account")
-        #expect(m.accountPlan == "", "the allowance is not read signed out")
-        #expect(lines(m.accountMenu) == ["Settings"])
-        #expect(m.proBanner() == nil)
-    }
-
     @Test func planAndUpgradeOpenThePlanLinkAndCountTheClick() {
         let telemetry = FixtureTelemetry()
         let devices = DevicesModel(devices: FixtureDevices(), presence: FixturePresence())

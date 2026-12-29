@@ -1,4 +1,3 @@
-import CommonCrypto
 import Foundation
 
 /// GCS-backed image registry that uses Richmond API for signed URLs
@@ -9,20 +8,27 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
     /// Chunk size for multipart uploads (100MB as per Richmond API)
     private static let chunkSize: Int = 100 * 1024 * 1024
 
-    init(config: GCSConfig) throws {
+    /// `urlProtocolClasses` lets tests serve the API locally.
+    init(config: GCSConfig, urlProtocolClasses: [AnyClass]? = nil) throws {
         guard !config.apiUrl.isEmpty else {
             throw RegistryConfigError.invalidApiUrl(config.apiUrl)
         }
         guard !config.apiKey.isEmpty else {
             throw RegistryConfigError.missingApiKey
         }
+        _ = try RegistryURL.make(config.apiUrl)
         self.config = config
 
         // Configure URLSession with reasonable timeouts
         let sessionConfig = URLSessionConfiguration.default
         sessionConfig.timeoutIntervalForRequest = 300 // 5 minutes
         sessionConfig.timeoutIntervalForResource = 3600 // 1 hour for large downloads
-        self.urlSession = URLSession(configuration: sessionConfig)
+        if let urlProtocolClasses {
+            sessionConfig.protocolClasses = urlProtocolClasses
+        }
+        // The API key goes in a custom header, which redirects would carry to any host.
+        self.urlSession = URLSession(
+            configuration: sessionConfig, delegate: CredentialRedirectGuard(), delegateQueue: nil)
     }
 
     // MARK: - ImageRegistry Protocol
@@ -43,13 +49,15 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         let imageName = String(components[0])
         let imageTag = String(components[1])
         let vmName = name ?? imageName
+        try OCIReference.validateRepository(imageName)
+        try OCIReference.validateTag(imageTag)
 
         Logger.info(
             "Pulling image from GCS",
             metadata: [
                 "image": image,
                 "name": vmName,
-                "api_url": config.apiUrl
+                "api_url": RegistryURL.redacted(config.apiUrl)
             ])
 
         // Get the VM directory
@@ -60,6 +68,12 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
             vmDir = try home.getVMDirectoryFromPath(vmName, storagePath: locationName)
         } else {
             vmDir = try home.getVMDirectory(vmName, storage: locationName)
+        }
+
+        if vmDir.exists() {
+            // With force, the existing VM stays until the new one is complete.
+            guard force else { throw VMError.alreadyExists(vmName) }
+            try vmDir.requireUnused()
         }
 
         // Get signed download URL from Richmond API
@@ -86,22 +100,26 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         Logger.info("Downloading image from GCS")
         try await downloadFile(from: downloadInfo.url, to: archivePath, expectedSize: downloadInfo.sizeBytes)
 
-        // Verify checksum if provided
-        if let expectedChecksum = downloadInfo.checksum {
-            Logger.info("Verifying checksum")
-            let actualChecksum = try calculateSHA256(fileAt: archivePath)
-            guard actualChecksum == expectedChecksum else {
-                throw GCSRegistryError.checksumMismatch(expected: expectedChecksum, actual: actualChecksum)
-            }
-            Logger.info("Checksum verified")
+        // The API is the only source of what the archive must be, so an image it
+        // gives no checksum for cannot be trusted.
+        guard let expectedChecksum = downloadInfo.checksum?.lowercased() else {
+            throw GCSRegistryError.missingChecksum(image)
         }
+        Logger.info("Verifying checksum")
+        let actualChecksum = try sha256OfFile(at: archivePath)
+        guard actualChecksum == expectedChecksum else {
+            throw GCSRegistryError.checksumMismatch(
+                expected: expectedChecksum, actual: actualChecksum)
+        }
+        Logger.info("Checksum verified")
 
-        // Ensure VM directory exists
-        try FileManager.default.createDirectory(at: vmDir.dir.url, withIntermediateDirectories: true)
-
-        // Extract the archive to VM directory
-        Logger.info("Extracting image to VM directory")
-        try await extractArchive(archivePath, to: vmDir.dir.url)
+        // Extract next to the VM directory, and move it into place when complete
+        Logger.info("Extracting image")
+        let staging = try VMStorage.createStaging(for: vmDir)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let vm = try VMImageArchive.extract(archivePath, to: staging)
+        // The archive matched its checksum, so its disk has the size it was pushed with.
+        try PulledImage.install(vm, as: vmDir, diskSize: nil, replacing: force)
 
         Logger.info("Pull complete", metadata: ["vm_path": vmDir.dir.path])
 
@@ -122,6 +140,8 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         guard !tags.isEmpty else {
             throw GCSRegistryError.noTagsProvided
         }
+        try OCIReference.validateRepository(imageName)
+        for tag in tags { try OCIReference.validateTag(tag) }
 
         let vmDir = URL(fileURLWithPath: vmDirPath)
         guard FileManager.default.fileExists(atPath: vmDirPath) else {
@@ -134,7 +154,7 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
                 "vm_path": vmDirPath,
                 "image_name": imageName,
                 "tags": tags.joined(separator: ", "),
-                "api_url": config.apiUrl
+                "api_url": RegistryURL.redacted(config.apiUrl)
             ])
 
         // Create temporary directory for the archive
@@ -146,14 +166,13 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
 
         let archivePath = tempDir.appendingPathComponent("image.tar.gz")
 
-        // Create tar.gz archive of the VM directory
         Logger.info("Creating archive")
-        try await createArchive(from: vmDir, to: archivePath)
+        try VMImageArchive.create(from: vmDir, at: archivePath)
 
         // Calculate size and checksum
         let fileAttributes = try FileManager.default.attributesOfItem(atPath: archivePath.path)
         let fileSize = fileAttributes[.size] as! Int64
-        let checksum = try calculateSHA256(fileAt: archivePath)
+        let checksum = try sha256OfFile(at: archivePath)
 
         Logger.info(
             "Archive created",
@@ -211,18 +230,18 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
 
     func getImages() async throws -> [CachedImage] {
         // Call Richmond API to list images
-        let url = URL(string: "\(config.apiUrl)/v1/images")!
+        let url = try RegistryURL.make("\(config.apiUrl)/v1/images")
         var request = URLRequest(url: url)
         request.setValue(config.apiKey, forHTTPHeaderField: "X-API-Key")
 
-        let (data, response) = try await urlSession.data(for: request)
+        let (data, response) = try await send(request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GCSRegistryError.invalidResponse
         }
 
         guard httpResponse.statusCode == 200 else {
-            throw GCSRegistryError.apiError(statusCode: httpResponse.statusCode, message: String(data: data, encoding: .utf8) ?? "Unknown error")
+            throw GCSRegistryError.apiError(statusCode: httpResponse.statusCode, message: Self.message(data))
         }
 
         struct ListResponse: Codable {
@@ -273,13 +292,13 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
     }
 
     private func getDownloadURL(imageName: String, tag: String) async throws -> DownloadInfo {
-        var urlComponents = URLComponents(string: "\(config.apiUrl)/v1/images/\(imageName)/download")!
-        urlComponents.queryItems = [URLQueryItem(name: "tag", value: tag)]
-
-        var request = URLRequest(url: urlComponents.url!)
+        let url = try RegistryURL.adding(
+            [URLQueryItem(name: "tag", value: tag)],
+            to: RegistryURL.make("\(config.apiUrl)/v1/images/\(imageName)/download"))
+        var request = URLRequest(url: url)
         request.setValue(config.apiKey, forHTTPHeaderField: "X-API-Key")
 
-        let (data, response) = try await urlSession.data(for: request)
+        let (data, response) = try await send(request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GCSRegistryError.invalidResponse
@@ -289,7 +308,7 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
             if httpResponse.statusCode == 404 {
                 throw GCSRegistryError.imageNotFound(imageName, tag)
             }
-            throw GCSRegistryError.apiError(statusCode: httpResponse.statusCode, message: String(data: data, encoding: .utf8) ?? "Unknown error")
+            throw GCSRegistryError.apiError(statusCode: httpResponse.statusCode, message: Self.message(data))
         }
 
         struct Response: Codable {
@@ -308,12 +327,8 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
 
         let downloadResponse = try JSONDecoder().decode(Response.self, from: data)
 
-        guard let downloadURL = URL(string: downloadResponse.downloadUrl) else {
-            throw GCSRegistryError.invalidDownloadURL(downloadResponse.downloadUrl)
-        }
-
         return DownloadInfo(
-            url: downloadURL,
+            url: try RegistryURL.make(downloadResponse.downloadUrl),
             sizeBytes: downloadResponse.sizeBytes,
             checksum: downloadResponse.checksumSha256,
             expiresIn: downloadResponse.expiresIn
@@ -326,7 +341,7 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
     }
 
     private func initiateUpload(imageName: String, tag: String, sizeBytes: Int64, checksum: String) async throws -> UploadSession {
-        let url = URL(string: "\(config.apiUrl)/v1/images/\(imageName)/upload")!
+        let url = try RegistryURL.make("\(config.apiUrl)/v1/images/\(imageName)/upload")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue(config.apiKey, forHTTPHeaderField: "X-API-Key")
@@ -340,14 +355,14 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await urlSession.data(for: request)
+        let (data, response) = try await send(request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GCSRegistryError.invalidResponse
         }
 
         guard httpResponse.statusCode == 200 else {
-            throw GCSRegistryError.apiError(statusCode: httpResponse.statusCode, message: String(data: data, encoding: .utf8) ?? "Unknown error")
+            throw GCSRegistryError.apiError(statusCode: httpResponse.statusCode, message: Self.message(data))
         }
 
         struct Response: Codable {
@@ -411,18 +426,18 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
     }
 
     private func getPartUploadURL(imageName: String, uploadId: String, partNumber: Int) async throws -> URL {
-        let url = URL(string: "\(config.apiUrl)/v1/images/\(imageName)/upload/\(uploadId)/part/\(partNumber)")!
+        let url = try RegistryURL.make("\(config.apiUrl)/v1/images/\(imageName)/upload/\(try Self.pathComponent(uploadId))/part/\(partNumber)")
         var request = URLRequest(url: url)
         request.setValue(config.apiKey, forHTTPHeaderField: "X-API-Key")
 
-        let (data, response) = try await urlSession.data(for: request)
+        let (data, response) = try await send(request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GCSRegistryError.invalidResponse
         }
 
         guard httpResponse.statusCode == 200 else {
-            throw GCSRegistryError.apiError(statusCode: httpResponse.statusCode, message: String(data: data, encoding: .utf8) ?? "Unknown error")
+            throw GCSRegistryError.apiError(statusCode: httpResponse.statusCode, message: Self.message(data))
         }
 
         struct Response: Codable {
@@ -435,11 +450,7 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
 
         let partResponse = try JSONDecoder().decode(Response.self, from: data)
 
-        guard let partURL = URL(string: partResponse.uploadUrl) else {
-            throw GCSRegistryError.invalidDownloadURL(partResponse.uploadUrl)
-        }
-
-        return partURL
+        return try RegistryURL.make(partResponse.uploadUrl)
     }
 
     private func uploadPart(url: URL, data: Data) async throws -> String {
@@ -447,15 +458,16 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         request.httpMethod = "PUT"
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue("\(data.count)", forHTTPHeaderField: "Content-Length")
+        request.httpBody = data
 
-        let (_, response) = try await urlSession.upload(for: request, from: data)
+        let (_, response) = try await send(request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GCSRegistryError.invalidResponse
         }
 
         guard httpResponse.statusCode == 200 || httpResponse.statusCode == 201 else {
-            throw GCSRegistryError.uploadFailed(partURL: url.absoluteString, statusCode: httpResponse.statusCode)
+            throw GCSRegistryError.uploadFailed(partURL: RegistryURL.redacted(url.absoluteString), statusCode: httpResponse.statusCode)
         }
 
         // GCS returns ETag in response header
@@ -463,7 +475,7 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
     }
 
     private func completeUpload(imageName: String, uploadId: String, parts: [PartInfo]) async throws {
-        let url = URL(string: "\(config.apiUrl)/v1/images/\(imageName)/upload/\(uploadId)/complete")!
+        let url = try RegistryURL.make("\(config.apiUrl)/v1/images/\(imageName)/upload/\(try Self.pathComponent(uploadId))/complete")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue(config.apiKey, forHTTPHeaderField: "X-API-Key")
@@ -472,104 +484,81 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         let body = ["parts": parts.map { ["part_number": $0.partNumber, "etag": $0.etag] }]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await urlSession.data(for: request)
+        let (data, response) = try await send(request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GCSRegistryError.invalidResponse
         }
 
         guard httpResponse.statusCode == 200 else {
-            throw GCSRegistryError.apiError(statusCode: httpResponse.statusCode, message: String(data: data, encoding: .utf8) ?? "Unknown error")
+            throw GCSRegistryError.apiError(statusCode: httpResponse.statusCode, message: Self.message(data))
         }
     }
 
     private func abortUpload(imageName: String, uploadId: String) async throws {
-        let url = URL(string: "\(config.apiUrl)/v1/images/\(imageName)/upload/\(uploadId)")!
+        let url = try RegistryURL.make("\(config.apiUrl)/v1/images/\(imageName)/upload/\(try Self.pathComponent(uploadId))")
         var request = URLRequest(url: url)
         request.httpMethod = "DELETE"
         request.setValue(config.apiKey, forHTTPHeaderField: "X-API-Key")
 
-        let (_, _) = try await urlSession.data(for: request)
+        let (_, _) = try await send(request)
     }
 
     // MARK: - Private Helper Methods
 
+    private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        try await RegistryURL.withRedactedErrors { try await urlSession.boundedData(for: request) }
+    }
+
+    /// The API's error text, which may quote a signed URL.
+    private static func message(_ body: Data) -> String {
+        String(data: body, encoding: .utf8).map(RegistryURL.redactingURLs) ?? "Unknown error"
+    }
+
+    /// An id from the API as one component of a path.
+    private static func pathComponent(_ id: String) throws -> String {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        guard !id.isEmpty, id != ".", id != "..",
+            let encoded = id.addingPercentEncoding(withAllowedCharacters: allowed)
+        else { throw GCSRegistryError.invalidResponse }
+        return encoded
+    }
+
     private func downloadFile(from url: URL, to destination: URL, expectedSize: Int64) async throws {
-        let (tempURL, response) = try await urlSession.download(from: url)
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw GCSRegistryError.invalidResponse
-        }
-
-        guard httpResponse.statusCode == 200 else {
-            throw GCSRegistryError.downloadFailed(url: url.absoluteString, statusCode: httpResponse.statusCode)
-        }
-
-        // Move to destination
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-        }
-        try FileManager.default.moveItem(at: tempURL, to: destination)
-
-        // Verify size
-        let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
-        let actualSize = attributes[.size] as! Int64
-        if actualSize != expectedSize {
-            Logger.info("Downloaded file size mismatch", metadata: [
-                "expected": "\(expectedSize)",
-                "actual": "\(actualSize)"
-            ])
+        do {
+            _ = try await LayerDownload.run(
+                request: URLRequest(url: url), configuration: urlSession.configuration,
+                to: destination, expectedSize: expectedSize, onBytes: { _, _ in })
+        } catch LayerDownloadError.badStatus(let statusCode) {
+            throw GCSRegistryError.downloadFailed(
+                url: RegistryURL.redacted(url.absoluteString), statusCode: statusCode)
+        } catch LayerDownloadError.sizeMismatch(let expected, let actual) {
+            throw GCSRegistryError.sizeMismatch(expected: expected, actual: actual)
         }
     }
 
-    private func calculateSHA256(fileAt path: URL) throws -> String {
-        let fileHandle = try FileHandle(forReadingFrom: path)
-        defer { try? fileHandle.close() }
+    /// Where the VM's files are in an extracted archive: at its top, or in the
+    /// one directory `push` puts them in.
+    static func vmDirectory(in extracted: URL) throws -> URL {
+        let names = try FileManager.default.contentsOfDirectory(atPath: extracted.path)
+        guard names.count == 1 else { return extracted }
+        let inner = extracted.appendingPathComponent(names[0], isDirectory: true)
+        var isDirectory: ObjCBool = false
+        _ = FileManager.default.fileExists(atPath: inner.path, isDirectory: &isDirectory)
+        return isDirectory.boolValue ? inner : extracted
+    }
 
-        var context = CC_SHA256_CTX()
-        CC_SHA256_Init(&context)
-
-        let bufferSize = 1024 * 1024 // 1MB chunks
-        while autoreleasepool(invoking: {
-            guard let data = try? fileHandle.read(upToCount: bufferSize), !data.isEmpty else {
-                return false
+    /// Refuses an image that holds a symbolic link, a device or any other
+    /// special file: Lume would open whatever a link names on this host.
+    static func requireOrdinaryFiles(in directory: URL) throws {
+        guard
+            let paths = FileManager.default.enumerator(atPath: directory.path)
+        else { throw GCSRegistryError.extractionFailed(directory.path) }
+        while let path = paths.nextObject() as? String {
+            let type = paths.fileAttributes?[.type] as? FileAttributeType
+            guard type == .typeRegular || type == .typeDirectory else {
+                throw GCSRegistryError.unsupportedFile(path)
             }
-            data.withUnsafeBytes { bytes in
-                _ = CC_SHA256_Update(&context, bytes.baseAddress, CC_LONG(data.count))
-            }
-            return true
-        }) {}
-
-        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-        CC_SHA256_Final(&digest, &context)
-
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
-
-    private func extractArchive(_ archive: URL, to destination: URL) async throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        process.arguments = ["-xzf", archive.path, "-C", destination.path]
-
-        try process.run()
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0 else {
-            throw GCSRegistryError.extractionFailed(archive.path)
-        }
-    }
-
-    private func createArchive(from source: URL, to destination: URL) async throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        process.currentDirectoryURL = source.deletingLastPathComponent()
-        process.arguments = ["-czf", destination.path, source.lastPathComponent]
-
-        try process.run()
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0 else {
-            throw GCSRegistryError.archiveCreationFailed(source.path)
         }
     }
 }
@@ -580,13 +569,16 @@ public enum GCSRegistryError: Error, LocalizedError {
     case invalidImageFormat(String)
     case imageNotFound(String, String)
     case invalidResponse
-    case invalidDownloadURL(String)
     case apiError(statusCode: Int, message: String)
     case downloadFailed(url: String, statusCode: Int)
     case uploadFailed(partURL: String, statusCode: Int)
     case checksumMismatch(expected: String, actual: String)
+    case missingChecksum(String)
+    case sizeMismatch(expected: Int64, actual: Int64)
     case extractionFailed(String)
     case archiveCreationFailed(String)
+    case unsupportedFile(String)
+    case missingFile(String)
     case vmDirectoryNotFound(String)
     case noTagsProvided
 
@@ -598,8 +590,6 @@ public enum GCSRegistryError: Error, LocalizedError {
             return "Image '\(name):\(tag)' not found in GCS registry"
         case .invalidResponse:
             return "Invalid response from API"
-        case .invalidDownloadURL(let url):
-            return "Invalid download URL: \(url)"
         case .apiError(let statusCode, let message):
             return "API error (HTTP \(statusCode)): \(message)"
         case .downloadFailed(let url, let statusCode):
@@ -608,10 +598,18 @@ public enum GCSRegistryError: Error, LocalizedError {
             return "Upload failed (HTTP \(statusCode)) to: \(partURL)"
         case .checksumMismatch(let expected, let actual):
             return "Checksum mismatch. Expected: \(expected), Got: \(actual)"
+        case .missingChecksum(let image):
+            return "The registry gave no checksum for \(image), so the image cannot be verified"
+        case .sizeMismatch(let expected, let actual):
+            return "The downloaded image has \(actual) bytes instead of \(expected)"
         case .extractionFailed(let path):
             return "Failed to extract archive: \(path)"
         case .archiveCreationFailed(let path):
             return "Failed to create archive from: \(path)"
+        case .unsupportedFile(let path):
+            return "The image holds a file Lume does not accept (a link or a special file): \(path)"
+        case .missingFile(let name):
+            return "The VM has no \(name), so it cannot be pushed or pulled as an image"
         case .vmDirectoryNotFound(let path):
             return "VM directory not found: \(path)"
         case .noTagsProvided:

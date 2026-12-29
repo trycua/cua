@@ -35,8 +35,17 @@ pub const PROCESS_START_DEADLINE: Duration = Duration::from_secs(30);
 /// DATA frames buffered in h2 (which h2 treats as a flood and answers with
 /// GOAWAY `ENHANCE_YOUR_CALM`, failing every stream on the connection).
 const READ_AHEAD_BYTES: usize = 8 * 1024 * 1024;
+/// Read-ahead bound in messages: ones without output cost memory too.
+const READ_AHEAD_EVENTS: usize = 512 * 1024;
 /// Contiguous output of one stream is merged into events of at most this size.
 const MERGE_BYTES: usize = 1024 * 1024;
+/// How long [`SpacesdClient::run`] waits for its kill of a process it gave
+/// up on.
+const KILL_DEADLINE: Duration = Duration::from_secs(5);
+/// Pages of agent runs read in one listing at most.
+const MAX_RUN_PAGES: usize = 100;
+/// Agent runs kept from one listing at most; more than cua-spacesd serves.
+const MAX_RUN_RECORDS: usize = 50_000;
 
 /// A command to run. No shell is involved unless [`Command::shell`] is used.
 #[derive(Clone, Debug, Default)]
@@ -338,6 +347,8 @@ pub struct Output {
     pub stderr: Vec<u8>,
     /// PTY bytes (PTY processes only).
     pub pty: Vec<u8>,
+    /// Output bytes missing from the above ([`ProcessHandle::dropped_bytes`]).
+    pub dropped_bytes: u64,
 }
 
 impl Output {
@@ -449,6 +460,8 @@ pub struct ProcessHandle {
     /// Messages of the current stream read ahead of the caller.
     ahead: VecDeque<Ahead>,
     ahead_bytes: usize,
+    /// When the current stream was opened.
+    connected: tokio::time::Instant,
     /// Started through `sudo` (the driver could not switch to the user).
     via_sudo: bool,
     /// Output bytes the Space no longer held when the stream was resumed
@@ -532,7 +545,10 @@ impl ProcessHandle {
             if self.stream.is_none() {
                 match self.reconnect().await {
                     Ok(()) => {}
-                    Err(e) if e.is_retryable() && failures + 1 < policy.max_attempts => {
+                    Err(e)
+                        if (e.is_retryable() || matches!(e, Error::Timeout(_)))
+                            && failures + 1 < policy.max_attempts =>
+                    {
                         failures += 1;
                         tokio::time::sleep(policy.backoff(failures)).await;
                         continue;
@@ -540,7 +556,10 @@ impl ProcessHandle {
                     Err(e) => return Err(e),
                 }
             }
-            let liveness = self.keepalive.saturating_mul(3) + Duration::from_secs(1);
+            let liveness = self
+                .keepalive
+                .saturating_mul(3)
+                .saturating_add(Duration::from_secs(1));
             let next = match self.ahead.pop_front() {
                 Some(a) => {
                     self.ahead_bytes -= ahead_len(&a);
@@ -566,6 +585,7 @@ impl ProcessHandle {
                             "process stream ended without ProcessEnd".into(),
                         ));
                     }
+                    tokio::time::sleep(policy.backoff(failures)).await;
                     continue;
                 }
                 Ok(Err(status)) => {
@@ -595,7 +615,11 @@ impl ProcessHandle {
                     continue;
                 }
             };
-            failures = 0;
+            // Only a stream that lasted counts as working: one that opens and
+            // ends again right away must run out of attempts.
+            if self.connected.elapsed() >= policy.max_backoff {
+                failures = 0;
+            }
             match event.event {
                 Some(Event::Start(s)) => {
                     self.pid = s.pid;
@@ -607,7 +631,7 @@ impl ProcessHandle {
                 Some(Event::Data(mut d)) => {
                     self.read_ahead();
                     self.merge_ahead(&mut d);
-                    if let Some(ev) = self.accept_data(d) {
+                    if let Some(ev) = self.accept_data(d)? {
                         return Ok(Some(ev));
                     }
                 }
@@ -629,7 +653,8 @@ impl ProcessHandle {
     }
 
     /// Takes every message the stream has already received off the
-    /// connection (without waiting), up to [`READ_AHEAD_BYTES`].
+    /// connection (without waiting), up to [`READ_AHEAD_BYTES`] and
+    /// [`READ_AHEAD_EVENTS`].
     fn read_ahead(&mut self) {
         let Some(stream) = self.stream.as_mut() else {
             return;
@@ -637,7 +662,7 @@ impl ProcessHandle {
         if matches!(self.ahead.back(), Some(Ahead::Ended | Ahead::Failed(_))) {
             return;
         }
-        while self.ahead_bytes < READ_AHEAD_BYTES {
+        while self.ahead_bytes < READ_AHEAD_BYTES && self.ahead.len() < READ_AHEAD_EVENTS {
             let Some(next) = stream.next().now_or_never() else {
                 break;
             };
@@ -674,7 +699,8 @@ impl ProcessHandle {
                 | (DataOut::Pty(a), DataOut::Pty(b)) => (a, b),
                 _ => return,
             };
-            if d.offset + into.len() as u64 != next.offset || into.len() + from.len() > MERGE_BYTES
+            if d.offset.checked_add(into.len() as u64) != Some(next.offset)
+                || into.len() + from.len() > MERGE_BYTES
             {
                 return;
             }
@@ -684,19 +710,22 @@ impl ProcessHandle {
         }
     }
 
-    fn accept_data(&mut self, d: pb::ProcessData) -> Option<ProcessEvent> {
-        let (mut data, kind) = match d.output? {
-            DataOut::Stdout(b) => (b, 0),
-            DataOut::Stderr(b) => (b, 1),
-            DataOut::Pty(b) => (b, 2),
+    fn accept_data(&mut self, d: pb::ProcessData) -> Result<Option<ProcessEvent>> {
+        let (mut data, kind) = match d.output {
+            Some(DataOut::Stdout(b)) => (b, 0),
+            Some(DataOut::Stderr(b)) => (b, 1),
+            Some(DataOut::Pty(b)) => (b, 2),
+            None => return Ok(None),
         };
         let mut offset = d.offset;
-        let end = offset + data.len() as u64;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Error::Protocol(format!("output at the impossible offset {offset}")))?;
         if end <= self.next_offset {
-            return None; // already delivered
+            return Ok(None); // already delivered
         }
         if offset > self.next_offset {
-            self.dropped_bytes += offset - self.next_offset;
+            self.dropped_bytes = self.dropped_bytes.saturating_add(offset - self.next_offset);
         }
         if offset < self.next_offset {
             let skip = (self.next_offset - offset) as usize;
@@ -705,11 +734,11 @@ impl ProcessHandle {
         }
         self.next_offset = end;
         let data = Bytes::from(data);
-        Some(match kind {
+        Ok(Some(match kind {
             0 => ProcessEvent::Stdout { offset, data },
             1 => ProcessEvent::Stderr { offset, data },
             _ => ProcessEvent::Pty { offset, data },
-        })
+        }))
     }
 
     async fn reconnect(&mut self) -> Result<()> {
@@ -720,20 +749,29 @@ impl ProcessHandle {
             replay_from_offset: Some(self.next_offset),
             keepalive_interval: Some(duration_pb(self.keepalive)),
         };
-        let stream = self
-            .client
-            .process()
-            .connect_process(req)
-            .await?
+        let deadline = self.client.inner.options.start_timeout;
+        let stream = tokio::time::timeout(deadline, self.client.process().connect_process(req))
+            .await
+            .map_err(|_| Error::Timeout(deadline))??
             .into_inner();
         self.stream = Some(Stream::Connect(stream));
+        self.connected = tokio::time::Instant::now();
         Ok(())
     }
 
-    /// Collects all output until exit.
+    /// Collects all output until exit, up to
+    /// [`crate::ConnectOptions::max_collected_bytes`].
     pub async fn wait(mut self) -> Result<Output> {
         let mut out = Output::default();
+        let mut collected = 0u64;
         while let Some(ev) = self.next_event().await? {
+            if let ProcessEvent::Stdout { data, .. }
+            | ProcessEvent::Stderr { data, .. }
+            | ProcessEvent::Pty { data, .. } = &ev
+            {
+                collected = collected.saturating_add(data.len() as u64);
+                self.client.check_collected(collected)?;
+            }
             match ev {
                 ProcessEvent::Stdout { data, .. } => out.stdout.extend_from_slice(&data),
                 ProcessEvent::Stderr { data, .. } => out.stderr.extend_from_slice(&data),
@@ -744,6 +782,7 @@ impl ProcessHandle {
                 }
             }
         }
+        out.dropped_bytes = self.dropped_bytes;
         Ok(out)
     }
 
@@ -776,7 +815,9 @@ impl ProcessHandle {
             .run(|_| {
                 let req = req.clone();
                 async move {
-                    self.client.process().send_input(req).await?;
+                    self.client
+                        .call(self.client.process().send_input(req))
+                        .await?;
                     Ok(())
                 }
             })
@@ -786,10 +827,9 @@ impl ProcessHandle {
     /// Closes stdin.
     pub async fn close_stdin(&self) -> Result<()> {
         self.client
-            .process()
-            .close_stdin(pb::CloseStdinRequest {
+            .call(self.client.process().close_stdin(pb::CloseStdinRequest {
                 process: Some(self.selector()),
-            })
+            }))
             .await?;
         Ok(())
     }
@@ -797,14 +837,8 @@ impl ProcessHandle {
     /// Sends a signal.
     pub async fn signal(&self, signal: pb::Signal) -> Result<()> {
         self.client
-            .process()
-            .signal_process(pb::SignalProcessRequest {
-                process: Some(self.selector()),
-                signal: signal as i32,
-                process_group: false,
-            })
-            .await?;
-        Ok(())
+            .signal_selected(self.selector(), signal, false)
+            .await
     }
 
     /// SIGKILL.
@@ -816,21 +850,14 @@ impl ProcessHandle {
     /// started).
     pub async fn signal_group(&self, signal: pb::Signal) -> Result<()> {
         self.client
-            .process()
-            .signal_process(pb::SignalProcessRequest {
-                process: Some(self.selector()),
-                signal: signal as i32,
-                process_group: true,
-            })
-            .await?;
-        Ok(())
+            .signal_selected(self.selector(), signal, true)
+            .await
     }
 
     /// Resizes the PTY.
     pub async fn resize(&self, cols: u32, rows: u32) -> Result<()> {
         self.client
-            .process()
-            .resize_pty(pb::ResizePtyRequest {
+            .call(self.client.process().resize_pty(pb::ResizePtyRequest {
                 process: Some(self.selector()),
                 size: Some(pb::PtySize {
                     cols,
@@ -838,7 +865,7 @@ impl ProcessHandle {
                     pixel_width: 0,
                     pixel_height: 0,
                 }),
-            })
+            }))
             .await?;
         Ok(())
     }
@@ -872,6 +899,7 @@ impl ProcessHandle {
             pending_exit: false,
             ahead: VecDeque::new(),
             ahead_bytes: 0,
+            connected: tokio::time::Instant::now(),
             via_sudo: false,
             dropped_bytes: 0,
         }
@@ -935,14 +963,7 @@ impl SpacesdClient {
                 })
                 .unwrap_or(false);
         let signalled = self
-            .process()
-            .signal_process(pb::SignalProcessRequest {
-                process: Some(pb::ProcessSelector {
-                    selector: Some(Selector::Pid(pid)),
-                }),
-                signal: pb::Signal::Kill as i32,
-                process_group: true,
-            })
+            .signal_group(ProcessRef::Pid(pid), pb::Signal::Kill)
             .await;
         if via_sudo {
             let kill = Command::new("sudo")
@@ -950,8 +971,7 @@ impl SpacesdClient {
                 .timeout(Duration::from_secs(10));
             let _ = self.run(kill).await;
         }
-        signalled?;
-        Ok(())
+        signalled
     }
 
     async fn start(&self, cmd: &Command) -> Result<ProcessHandle> {
@@ -996,32 +1016,32 @@ impl SpacesdClient {
 
     /// Starts `cmd`, collects its output and waits for exit. When the
     /// command has a timeout, the client also gives up (and kills the
-    /// process) five seconds after it.
+    /// process) five seconds after it. Output past
+    /// [`crate::ConnectOptions::max_collected_bytes`] also ends the process.
     pub async fn run(&self, cmd: impl Into<Command>) -> Result<Output> {
         let cmd = cmd.into();
-        let timeout = cmd.timeout;
+        let deadline = cmd
+            .timeout
+            .map(|t| t.saturating_add(Duration::from_secs(5)));
         let handle = self.spawn(cmd).await?;
-        match timeout {
-            None => handle.wait().await,
-            Some(t) => {
-                let deadline = t + Duration::from_secs(5);
-                let selector = handle.selector();
-                match tokio::time::timeout(deadline, handle.wait()).await {
-                    Ok(r) => r,
-                    Err(_) => {
-                        let _ = self
-                            .process()
-                            .signal_process(pb::SignalProcessRequest {
-                                process: Some(selector),
-                                signal: pb::Signal::Kill as i32,
-                                process_group: true,
-                            })
-                            .await;
-                        Err(Error::Timeout(deadline))
-                    }
-                }
-            }
+        let selector = handle.selector();
+        let (result, late) = match deadline {
+            None => (handle.wait().await, false),
+            Some(d) => match tokio::time::timeout(d, handle.wait()).await {
+                Ok(result) => (result, false),
+                Err(_) => (Err(Error::Timeout(d)), true),
+            },
+        };
+        if late || matches!(result, Err(Error::LimitExceeded(_))) {
+            // The caller is past its own deadline: a guest that does not
+            // answer the kill either must not hold it much longer.
+            let _ = tokio::time::timeout(
+                KILL_DEADLINE,
+                self.signal_selected(selector, pb::Signal::Kill, true),
+            )
+            .await;
         }
+        result
     }
 
     /// Reattaches to a process by tag (or pid), replaying scrollback.
@@ -1034,6 +1054,7 @@ impl SpacesdClient {
             Replay::FromOffset(o) => (0, Some(o)),
         };
         let sel = selector.to_pb();
+        let deadline = self.inner.options.start_timeout;
         // `ConnectProcess` only reads: a dropped connection (a flood GOAWAY
         // included) before `ProcessStart` arrives is retried like any
         // idempotent call.
@@ -1047,9 +1068,13 @@ impl SpacesdClient {
                     keepalive_interval: Some(duration_pb(keepalive)),
                 };
                 async move {
-                    let mut stream = self.process().connect_process(req).await?.into_inner();
-                    let first = stream.message().await?;
-                    Ok((stream, first))
+                    tokio::time::timeout(deadline, async {
+                        let mut stream = self.process().connect_process(req).await?.into_inner();
+                        let first = stream.message().await?;
+                        Ok((stream, first))
+                    })
+                    .await
+                    .map_err(|_| Error::Timeout(deadline))?
                 }
             })
             .await?;
@@ -1089,27 +1114,74 @@ impl SpacesdClient {
     /// Sends a signal to the group of a process this client did not start
     /// (or no longer holds a handle to), found by pid or tag.
     pub async fn signal_group(&self, selector: ProcessRef, signal: pb::Signal) -> Result<()> {
-        self.process()
-            .signal_process(pb::SignalProcessRequest {
-                process: Some(selector.to_pb()),
-                signal: signal as i32,
-                process_group: true,
-            })
-            .await?;
+        self.signal_selected(selector.to_pb(), signal, true).await
+    }
+
+    async fn signal_selected(
+        &self,
+        process: pb::ProcessSelector,
+        signal: pb::Signal,
+        process_group: bool,
+    ) -> Result<()> {
+        self.call(self.process().signal_process(pb::SignalProcessRequest {
+            process: Some(process),
+            signal: signal as i32,
+            process_group,
+        }))
+        .await?;
         Ok(())
     }
 
     /// Lists managed processes.
     pub async fn list_processes(&self, include_exited: bool) -> Result<Vec<pb::ProcessInfo>> {
         Ok(self
-            .process()
-            .list_processes(pb::ListProcessesRequest {
+            .call(self.process().list_processes(pb::ListProcessesRequest {
                 include_exited,
                 tag_prefix: String::new(),
-            })
+            }))
             .await?
-            .into_inner()
             .processes)
+    }
+
+    /// The records of every agent run on the computer, by run id, read
+    /// without starting a process there (`AgentRunsService`). `None` when
+    /// its cua-spacesd answers `UNIMPLEMENTED`: it predates the service, or
+    /// cannot read the records itself. A listing that never ends is an
+    /// [`Error::Protocol`].
+    pub async fn agent_run_records(&self) -> Result<Option<Vec<pb::AgentRunRecord>>> {
+        let mut runs = Vec::new();
+        let mut after = String::new();
+        for _ in 0..MAX_RUN_PAGES {
+            let page = self
+                .retry_policy()
+                .run(|_| async {
+                    let request = pb::ListAgentRunsRequest {
+                        after_run_id: after.clone(),
+                    };
+                    match self.call(self.agent_runs().list_agent_runs(request)).await {
+                        Ok(page) => Ok(Some(page)),
+                        Err(e) if e.code() == Some(tonic::Code::Unimplemented) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                })
+                .await?;
+            let Some(page) = page else { return Ok(None) };
+            runs.extend(page.runs);
+            if runs.len() > MAX_RUN_RECORDS {
+                return Err(Error::Protocol(format!(
+                    "the server listed more than {MAX_RUN_RECORDS} agent runs"
+                )));
+            }
+            // Ids only go up, so a server that repeats a page cannot keep
+            // this going.
+            if page.next_run_id <= after {
+                return Ok(Some(runs));
+            }
+            after = page.next_run_id;
+        }
+        Err(Error::Protocol(format!(
+            "the server's list of agent runs did not end after {MAX_RUN_PAGES} pages"
+        )))
     }
 }
 
@@ -1136,5 +1208,39 @@ impl ProcessRef {
 impl From<&str> for ProcessRef {
     fn from(tag: &str) -> Self {
         ProcessRef::Tag(tag.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConnectOptions;
+    use prost::Message as _;
+    use tonic::codec::BufferSettings;
+
+    /// Messages without output count towards the read-ahead bound: a guest
+    /// that sends only those cannot fill this machine's memory.
+    #[tokio::test]
+    async fn messages_without_output_are_read_ahead_up_to_a_bound() {
+        let options = ConnectOptions::parse("127.0.0.1:1").unwrap().probe(false);
+        let client = SpacesdClient::connect(options).await.unwrap();
+        let keepalive = pb::ConnectProcessResponse {
+            event: Some(pb::ProcessEvent {
+                event: Some(Event::Keepalive(Default::default())),
+            }),
+        }
+        .encode_to_vec();
+        let mut frame = vec![0u8];
+        frame.extend((keepalive.len() as u32).to_be_bytes());
+        frame.extend(keepalive);
+        let sent = READ_AHEAD_EVENTS + 1000;
+        let body = http_body_util::Full::new(Bytes::from(frame.repeat(sent)));
+        let decoder =
+            tonic_prost::ProstDecoder::<pb::ConnectProcessResponse>::new(BufferSettings::default());
+        let stream = Streaming::new_response(decoder, body, http::StatusCode::OK, None, None);
+        let stream = Some(Stream::Connect(stream));
+        let mut handle = ProcessHandle::new(&client, 1, None, stream, 0, Duration::ZERO);
+        handle.read_ahead();
+        assert_eq!(handle.ahead.len(), READ_AHEAD_EVENTS);
     }
 }

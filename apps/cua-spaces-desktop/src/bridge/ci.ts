@@ -11,6 +11,7 @@
 // The SwiftUI host answers the same methods (`WebUIBridge+CI.swift`).
 import { spawn } from "node:child_process";
 
+import { onFinished } from "../model/child-output";
 import type { BridgeContext } from "./context";
 import { Failure, type BridgeArgs, type Handlers } from "./host";
 
@@ -98,14 +99,15 @@ export function runCiApp(cua: string, op: string, input: unknown, env: NodeJS.Pr
       child.kill("SIGKILL");
       done({ ok: false, stdout, stderr, status: "timed out" });
     }, timeoutMs);
-    child.stdout?.on("data", (d: Buffer) => {
-      stdout = (stdout + d.toString()).slice(-4_000_000);
+    // Decoded as a stream: a character split between two chunks stays whole.
+    child.stdout?.setEncoding("utf8").on("data", (d: string) => {
+      stdout = (stdout + d).slice(-4_000_000);
     });
-    child.stderr?.on("data", (d: Buffer) => {
-      stderr = (stderr + d.toString()).slice(-4000);
+    child.stderr?.setEncoding("utf8").on("data", (d: string) => {
+      stderr = (stderr + d).slice(-4000);
     });
     child.on("error", (e) => done({ ok: false, stdout, stderr, status: `could not start: ${e.message}` }));
-    child.on("exit", (code, signal) => done({ ok: code === 0, stdout, stderr, status: signal ? `stopped by ${signal}` : `exited with ${code}` }));
+    onFinished(child, (code, signal) => done({ ok: code === 0, stdout, stderr, status: signal ? `stopped by ${signal}` : `exited with ${code}` }));
     // A closed pipe (cua exited early) is cua's own failure to report, not ours.
     child.stdin?.on("error", () => undefined);
     child.stdin?.end(JSON.stringify(input));

@@ -75,6 +75,8 @@ export interface NewSpaceWizardHook {
   env: WizardEnv;
   /** macOS VMs running on this machine, when the host says (Apple's limit). */
   macosVmsRunning: number | null;
+  /** Why reading your other computers failed or timed out, when it did. */
+  hostsError: string | null;
   /** The core's view, while open. */
   view: WizardView | null;
   /** The address form's text, while open. */
@@ -116,6 +118,7 @@ export function useNewSpaceWizard(): NewSpaceWizardHook {
     pinned: s.pinnedEnv !== null,
     env,
     macosVmsRunning: s.options?.macosVmsRunning ?? null,
+    hostsError: s.options?.hostsError ?? null,
     view,
     address: (s.state?.address as { url: string; token: string; name: string } | undefined) ?? { url: "", token: "", name: "" },
     show(on, os) {

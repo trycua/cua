@@ -3,10 +3,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Access, Share};
+use crate::model::{Access, Share, now_ms};
 use crate::{Error, Result};
 
 #[derive(Default, Serialize, Deserialize)]
@@ -19,11 +20,13 @@ struct File {
 pub struct ShareStore {
     path: PathBuf,
     shares: Mutex<Vec<Share>>,
+    /// Told when shares are removed.
+    removed: tokio::sync::watch::Sender<()>,
 }
 
 /// Constant-time equality of two byte strings of any length.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = u8::from(a.len() != b.len());
     for i in 0..a.len().max(b.len()) {
         diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
     }
@@ -51,6 +54,7 @@ impl ShareStore {
         Ok(Self {
             path,
             shares: Mutex::new(shares),
+            removed: tokio::sync::watch::Sender::new(()),
         })
     }
 
@@ -125,7 +129,32 @@ impl ShareStore {
         }
         self.save(&keep)?;
         *g = keep;
+        self.removed.send_replace(());
         Ok(gone)
+    }
+
+    /// Resolves once the share with this handle is removed or has expired.
+    pub(crate) async fn ended(&self, handle: &str) {
+        let mut removed = self.removed.subscribe();
+        loop {
+            let now = now_ms();
+            let left = match self.by_handle(handle) {
+                Some(s) if !s.expired(now) => s.expires_ms.map(|e| e - now),
+                _ => return,
+            };
+            // Looked at again within a minute: the clock may be set, and it
+            // runs on while the computer sleeps.
+            let expiry = async {
+                match left {
+                    Some(ms) => tokio::time::sleep(Duration::from_millis(ms.min(60_000))).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = removed.changed() => {}
+                () = expiry => {}
+            }
+        }
     }
 
     /// Removes shares that ended at `now_ms`.
@@ -144,22 +173,9 @@ fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `data` to `path` through a 0600 temp file and a rename.
+/// Writes `data` to `path` through a new 0600 temp file and a rename.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    let tmp = path.with_extension("tmp");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(cua_home::write_private(path, data)?)
 }
 
 #[cfg(test)]
@@ -240,5 +256,29 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"abcd"));
         assert!(!ct_eq(b"", b"a"));
+        // A length that differs by a multiple of 256 is still a difference.
+        let mut padded = b"abc".to_vec();
+        padded.resize(3 + 256, 0);
+        assert!(!ct_eq(b"abc", &padded));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_never_writes_through_what_is_at_a_temporary_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shares.json");
+        let s = ShareStore::open(&p).unwrap();
+        // A file others can read, where the temporary one used to be.
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "mine").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("shares.tmp")).unwrap();
+        s.add(share("share-1", "secret-token", Access::Public))
+            .unwrap();
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"mine");
+        let meta = std::fs::symlink_metadata(&p).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 }

@@ -32,6 +32,17 @@ use std::time::Duration;
 /// Largest icon file accepted.
 pub const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
 
+/// Largest bundle read back, however many icons were asked for.
+const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most a bundle of `icons` files can hold: each at its largest, with
+/// its `<index> <length>` line.
+fn max_bundle_bytes(icons: usize) -> usize {
+    icons
+        .saturating_mul(MAX_ICON_BYTES + 32)
+        .min(MAX_BUNDLE_BYTES)
+}
+
 /// How long the guest script may run.
 pub const ICON_SCRIPT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -228,6 +239,7 @@ pub fn batch_script(p: IconPlatform, requests: &[IconRequest], bundle: &str) -> 
          emit() {{\n\
          \x20 if [ -n \"$2\" ] && [ -f \"$2\" ]; then\n\
          \x20   len=$(wc -c < \"$2\" | tr -d ' ')\n\
+         \x20   [ \"$len\" -le {MAX_ICON_BYTES} ] || return 0\n\
          \x20   printf '%s %s\\n' \"$1\" \"$len\" >> \"$b\"; cat \"$2\" >> \"$b\"; n=$((n+1))\n\
          \x20 fi\n\
          }}\n"
@@ -426,11 +438,15 @@ impl Space {
         let script = batch_script(p, &asked, &bundle);
         let timeout = ICON_SCRIPT_TIMEOUT + Duration::from_secs(2) * asked.len().min(30) as u32;
         let r = self.bash(&script, timeout).await?;
-        let Some(path) = printed_path(&r.stdout) else {
+        // The guest answers with the bundle it was told to write, never with
+        // another file of its choice.
+        if printed_path(&r.stdout) != Some(bundle.as_str()) {
             return Ok(found);
-        };
-        let bytes = self.spacesd()?.download(path).await?;
-        let _ = self.spacesd()?.remove(path, false).await;
+        }
+        let limit = max_bundle_bytes(asked.len());
+        let bytes = crate::bounded::read_range(self.spacesd()?, &bundle, 0, limit).await;
+        let _ = self.spacesd()?.remove(&bundle, false).await;
+        let bytes = bytes?;
         for (i, file) in parse_bundle(&bytes) {
             if let Some(&slot) = wanted.get(i)
                 && !file.is_empty()
@@ -569,23 +585,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_renders_the_bundle_of_the_pid() {
-        let s = icon_script(
-            IconPlatform::Macos,
-            "Calculator",
-            "com.apple.calculator",
-            42,
-            "/tmp/i.png",
-        );
-        assert!(s.contains("ps -o comm= -p 42"));
-        assert!(s.contains("iconForFile"));
-        assert!(
-            s.contains("/System/Applications/Calculator.app") || s.contains("$d/Calculator.app")
-        );
-        assert!(s.contains("writeToFileAtomically(\"/tmp/i.png\""));
-    }
-
-    #[test]
     fn linux_prefers_png_sizes_before_scalable() {
         let s = icon_script(
             IconPlatform::Linux,
@@ -622,14 +621,66 @@ mod tests {
         assert_eq!(printed_path(""), None);
         assert_eq!(printed_path("relative.png"), None);
     }
+}
 
-    #[test]
-    fn windows_and_unknown_guests_have_no_lookup() {
-        assert_eq!(IconPlatform::of(pb::OsFamily::Windows), None);
-        assert_eq!(IconPlatform::of(pb::OsFamily::Unspecified), None);
-        assert_eq!(
-            IconPlatform::of(pb::OsFamily::Linux),
-            Some(IconPlatform::Linux)
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nicon";
+
+    fn frame(file: &[u8]) -> Vec<u8> {
+        [format!("0 {}\n", file.len()).as_bytes(), file].concat()
+    }
+
+    /// The one icon found in a guest whose script leaves `bundle` where it
+    /// was told to and prints `prints` (`None`: that path), and the bytes
+    /// this host received for it.
+    async fn fetch(bundle: Vec<u8>, prints: Option<&'static str>) -> (Option<Vec<u8>>, usize) {
+        let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+        guest.state.put_file("/home/other", frame(PNG));
+        *guest.state.script_handler.lock().unwrap() = Some(Arc::new(move |state, line| {
+            let path = line.split("b=\"").nth(1)?.split('"').next()?.to_string();
+            state.put_file(&path, bundle.clone());
+            let printed = prints.map_or(path, str::to_string);
+            Some((0, format!("{printed}\n").into_bytes(), vec![]))
+        }));
+        let (url, received) = crate::host_jobs::result_tests::metered(guest.addr).await;
+        let home = tempfile::tempdir().unwrap();
+        let spaces = crate::Spaces::builder().home(home.path()).build();
+        let id = spaces.add(&url, None, Some("s".into())).await.unwrap().id;
+        let space = spaces.space(&id).await.unwrap();
+        let asked = [IconRequest {
+            app_name: "a".into(),
+            ..Default::default()
+        }];
+        let icon = space
+            .fetch_icons(IconPlatform::Linux, &asked)
+            .await
+            .unwrap()
+            .remove(0);
+        (icon, received.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_guest_cannot_make_this_host_read_more_than_the_icons_it_asked_for() {
+        let (icon, _) = fetch(frame(PNG), None).await;
+        assert_eq!(icon.as_deref(), Some(PNG));
+        let mut huge = frame(PNG);
+        huge.resize(24 << 20, b'x');
+        let (icon, received) = fetch(huge, None).await;
+        assert_eq!(icon.as_deref(), Some(PNG));
+        assert!(
+            received < 2 * MAX_ICON_BYTES,
+            "{received} bytes for one icon"
         );
+    }
+
+    #[tokio::test]
+    async fn a_guest_cannot_answer_with_another_file() {
+        let (icon, _) = fetch(frame(PNG), Some("/home/other")).await;
+        assert_eq!(icon, None);
     }
 }

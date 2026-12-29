@@ -5,28 +5,39 @@
 //! release artifact:
 //!
 //! ```text
-//! <base>/cua-spacesd-<os>-<arch>.tar.gz          (the binary at the archive root)
-//! <base>/cua-spacesd-<os>-<arch>.tar.gz.sha256   (required; the download fails without it)
-//! base = $CUA_SPACESD_DOWNLOAD_BASE
-//!      | https://github.com/<repo>/releases/download/cua-spacesd-v<version>
+//! <release>/cua-spacesd-<os>-<arch>.tar.gz                 (the binary at the archive root)
+//! <release>/cua-spacesd-<os>-<arch>.tar.gz.sigstore.json   (required: its Sigstore bundle)
+//! release = https://github.com/<repo>/releases/download/cua-spacesd-v<version>
 //! repo = the GitHub repository this build was released from
 //!        (`CUA_RELEASE_REPOSITORY` at build time; default trycua/cua)
 //! version = $CUA_SPACESD_VERSION | the released driver version (libs/cua-spacesd/VERSION)
 //! os = linux | macos | windows, arch = x86_64 | aarch64
 //! ```
 //!
-//! When the base is the default (no `CUA_SPACESD_DOWNLOAD_BASE` or
-//! `CUA_SPACESD_VERSION`) and the pinned release or its artifact is missing
-//! (a release that never published, or is still a draft), [`install_to`]
-//! falls back to the newest published, non-draft cua-spacesd release on the
-//! same major.minor, else the closest newer one on the same major, and logs
-//! that it did. The fallback artifact passes the same checksum check, against
-//! the `.sha256` published in the release it actually uses.
+//! # Trust
+//!
+//! A checksum published in the release proves nothing: whoever can replace
+//! the archive can replace the checksum. The archive must instead match its
+//! keyless Sigstore bundle, whose certificate must name `cd-cua-spacesd.yml`
+//! of `repo` running at the tag `cua-spacesd-v<version>`
+//! ([`release_identity`]). Another release, branch, workflow or repository
+//! does not verify. The check is made by cosign, a pinned release whose
+//! SHA-256 is built in here ([`COSIGN_SHA256`]). (Digests of cua-spacesd
+//! itself cannot be built in: its version is set before it is built.)
+//!
+//! A release that is missing, unsigned or signed by anything else is an
+//! error: no other release stands in for it.
+//!
+//! `CUA_SPACESD_DOWNLOAD_BASE` names a server of the operator's own (a
+//! mirror, a local build) to use instead of the release. Whoever sets it
+//! vouches for that server, as with `CUA_SPACESD_BIN`; an artifact from
+//! there is checked against the `<artifact>.sha256` next to it.
 
 use crate::{Error, Result};
 use sha2::Digest as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The cua-spacesd release this build downloads by default (the driver
 /// is versioned and released on its own, `cua-spacesd-v<version>`).
@@ -97,19 +108,38 @@ fn release_base(version: &str) -> String {
     format!("https://github.com/{RELEASE_REPOSITORY}/releases/download/cua-spacesd-v{version}")
 }
 
-/// Release download base (see the module docs).
-pub fn download_base() -> String {
-    if let Some(b) = download_base_override() {
-        return b;
-    }
+/// The cua-spacesd release to install: `CUA_SPACESD_VERSION`, else the one
+/// this build pins.
+fn release_version() -> Result<String> {
     let version = version_override().unwrap_or_else(|| SPACESD_VERSION.trim().to_string());
-    release_base(&version)
+    check_version(&version)?;
+    Ok(version)
 }
 
-/// The GitHub API listing of [`RELEASE_REPOSITORY`]'s releases (where the
-/// fallback looks for a published cua-spacesd).
-pub fn releases_api() -> String {
-    format!("https://api.github.com/repos/{RELEASE_REPOSITORY}/releases")
+/// `x.y.z` or `x.y.z-<suffix>`: it becomes part of a URL and of the signer
+/// that is accepted.
+fn check_version(version: &str) -> Result<()> {
+    let (core, suffix) = match version.split_once('-') {
+        Some((core, suffix)) => (core, Some(suffix)),
+        None => (version, None),
+    };
+    let numbers: Vec<&str> = core.split('.').collect();
+    let ok = numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && suffix.is_none_or(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "{version:?} is not a cua-spacesd version (like 1.2.3)"
+        )))
+    }
 }
 
 /// Where the binary comes from.
@@ -117,19 +147,15 @@ pub fn releases_api() -> String {
 pub enum DriverSource {
     /// A local file.
     Local(PathBuf),
-    /// An artifact URL to download as is (an explicit download base or
-    /// version: no fallback).
+    /// An artifact on the operator's own server (`CUA_SPACESD_DOWNLOAD_BASE`),
+    /// checked against the checksum next to it.
     Download(String),
-    /// The pinned cua-spacesd release built into this binary: `url` is its
-    /// artifact; if that release is missing or unpublished, the newest
-    /// compatible published release in `releases_api` is used instead.
+    /// A cua-spacesd release, checked against its signature.
     Release {
-        /// The pinned version (`libs/cua-spacesd/VERSION`).
+        /// Its version.
         version: String,
-        /// The pinned release's artifact URL.
+        /// Its artifact's URL.
         url: String,
-        /// The GitHub releases API listing to fall back on.
-        releases_api: String,
     },
 }
 
@@ -171,15 +197,15 @@ pub fn locate(explicit: Option<&Path>) -> Result<DriverSource> {
             }
         }
     }
-    let url = format!("{}/{}", download_base(), artifact_name());
-    if download_base_override().is_some() || version_override().is_some() {
-        return Ok(DriverSource::Download(url));
+    if let Some(base) = download_base_override() {
+        return Ok(DriverSource::Download(format!(
+            "{base}/{}",
+            artifact_name()
+        )));
     }
-    Ok(DriverSource::Release {
-        version: SPACESD_VERSION.trim().to_string(),
-        url,
-        releases_api: releases_api(),
-    })
+    let version = release_version()?;
+    let url = format!("{}/{}", release_base(&version), artifact_name());
+    Ok(DriverSource::Release { version, url })
 }
 
 /// Puts the driver at `dest` (copying a local binary or downloading and
@@ -188,35 +214,63 @@ pub async fn install_to(source: &DriverSource, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = dest.with_extension("partial");
-    match source {
+    let staged = match source {
         DriverSource::Local(p) => {
             if same_file(p, dest) {
                 return Ok(());
             }
-            std::fs::copy(p, &tmp)?;
+            Staged::write(dest, &mut std::fs::File::open(p)?)?
         }
         DriverSource::Download(url) => {
             let bytes = download_verified(url).await?;
-            let binary = extract_binary(&bytes)?;
-            std::fs::write(&tmp, binary)?;
+            Staged::write(dest, &mut extract_binary(&bytes)?.as_slice())?
         }
-        DriverSource::Release {
-            version,
-            url,
-            releases_api,
-        } => {
-            let (_used, bytes) = download_release(version, url, releases_api).await?;
-            let binary = extract_binary(&bytes)?;
-            std::fs::write(&tmp, binary)?;
+        DriverSource::Release { version, url } => {
+            let work = dest.parent().unwrap_or(Path::new("."));
+            let bytes = download_release(version, url, &Cosign::pinned()?, work).await?;
+            Staged::write(dest, &mut extract_binary(&bytes)?.as_slice())?
         }
+    };
+    replace_file(&staged.0, dest, |from, to| std::fs::rename(from, to))
+}
+
+/// A complete, executable copy waiting beside its destination, deleted when
+/// it is not moved there. Its name is its own and it is created exclusively:
+/// with one shared name, two installs at once (the app and the CLI) wrote
+/// into the same file, and one of them installed the mix.
+struct Staged(PathBuf);
+
+impl Staged {
+    fn write(dest: &Path, from: &mut dyn std::io::Read) -> Result<Self> {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(dest.file_name().unwrap_or_default());
+        name.push(format!(".{:016x}.partial", rand::random::<u64>()));
+        let path = dest.with_file_name(name);
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let staged = Self(path);
+        std::io::copy(from, &mut file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(staged)
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    replace_file(&tmp, dest, |from, to| std::fs::rename(from, to))
+}
+
+/// The path [`install_to`] renames a running executable aside to on Windows so
+/// the replacement binary can take `dest`'s name.
+pub(crate) fn aside_path(dest: &Path) -> PathBuf {
+    dest.with_extension("old")
 }
 
 /// Moves `tmp` over `dest`. Windows will not overwrite or delete a running
@@ -240,7 +294,7 @@ fn replace_file(
         }
         return Ok(());
     }
-    let aside = dest.with_extension("old");
+    let aside = aside_path(dest);
     let _ = std::fs::remove_file(&aside);
     match rename(tmp, dest) {
         Ok(()) => Ok(()),
@@ -289,11 +343,10 @@ fn allowed_download_url(url: &url::Url) -> bool {
     }
 }
 
-/// Why a download failed: `missing` when the artifact or its checksum is
-/// not there (HTTP 404/410: a release that never published or is still a
-/// draft), which the release fallback treats as "try another release".
+/// Why a download failed: `missing` when the file is not there (HTTP
+/// 404/410: a release that never published or is still a draft).
 #[derive(Debug)]
-struct FetchError {
+pub(crate) struct FetchError {
     missing: bool,
     /// Worth trying again: no connection, a timeout, a dropped transfer,
     /// or a 5xx / 429 from the server or its CDN.
@@ -331,9 +384,9 @@ impl FetchError {
 const FETCH_RETRIES: u32 = 3;
 /// The first wait before trying again (doubling each time).
 #[cfg(not(test))]
-const FETCH_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(1);
+const FETCH_RETRY_BASE: Duration = Duration::from_secs(1);
 #[cfg(test)]
-const FETCH_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(5);
+const FETCH_RETRY_BASE: Duration = Duration::from_millis(5);
 
 impl From<FetchError> for Error {
     fn from(e: FetchError) -> Self {
@@ -345,9 +398,9 @@ fn is_missing(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE
 }
 
-fn http_client(timeout: std::time::Duration) -> Result<reqwest::Client> {
+fn http_client(timeout: Duration) -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
         .user_agent(concat!("cua-host/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -371,10 +424,42 @@ pub async fn download_verified(url: &str) -> Result<Vec<u8>> {
 }
 
 async fn fetch_verified(url: &str) -> std::result::Result<Vec<u8>, FetchError> {
+    let bytes = fetch(url, MAX_ARCHIVE_BYTES).await?;
+    let sum_url = format!("{url}.sha256");
+    let sum = fetch(&sum_url, MAX_SIDECAR_BYTES)
+        .await
+        .map_err(|e| FetchError {
+            message: format!("{} (a published checksum is required)", e.message),
+            ..e
+        })?;
+    let expected = String::from_utf8_lossy(&sum)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    check_sha256(url, &bytes, &expected).map_err(FetchError::other)?;
+    Ok(bytes)
+}
+
+fn check_sha256(what: &str, bytes: &[u8], expected: &str) -> std::result::Result<(), String> {
+    let actual = hex::encode(sha2::Sha256::digest(bytes));
+    if expected.len() != 64 || expected != actual {
+        return Err(format!(
+            "{what}: sha256 mismatch (expected {expected}, got {actual})"
+        ));
+    }
+    Ok(())
+}
+
+/// Upper bound for a checksum or signature file.
+const MAX_SIDECAR_BYTES: usize = 1024 * 1024;
+
+/// `GET url`, at most `max` bytes, tried again after a transient failure.
+pub(crate) async fn fetch(url: &str, max: usize) -> std::result::Result<Vec<u8>, FetchError> {
     let mut delay = FETCH_RETRY_BASE;
     let mut attempt = 0;
     loop {
-        match fetch_verified_once(url).await {
+        match fetch_once(url, max).await {
             Err(e) if e.transient && attempt < FETCH_RETRIES => {
                 attempt += 1;
                 tracing::warn!(attempt, "download failed, retrying: {}", e.message);
@@ -386,241 +471,283 @@ async fn fetch_verified(url: &str) -> std::result::Result<Vec<u8>, FetchError> {
     }
 }
 
-async fn fetch_verified_once(url: &str) -> std::result::Result<Vec<u8>, FetchError> {
+async fn fetch_once(url: &str, max: usize) -> std::result::Result<Vec<u8>, FetchError> {
     let parsed = url::Url::parse(url).map_err(|e| FetchError::other(format!("{url}: {e}")))?;
     if !allowed_download_url(&parsed) {
         return Err(FetchError::other(format!(
             "{url}: refusing a non-HTTPS download"
         )));
     }
-    let http = http_client(std::time::Duration::from_secs(600))
-        .map_err(|e| FetchError::other(e.to_string()))?;
-    let resp = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| FetchError::network(format!("{url}: {e}"), &e))?;
+    let http =
+        http_client(Duration::from_secs(600)).map_err(|e| FetchError::other(e.to_string()))?;
+    let network = |e: reqwest::Error| FetchError::network(format!("{url}: {e}"), &e);
+    let mut resp = http.get(url).send().await.map_err(network)?;
     if !resp.status().is_success() {
         return Err(FetchError::status(
             format!("{url}: HTTP {}", resp.status()),
             resp.status(),
         ));
     }
-    if resp
-        .content_length()
-        .is_some_and(|n| n as usize > MAX_ARCHIVE_BYTES)
-    {
-        return Err(FetchError::other(format!("{url}: archive too large")));
+    let too_large = || FetchError::other(format!("{url}: larger than {max} bytes"));
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| FetchError::network(format!("{url}: {e}"), &e))?;
-    if bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(FetchError::other(format!("{url}: archive too large")));
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(network)? {
+        if bytes.len() + chunk.len() > max {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    let sum_url = format!("{url}.sha256");
-    let r = http
-        .get(&sum_url)
-        .send()
-        .await
-        .map_err(|e| FetchError::network(format!("{sum_url}: {e}"), &e))?;
-    if !r.status().is_success() {
-        return Err(FetchError::status(
-            format!(
-                "{sum_url}: HTTP {} (a published checksum is required)",
-                r.status()
-            ),
-            r.status(),
-        ));
-    }
-    let text = r
-        .text()
-        .await
-        .map_err(|e| FetchError::network(format!("{sum_url}: {e}"), &e))?;
-    let expected = text
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let actual = hex::encode(sha2::Sha256::digest(&bytes));
-    if expected.len() != 64 || expected != actual {
-        return Err(FetchError::other(format!(
-            "{url}: sha256 mismatch (expected {expected}, got {actual})"
-        )));
-    }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
-/// `major.minor.patch` (no prerelease or build suffix).
-fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = v.trim().trim_start_matches('v').split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    parts.next().is_none().then_some((major, minor, patch))
+/// The pinned cosign release (also `.github/scripts/fetch_static_spacesd.sh`'s).
+pub const COSIGN_VERSION: &str = "3.1.7";
+
+/// SHA-256 of each cosign binary of [`COSIGN_VERSION`], from the release's
+/// signed `cosign_checksums.txt`; update them with the version.
+pub const COSIGN_SHA256: [(&str, &str); 5] = [
+    (
+        "cosign-linux-amd64",
+        "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe",
+    ),
+    (
+        "cosign-linux-arm64",
+        "c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977",
+    ),
+    (
+        "cosign-darwin-amd64",
+        "95e7b4de8ede9874d7e3550e80ba792341490fa6ad33b8dd704dec9fa86943b6",
+    ),
+    (
+        "cosign-darwin-arm64",
+        "b631fe3891235e5359c0564b789b958862b36cb16ef476954caac7e57c150522",
+    ),
+    (
+        "cosign-windows-amd64.exe",
+        "be12bfd0f59136ea1c044edbca976a15b448a931239c58e020edc90dd6721695",
+    ),
+];
+
+/// The OIDC issuer of GitHub Actions, which signs the releases.
+const RELEASE_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
+/// The only signer accepted for cua-spacesd `version`: the release workflow
+/// of [`RELEASE_REPOSITORY`] running at that release's tag.
+pub fn release_identity(version: &str) -> String {
+    format!(
+        "https://github.com/{RELEASE_REPOSITORY}/.github/workflows/cd-cua-spacesd.yml\
+         @refs/tags/cua-spacesd-v{version}"
+    )
 }
 
-/// A published cua-spacesd release that carries this platform's artifact.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Candidate {
-    version: (u64, u64, u64),
+/// The cosign to download and the SHA-256 it must have.
+struct Cosign {
     url: String,
+    sha256: String,
 }
 
-impl Candidate {
-    fn version_string(&self) -> String {
-        let (a, b, c) = self.version;
-        format!("{a}.{b}.{c}")
+impl Cosign {
+    fn pinned() -> Result<Self> {
+        Self::pinned_for(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    fn pinned_for(os: &str, arch: &str) -> Result<Self> {
+        let asset = match (os, arch) {
+            ("linux", "x86_64") => "cosign-linux-amd64",
+            ("linux", "aarch64") => "cosign-linux-arm64",
+            ("macos", "x86_64") => "cosign-darwin-amd64",
+            ("macos", "aarch64") => "cosign-darwin-arm64",
+            // No Arm build is published; Windows emulates the x64 one.
+            ("windows", "x86_64" | "aarch64") => "cosign-windows-amd64.exe",
+            _ => "",
+        };
+        let Some((_, sha256)) = COSIGN_SHA256.iter().find(|(a, _)| *a == asset) else {
+            return Err(Error::Download(format!(
+                "cua-spacesd's signature cannot be checked on {os} {arch}: no cosign is pinned for it"
+            )));
+        };
+        Ok(Self {
+            url: format!(
+                "https://github.com/sigstore/cosign/releases/download/v{COSIGN_VERSION}/{asset}"
+            ),
+            sha256: sha256.to_string(),
+        })
     }
 }
 
-/// The releases in a GitHub releases listing that may stand in for
-/// `pinned`, best first: published (not draft, not prerelease)
-/// `cua-spacesd-v<x.y.z>` releases other than `pinned` with both
-/// `artifact` and `artifact.sha256` attached under the release's own tag.
-/// Same major.minor first (newest patch first), then newer releases on the
-/// same major (closest first).
-fn fallback_candidates(
-    listing: &serde_json::Value,
-    pinned: (u64, u64, u64),
-    artifact: &str,
-) -> Vec<Candidate> {
-    let mut same_minor = Vec::new();
-    let mut newer = Vec::new();
-    for release in listing.as_array().into_iter().flatten() {
-        if release["draft"].as_bool() != Some(false)
-            || release["prerelease"].as_bool() != Some(false)
+/// A private directory, removed when dropped.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn new(parent: &Path) -> std::io::Result<Self> {
+        // Absolute: cosign runs in it, and has it as its HOME.
+        let dir = std::path::absolute(parent)?.join(format!(
+            ".cua-spacesd-verify.{:016x}",
+            rand::random::<u64>()
+        ));
+        // Fails when it exists: never someone else's directory.
+        #[cfg(unix)]
         {
-            continue;
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&dir)?;
         }
-        let Some(tag) = release["tag_name"].as_str() else {
-            continue;
-        };
-        let Some(version) = tag.strip_prefix("cua-spacesd-v").and_then(parse_version) else {
-            continue;
-        };
-        if version == pinned {
-            continue;
+        #[cfg(not(unix))]
+        {
+            std::fs::DirBuilder::new().create(&dir)?;
         }
-        let asset_url = |name: &str| {
-            release["assets"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|a| a["name"].as_str() == Some(name))
-                .find_map(|a| a["browser_download_url"].as_str())
-                .map(str::to_string)
-        };
-        let (Some(url), Some(sum)) = (
-            asset_url(artifact),
-            asset_url(&format!("{artifact}.sha256")),
-        ) else {
-            continue;
-        };
-        // Identity: the artifact and its checksum come from this release's
-        // own tag (download_verified fetches `<url>.sha256`).
-        let suffix = format!("/{tag}/{artifact}");
-        if !url.ends_with(&suffix) || sum != format!("{url}.sha256") {
-            continue;
-        }
-        let candidate = Candidate { version, url };
-        if (version.0, version.1) == (pinned.0, pinned.1) {
-            same_minor.push(candidate);
-        } else if version.0 == pinned.0 && version > pinned {
-            newer.push(candidate);
-        }
+        Ok(Self(dir))
     }
-    same_minor.sort_by_key(|c| std::cmp::Reverse(c.version));
-    newer.sort_by_key(|c| c.version);
-    same_minor.extend(newer);
-    same_minor
 }
 
-/// The error when neither the pinned release nor a compatible fallback is
-/// available: a plain sentence first, the raw cause last.
-fn unavailable(pinned: &str, detail: &str) -> Error {
-    Error::Download(format!(
-        "cua-spacesd {pinned} (the Cua host service this version of Cua needs) is not \
-         available to download, and no compatible published release was found. Check \
-         your internet connection and try again later, or update Cua. Details: {detail}"
-    ))
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
-/// Downloads the pinned release's artifact at `url`, else (when that
-/// release or artifact is missing) the best compatible published release
-/// from `releases_api`. Returns the version used and the verified archive.
+/// Downloads the release `version`'s artifact at `url` and returns it only
+/// when its Sigstore bundle proves the release workflow signed those bytes at
+/// that release's tag. `parent` holds the check's files while it runs.
 async fn download_release(
-    pinned: &str,
+    version: &str,
     url: &str,
-    releases_api: &str,
-) -> Result<(String, Vec<u8>)> {
-    let pinned_err = match fetch_verified(url).await {
-        Ok(bytes) => return Ok((pinned.to_string(), bytes)),
-        Err(e) if e.missing => e.message,
-        Err(e) => return Err(e.into()),
-    };
-    let Some(pinned_version) = parse_version(pinned) else {
-        return Err(unavailable(pinned, &pinned_err));
-    };
-    tracing::warn!(
-        pinned,
-        error = %pinned_err,
-        "cua-spacesd {pinned} is not published; looking for a compatible published release"
-    );
-    let listing = list_releases(releases_api)
-        .await
-        .map_err(|e| unavailable(pinned, &format!("{pinned_err}; listing releases: {e}")))?;
-    let mut last = pinned_err;
-    for candidate in fallback_candidates(&listing, pinned_version, &artifact_name()) {
-        let used = candidate.version_string();
-        match fetch_verified(&candidate.url).await {
-            Ok(bytes) => {
-                tracing::warn!(
-                    pinned,
-                    used = %used,
-                    url = %candidate.url,
-                    "cua-spacesd {pinned} is not published; using cua-spacesd {used} instead"
-                );
-                return Ok((used, bytes));
+    cosign: &Cosign,
+    parent: &Path,
+) -> Result<Vec<u8>> {
+    check_version(version)?;
+    let bundle_url = format!("{url}.sigstore.json");
+    let (archive, bundle) = tokio::try_join!(
+        fetch(url, MAX_ARCHIVE_BYTES),
+        fetch(&bundle_url, MAX_SIDECAR_BYTES)
+    )
+    .map_err(|e| {
+        if e.missing {
+            unavailable(version, &e.message)
+        } else {
+            e.into()
+        }
+    })?;
+    let verifier = fetch(&cosign.url, MAX_ARCHIVE_BYTES).await?;
+    check_sha256(&cosign.url, &verifier, &cosign.sha256).map_err(Error::Download)?;
+
+    let work = WorkDir::new(parent)?;
+    let program = work.0.join(if cfg!(windows) {
+        "cosign.exe"
+    } else {
+        "cosign"
+    });
+    std::fs::write(&program, verifier)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    }
+    std::fs::write(work.0.join("artifact"), &archive)?;
+    std::fs::write(work.0.join("bundle.json"), bundle)?;
+
+    // Tried again because cosign reads Sigstore's trust root over the network.
+    let mut delay = FETCH_RETRY_BASE;
+    let mut attempt = 0;
+    loop {
+        match verify_signature(&program, &work.0, version).await {
+            Ok(()) => return Ok(archive),
+            Err(e) if attempt < FETCH_RETRIES => {
+                attempt += 1;
+                tracing::warn!(attempt, "signature check failed, retrying: {e}");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
             }
-            Err(e) if e.missing => last = e.message,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(Error::Download(format!(
+                    "{url} has no valid signature from cua-spacesd {version}'s release; \
+                     not installing it. Details: {e}"
+                )));
+            }
         }
     }
-    Err(unavailable(pinned, &last))
 }
 
-/// `GET <api>?per_page=100` (the first two pages): the releases listing.
-async fn list_releases(api: &str) -> std::result::Result<serde_json::Value, String> {
-    let parsed = url::Url::parse(api).map_err(|e| format!("{api}: {e}"))?;
-    if !allowed_download_url(&parsed) {
-        return Err(format!("{api}: refusing a non-HTTPS URL"));
+/// How long one signature check may take.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The variables cosign gets: how to reach the network, and what Windows
+/// programs need to start. The rest stay out, since some (`SIGSTORE_*`,
+/// `COSIGN_*`, `TUF_*`) change which signers it trusts.
+const VERIFY_ENV: [&str; 12] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "SystemRoot",
+    "SystemDrive",
+];
+
+/// Checks `work/artifact` against `work/bundle.json` for [`release_identity`].
+async fn verify_signature(
+    program: &Path,
+    work: &Path,
+    version: &str,
+) -> std::result::Result<(), String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.arg("verify-blob")
+        .arg("--bundle")
+        .arg(work.join("bundle.json"))
+        .args(["--certificate-oidc-issuer", RELEASE_ISSUER])
+        .args(["--certificate-identity", &release_identity(version)])
+        .args([
+            "--certificate-github-workflow-repository",
+            RELEASE_REPOSITORY,
+        ])
+        .arg("--certificate-github-workflow-ref")
+        .arg(format!("refs/tags/cua-spacesd-v{version}"))
+        .arg(work.join("artifact"))
+        .current_dir(work)
+        .env_clear()
+        .envs(
+            VERIFY_ENV
+                .iter()
+                .filter_map(|k| Some((k, std::env::var_os(k)?))),
+        )
+        .env("TUF_ROOT", work.join("tuf"))
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    for home in ["HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP"] {
+        cmd.env(home, work);
     }
-    let http = http_client(std::time::Duration::from_secs(30)).map_err(|e| e.to_string())?;
-    let mut all = Vec::new();
-    for page in 1..=2 {
-        let resp = http
-            .get(api)
-            .query(&[("per_page", "100"), ("page", &page.to_string())])
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-            .map_err(|e| format!("{api}: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("{api}: HTTP {}", resp.status()));
-        }
-        let body: serde_json::Value = resp.json().await.map_err(|e| format!("{api}: {e}"))?;
-        let Some(items) = body.as_array() else {
-            return Err(format!("{api}: not a release listing"));
-        };
-        let done = items.len() < 100;
-        all.extend(items.iter().cloned());
-        if done {
-            break;
-        }
+    let out = tokio::time::timeout(VERIFY_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| format!("cosign did not finish in {} s", VERIFY_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("running cosign: {e}"))?;
+    if out.status.success() {
+        return Ok(());
     }
-    Ok(serde_json::Value::Array(all))
+    let text = String::from_utf8_lossy(&out.stderr);
+    let why = text
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("no output");
+    Err(format!("cosign: {why} ({})", out.status))
+}
+
+/// The error when a release is not there: a plain sentence first, the raw
+/// cause last.
+fn unavailable(version: &str, detail: &str) -> Error {
+    Error::Download(format!(
+        "cua-spacesd {version} (the Cua host service this version of Cua needs) is not \
+         available to download, or its signature is not. Try again later, or update Cua. \
+         Details: {detail}"
+    ))
 }
 
 /// Finds the driver binary in a `.tar.gz` (at the root or in a directory).
@@ -676,6 +803,36 @@ mod tests {
         std::fs::write(&tmp, b"newer").unwrap();
         replace_file(&tmp, &dest, locked).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"newer");
+    }
+
+    /// Installs running at once each install a whole driver, and leave
+    /// nothing else behind (also not when they fail).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_installs_never_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("bin").join("cua-spacesd");
+        const LEN: usize = 4 * 1024 * 1024;
+        for _ in 0..5 {
+            let mut tasks = Vec::new();
+            for n in 0..8u8 {
+                let source = dir.path().join(format!("source-{n}"));
+                std::fs::write(&source, vec![n; LEN]).unwrap();
+                let dest = dest.clone();
+                tasks.push(tokio::spawn(async move {
+                    install_to(&DriverSource::Local(source), &dest).await
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap().unwrap();
+            }
+            let got = std::fs::read(&dest).unwrap();
+            assert_eq!(got.len(), LEN);
+            assert!(got.iter().all(|b| *b == got[0]), "a mixed driver");
+        }
+        let missing = DriverSource::Local(dir.path().join("missing"));
+        assert!(install_to(&missing, &dest).await.is_err());
+        let left = std::fs::read_dir(dest.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 1, "only the driver stays");
     }
 
     #[test]
@@ -738,21 +895,10 @@ mod tests {
             v.split('.').count() == 3 && v.split('.').all(|p| p.parse::<u32>().is_ok()),
             "{v:?}"
         );
-        if spacesd_env("DOWNLOAD_BASE").is_none() && spacesd_env("VERSION").is_none() {
-            assert!(download_base().ends_with(&format!("/cua-spacesd-v{v}")));
+        if spacesd_env("VERSION").is_none() {
+            assert_eq!(release_version().unwrap(), v);
         }
-    }
-
-    #[test]
-    fn artifact_names_follow_the_scheme() {
-        let name = artifact_name();
-        assert!(name.starts_with("cua-spacesd-"));
-        assert!(name.ends_with(".tar.gz"));
-        assert!(
-            ["linux-", "macos-", "windows-"]
-                .iter()
-                .any(|p| name.contains(p))
-        );
+        assert!(release_base(v).ends_with(&format!("/cua-spacesd-v{v}")));
     }
 
     #[test]
@@ -871,228 +1017,225 @@ mod tests {
         assert!(missing.to_string().contains("404"), "{missing}");
     }
 
-    /// A fake GitHub: `/releases` lists `releases` (tag, draft, prerelease,
-    /// whether its artifact is attached, archive bytes, checksum override),
-    /// and `/download/<tag>/<artifact>[.sha256]` serves the attached ones.
-    struct FakeRelease {
-        tag: &'static str,
-        draft: bool,
-        prerelease: bool,
-        attached: bool,
-        payload: &'static [u8],
-        bad_sum: bool,
-    }
-
-    fn published(tag: &'static str, payload: &'static [u8]) -> FakeRelease {
-        FakeRelease {
-            tag,
-            draft: false,
-            prerelease: false,
-            attached: true,
-            payload,
-            bad_sum: false,
+    #[test]
+    fn a_version_is_only_ever_a_version() {
+        for ok in ["0.25.6", "1.2.3-rc.1", "10.0.0-nightly.20261228"] {
+            check_version(ok).unwrap();
         }
-    }
-
-    async fn fake_github(releases: Vec<FakeRelease>) -> String {
-        use axum::{Json, Router, routing::get};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let artifact = artifact_name();
-        let mut listing = Vec::new();
-        let mut app = Router::new();
-        for r in releases {
-            let mut assets = Vec::new();
-            if r.attached && !r.draft {
-                let archive = tar_gz(binary_name(), r.payload);
-                let sum = if r.bad_sum {
-                    "0".repeat(64)
-                } else {
-                    hex::encode(sha2::Sha256::digest(&archive))
-                };
-                let path = format!("/download/{}/{artifact}", r.tag);
-                for (name, url) in [
-                    (artifact.clone(), format!("{base}{path}")),
-                    (format!("{artifact}.sha256"), format!("{base}{path}.sha256")),
-                ] {
-                    assets.push(serde_json::json!({"name": name, "browser_download_url": url}));
-                }
-                let a = archive.clone();
-                app = app
-                    .route(&path, get(move || async move { a.clone() }))
-                    .route(
-                        &format!("{path}.sha256"),
-                        get(move || async move { format!("{sum}  x\n") }),
-                    );
-            }
-            listing.push(serde_json::json!({
-                "tag_name": r.tag,
-                "draft": r.draft,
-                "prerelease": r.prerelease,
-                "assets": assets,
-            }));
+        for bad in [
+            "",
+            "latest",
+            "1.2",
+            "1.2.3.4",
+            "1..3",
+            "1.2.3-",
+            "1.2.3/../../x",
+            "1.2.3@x",
+            "1.2.3 ",
+            "1.2.3-a b",
+            "+1.2.3",
+        ] {
+            assert!(check_version(bad).is_err(), "{bad:?}");
         }
-        let listing = serde_json::Value::Array(listing);
-        app = app.route(
-            "/releases",
-            get(move || async move { Json(listing.clone()) }),
-        );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        base
-    }
-
-    fn pinned_url(base: &str, version: &str) -> String {
-        format!("{base}/download/cua-spacesd-v{version}/{}", artifact_name())
-    }
-
-    async fn install_release(base: &str, version: &str) -> Result<(String, Vec<u8>)> {
-        let (used, archive) = download_release(
-            version,
-            &pinned_url(base, version),
-            &format!("{base}/releases"),
-        )
-        .await?;
-        Ok((used, extract_binary(&archive)?))
-    }
-
-    #[tokio::test]
-    async fn release_uses_the_pinned_version_when_published() {
-        let base = fake_github(vec![
-            published("cua-spacesd-v0.2.2", b"v0.2.2"),
-            published("cua-spacesd-v0.2.0", b"v0.2.0"),
-        ])
-        .await;
-        let (used, bin) = install_release(&base, "0.2.0").await.unwrap();
-        assert_eq!((used.as_str(), bin.as_slice()), ("0.2.0", &b"v0.2.0"[..]));
-    }
-
-    #[tokio::test]
-    async fn release_falls_back_to_the_newest_published_patch() {
-        // The 0.3.0 incident: 0.2.0 stayed an empty draft.
-        let base = fake_github(vec![
-            FakeRelease {
-                draft: true,
-                ..published("cua-spacesd-v0.2.3", b"draft")
-            },
-            FakeRelease {
-                prerelease: true,
-                ..published("cua-spacesd-v0.2.4-rc.1", b"rc")
-            },
-            published("cua-spacesd-v0.3.0", b"v0.3.0"),
-            published("cua-spacesd-v0.2.2", b"v0.2.2"),
-            published("cua-spacesd-v0.2.1", b"v0.2.1"),
-            published("cua-driver-v9.9.9", b"other"),
-            FakeRelease {
-                draft: true,
-                ..published("cua-spacesd-v0.2.0", b"v0.2.0")
-            },
-        ])
-        .await;
-        let (used, bin) = install_release(&base, "0.2.0").await.unwrap();
-        assert_eq!((used.as_str(), bin.as_slice()), ("0.2.2", &b"v0.2.2"[..]));
-    }
-
-    #[tokio::test]
-    async fn release_falls_back_to_the_closest_newer_release_on_the_same_major() {
-        let base = fake_github(vec![
-            published("cua-spacesd-v1.0.0", b"v1.0.0"),
-            published("cua-spacesd-v0.4.0", b"v0.4.0"),
-            published("cua-spacesd-v0.3.1", b"v0.3.1"),
-            published("cua-spacesd-v0.1.9", b"v0.1.9"),
-        ])
-        .await;
-        let (used, bin) = install_release(&base, "0.2.0").await.unwrap();
-        assert_eq!((used.as_str(), bin.as_slice()), ("0.3.1", &b"v0.3.1"[..]));
-    }
-
-    #[tokio::test]
-    async fn release_fallback_still_verifies_the_checksum_of_the_release_it_uses() {
-        let base = fake_github(vec![
-            FakeRelease {
-                bad_sum: true,
-                ..published("cua-spacesd-v0.2.2", b"tampered")
-            },
-            published("cua-spacesd-v0.2.1", b"v0.2.1"),
-        ])
-        .await;
-        let err = install_release(&base, "0.2.0").await.unwrap_err();
-        assert!(err.to_string().contains("sha256 mismatch"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn release_with_nothing_published_is_a_plain_error() {
-        let base = fake_github(vec![
-            FakeRelease {
-                draft: true,
-                ..published("cua-spacesd-v0.2.0", b"v0.2.0")
-            },
-            published("cua-spacesd-v1.0.0", b"v1.0.0"),
-        ])
-        .await;
-        let err = install_release(&base, "0.2.0")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.starts_with("download: cua-spacesd 0.2.0 (the Cua host service"),
-            "{err}"
-        );
-        assert!(err.contains("no compatible published release"), "{err}");
-        // A dead releases API reads the same way.
-        let err = download_release(
-            "0.2.0",
-            &pinned_url(&base, "0.2.0"),
-            &format!("{base}/no-such-api"),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("is not available to download"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn release_source_installs_through_install_to() {
-        let base = fake_github(vec![published("cua-spacesd-v0.2.2", b"v0.2.2")]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("bin").join(binary_name());
-        install_to(
-            &DriverSource::Release {
-                version: "0.2.0".into(),
-                url: pinned_url(&base, "0.2.0"),
-                releases_api: format!("{base}/releases"),
-            },
-            &dest,
-        )
-        .await
-        .unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"v0.2.2");
     }
 
     #[test]
-    fn fallback_candidates_require_the_artifact_under_the_release_tag() {
-        let a = artifact_name();
-        let listing = serde_json::json!([
-            {"tag_name": "cua-spacesd-v0.2.5", "draft": false, "prerelease": false, "assets": [
-                {"name": a, "browser_download_url": format!("https://x/cua-spacesd-v0.2.9/{a}")},
-                {"name": format!("{a}.sha256"), "browser_download_url": format!("https://x/cua-spacesd-v0.2.9/{a}.sha256")},
-            ]},
-            {"tag_name": "cua-spacesd-v0.2.4", "draft": false, "prerelease": false, "assets": [
-                {"name": a, "browser_download_url": format!("https://x/cua-spacesd-v0.2.4/{a}")},
-            ]},
-            {"tag_name": "cua-spacesd-v0.2.3", "draft": false, "prerelease": false, "assets": [
-                {"name": a, "browser_download_url": format!("https://x/cua-spacesd-v0.2.3/{a}")},
-                {"name": format!("{a}.sha256"), "browser_download_url": format!("https://x/cua-spacesd-v0.2.3/{a}.sha256")},
-            ]},
-        ]);
-        let got = fallback_candidates(&listing, (0, 2, 0), &a);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].version_string(), "0.2.3");
-        assert_eq!(parse_version("v0.2.0"), Some((0, 2, 0)));
-        assert_eq!(parse_version("0.2.0-rc.1"), None);
+    fn every_released_platform_has_a_pinned_verifier() {
+        for (os, arch) in [
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("macos", "x86_64"),
+            ("macos", "aarch64"),
+            ("windows", "x86_64"),
+        ] {
+            let c = Cosign::pinned_for(os, arch).unwrap();
+            assert!(
+                c.sha256.len() == 64 && c.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{os} {arch}"
+            );
+            assert!(c.url.starts_with("https://") && c.url.contains(COSIGN_VERSION));
+        }
+        assert!(Cosign::pinned_for("linux", "riscv64").is_err());
+        assert!(Cosign::pinned_for("freebsd", "x86_64").is_err());
+    }
+
+    #[cfg(unix)]
+    mod release {
+        use super::*;
+
+        /// Accepts an artifact when the bundle is `<sha256 of it> <identity>`
+        /// for the identity asked for, and only with an environment of its own.
+        const FAKE_COSIGN: &str = r#"#!/bin/sh
+PATH=/usr/bin:/bin
+[ "$1" = verify-blob ] || exit 2
+shift
+while [ $# -gt 1 ]; do
+  case "$1" in
+    --bundle) bundle=$2 ;;
+    --certificate-oidc-issuer) issuer=$2 ;;
+    --certificate-identity) identity=$2 ;;
+    --certificate-github-workflow-repository) repo=$2 ;;
+    --certificate-github-workflow-ref) ref=$2 ;;
+    *) echo "unexpected $1" >&2; exit 2 ;;
+  esac
+  shift 2
+done
+[ "$issuer" = https://token.actions.githubusercontent.com ] || exit 3
+[ "$identity" = "https://github.com/$repo/.github/workflows/cd-cua-spacesd.yml@$ref" ] || exit 4
+[ -n "$TUF_ROOT" ] && [ "$HOME" = "$(dirname "$1")" ] || exit 5
+sum=$( (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1)
+[ "$(cat "$bundle")" = "$sum $identity" ] && exit 0
+echo "Error: none of the expected identities matched" >&2
+exit 1
+"#;
+
+        fn signed(archive: &[u8], version: &str) -> Vec<u8> {
+            format!(
+                "{} {}",
+                hex::encode(sha2::Sha256::digest(archive)),
+                release_identity(version)
+            )
+            .into_bytes()
+        }
+
+        struct Fake {
+            base: String,
+            dir: tempfile::TempDir,
+        }
+
+        impl Fake {
+            /// Serves `/a.tar.gz` (when given), its bundle (when given) and
+            /// the fake cosign.
+            async fn new(archive: Option<Vec<u8>>, bundle: Option<Vec<u8>>) -> Self {
+                let mut files = vec![("/cosign", FAKE_COSIGN.as_bytes().to_vec())];
+                if let Some(a) = archive {
+                    // A checksum that matches must not be enough.
+                    let sum = hex::encode(sha2::Sha256::digest(&a));
+                    files.push(("/a.tar.gz.sha256", sum.into_bytes()));
+                    files.push(("/a.tar.gz", a));
+                }
+                if let Some(b) = bundle {
+                    files.push(("/a.tar.gz.sigstore.json", b));
+                }
+                Self {
+                    base: serve(files).await,
+                    dir: tempfile::tempdir().unwrap(),
+                }
+            }
+
+            fn cosign(&self) -> Cosign {
+                Cosign {
+                    url: format!("{}/cosign", self.base),
+                    sha256: hex::encode(sha2::Sha256::digest(FAKE_COSIGN)),
+                }
+            }
+
+            async fn download(&self, version: &str) -> Result<Vec<u8>> {
+                let r = download_release(
+                    version,
+                    &format!("{}/a.tar.gz", self.base),
+                    &self.cosign(),
+                    self.dir.path(),
+                )
+                .await;
+                assert_eq!(
+                    std::fs::read_dir(self.dir.path()).unwrap().count(),
+                    0,
+                    "the check leaves nothing behind"
+                );
+                r
+            }
+        }
+
+        #[tokio::test]
+        async fn a_release_signed_at_its_tag_is_used() {
+            let archive = tar_gz(binary_name(), b"v0.2.0");
+            let bundle = signed(&archive, "0.2.0");
+            let fake = Fake::new(Some(archive), Some(bundle)).await;
+            let got = fake.download("0.2.0").await.unwrap();
+            assert_eq!(extract_binary(&got).unwrap(), b"v0.2.0");
+        }
+
+        #[tokio::test]
+        async fn a_changed_or_replayed_release_is_refused() {
+            let archive = tar_gz(binary_name(), b"v0.2.0");
+            let changed = tar_gz(binary_name(), b"changed");
+            for (what, served, bundle) in [
+                ("changed archive", changed, signed(&archive, "0.2.0")),
+                (
+                    "another release's signature",
+                    archive.clone(),
+                    signed(&archive, "0.1.9"),
+                ),
+                (
+                    "no signature in the bundle",
+                    archive.clone(),
+                    b"{}".to_vec(),
+                ),
+            ] {
+                let fake = Fake::new(Some(served), Some(bundle)).await;
+                let err = fake.download("0.2.0").await.unwrap_err().to_string();
+                assert!(err.contains("no valid signature"), "{what}: {err}");
+                assert!(err.contains("expected identities"), "{what}: {err}");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unsigned_or_missing_release_is_an_error_not_another_release() {
+            let archive = tar_gz(binary_name(), b"v0.2.0");
+            for archive in [Some(archive), None] {
+                let fake = Fake::new(archive, None).await;
+                let err = fake.download("0.2.0").await.unwrap_err();
+                assert_eq!(err.http_status(), Some(404), "{err}");
+                assert!(
+                    err.to_string()
+                        .starts_with("download: cua-spacesd 0.2.0 (the Cua host service"),
+                    "{err}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_changed_verifier_never_runs() {
+            let archive = tar_gz(binary_name(), b"v0.2.0");
+            let bundle = signed(&archive, "0.2.0");
+            let fake = Fake::new(Some(archive), Some(bundle)).await;
+            let cosign = Cosign {
+                sha256: "0".repeat(64),
+                ..fake.cosign()
+            };
+            let url = format!("{}/a.tar.gz", fake.base);
+            let err = download_release("0.2.0", &url, &cosign, fake.dir.path())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("sha256 mismatch"), "{err}");
+            assert_eq!(std::fs::read_dir(fake.dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// The real pinned release with the real cosign: it installs, and the
+    /// same bytes are refused as any other version.
+    #[tokio::test]
+    #[ignore = "downloads the published release and cosign (about 150 MB)"]
+    async fn the_published_release_verifies() {
+        let version = SPACESD_VERSION.trim();
+        let url = format!("{}/{}", release_base(version), artifact_name());
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join(binary_name());
+        let source = DriverSource::Release {
+            version: version.into(),
+            url: url.clone(),
+        };
+        install_to(&source, &dest).await.unwrap();
+        assert!(std::fs::metadata(&dest).unwrap().len() > 1 << 20);
+        let err = download_release("0.0.1", &url, &Cosign::pinned().unwrap(), dir.path())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no valid signature"), "{err}");
     }
 
     /// A CDN that answers 503 (or drops the connection) a couple of times
-    /// is tried again; a 404 is not (the release fallback handles it), and
+    /// is tried again; a 404 is not, and
     /// a server that keeps failing gives up after the retries.
     #[tokio::test]
     async fn downloads_retry_transient_failures_but_not_missing_files() {

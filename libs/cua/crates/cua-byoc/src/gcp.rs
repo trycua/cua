@@ -202,20 +202,17 @@ impl Gcp {
     }
 
     fn issuer(&self) -> Result<Arc<dyn IssuerClient>> {
-        let mut slot = self.issuer.lock().expect("gcp issuer");
-        if let Some(i) = slot.as_ref() {
-            return Ok(i.clone());
-        }
-        let i: Arc<dyn IssuerClient> =
-            Arc::new(crate::federation::HttpIssuer::from_env().ok_or_else(|| {
-                Error::Cloud(
-                    "gcp: this Google Cloud link signs in through Cua, and this device has no \
-                     Cua sign-in yet (run `cua auth login`)"
-                        .into(),
-                )
-            })?);
-        *slot = Some(i.clone());
-        Ok(i)
+        self.issuer
+            .lock()
+            .expect("gcp issuer")
+            .clone()
+            .ok_or_else(|| {
+                Error::Cloud(format!(
+                    "gcp: {}; reconnect Google Cloud using your local gcloud CLI credentials \
+                 (`cua cloud connect gcp`)",
+                    crate::federation::RETIRED_MESSAGE
+                ))
+            })
     }
 
     /// The token exchange of an OIDC connection for `purpose` (`None`: a
@@ -388,6 +385,19 @@ impl Gcp {
         format!("{}/zones/{}", self.project_url(conn), conn.zone)
     }
 
+    /// Refuses to look for instances without a zone: Compute answers that
+    /// with a 404, which would read as "nothing there".
+    fn check_zone(conn: &Connection, what: &str) -> Result<()> {
+        if conn.zone.is_empty() {
+            return Err(cloud_err(
+                "gcp",
+                what,
+                format!("no zone is known in {}", conn.region),
+            ));
+        }
+        Ok(())
+    }
+
     fn instance_url(&self, conn: &Connection, name: &str) -> String {
         format!("{}/instances/{name}", self.zone_url(conn))
     }
@@ -429,7 +439,7 @@ impl Gcp {
                 .as_str()
                 .ok_or_else(|| cloud_err("gcp", what, "the operation has no selfLink"))?;
             // The real API's links are absolute; a fake's may be too.
-            let url = format!("{}/wait", self.rebase(link));
+            let url = format!("{}/wait", self.rebase(link)?);
             op = self
                 .call(conn, purpose, reqwest::Method::POST, &url, None, what)
                 .await?
@@ -439,10 +449,15 @@ impl Gcp {
 
     /// A `selfLink` under this client's API root (they differ only for a
     /// fake server).
-    fn rebase(&self, link: &str) -> String {
+    /// Only a path is taken from it: the token goes to no other host.
+    fn rebase(&self, link: &str) -> Result<String> {
         match link.find("/projects/") {
-            Some(i) => format!("{}{}", self.compute, &link[i..]),
-            None => link.to_string(),
+            Some(i) => Ok(format!("{}{}", self.compute, &link[i..])),
+            None => Err(cloud_err(
+                "gcp",
+                "follow a link",
+                "it leads outside Compute Engine",
+            )),
         }
     }
 
@@ -1092,15 +1107,18 @@ impl CloudApi for Gcp {
                         description_tags(n["description"].as_str().unwrap_or("")),
                     )
                 })),
-            _ => Ok(self
-                .get(
-                    conn,
-                    Purpose::Manage,
-                    &self.instance_url(conn, &r.id),
-                    "read the instance",
-                )
-                .await?
-                .map(|i| (state_of(i["status"].as_str().unwrap_or("")), labels_of(&i)))),
+            _ => {
+                Self::check_zone(conn, "read the instance")?;
+                Ok(self
+                    .get(
+                        conn,
+                        Purpose::Manage,
+                        &self.instance_url(conn, &r.id),
+                        "read the instance",
+                    )
+                    .await?
+                    .map(|i| (state_of(i["status"].as_str().unwrap_or("")), labels_of(&i))))
+            }
         }
     }
 
@@ -1151,6 +1169,7 @@ impl CloudApi for Gcp {
     }
 
     async fn list_owned(&self, conn: &Connection, owner: &str) -> Result<Vec<Resource>> {
+        Self::check_zone(conn, "list instances")?;
         let filter = format!(
             "labels.{}=\"true\" AND labels.{}=\"{}\"",
             model::tag::MANAGED,
@@ -1189,9 +1208,7 @@ impl CloudApi for Gcp {
                     project: conn.project.clone(),
                     created: i["creationTimestamp"]
                         .as_str()
-                        .and_then(|t| humantime::parse_rfc3339_weak(&t[..19.min(t.len())]).ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
+                        .and_then(model::parse_time)
                         .unwrap_or(0),
                     expires: model::tag_expires(&tags),
                     tags,
@@ -1301,9 +1318,22 @@ mod tests {
         assert_eq!(description_tags(&d), tags);
         assert!(model::is_ours(&description_tags(&d), "0123abcd"));
         assert!(!model::is_ours(&description_tags("a network"), "0123abcd"));
-        assert_eq!(state_of("TERMINATED"), "stopped");
-        assert_eq!(state_of("STAGING"), "pending");
-        assert_eq!(Gcp::network_name("0123abcd"), "cua-sb-0123abcd");
+    }
+
+    #[test]
+    fn a_link_never_takes_the_token_to_another_host() {
+        let g = Gcp::with_endpoints(
+            "https://compute.example/v1",
+            "http://y",
+            Arc::new(Gcloud),
+            None,
+        );
+        assert_eq!(
+            g.rebase("https://evil.example/projects/p/operations/1")
+                .unwrap(),
+            "https://compute.example/v1/projects/p/operations/1"
+        );
+        assert!(g.rebase("https://evil.example/operations/1").is_err());
     }
 
     #[test]

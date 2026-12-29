@@ -80,17 +80,13 @@ Chrome, Slack, VS Code, Discord, Notion, and basically everything else built on 
 
 I'd love to tell you I found this by reading a blog post, but I didn't. I found it by comparing what Accessibility Inspector does when it introspects an occluded Electron window against what my own wrapper was doing, and noticing that Inspector's path touches one extra symbol we didn't have.
 
-## Cua-Driver comes with three modalities
+## What does the agent need to see?
 
-With clicks, keystrokes, and AX trees all working backgrounded, there's still a routing decision clients should make: what does the client need to reason over to decide what to click?
+When I'm driving Calculator, the accessibility tree often tells me everything I need. In a browser with five buttons labeled “More,” I want to see which one sits beside the row I'm working on.
 
-cua-driver exposes three capture modes.
+`get_window_state` returns both the AX tree and a screenshot by default. Pass `include_screenshot: false` for just the tree, or `include_accessibility_tree: false` for just the image.
 
-**`ax`** returns just a simplified AX tree as a Markdown outline, with every actionable node tagged by an index. `ax` doesn't need any screen capture nor Screen Recording permission. It works best with system apps (e.g. Calculator, Notes, iMessage etc) or apps developed with AppKit, SwiftUI whose accessibility trees is well representative of what the user see.
-
-**`vision`** returns just a PNG of the target window. Best for vision-first VLMs that ground on pixels and don't use element_index. Smallest payload, fastest, but the agent has to do all the spatial reasoning itself. Note: Vision-only is still flaky for coding agents like Claude Code (for some reason Anthropic doesn't include computer-use beta fields when uploading images to their endpoint).
-
-**`som`** (default, [set-of-mark](https://arxiv.org/abs/2310.11441)) returns both the AX tree and the screenshot. The tree tells the agent what's clickable, the screenshot disambiguates when labels repeat or are empty. This is the default because it lets element-indexed clicks (the driver's primary addressing mode) work on the first snapshot, with visual confirmation for free. Underneath cua-driver, element-indexed clicks (`click({pid, window_id, element_index})`) are the primary addressing mode. They fire the underlying AX action directly, work on hidden and occluded targets, and don't involve coordinates. Pixel clicks (`click({pid, x, y})`) are the fallback for canvas, WebGL, and other non-AX surfaces, using the SkyLight recipe above.
+To act on a row in the latest tree, pass its `element_token` to `click` along with the PID and window ID. That lets the driver invoke the underlying AX action even if another window is in the way. For canvas, WebGL, and other surfaces that don't expose controls through AX, use the `x` and `y` coordinates from the window screenshot.
 
 ## What I've been using it for
 
@@ -124,7 +120,7 @@ Imagine asking an agent to record a product demo video for you. The agent drives
 
 Two things the SkyLight recipe doesn't fix.
 
-**Chromium coerces synthetic right-clicks on web content to left-clicks.** The renderer-IPC filter drops the right-click subtype on non-HID-tap paths. Element-indexed right-click via AX works fine for AX-addressable targets (links, buttons, toolbar items). Pure web content is stuck on left-click. I don't see a way around this without shipping a browser extension, which defeats the drop-in-driver design.
+**Chromium coerces synthetic right-clicks on web content to left-clicks.** The renderer-IPC filter drops the right-click subtype on non-HID-tap paths. A right-click using an element token works for controls exposed through AX, such as links, buttons, and toolbar items. Pure web content is stuck on left-click. I don't see a way around this without shipping a browser extension, which defeats the drop-in-driver design.
 
 **Canvas apps (Blender GHOST, Unity, games) filter per-pid routes entirely.** Their event loops only accept events from `cghidEventTap` with a leading `mouseMoved`, which means they need a brief frontmost activation. cua-driver falls back to activating these apps before clicking. The no-foreground-steal promise is broken for this one category. If you're automating Blender, the cursor warps. Sorry.
 
@@ -134,7 +130,7 @@ Two things the SkyLight recipe doesn't fix.
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/trycua/cua/main/libs/cua-driver/scripts/install.sh)"
 ```
 
-This drops `CuaDriver.app` into `/Applications`, symlinks the `cua-driver` CLI into `/usr/local/bin`, and installs a weekly auto-updater. Grant Accessibility and Screen Recording to `CuaDriver.app` once in System Settings → Privacy & Security, and it's ready.
+This installs `CuaDriver.app` in `/Applications`. Grant it Accessibility and Screen Recording access in System Settings → Privacy & Security.
 
 **Wire into Claude Code, Cursor, or any MCP client.** Paste this into the client's MCP config:
 
@@ -149,12 +145,12 @@ This drops `CuaDriver.app` into `/Applications`, symlinks the `cua-driver` CLI i
 }
 ```
 
-**Or drive from the shell.** Every MCP tool is a top-level `cua-driver <name>` subcommand. For example:
+**Or drive from the shell.** Use `cua-driver call` to launch Calculator and inspect its window. Replace `1234` with the PID from the launch result and `5678` with the window ID from `list_windows`.
 
 ```bash
-cua-driver list_apps
-cua-driver launch_app '{"bundle_id":"com.apple.calculator"}'
-cua-driver click '{"pid":1234,"window_id":5678,"element_index":14}'
+cua-driver call launch_app '{"bundle_id":"com.apple.calculator"}'
+cua-driver call list_windows '{"pid":1234}'
+cua-driver call get_window_state '{"pid":1234,"window_id":5678}'
 ```
 
 Source and issues at [github.com/trycua/cua](https://github.com/trycua/cua). I'd especially love to hear how you end up using this. ***The weirdest use cases are the ones we haven't thought of yet.***

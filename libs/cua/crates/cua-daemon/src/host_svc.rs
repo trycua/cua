@@ -12,11 +12,10 @@
 //!
 //! `cua.env.v1.HostJobsService` (cluster jobs, [`cua_spaces::host_jobs`])
 //! arrives the same way and is answered by the host's job runner
-//! ([`cua_spaces::host_spaces::HostSpacesServer::jobs_for`]).
+//! ([`cua_spaces::host_spaces::HostSpacesServer::run_jobs`]), each account's jobs
+//! apart from the others'.
 
 use std::sync::Arc;
-
-use std::time::Duration;
 
 use cua_proto::env::v1::{
     self as pb, host_jobs_service_server::HostJobsService,
@@ -221,110 +220,58 @@ impl HostThreadService for HostThreadSvc {
 /// `HostJobsService`, over the same shared state.
 pub(crate) struct HostJobsSvc(pub(crate) Arc<Shared>);
 
-impl HostJobsSvc {
-    /// The runner and the account the caller acts as: each account's jobs
-    /// are its own on this host (see `NodeJobs::run_batch_for`).
-    async fn jobs<T>(
-        &self,
-        req: &tonic::Request<T>,
-    ) -> Result<(Arc<cua_spaces::host_jobs::NodeJobs>, String), tonic::Status> {
-        let who = caller(req)?;
-        let jobs = self
-            .0
-            .host_spaces
-            .jobs_for(&who)
-            .await
-            .map_err(|e| to_status(&e))?;
-        Ok((jobs, who.account))
-    }
-
-    /// The runner for a call that only reads or stops the caller's own jobs:
-    /// it works while the host stops taking new ones (provide Spaces
-    /// turned off drains it).
-    async fn own_jobs<T>(
-        &self,
-        req: &tonic::Request<T>,
-    ) -> Result<(Arc<cua_spaces::host_jobs::NodeJobs>, String), tonic::Status> {
-        let who = caller(req)?;
-        let jobs = self
-            .0
-            .host_spaces
-            .jobs_of(&who)
-            .await
-            .map_err(|e| to_status(&e))?;
-        Ok((jobs, who.account))
-    }
-}
-
 #[tonic::async_trait]
 impl HostJobsService for HostJobsSvc {
     async fn run_host_jobs(
         &self,
         req: tonic::Request<pb::RunHostJobsRequest>,
     ) -> Result<tonic::Response<pb::RunHostJobsResponse>, tonic::Status> {
-        let (jobs, owner) = self.jobs(&req).await?;
-        let r = req.into_inner();
-        let acks = jobs.run_batch_for(&owner, r.jobs, &r.scheduler).await;
-        Ok(tonic::Response::new(pb::RunHostJobsResponse {
-            acks,
-            node: self.0.host_spaces.node_status().await,
-        }))
+        let who = caller(&req)?;
+        self.0
+            .host_spaces
+            .run_jobs(&who, req.into_inner())
+            .await
+            .map(tonic::Response::new)
+            .map_err(|e| to_status(&e))
     }
 
     async fn get_host_job(
         &self,
         req: tonic::Request<pb::GetHostJobRequest>,
     ) -> Result<tonic::Response<pb::GetHostJobResponse>, tonic::Status> {
-        let (jobs, owner) = self.own_jobs(&req).await?;
-        let r = req.into_inner();
-        let id = r.job_id;
-        let job = jobs
-            .get_for(&owner, &id, true)
-            .ok_or_else(|| tonic::Status::not_found(format!("no job {id} on this host")))?;
-        let (output_chunk, output_size) = r
-            .output_from
-            .and_then(|from| jobs.output_for(&owner, &id, from))
-            .unwrap_or_default();
-        Ok(tonic::Response::new(pb::GetHostJobResponse {
-            job: Some(job),
-            node: self.0.host_spaces.node_status().await,
-            output_chunk,
-            output_size,
-        }))
+        let who = caller(&req)?;
+        self.0
+            .host_spaces
+            .get_job(&who, req.get_ref())
+            .await
+            .map(tonic::Response::new)
+            .map_err(|e| to_status(&e))
     }
 
     async fn list_host_jobs(
         &self,
         req: tonic::Request<pb::ListHostJobsRequest>,
     ) -> Result<tonic::Response<pb::ListHostJobsResponse>, tonic::Status> {
-        let (jobs, owner) = self.own_jobs(&req).await?;
-        let r = req.into_inner();
-        jobs.release(Some(&owner), &r.release);
-        let mut out = jobs
-            .list_for(
-                &owner,
-                r.after_seq,
-                r.limit,
-                Duration::from_millis(u64::from(r.wait_ms)),
-                !r.without_output,
-            )
-            .await;
-        out.node = self.0.host_spaces.node_status().await;
-        Ok(tonic::Response::new(out))
+        let who = caller(&req)?;
+        self.0
+            .host_spaces
+            .list_jobs(&who, req.get_ref())
+            .await
+            .map(tonic::Response::new)
+            .map_err(|e| to_status(&e))
     }
 
     async fn cancel_host_job(
         &self,
         req: tonic::Request<pb::CancelHostJobRequest>,
     ) -> Result<tonic::Response<pb::CancelHostJobResponse>, tonic::Status> {
-        let (jobs, owner) = self.own_jobs(&req).await?;
-        let r = req.into_inner();
-        let job = jobs
-            .cancel_for(&owner, &r.job_id, r.attempt, &r.reason)
-            .await;
-        Ok(tonic::Response::new(pb::CancelHostJobResponse {
-            job: Some(job),
-        }))
+        let who = caller(&req)?;
+        self.0
+            .host_spaces
+            .cancel_job(&who, req.get_ref())
+            .await
+            .map(|job| tonic::Response::new(pb::CancelHostJobResponse { job: Some(job) }))
+            .map_err(|e| to_status(&e))
     }
 }
 

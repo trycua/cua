@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -287,7 +288,6 @@ pub(crate) fn routes(relay: &Relay) -> Router<Relay> {
         )
         .route("/internal/v1/records/{id}", get(internal_record))
         .route("/internal/v1/shared", get(internal_shared))
-        .route("/internal/v1/devices/{id}", get(internal_device))
         .route(
             "/internal/v1/accounts/{sub}",
             axum::routing::delete(crate::account_erase::erase),
@@ -367,12 +367,9 @@ pub(crate) fn open(config: &RelayConfig, storage: &Arc<Storage>) -> std::io::Res
 /// Needs the internal token; the ingress must not route `/internal/`.
 async fn membership_changed(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    _auth: InternalAuth,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(r) = require_internal(&relay, &headers) {
-        return r;
-    }
     #[derive(serde::Deserialize)]
     struct Change {
         org: String,
@@ -396,6 +393,17 @@ async fn membership_changed(
         relay.reauthorize(Some(&machines));
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+pub(crate) struct InternalAuth;
+
+impl FromRequestParts<Relay> for InternalAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        require_internal(state, &parts.headers)?;
+        Ok(Self)
+    }
 }
 
 /// Checks the internal token the Spaces API presents on `/internal/v1/*`
@@ -431,12 +439,9 @@ pub(crate) fn require_internal(relay: &Relay, headers: &HeaderMap) -> Result<(),
 /// `record_not_found`. Needs the internal token.
 async fn internal_record(
     State(relay): State<Relay>,
+    _auth: InternalAuth,
     axum::extract::Path(id): axum::extract::Path<String>,
-    headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = require_internal(&relay, &headers) {
-        return r;
-    }
     let Some(record) = relay.directory.get(&id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -450,67 +455,6 @@ async fn internal_record(
     axum::Json(record_facts(&record)).into_response()
 }
 
-/// `GET /internal/v1/devices/{id}`: one client device, read-only, for the
-/// Cua OIDC issuer (`cua-oidc`), which mints cloud tokens only for an
-/// enrolled, non-revoked device of the caller's account. 200 `{id, account,
-/// public_jwk: {kty: "EC", crv: "P-256", x, y}, state:
-/// pending|enrolled|expired|revoked, enrolled, revoked}`; 404
-/// `device_not_found`. Needs the internal token, like every
-/// `/internal/v1/*` route (and the ingress never routes `/internal/`).
-async fn internal_device(
-    State(relay): State<Relay>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(r) = require_internal(&relay, &headers) {
-        return r;
-    }
-    let not_found = || {
-        (
-            StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({
-                "error": "device_not_found",
-                "detail": "no such device",
-            })),
-        )
-            .into_response()
-    };
-    if id.len() > 64 || !id.starts_with(crate::devices::DEVICE_ID_PREFIX) {
-        return not_found();
-    }
-    let Some(device) = relay.devices.get(&id) else {
-        return not_found();
-    };
-    axum::Json(device_facts(&device, crate::assertion::now_secs())).into_response()
-}
-
-/// The issuer's view of a device (`/internal/v1/devices/{id}`): its key as a
-/// JWK, so the issuer can match it against a device proof's `jwk` header.
-pub(crate) fn device_facts(device: &crate::devices::DeviceRecord, now: u64) -> serde_json::Value {
-    use crate::devices::DeviceState;
-    let state = device.state(now);
-    let public_jwk = crate::devices::decode_public_key(&device.public_key)
-        .ok()
-        .map(|raw| {
-            use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-            serde_json::json!({
-                "kty": "EC",
-                "crv": "P-256",
-                "x": b64.encode(&raw[1..33]),
-                "y": b64.encode(&raw[33..65]),
-            })
-        });
-    serde_json::json!({
-        "id": device.id,
-        "account": device.account,
-        "public_jwk": public_jwk,
-        "state": state,
-        "enrolled": state == DeviceState::Enrolled,
-        "revoked": state == DeviceState::Revoked,
-    })
-}
-
 /// `GET /internal/v1/shared?sub=&email=&email_verified=`: what other
 /// accounts share directly with this one, for the "Shared with you" list
 /// on the web (CUA-1764). `shared` are the records the account reaches now
@@ -520,12 +464,9 @@ pub(crate) fn device_facts(device: &crate::devices::DeviceRecord, now: u64) -> s
 /// machines are not listed here. Needs the internal token.
 async fn internal_shared(
     State(relay): State<Relay>,
+    _auth: InternalAuth,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
-    headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = require_internal(&relay, &headers) {
-        return r;
-    }
     let sub = q.get("sub").map(|s| s.trim()).unwrap_or_default();
     if sub.is_empty() {
         return text(StatusCode::BAD_REQUEST, "sub is required");
@@ -550,6 +491,7 @@ pub(crate) fn shared_with(
         email: email.filter(|_| verified).map(str::to_owned),
         name: None,
         auth_time: None,
+        issued_at: None,
         mfa: false,
         orgs: Vec::new(),
         azp: None,

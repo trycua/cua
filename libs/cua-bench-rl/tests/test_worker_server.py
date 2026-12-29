@@ -2,7 +2,7 @@
 
 This module tests:
 - Action serialization/deserialization (unit tests)
-- FastAPI server endpoints using TestClient with real simulated environments (e2e)
+- FastAPI server endpoints using TestClient
 - The background timeout checker that reaps inactive environments
 """
 
@@ -26,32 +26,12 @@ from cua_bench.types import (
 )
 from cua_bench_rl.workers import worker_server
 from cua_bench_rl.workers.worker_server import (
-    ResetRequest,
-    ShutdownRequest,
-    StepRequest,
-    app,
     deserialize_action,
     serialize_action,
 )
-from fastapi.testclient import TestClient
+from worker_helpers import make_client
 
-# Simple HTML for test tasks
-SIMPLE_BUTTON_HTML = """
-<div class="flex flex-col items-center justify-center h-full w-full bg-gray-100 p-4">
-    <h1 class="text-xl mb-4">Test Task</h1>
-    <button
-        id="test-btn"
-        class="btn bg-blue-500 text-white px-4 py-2 rounded"
-        onclick="window.__clicked = true; window.__score = 1.0;"
-    >
-        Click Me
-    </button>
-</div>
-<script>
-    window.__clicked = false;
-    window.__score = 0.0;
-</script>
-"""
+pytestmark = pytest.mark.usefixtures("server_token")
 
 
 class TestDeserializeAction:
@@ -242,50 +222,6 @@ class TestSerializeAction:
         assert result["type"] == "DoneAction"
 
 
-class TestRequestModels:
-    """Tests for Pydantic request models."""
-
-    def test_reset_request_defaults(self):
-        """Test ResetRequest with default values."""
-        request = ResetRequest(env_path="./task")
-        assert request.env_path == "./task"
-        assert request.task_index == 0
-        assert request.split == "train"
-        assert request.timeout == 300
-
-    def test_reset_request_custom(self):
-        """Test ResetRequest with custom values."""
-        request = ResetRequest(
-            env_path="./custom-task",
-            task_index=5,
-            split="test",
-            timeout=600,
-        )
-        assert request.env_path == "./custom-task"
-        assert request.task_index == 5
-        assert request.split == "test"
-        assert request.timeout == 600
-
-    def test_step_request(self):
-        """Test StepRequest."""
-        request = StepRequest(
-            action={"type": "ClickAction", "x": 100, "y": 200},
-            env_id=0,
-        )
-        assert request.action["type"] == "ClickAction"
-        assert request.env_id == 0
-
-    def test_shutdown_request_all(self):
-        """Test ShutdownRequest for all envs."""
-        request = ShutdownRequest()
-        assert request.env_id is None
-
-    def test_shutdown_request_specific(self):
-        """Test ShutdownRequest for specific env."""
-        request = ShutdownRequest(env_id=1)
-        assert request.env_id == 1
-
-
 class TestActionRoundTrip:
     """Tests for serialize/deserialize round-trip."""
 
@@ -332,7 +268,7 @@ class TestServerEndpoints:
 
     def test_health_endpoint(self):
         """Test GET /health returns ok status."""
-        client = TestClient(app)
+        client = make_client()
         response = client.get("/health")
         assert response.status_code == 200
         data = response.json()
@@ -343,7 +279,7 @@ class TestServerEndpoints:
 
     def test_shutdown_endpoint(self):
         """Test POST /shutdown releases environments."""
-        client = TestClient(app)
+        client = make_client()
         response = client.post("/shutdown", json={})
         assert response.status_code == 200
         data = response.json()
@@ -351,7 +287,7 @@ class TestServerEndpoints:
 
     def test_step_without_env_returns_error(self):
         """Test POST /step without valid env_id returns 404."""
-        client = TestClient(app)
+        client = make_client()
         response = client.post(
             "/step",
             json={
@@ -363,7 +299,7 @@ class TestServerEndpoints:
 
     def test_screenshot_without_env_returns_error(self):
         """Test GET /screenshot without valid env_id returns 404."""
-        client = TestClient(app)
+        client = make_client()
         response = client.get("/screenshot", params={"env_id": 999})
         assert response.status_code == 404
 
@@ -443,15 +379,17 @@ class TestTimeoutChecker:
     """The timeout checker reaps environments idle for longer than their timeout."""
 
     @pytest.fixture
-    def idle_env(self, monkeypatch):
+    def idle_env(self, monkeypatch, tmp_path):
         """Reset one fake env through the API, with the server's event loop running."""
         saved_available = list(worker_server.available_envs)
         saved_active = list(worker_server.active_envs)
         saved_map = dict(worker_server.env_map)
         env = _FakeEnv()
         monkeypatch.setattr(worker_server, "make", lambda env_path, split: env)
-        with TestClient(app) as client:
-            response = client.post("/reset", json={"env_path": "fake", "timeout": 60})
+        (tmp_path / "main.py").touch()
+        monkeypatch.setenv("OSGYM_TASK_ROOTS", str(tmp_path))
+        with make_client() as client:
+            response = client.post("/reset", json={"env_path": str(tmp_path), "timeout": 60})
             assert response.status_code == 200
             yield client, env
         worker_server.available_envs[:] = saved_available

@@ -84,6 +84,15 @@ pub const START_MARGIN: Duration = Duration::from_secs(60);
 
 /// How many stderr lines an error message carries.
 const STDERR_TAIL: usize = 20;
+/// The most a call may answer on stdout: a guest command's collected output
+/// ([`cua_vmm::exec::MAX_COLLECTED_OUTPUT`]) in base64, with room to spare.
+const MAX_ANSWER: usize = 128 << 20;
+/// How much of the end of a call's stderr is kept.
+const MAX_STDERR: usize = 64 << 10;
+/// How long a finished call's output may still arrive. Written before the
+/// exit, it is in the pipes already; what holds them open longer is a process
+/// the provider left running (`start` may leave the VM's own).
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// The guest port cua-spacesd listens on unless a provider says otherwise.
 const DEFAULT_SPACESD_PORT: u16 = crate::ENV_PORT;
@@ -313,6 +322,9 @@ struct Cache {
     /// The fingerprint the last scan saw: each directory's and each
     /// executable's modification time.
     fingerprint: Vec<(PathBuf, Option<SystemTime>, u64)>,
+    /// A fingerprinted time was too close to the scan to prove nothing
+    /// changed after it (see [`RACY_WINDOW`]), so the next call scans again.
+    racy: bool,
     discovery: Arc<Discovery>,
     /// `info` answers by executable and modification time, so an
     /// unchanged executable is not asked again.
@@ -410,9 +422,10 @@ impl Registry {
         {
             fingerprint.push(file_stamp(&p));
         }
-        if cache.scanned && cache.fingerprint == fingerprint {
+        if cache.scanned && !cache.racy && cache.fingerprint == fingerprint {
             return cache.discovery.clone();
         }
+        let scanned_at = SystemTime::now();
         let discovery = Arc::new(scan(&dirs, &mut cache.manifests));
         // Fingerprint again over what this scan found.
         let mut fp: Vec<_> = fingerprint.into_iter().take(dirs.len()).collect();
@@ -424,12 +437,25 @@ impl Registry {
         {
             fp.push(file_stamp(&p));
         }
+        cache.racy = fp.iter().any(|(_, t, _)| {
+            t.is_some_and(
+                |t| !matches!(scanned_at.duration_since(t), Ok(age) if age >= RACY_WINDOW),
+            )
+        });
         cache.fingerprint = fp;
         cache.discovery = discovery.clone();
         cache.scanned = true;
         discovery
     }
 }
+
+/// How close to a scan a modification time must be for the cache not to
+/// trust it. File systems stamp times from a coarse clock (Linux updates it
+/// every few milliseconds; FAT keeps two-second times), so a provider
+/// installed just after a scan can leave its directory's time unchanged.
+/// Like Git's racy-index check, a scan that saw a time this recent is
+/// repeated on the next call instead of reused.
+const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 fn file_stamp(p: &Path) -> (PathBuf, Option<SystemTime>, u64) {
     let m = std::fs::metadata(p).ok();
@@ -563,7 +589,7 @@ fn check_manifest(name: &str, m: Manifest) -> Result<(Manifest, Kind), String> {
 /// Runs `info` synchronously (discovery is synchronous: it backs the
 /// placement checks), with [`INFO_TIMEOUT`].
 fn info_blocking(path: &Path) -> Result<Manifest, String> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::process::{Command, Stdio};
     let mut child = Command::new(path)
         .arg("info")
@@ -576,39 +602,29 @@ fn info_blocking(path: &Path) -> Result<Manifest, String> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"{}");
     }
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        if let Some(o) = stdout.as_mut() {
-            let _ = o.read_to_end(&mut s);
-        }
-        s
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        if let Some(e) = stderr.as_mut() {
-            let _ = e.read_to_end(&mut s);
-        }
-        s
-    });
+    let out = PipeReader::spawn(child.stdout.take(), MAX_INFO);
+    let err = PipeReader::spawn(child.stderr.take(), MAX_INFO);
     let deadline = std::time::Instant::now() + INFO_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
             Ok(None) => {
+                let why = if out.overflowed() || err.overflowed() {
+                    format!("info answered more than {MAX_INFO} bytes")
+                } else if std::time::Instant::now() >= deadline {
+                    format!("info timed out after {}s", INFO_TIMEOUT.as_secs())
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("info timed out after {}s", INFO_TIMEOUT.as_secs()));
+                return Err(why);
             }
             Err(e) => return Err(format!("info: {e}")),
         }
     };
-    let out = out_reader.join().unwrap_or_default();
-    let err = err_reader.join().unwrap_or_default();
+    let (out, err) = (out.finish(), err.finish());
     let tail = stderr_tail(&String::from_utf8_lossy(&err));
     if !status.success() {
         let why = protocol_error(&out)
@@ -617,6 +633,73 @@ fn info_blocking(path: &Path) -> Result<Manifest, String> {
         return Err(with_tail(format!("info failed: {why}"), &tail));
     }
     serde_json::from_slice(&out).map_err(|e| with_tail(format!("info answered {e}"), &tail))
+}
+
+/// The most `info` may print on stdout, and on stderr.
+const MAX_INFO: usize = 4 << 20;
+
+/// Reads a child's pipe on a thread of its own, up to a limit. The thread ends
+/// with the pipe, which a process the child left running can hold open: it is
+/// never joined.
+struct PipeReader {
+    read: Arc<std::sync::Mutex<Vec<u8>>>,
+    limit: usize,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    fn spawn(pipe: Option<impl std::io::Read + Send + 'static>, limit: usize) -> Self {
+        let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (end, ended) = std::sync::mpsc::channel();
+        let into = read.clone();
+        std::thread::spawn(move || {
+            // Dropped with the thread, which tells `finish`.
+            let _end = end;
+            let Some(mut pipe) = pipe else { return };
+            let mut buf = [0u8; 16 * 1024];
+            while let Ok(n) = pipe.read(&mut buf) {
+                let mut v = into.lock().unwrap_or_else(|e| e.into_inner());
+                if n == 0 || v.len() > limit {
+                    return;
+                }
+                v.extend_from_slice(&buf[..n]);
+            }
+        });
+        Self { read, limit, ended }
+    }
+
+    fn overflowed(&self) -> bool {
+        self.read.lock().unwrap_or_else(|e| e.into_inner()).len() > self.limit
+    }
+
+    /// What the ended child printed.
+    fn finish(self) -> Vec<u8> {
+        let _ = self.ended.recv_timeout(DRAIN_GRACE);
+        std::mem::take(&mut *self.read.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Reads `pipe` to its end into `into`. Past `limit` bytes it fails, or, for a
+/// `tail`, forgets the oldest.
+async fn read_pipe(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    into: &mut Vec<u8>,
+    limit: usize,
+    tail: bool,
+) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut pipe) = pipe else { return Ok(()) };
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Ok(n @ 1..) = pipe.read(&mut buf).await {
+        into.extend_from_slice(&buf[..n]);
+        if into.len() > limit {
+            if !tail {
+                return Err(format!("its answer is too large (more than {limit} bytes)"));
+            }
+            into.drain(..into.len() - limit);
+        }
+    }
+    Ok(())
 }
 
 fn stderr_tail(s: &str) -> Vec<String> {
@@ -768,7 +851,7 @@ impl ExternalRuntime {
         timeout: Duration,
         instance: Option<&str>,
     ) -> RuntimeResult<Vec<u8>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let name = self.name().to_string();
         // Never log the request: `start` may carry registry credentials.
         tracing::debug!(provider = %name, verb, "external runtime call");
@@ -785,8 +868,8 @@ impl ExternalRuntime {
             })?;
         let body = serde_json::to_vec(request).map_err(|e| RuntimeError::Other(e.to_string()))?;
         let mut stdin = child.stdin.take();
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
         let run = async {
             let write = async {
                 if let Some(mut s) = stdin.take() {
@@ -796,26 +879,36 @@ impl ExternalRuntime {
                     let _ = s.shutdown().await;
                 }
             };
-            let read_out = async {
-                let mut v = Vec::new();
-                if let Some(o) = stdout.as_mut() {
-                    let _ = o.read_to_end(&mut v).await;
-                }
-                v
+            let pipes = async {
+                let ((), out, err) = tokio::join!(
+                    write,
+                    read_pipe(stdout, &mut out, MAX_ANSWER, false),
+                    read_pipe(stderr, &mut err, MAX_STDERR, true),
+                );
+                out.and(err)
             };
-            let read_err = async {
-                let mut v = Vec::new();
-                if let Some(e) = stderr.as_mut() {
-                    let _ = e.read_to_end(&mut v).await;
+            tokio::pin!(pipes);
+            // The call ends with the provider, not with its pipes: a process
+            // it left running may hold those open for as long as it lives.
+            tokio::select! {
+                read = &mut pipes => {
+                    read?;
+                    Ok::<_, String>(child.wait().await)
                 }
-                v
-            };
-            let ((), out, err) = tokio::join!(write, read_out, read_err);
-            let status = child.wait().await;
-            (status, out, err)
+                status = child.wait() => {
+                    if let Ok(read) = tokio::time::timeout(DRAIN_GRACE, &mut pipes).await {
+                        read?;
+                    }
+                    Ok(status)
+                }
+            }
         };
-        let (status, out, err) = match tokio::time::timeout(timeout, run).await {
-            Ok(r) => r,
+        let status = match tokio::time::timeout(timeout, run).await {
+            Ok(Ok(status)) => status,
+            // The child is killed when `child` drops (kill_on_drop).
+            Ok(Err(e)) => {
+                return Err(RuntimeError::Other(format!("runtime {name}: {verb}: {e}")));
+            }
             Err(_) => {
                 // The child is killed when `child` drops (kill_on_drop).
                 return Err(RuntimeError::Other(format!(
@@ -1054,12 +1147,14 @@ fn start_request(spec: &LocalStartSpec) -> RuntimeResult<Value> {
             json!(spec.ready_timeout.as_secs()),
         );
         if let Some(c) = &spec.registry_credentials {
+            // `anonymous`: pull with nobody's login, the host's included.
             o.insert(
                 "registry_credentials".into(),
                 json!({
                     "registry": c.registry,
                     "username": c.username,
                     "password": c.password,
+                    "anonymous": c.is_anonymous(),
                 }),
             );
         }
@@ -1468,6 +1563,24 @@ impl LocalRuntime for WithExternal {
         }
     }
 
+    async fn kept_network(
+        &self,
+        runtime_type: &str,
+        name: &str,
+    ) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
+        match self.by_type(runtime_type) {
+            Some(rt) => rt.kept_network(runtime_type, name).await,
+            None => self.inner.kept_network(runtime_type, name).await,
+        }
+    }
+
+    fn copies_network_to_forks(&self, runtime_type: &str) -> bool {
+        match self.by_type(runtime_type) {
+            Some(rt) => rt.copies_network_to_forks(runtime_type),
+            None => self.inner.copies_network_to_forks(runtime_type),
+        }
+    }
+
     async fn suspend(&self, name: &str) -> RuntimeResult<()> {
         match self.owner(name).await {
             Some(rt) => rt.suspend(name).await,
@@ -1546,6 +1659,24 @@ impl LocalRuntime for WithExternal {
                 Ok(())
             }
             None => self.inner.fork_on(runtime_type, source, new_name).await,
+        }
+    }
+
+    async fn fork_apart(
+        &self,
+        runtime_type: Option<&str>,
+        source: &str,
+        new_name: &str,
+    ) -> RuntimeResult<()> {
+        let external = match runtime_type {
+            Some(t) => self.by_type(t).is_some(),
+            None => self.owner(source).await.is_some(),
+        };
+        // The external runtime protocol knows no trees.
+        match runtime_type {
+            Some(t) if external => self.fork_on(t, source, new_name).await,
+            None if external => self.fork(source, new_name).await,
+            _ => self.inner.fork_apart(runtime_type, source, new_name).await,
         }
     }
 
@@ -1668,6 +1799,26 @@ impl LocalRuntime for WithExternal {
                 r
             }
             None => self.inner.delete(name).await,
+        }
+    }
+
+    async fn delete_if_owned(
+        &self,
+        name: &str,
+        create_id: &str,
+    ) -> RuntimeResult<crate::DeleteOwned> {
+        match self.owner(name).await {
+            Some(rt) => {
+                let r = rt.delete_if_owned(name, create_id).await;
+                if matches!(
+                    r,
+                    Ok(crate::DeleteOwned::Deleted | crate::DeleteOwned::NotFound)
+                ) {
+                    self.forget(name);
+                }
+                r
+            }
+            None => self.inner.delete_if_owned(name, create_id).await,
         }
     }
 
@@ -1857,6 +2008,8 @@ mod tests {
             warm: None,
             mounts: vec![],
             forkable: false,
+            keep_files: None,
+            create_id: None,
         };
         let v = start_request(&spec).unwrap();
         assert!(v.get("registry_credentials").is_none());
@@ -1865,5 +2018,9 @@ mod tests {
         let v = start_request(&spec).unwrap();
         assert_eq!(v["registry_credentials"]["username"], "u");
         assert_eq!(v["registry_credentials"]["password"], "p");
+        assert_eq!(v["registry_credentials"]["anonymous"], false);
+        spec.registry_credentials = Some(crate::RegistryCredentials::anonymous());
+        let v = start_request(&spec).unwrap();
+        assert_eq!(v["registry_credentials"]["anonymous"], true);
     }
 }

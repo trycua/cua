@@ -286,11 +286,13 @@ jobs:
         with:
           packages: >-
             protobuf-compiler libprotobuf-dev
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cli-${{ matrix.arch }}
+          shared-key: libs-cua-image-cli
       - name: Build the cua CLI
         working-directory: libs/cua
         run: cargo build --release --locked -p cua-cli --features byoc
@@ -301,15 +303,49 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  driver:
+    needs: meta
+    if: ${{ !startsWith(github.head_ref, 'release-please--branches--') && (inputs.promote_run == '' && inputs.doctor_children == '') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.meta.outputs.arch_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Install build dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            build-essential pkg-config libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: libs/cua-driver/rust
+      - name: Build cua-driver
+        working-directory: libs/cua-driver/rust
+        env:
+          CUA_DRIVER_GIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: cargo build --release --locked -p cua-driver --features cua-driver/portal-input,cua-driver/portal-capture
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cua-driver-linux-${{ matrix.arch }}
+          path: libs/cua-driver/rust/target/release/cua-driver
+          if-no-files-found: error
+          retention-days: 7
+
   # Each tier and arch runs its release pipeline (libs/images/linux/release.json)
   # up to the doctored artifacts: build, every gate (doctor lanes under runc,
   # gVisor and QEMU, conformance, the per-claim token path, eval parity) and
   # the content digest. `cua images release` reproduces a job locally:
   #   cua images release libs/images/linux --tier TIER --arch ARCH --stamp STAMP --steps prepare,build,gate,stage
   release:
-    needs: [meta, spacesd, cli]
+    needs: [meta, spacesd, cli, driver]
     # spacesd is skipped unless source=local; run anyway, but not after a failure.
-    if: ${{ !cancelled() && needs.meta.result == 'success' && needs.cli.result == 'success' && needs.spacesd.result != 'failure' }}
+    if: ${{ !cancelled() && needs.meta.result == 'success' && needs.cli.result == 'success' && needs.driver.result == 'success' && needs.spacesd.result != 'failure' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.meta.outputs.release_matrix) }}
@@ -334,6 +370,10 @@ jobs:
         with:
           name: cua-cli-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/bin
+      - uses: ./.github/actions/download-fresh-artifact
+        with:
+          name: cua-driver-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/driver
       - name: Set up pasta (secure network)
         uses: ./.github/actions/setup-pasta
       - name: Host tools (QEMU, firmware, gVisor, crane)
@@ -346,6 +386,10 @@ jobs:
       # so an agent in a Space can run `cua spaces create`; every tier is FROM slim.
       - name: Stage the cua CLI for the image
         run: CUA_CLI_BIN="$RUNNER_TEMP/bin/cua" libs/images/linux/build-cua-cli-linux.sh "$ARCH"
+      # The slim tier also bakes this commit's standalone cua-driver binary (built by the
+      # driver job above) into /usr/local/bin/cua-driver; every tier is FROM slim.
+      - name: Stage cua-driver for the image
+        run: CUA_DRIVER_BIN="$RUNNER_TEMP/driver/cua-driver" libs/images/linux/build-cua-driver-linux.sh "$ARCH"
       - name: cua images release (build, gates, stage)
         run: |
           # prepare only builds cua-spacesd from source: skip it unless the
@@ -519,9 +563,7 @@ jobs:
           pattern: "evidence-linux-*"
           path: evidence
       - name: Install crane
-        run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
-          echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
+        run: scripts/images/install-crane.sh
       - id: changes
         env:
           EVENT: ${{ github.event_name }}
@@ -596,6 +638,14 @@ jobs:
           scripts/images/install-release-tools.sh --push-only
           cua images release "$IMAGE_DIR" --tier "$TIER" --arch "$ARCH" --stamp "$STAMP" --work release \
             --publish --steps "push/$ARCH" --scope "push-$ARCH"
+          # Fail closed before upload: if-no-files-found: error passes as long
+          # as sibling state-push-*.json or logs/ files match.
+          record="release/evidence/pushed-$ARCH/pushed.json"
+          [ -s "$record" ] || { echo "::error::missing push record $record"; exit 1; }
+          jq -e --arg arch "$ARCH" \
+            '.arch == $arch and (.rootfs | type == "string" and length > 0) and (.containerdisk | type == "string" and length > 0)' \
+            "$record" >/dev/null || { echo "::error::invalid push record $record"; exit 1; }
+          [ -s "release/evidence/pack-$ARCH.json" ] || { echo "::error::missing pack record release/evidence/pack-$ARCH.json"; exit 1; }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pushed-linux-${{ matrix.tier }}-${{ matrix.arch }}
@@ -697,7 +747,9 @@ jobs:
           stamp="$(jq -r .stamp "$ev/summary-amd64.json")"
           [[ "$stamp" =~ ^[0-9]{8}-[0-9a-f]{7}$ ]] || { echo "no stamp in that run's evidence" >&2; exit 1; }
           echo "STAMP=$stamp" >>"$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - name: Tools and the cua CLI
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends protobuf-compiler libprotobuf-dev
@@ -840,13 +892,13 @@ jobs:
           cache: false
       - name: Report publishing against a throwaway registry
         run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install oras.land/oras/cmd/oras@v1.3.0
           PATH="$(go env GOPATH)/bin:$PATH" scripts/images/test-publish-doctor-report.sh
 
   # A failed scheduled run opens (or comments on) one tracking issue.
   report-schedule-failure:
-    needs: [meta, spacesd, cli, release, plain, changes, push, publish]
+    needs: [meta, spacesd, cli, driver, release, plain, changes, push, publish]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:

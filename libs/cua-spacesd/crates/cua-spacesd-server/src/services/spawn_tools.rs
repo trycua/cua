@@ -375,23 +375,32 @@ fn text_result(text: String, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
+fn with_child_tools(mut list: Value) -> Value {
+    let defs = defs();
+    match list.get_mut("tools").and_then(Value::as_array_mut) {
+        Some(tools) => {
+            tools.retain(|t| {
+                t.get("name")
+                    .and_then(Value::as_str)
+                    .is_none_or(|n| !TOOLS.contains(&n))
+            });
+            tools.extend(defs);
+        }
+        None => list = json!({"tools": defs}),
+    }
+    list
+}
+
 #[async_trait::async_trait]
 impl ToolProvider for WithChildTools {
-    fn tools_list(&self) -> Value {
-        let mut list = self.inner.tools_list();
-        let defs = defs();
-        match list.get_mut("tools").and_then(Value::as_array_mut) {
-            Some(tools) => {
-                tools.retain(|t| {
-                    t.get("name")
-                        .and_then(Value::as_str)
-                        .is_none_or(|n| !TOOLS.contains(&n))
-                });
-                tools.extend(defs);
-            }
-            None => list = json!({"tools": defs}),
-        }
-        list
+    async fn tools_list(&self) -> Value {
+        with_child_tools(self.inner.tools_list().await)
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Owned(with_child_tools(
+            self.inner.admission_inventory().into_owned(),
+        ))
     }
 
     fn is_known_tool(&self, name: &str) -> bool {
@@ -399,8 +408,19 @@ impl ToolProvider for WithChildTools {
     }
 
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.invoke_with_transport(name, arguments, None).await
+    }
+    async fn invoke_with_transport(
+        &self,
+        name: &str,
+        arguments: Value,
+        owner: Option<&str>,
+    ) -> Result<Value, String> {
         if !TOOLS.contains(&name) {
-            return self.inner.invoke_tool(name, arguments).await;
+            return self
+                .inner
+                .invoke_with_transport(name, arguments, owner)
+                .await;
         }
         Ok(match self.call(name, arguments).await {
             Ok(v) if v.get("content").is_some() => v,
@@ -448,8 +468,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolProvider for Driver {
-        fn tools_list(&self) -> Value {
-            json!({"tools": [{"name": "click"}]})
+        async fn tools_list(&self) -> Value {
+            self.admission_inventory().into_owned()
+        }
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+            std::borrow::Cow::Owned(json!({"tools": [{"name": "click"}]}))
         }
         async fn invoke_tool(&self, name: &str, _: Value) -> Result<Value, String> {
             Ok(text_result(format!("driver {name}"), false))
@@ -460,7 +483,7 @@ mod tests {
     async fn child_tools_join_the_driver_and_say_when_children_are_off() {
         let ctx = ServerContext::new(crate::config::ServerConfig::default(), Some("t".into()));
         let p = WithChildTools::new(Arc::new(Driver), ctx);
-        let names: Vec<String> = p.tools_list()["tools"]
+        let names: Vec<String> = p.tools_list().await["tools"]
             .as_array()
             .unwrap()
             .iter()
@@ -481,24 +504,16 @@ mod tests {
             .contains("not turned children on"));
     }
 
-    /// The MCP server refuses a tool with no reviewed risk classification before it runs, so every
-    /// child-Space tool must have one (an agent in any Space, whatever its runtime, makes its
-    /// children through these).
     #[test]
-    fn every_child_space_tool_has_a_reviewed_risk_classification() {
-        for t in TOOLS {
-            assert_ne!(
-                cua_driver_core::authorization::advertised_risk_for(t).class,
-                cua_driver_core::authorization::RiskClass::Unclassified,
-                "{t} would be refused as unclassified"
-            );
-            assert!(
-                cua_driver_core::authorization::authorize_tool_call(t, &json!({})).is_ok()
-                    || !cua_driver_core::authorization::authorize_tool_call(t, &json!({}))
-                        .unwrap_err()
-                        .to_string()
-                        .contains("no reviewed risk classification"),
-                "{t}"
+    fn disabled_child_tools_respect_the_driver_ceiling() {
+        for tool in TOOLS {
+            let mut base = cua_driver_core::Restrictions::default();
+            base.disabled_tools.insert(tool.to_string());
+            let session = base.intersect(&Default::default());
+            assert!(!session.listable(tool));
+            assert_eq!(
+                session.decision(tool, &json!({})),
+                cua_driver_core::Decision::Deny
             );
         }
     }

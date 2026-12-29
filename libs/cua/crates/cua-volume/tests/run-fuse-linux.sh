@@ -25,7 +25,7 @@ docker run --rm --memory=6g --memory-swap=6g --cpus=4 \
         # Keep the test binary for the gVisor run below.
         bin=$(ls -t /target/debug/deps/fuse_linux-* | grep -v "\.d$" | head -1)
         cp "$bin" /target/fuse_linux_test
-        timeout 1800 cargo test --locked -p cua-volume --features fuse --lib
+        CUA_VOLUME_MOUNT_TEST=1 timeout 1800 cargo test --locked -p cua-volume --features fuse --lib
         rustup component add clippy >/dev/null 2>&1 || true
         timeout 1800 cargo clippy --locked -p cua-volume --features fuse --all-targets -- -D warnings
     '

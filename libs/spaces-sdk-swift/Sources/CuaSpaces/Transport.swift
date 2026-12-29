@@ -28,7 +28,7 @@ extension SpacesTransport {
     func object(_ name: String, _ arguments: [String: JSONValue]) async throws -> [String: JSONValue] {
         let out = try await callTool(name, arguments)
         guard let o = out.objectValue else {
-            throw SpacesError.malformedResponse(tool: name, detail: "not an object: \(out)")
+            throw SpacesError.malformedResponse(tool: name, detail: "not an object: \(out.shape)")
         }
         return o
     }

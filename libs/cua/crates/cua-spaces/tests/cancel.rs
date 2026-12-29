@@ -415,3 +415,172 @@ async fn a_failed_create_never_deletes_an_existing_space_of_that_name() {
         e.rt.deleted.lock().unwrap()
     );
 }
+
+/// A dead create journal from B carrying `fresh: true` and `create_id = "b"`
+/// must not delete A's sandbox, state file, or registry entry when cancelled.
+#[tokio::test]
+async fn a_cancel_of_stale_journal_never_deletes_another_creates_space() {
+    let e = env();
+    let dead_pid = {
+        let mut c = std::process::Command::new("true").spawn().unwrap();
+        let pid = c.id();
+        c.wait().unwrap();
+        pid
+    };
+    let name = "owned-race";
+    // A's running instance, state file (with create_id = "a"), and registry entry.
+    e.rt.running.lock().unwrap().insert(name.into(), true);
+    let mut extra = serde_json::Map::new();
+    extra.insert("create_id".into(), serde_json::json!("create-a"));
+    e.spaces
+        .sandboxes()
+        .state()
+        .save(&cua_sandbox_core::SandboxState::Local(
+            cua_sandbox_core::LocalState {
+                name: name.into(),
+                runtime_type: "fake".into(),
+                host: "127.0.0.1".into(),
+                api_port: 3211,
+                status: "running".into(),
+                extra,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    e.spaces
+        .registry()
+        .upsert(
+            cua_proto::daemon::v1::Space {
+                id: format!("local:{name}"),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+    // B's interrupted journal marked fresh: true with a different create_id.
+    let dir = e.spaces.home_dir().join("creating");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("loser-b.json"),
+        serde_json::json!({
+            "name": name, "token": "tok-b", "pid": dead_pid, "spacesd": true, "started": 0,
+            "kind": "local", "id": format!("local:{name}"), "create_id": "app:loser-b",
+            "made": [{"type": "local_sandbox", "name": name, "fresh": true, "create_id": "create-b"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let o = e.spaces.cancel_create("app:loser-b").await.unwrap();
+    assert_eq!(o.state, CancelState::Cancelled, "{o:?}");
+    assert!(
+        o.message.contains("belongs to another create"),
+        "{}",
+        o.message
+    );
+    assert!(e.rt.running.lock().unwrap().contains_key(name));
+    assert!(e.rt.deleted.lock().unwrap().is_empty());
+    assert!(e.spaces.sandboxes().state().load(name).is_some());
+    assert!(
+        e.spaces
+            .registry()
+            .get(&format!("local:{name}"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Cancelling a local journal before `Made::LocalSandbox` was recorded (empty
+/// `made`) must never remove an existing or winning `local:<name>` entry from
+/// the registry.
+#[tokio::test]
+async fn a_cancel_with_empty_made_never_removes_existing_local_registry_entry() {
+    let e = env();
+    let dead_pid = {
+        let mut c = std::process::Command::new("true").spawn().unwrap();
+        let pid = c.id();
+        c.wait().unwrap();
+        pid
+    };
+    let name = "empty-made-race";
+    e.spaces
+        .registry()
+        .upsert(
+            cua_proto::daemon::v1::Space {
+                id: format!("local:{name}"),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+    let dir = e.spaces.home_dir().join("creating");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("empty-loser.json"),
+        serde_json::json!({
+            "name": name, "token": "tok-loser", "pid": dead_pid, "spacesd": true, "started": 0,
+            "kind": "local", "id": format!("local:{name}"), "create_id": "app:empty-loser",
+            "made": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let o = e.spaces.cancel_create("app:empty-loser").await.unwrap();
+    assert_eq!(o.state, CancelState::Cancelled, "{o:?}");
+    assert!(
+        e.spaces
+            .registry()
+            .get(&format!("local:{name}"))
+            .unwrap()
+            .is_some(),
+        "empty-made cancel must not remove local:{name} from registry"
+    );
+}
+
+/// Cancelling a local journal whose `Made::LocalSandbox` returns `NotFound`
+/// must not remove a winning create's `local:<name>` registry entry.
+#[tokio::test]
+async fn a_cancel_whose_local_sandbox_is_not_found_never_removes_registry_entry() {
+    let e = env();
+    let dead_pid = {
+        let mut c = std::process::Command::new("true").spawn().unwrap();
+        let pid = c.id();
+        c.wait().unwrap();
+        pid
+    };
+    let name = "not-found-race";
+    e.spaces
+        .registry()
+        .upsert(
+            cua_proto::daemon::v1::Space {
+                id: format!("local:{name}"),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+    let dir = e.spaces.home_dir().join("creating");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("nf-loser.json"),
+        serde_json::json!({
+            "name": name, "token": "tok-loser", "pid": dead_pid, "spacesd": true, "started": 0,
+            "kind": "local", "id": format!("local:{name}"), "create_id": "app:nf-loser",
+            "made": [{"type": "local_sandbox", "name": name, "fresh": true, "create_id": "create-loser"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let o = e.spaces.cancel_create("app:nf-loser").await.unwrap();
+    assert_eq!(o.state, CancelState::Cancelled, "{o:?}");
+    assert!(
+        e.spaces
+            .registry()
+            .get(&format!("local:{name}"))
+            .unwrap()
+            .is_some(),
+        "NotFound cancel must not remove local:{name} from registry"
+    );
+}

@@ -38,6 +38,44 @@ fn codec_type(codec: VideoCodec) -> Result<u32> {
     }
 }
 
+/// A pixel buffer locked for CPU access, unlocked on drop. Its memory may
+/// only be touched while it is locked.
+struct LockedPixels {
+    buffer: *mut c_void,
+    flags: u64,
+}
+
+impl LockedPixels {
+    /// Locks `buffer` (a valid `CVPixelBufferRef` that outlives the lock), or
+    /// returns the CoreVideo status.
+    fn new(buffer: *mut c_void, flags: u64) -> std::result::Result<Self, i32> {
+        match unsafe { CVPixelBufferLockBaseAddress(buffer, flags) } {
+            0 => Ok(Self { buffer, flags }),
+            status => Err(status),
+        }
+    }
+}
+
+impl Drop for LockedPixels {
+    fn drop(&mut self) {
+        unsafe { CVPixelBufferUnlockBaseAddress(self.buffer, self.flags) };
+    }
+}
+
+fn lock_for_writing(buffer: *mut c_void) -> Result<LockedPixels> {
+    LockedPixels::new(buffer, 0).map_err(|status| {
+        CodecError::backend(BACKEND, format!("locking a pixel buffer returned {status}"))
+    })
+}
+
+/// The base address of a locked plane.
+fn mapped(base: *mut c_void) -> Result<*mut u8> {
+    if base.is_null() {
+        return Err(CodecError::backend(BACKEND, "a pixel buffer has no memory"));
+    }
+    Ok(base.cast())
+}
+
 struct PendingFrame {
     pts_us: u64,
     started: Instant,
@@ -300,6 +338,8 @@ impl VtEncoder {
         Ok(self.epoch.restart())
     }
 
+    /// The frame as a pixel buffer. The copies below rely on
+    /// [`VideoFrame::validate`] having passed.
     fn pixel_buffer_for(&self, frame: &VideoFrame<'_>) -> Result<CfOwned> {
         let (w, h) = (frame.width as usize, frame.height as usize);
         match frame.data {
@@ -331,14 +371,9 @@ impl VtEncoder {
                     ));
                 }
                 let owned = CfOwned(pb);
-                if data.len() < stride * (h - 1) + w * 4 {
-                    return Err(CodecError::InvalidArgument(
-                        "BGRA buffer smaller than its geometry".into(),
-                    ));
-                }
+                let locked = lock_for_writing(pb)?;
                 unsafe {
-                    CVPixelBufferLockBaseAddress(pb, 0);
-                    let base = CVPixelBufferGetBaseAddress(pb).cast::<u8>();
+                    let base = mapped(CVPixelBufferGetBaseAddress(pb))?;
                     let dst_stride = CVPixelBufferGetBytesPerRow(pb);
                     for row in 0..h {
                         std::ptr::copy_nonoverlapping(
@@ -347,8 +382,8 @@ impl VtEncoder {
                             w * 4,
                         );
                     }
-                    CVPixelBufferUnlockBaseAddress(pb, 0);
                 }
+                drop(locked);
                 Ok(owned)
             }
             FrameData::Nv12 { .. } | FrameData::I420 { .. } => {
@@ -400,13 +435,13 @@ impl VtEncoder {
                     ));
                 }
                 let owned = CfOwned(pb);
+                let locked = lock_for_writing(pb)?;
                 unsafe {
-                    CVPixelBufferLockBaseAddress(pb, 0);
                     for (plane, src, src_stride, rows, row_bytes) in [
                         (0usize, y, y_stride, h, w),
                         (1usize, uv, uv_stride, h.div_ceil(2), w.div_ceil(2) * 2),
                     ] {
-                        let base = CVPixelBufferGetBaseAddressOfPlane(pb, plane).cast::<u8>();
+                        let base = mapped(CVPixelBufferGetBaseAddressOfPlane(pb, plane))?;
                         let dst_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane);
                         for row in 0..rows {
                             std::ptr::copy_nonoverlapping(
@@ -416,8 +451,8 @@ impl VtEncoder {
                             );
                         }
                     }
-                    CVPixelBufferUnlockBaseAddress(pb, 0);
                 }
+                drop(locked);
                 Ok(owned)
             }
             FrameData::DmaBuf(_) => Err(CodecError::Unsupported(
@@ -469,6 +504,7 @@ impl VideoEncoder for VtEncoder {
     }
 
     fn encode(&mut self, frame: &VideoFrame<'_>) -> Result<Vec<AccessUnit>> {
+        frame.validate()?;
         if frame.width != self.config.width || frame.height != self.config.height {
             let mut next = self.config.clone();
             next.width = frame.width;
@@ -631,7 +667,15 @@ unsafe fn sample_to_annex_b(codec: VideoCodec, sample: *mut c_void) -> Option<(V
             return None;
         }
         out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, size) });
+        let parameter_set = unsafe { std::slice::from_raw_parts(ptr, size) };
+        if codec == VideoCodec::H264 {
+            // VideoToolbox omits VUI bitstream_restriction (even when it writes
+            // a VUI for BT.709 color tags), so it never states that this
+            // session does not reorder; see h264_low_latency_sps.
+            out.extend_from_slice(&crate::bitstream::h264_low_latency_sps(parameter_set));
+        } else {
+            out.extend_from_slice(parameter_set);
+        }
     }
     out.extend_from_slice(&body);
     Some((out, true))
@@ -926,8 +970,14 @@ unsafe extern "C" fn decompression_output(
     if image.is_null() {
         return;
     }
+    let locked = match LockedPixels::new(image, kCVPixelBufferLock_ReadOnly) {
+        Ok(locked) => locked,
+        Err(status) => {
+            out.error = Some(status);
+            return;
+        }
+    };
     unsafe {
-        CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
         let w = CVPixelBufferGetWidth(image);
         let h = CVPixelBufferGetHeight(image);
         let y_ptr = CVPixelBufferGetBaseAddressOfPlane(image, 0).cast::<u8>();
@@ -947,8 +997,8 @@ unsafe extern "C" fn decompression_output(
                 pts_us: 0,
             });
         }
-        CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
     }
+    drop(locked);
 }
 
 /// Real test encode used by the probe. Returns whether the session used the

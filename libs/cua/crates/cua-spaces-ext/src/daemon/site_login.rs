@@ -3,40 +3,38 @@
 
 //! Filling a saved login into a Space's browser through its cua-driver.
 //!
-//! The Keyvault broker decides *whether* a sign-in may happen and *which*
-//! saved login it uses; this module is the "how": a fixed sequence of the
-//! Space's own cua-driver browser tools (all input goes through cua-driver).
+//! The broker authorizes the login. Use the caller's bound tab or open a
+//! driver-owned Chromium profile. Check the top frame's origin before sending
+//! any credentials. A CDP object handle pins the subsequent function call to
+//! the same document, where the origin is checked again before writing.
 //!
-//! 1. The tab: the caller's (`session`, `target_id`, `tab_id` from its own
-//!    `get_browser_state` on the same Space), or a driver-owned isolated
-//!    Chromium the Keyvault opens on the sign-in page (`browser_prepare`,
-//!    `list_windows`, `get_browser_state` bind, `browser_navigate`).
-//! 2. A snapshot (`get_browser_state`): the tab's URL must be on the saved
-//!    login's exact origin, or nothing is typed. This is what keeps a
-//!    phishing page on a look-alike origin from receiving the password.
-//! 3. The fields: the first password input, the username-like input before
-//!    it, and the submit button after it.
-//! 4. `browser_type` into each, then `browser_click` the submit button.
-//!
-//! The password is only ever an argument of one `browser_type` call. No
-//! result, error or log line carries it: driver messages are scrubbed of it
-//! before they become an error.
+//! Credentials travel in one call, sealed to the Space's own key
+//! (`cua-machine-seal`) and to the guest that holds it, whatever carries the
+//! connection; the answer comes back sealed too. A Space that cannot open a
+//! sealed call is refused before anything happens in it, and nothing can ask
+//! for less: there is no unsealed way to send them. Never forward page
+//! content, exception text or transport diagnostics to the caller or the
+//! audit log.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use cua_keyvault::broker::{BrowserRef, LoginFill, LoginFilled, origin_of};
 use cua_keyvault::{Error as KvError, Result as KvResult};
-use serde_json::{Map, Value, json};
+use cua_machine_seal::{
+    Error as SealError, MachinePublicKey, PinStore, SEALED_CALL_FEATURE, is_guest_id, purpose,
+};
+use cua_spacesd_client::{SpacesdClient, pb};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 /// One cua-driver call's result, reduced to what the fill reads.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct DriverReply {
     /// The tool reported a failure (a refusal is one).
     pub is_error: bool,
     /// `structuredContent`.
     pub structured: Value,
-    /// The text parts, joined.
-    pub text: String,
 }
 
 /// The Space's cua-driver, as the fill uses it.
@@ -48,47 +46,138 @@ pub trait Driver: Send + Sync {
     async fn pause(&self, d: Duration) {
         tokio::time::sleep(d).await;
     }
-    /// Whether this Space is reached through `cua-relay` (`/m/<machine-id>`),
-    /// so a `browser_type` of the password crosses a hop this build cannot
-    /// yet seal (S1; unlike teleport's bundle upload, a driver call is not a
-    /// byte blob this layer can wrap). `false` (a direct connection) by default, so a test double need not implement it.
-    async fn is_relay_routed(&self) -> bool {
-        false
+    /// Who the credentials are sealed to. An error when this Space cannot
+    /// open a sealed call, or is not the one its key was pinned for.
+    async fn recipient(&self) -> KvResult<Recipient>;
+    /// Calls one driver tool with a sealed envelope, the only way
+    /// credentials reach a Space. Returns the answer, still sealed.
+    async fn call_sealed(&self, envelope: Vec<u8>) -> KvResult<Vec<u8>>;
+}
+
+/// The one Space a login is sealed to.
+#[derive(Clone, Debug)]
+pub struct Recipient {
+    /// The guest that holds the key: it opens only what names it.
+    pub guest_id: String,
+    /// The Space's own key.
+    pub key: MachinePublicKey,
+}
+
+/// What `CallSealedToolResponse.sealed_result` holds.
+#[derive(serde::Deserialize)]
+struct SealedResult {
+    is_error: bool,
+    structured: Value,
+}
+
+/// How long one driver call may take.
+const CALL_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// A connected Space's cua-driver. Always the one its cua-spacesd serves: a
+/// service the Space declares under the same name never gets a login.
+pub struct SpaceDriver<'a> {
+    /// The connected Space.
+    pub space: &'a cua_spaces::Space,
+    /// What the Space's key is pinned under. It stays the same until the
+    /// user removes the Space, whatever a relay lists meanwhile.
+    pub pin: String,
+    /// The key and guest id each Space had at its first sign-in.
+    pub pins: Arc<PinStore>,
+}
+
+impl SpaceDriver<'_> {
+    fn env(&self) -> KvResult<&SpacesdClient> {
+        self.space.spacesd().map_err(|_| cannot_seal())
+    }
+}
+
+fn wire_timeout() -> Option<pbjson_types::Duration> {
+    Some(pbjson_types::Duration {
+        seconds: CALL_TIMEOUT.as_secs() as i64,
+        nanos: 0,
+    })
+}
+
+fn reply(is_error: bool, structured_json: &str) -> DriverReply {
+    DriverReply {
+        is_error,
+        structured: serde_json::from_str(structured_json).unwrap_or(Value::Null),
     }
 }
 
 #[async_trait::async_trait]
-impl Driver for cua_spaces::Space {
+impl Driver for SpaceDriver<'_> {
     async fn call(&self, tool: &str, args: Value) -> KvResult<DriverReply> {
-        let map: Map<String, Value> = match args {
-            Value::Object(m) => m,
-            _ => Map::new(),
-        };
         let r = self
-            .call_tool(Some("driver"), tool, map, Some(Duration::from_secs(90)))
+            .env()?
+            .driver()
+            .call_tool(pb::CallToolRequest {
+                name: tool.into(),
+                arguments_json: args.to_string(),
+                timeout: wire_timeout(),
+            })
             .await
-            .map_err(|e| KvError::Backend(format!("cua-driver {tool}: {e}")))?;
-        let text = r
-            .content
-            .iter()
-            .filter_map(|c| c.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(DriverReply {
-            is_error: r.is_error,
-            structured: r.structured.unwrap_or(Value::Null),
-            text,
-        })
+            .map_err(|_| driver_error(tool))?
+            .into_inner();
+        Ok(reply(r.is_error, &r.structured_json))
     }
 
-    async fn is_relay_routed(&self) -> bool {
-        self.spacesd().is_ok_and(|c| {
-            matches!(
-                c.endpoint().kind(),
-                cua_spacesd_client::EndpointKind::Relay { .. }
-            )
-        })
+    async fn recipient(&self) -> KvResult<Recipient> {
+        // Asked again for every sign-in: a cached answer can name the key of
+        // the machine this one replaced.
+        let caps = self
+            .env()?
+            .refresh_capabilities()
+            .await
+            .map_err(|_| KvError::Backend("the Space did not report its sealing key".into()))?;
+        let key = <[u8; 32]>::try_from(caps.machine_seal_public_key.as_slice())
+            .ok()
+            .filter(|_| {
+                caps.features
+                    .iter()
+                    .any(|f| f.name == SEALED_CALL_FEATURE && f.supported)
+            })
+            .ok_or_else(cannot_seal)?;
+        let guest_id = caps.machine_seal_guest_id;
+        if !is_guest_id(&guest_id) {
+            return Err(cannot_seal());
+        }
+        let key = MachinePublicKey::from_bytes(key)
+            .map_err(|e| KvError::Forbidden(format!("this Space's sealing key: {e}")))?;
+        self.pins
+            .pin_guest(&self.pin, key, &guest_id)
+            .map_err(|e| match e {
+                SealError::PinMismatch(_) => KvError::Forbidden(
+                    "this Space's sealing key changed since its first sign-in; refusing to send a \
+                     password. If you replaced the computer, remove the Space and add it again"
+                        .into(),
+                ),
+                e => KvError::Backend(format!("pin the Space's sealing key: {e}")),
+            })?;
+        Ok(Recipient { guest_id, key })
     }
+
+    async fn call_sealed(&self, envelope: Vec<u8>) -> KvResult<Vec<u8>> {
+        let r = self
+            .env()?
+            .driver()
+            .call_sealed_tool(pb::CallSealedToolRequest {
+                sealed_call: envelope,
+                timeout: wire_timeout(),
+            })
+            .await
+            .map_err(|_| driver_error("sealed call"))?
+            .into_inner();
+        Ok(r.sealed_result)
+    }
+}
+
+fn cannot_seal() -> KvError {
+    KvError::Unsupported(
+        "this Space cannot receive a sealed sign-in, and a password is never sent unsealed; \
+         update its cua-spacesd (or create the Space again from a current image)"
+            .into(),
+    )
 }
 
 /// The driver-owned browser profile the Keyvault signs in with when the
@@ -96,121 +185,92 @@ impl Driver for cua_spaces::Space {
 /// profile finds the session cookies there.
 pub const KEYVAULT_PROFILE: &str = "cua-keyvault";
 
-/// The inputs a login form's snapshot resolves to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoginRefs {
-    /// The username-like input, when the form has one.
-    pub username: Option<Field>,
-    /// The password input.
-    pub password: Field,
-    /// The submit control, when found.
-    pub submit: Option<String>,
+fn driver_error(tool: &str) -> KvError {
+    KvError::Backend(format!("cua-driver {tool} failed during sign-in"))
 }
 
-/// One input ref and its type attribute.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Field {
-    /// The `p<snapshot>:<index>` ref.
-    pub r#ref: String,
-    /// `type=` from the label (`text` when absent).
-    pub kind: String,
+/// cua-driver sends a window id above 2^53 - 1 as its decimal string so
+/// JSON-double clients keep it exact (#5617); smaller ids are integers.
+fn window_id(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
 }
 
-fn attr<'a>(label: &'a str, key: &str) -> Option<&'a str> {
-    label
-        .split_whitespace()
-        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
-}
-
-/// Picks the password input, the username input before it and the submit
-/// control after it from a `dom_refs_v1` snapshot's `refs`. Pure.
-pub fn pick_login_refs(refs: &[Value]) -> Option<LoginRefs> {
-    let rows: Vec<(String, String, String)> = refs
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r.get("ref")?.as_str()?.to_string(),
-                r.get("node")?.as_str()?.to_ascii_lowercase(),
-                r.get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            ))
-        })
-        .collect();
-    let pw = rows
-        .iter()
-        .position(|(_, node, label)| node == "input" && attr(label, "type") == Some("password"))?;
-    const USERNAME_TYPES: [&str; 4] = ["text", "email", "tel", "username"];
-    let username = rows[..pw]
-        .iter()
-        .rev()
-        .find(|(_, node, label)| {
-            node == "input" && USERNAME_TYPES.contains(&attr(label, "type").unwrap_or("text"))
-        })
-        .map(|(r, _, label)| Field {
-            r#ref: r.clone(),
-            kind: attr(label, "type").unwrap_or("text").to_string(),
-        });
-    let after = &rows[pw + 1..];
-    let submit = after
-        .iter()
-        .find(|(_, node, label)| {
-            (node == "button" || node == "input") && attr(label, "type") == Some("submit")
-        })
-        .or_else(|| {
-            after
-                .iter()
-                .find(|(_, node, label)| node == "button" && attr(label, "type") != Some("button"))
-        })
-        .map(|(r, _, _)| r.clone());
-    Some(LoginRefs {
-        username,
-        password: Field {
-            r#ref: rows[pw].0.clone(),
-            kind: "password".into(),
-        },
-        submit,
-    })
-}
-
-/// A driver refusal as a Keyvault error, with `secret` scrubbed out.
-fn refused(tool: &str, reply: &DriverReply, secret: &str) -> KvError {
-    let code = reply
-        .structured
-        .pointer("/refusal/code")
-        .and_then(Value::as_str)
-        .unwrap_or("error");
-    let mut msg = reply.text.clone();
-    if !secret.is_empty() {
-        msg = msg.replace(secret, "***");
-    }
-    KvError::Backend(format!("cua-driver {tool} refused ({code}): {msg}"))
-}
-
-fn str_at<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
-    v.pointer(path).and_then(Value::as_str)
-}
-
-async fn call_ok(d: &dyn Driver, tool: &str, args: Value, secret: &str) -> KvResult<Value> {
-    let r = d.call(tool, args).await.map_err(|e| match e {
-        KvError::Backend(m) if !secret.is_empty() => KvError::Backend(m.replace(secret, "***")),
-        other => other,
-    })?;
-    if r.is_error || r.structured.get("status").and_then(Value::as_str) == Some("refused") {
-        return Err(refused(tool, &r, secret));
+fn accepted(tool: &str, r: DriverReply) -> KvResult<Value> {
+    if r.is_error || r.structured["status"] == "refused" {
+        return Err(driver_error(tool));
     }
     Ok(r.structured)
 }
 
+async fn call_ok(d: &dyn Driver, tool: &str, args: Value) -> KvResult<Value> {
+    accepted(
+        tool,
+        d.call(tool, args).await.map_err(|_| driver_error(tool))?,
+    )
+}
+
+fn cdp_args(tab: &BrowserRef, method: &str, params: Value) -> Value {
+    json!({
+        "session": tab.session, "target_id": tab.target_id, "tab_id": tab.tab_id,
+        "method": method, "params": params,
+    })
+}
+
+fn cdp_result(mut reply: Value) -> KvResult<Value> {
+    if reply["status"] != "ok"
+        || !reply["result"].is_object()
+        || reply["result"].get("exceptionDetails").is_some()
+    {
+        return Err(driver_error("browser_cdp"));
+    }
+    Ok(reply["result"].take())
+}
+
+async fn cdp(d: &dyn Driver, tab: &BrowserRef, method: &str, params: Value) -> KvResult<Value> {
+    cdp_result(call_ok(d, "browser_cdp", cdp_args(tab, method, params)).await?)
+}
+
+/// [`cdp`] for the call that carries the credentials: the whole call, its tab
+/// included, is sealed to `to`, and only an answer `to` sealed counts.
+async fn cdp_sealed(
+    d: &dyn Driver,
+    to: &Recipient,
+    tab: &BrowserRef,
+    method: &str,
+    params: Value,
+) -> KvResult<Value> {
+    let call = json!({"name": "browser_cdp", "arguments": cdp_args(tab, method, params)});
+    let call = Zeroizing::new(call.to_string());
+    let (envelope, reply_key) = cua_machine_seal::seal_for_reply(
+        to.key,
+        &to.guest_id,
+        purpose::KEYVAULT_SITE_LOGIN,
+        call.as_bytes(),
+    )
+    .map_err(|_| KvError::Backend("could not seal the sign-in".into()))?;
+    let failed = || driver_error("browser_cdp");
+    let sealed = d
+        .call_sealed(envelope.to_bytes())
+        .await
+        .map_err(|_| failed())?;
+    let result = reply_key.open(&sealed).map_err(|_| failed())?;
+    let result: SealedResult = serde_json::from_slice(&result).map_err(|_| failed())?;
+    let reply = DriverReply {
+        is_error: result.is_error,
+        structured: result.structured,
+    };
+    cdp_result(accepted("browser_cdp", reply)?)
+}
+
 /// Opens a driver-owned isolated Chromium on `url` and binds its tab.
-async fn open_own_tab(d: &dyn Driver, session: &str, url: &str) -> KvResult<(String, String)> {
+async fn open_own_tab(d: &dyn Driver, session: &str, url: &str) -> KvResult<BrowserRef> {
     let prepared = call_ok(
         d,
         "browser_prepare",
         json!({"session": session, "allow_launch": true,
                "profile": {"mode": "isolated_named", "name": KEYVAULT_PROFILE}}),
-        "",
     )
     .await?;
     let pid = prepared
@@ -220,17 +280,17 @@ async fn open_own_tab(d: &dyn Driver, session: &str, url: &str) -> KvResult<(Str
     // The window appears shortly after the launch: bounded poll.
     let mut window = None;
     for _ in 0..60 {
-        let w = call_ok(d, "list_windows", json!({"session": session}), "").await?;
+        let w = call_ok(d, "list_windows", json!({"session": session})).await?;
         window = w
             .get("windows")
             .and_then(Value::as_array)
             .and_then(|ws| {
                 ws.iter().find(|x| {
                     x.get("pid").and_then(Value::as_i64) == Some(pid)
-                        && x.get("window_id").and_then(Value::as_i64).is_some()
+                        && x.get("window_id").and_then(window_id).is_some()
                 })
             })
-            .and_then(|x| x.get("window_id").and_then(Value::as_i64));
+            .and_then(|x| x.get("window_id").and_then(window_id));
         if window.is_some() {
             break;
         }
@@ -243,10 +303,10 @@ async fn open_own_tab(d: &dyn Driver, session: &str, url: &str) -> KvResult<(Str
         d,
         "get_browser_state",
         json!({"session": session, "pid": pid, "window_id": window_id}),
-        "",
     )
     .await?;
-    let target_id = str_at(&bound, "/target_id")
+    let target_id = bound["target_id"]
+        .as_str()
         .ok_or_else(|| KvError::Backend("cua-driver bound no browser target".into()))?
         .to_string();
     let tabs = bound
@@ -261,36 +321,122 @@ async fn open_own_tab(d: &dyn Driver, session: &str, url: &str) -> KvResult<(Str
         .and_then(|t| t.get("tab_id").and_then(Value::as_str))
         .ok_or_else(|| KvError::Backend("the Keyvault's browser has no tab".into()))?
         .to_string();
-    call_ok(
-        d,
-        "browser_navigate",
-        json!({"session": session, "target_id": target_id, "tab_id": tab, "url": url}),
-        "",
-    )
-    .await?;
-    Ok((target_id, tab))
+    let browser = BrowserRef {
+        session: Some(session.to_owned()),
+        target_id: Some(target_id),
+        tab_id: Some(tab),
+    };
+    cdp(d, &browser, "Page.navigate", json!({"url": url})).await?;
+    Ok(browser)
 }
 
-/// Signs in: binds or opens the tab, checks its origin, types the saved
-/// login and submits. See the module docs.
-pub async fn fill_with_driver(d: &dyn Driver, fill: &LoginFill) -> KvResult<LoginFilled> {
-    if cua_teleport::RELAY_SEALING_ENFORCED
-        && !fill.relay_plaintext_ack
-        && d.is_relay_routed().await
-    {
-        return Err(KvError::Forbidden(format!(
-            "{}; pass relay_plaintext_ack to sign in anyway",
-            cua_teleport::RELAY_UNSEALED_WARNING
-        )));
+// Only a live, editable password input in the top-level document can receive
+// the call. Returning a node by reference pins its execution context in CDP.
+// A navigation between discovery and fill invalidates the object id.
+const FIND_PASSWORD: &str =
+    r#"document.querySelector('input[type=password]:enabled:not([readonly])')"#;
+const FILL_FORM: &str = r#"function(expectedOrigin, username, password) {
+    const current = () => window === window.top && location.origin === expectedOrigin &&
+        this.ownerDocument === document && this.isConnected && this.type === 'password' &&
+        !this.disabled && !this.readOnly;
+    if (!current()) return 'stale';
+    const form = this.form;
+    const fields = Array.from(form ? form.elements : document.querySelectorAll('input, button'))
+        .filter(el => el.form === form && !el.disabled);
+    const index = fields.indexOf(this);
+    if (index < 0) return 'stale';
+    const user = fields.slice(0, index).reverse().find(el =>
+        el instanceof HTMLInputElement && !el.readOnly && ['text', 'email', 'tel'].includes(el.type));
+    const submit = fields.slice(index + 1).find(el => el.type === 'submit');
+    const allowed = () => current() && this.form === form &&
+        (!form || new URL(form.action).origin === expectedOrigin) &&
+        (!submit || (submit.isConnected && submit.form === form &&
+            (!submit.hasAttribute('formaction') || new URL(submit.formAction).origin === expectedOrigin)));
+    if (!allowed()) return 'stale';
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    const write = (el, value) => {
+        setValue.call(el, value);
+        el.dispatchEvent(new Event('input', {bubbles:true}));
+        el.dispatchEvent(new Event('change', {bubbles:true}));
+    };
+    if (user && username) write(user, username);
+    if (!allowed()) return 'stale';
+    write(this, password);
+    if (!submit) return 'filled';
+    if (!allowed() || submit.disabled) return 'stale';
+    submit.click();
+    return 'submitted';
+}"#;
+
+fn wrong_origin() -> KvError {
+    KvError::Forbidden("the Keyvault fills a saved login only on its exact origin".into())
+}
+
+async fn password_field(d: &dyn Driver, tab: &BrowserRef, origin: &str) -> KvResult<String> {
+    // A newly opened tab can briefly be about:blank, and some forms mount
+    // asynchronously. Only the browser's top frame can authorize a fill.
+    let expression = format!(
+        "window === window.top && location.origin === {} && {FIND_PASSWORD}",
+        json!(origin)
+    );
+    for _ in 0..20 {
+        let tree = cdp(d, tab, "Page.getFrameTree", json!({})).await?;
+        let frame = &tree["frameTree"]["frame"];
+        let url = frame["url"].as_str().ok_or_else(wrong_origin)?;
+        if url != "about:blank" {
+            if origin_of(url).as_deref() != Some(origin) || frame["securityOrigin"] != origin {
+                return Err(wrong_origin());
+            }
+            let node = cdp(
+                d,
+                tab,
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression, "returnByValue": false,
+                }),
+            )
+            .await?;
+            if node["result"]["subtype"] == "node"
+                && let Some(id) = node["result"]["objectId"].as_str()
+            {
+                return Ok(id.to_owned());
+            }
+        }
+        d.pause(Duration::from_millis(250)).await;
     }
-    let secret = fill.password.as_str();
+    Err(KvError::NotFound(
+        "no password field on the approved sign-in page".into(),
+    ))
+}
+
+/// Whether `path` holds `secret`, as it is or percent-encoded.
+fn reveals(path: &str, secret: &str) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    // Every byte escaped the way a form value is, so decoding undoes only
+    // the percent-encoding.
+    let value = path.replace('+', "%2B").replace('&', "%26");
+    path.contains(secret)
+        || url::form_urlencoded::parse(format!("p={value}").as_bytes())
+            .any(|(_, decoded)| decoded.contains(secret))
+}
+
+/// Signs in: checks the Space can open a sealed call, binds or opens the
+/// tab, checks its origin, types the saved login and submits. See the module
+/// docs.
+pub async fn fill_with_driver(d: &dyn Driver, fill: &LoginFill) -> KvResult<LoginFilled> {
+    let recipient = d.recipient().await?;
     let session = fill
         .browser
         .session
         .clone()
         .unwrap_or_else(|| format!("cua-keyvault-{:08x}", rand::random::<u32>()));
-    let (target_id, tab_id) = match (&fill.browser.target_id, &fill.browser.tab_id) {
-        (Some(t), Some(tab)) => (t.clone(), tab.clone()),
+    let browser = match (&fill.browser.target_id, &fill.browser.tab_id) {
+        (Some(_), Some(_)) => BrowserRef {
+            session: Some(session),
+            ..fill.browser.clone()
+        },
         (None, None) => open_own_tab(d, &session, &fill.url).await?,
         _ => {
             return Err(KvError::Invalid(
@@ -298,295 +444,387 @@ pub async fn fill_with_driver(d: &dyn Driver, fill: &LoginFill) -> KvResult<Logi
             ));
         }
     };
-    let ids = json!({"session": session, "target_id": target_id, "tab_id": tab_id});
-    let with = |extra: Value| {
-        let mut v = ids.clone();
-        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
-            o.extend(e.clone());
-        }
-        v
-    };
-    // The page must be on the saved login's exact origin (the anti-phishing
-    // check). A page still loading its first URL gets a few tries.
-    let mut snapshot = Value::Null;
-    let mut page_origin = None;
-    for _ in 0..20 {
-        snapshot = call_ok(d, "get_browser_state", ids.clone(), "").await?;
-        page_origin = str_at(&snapshot, "/url").and_then(origin_of);
-        let has_password = snapshot
-            .get("refs")
-            .and_then(Value::as_array)
-            .is_some_and(|r| pick_login_refs(r).is_some());
-        if page_origin.as_deref() == Some(fill.origin.as_str()) && has_password {
-            break;
-        }
-        d.pause(Duration::from_millis(250)).await;
-    }
-    if page_origin.as_deref() != Some(fill.origin.as_str()) {
-        return Err(KvError::Forbidden(format!(
-            "the tab is on {}, not {}; the Keyvault types a saved password only on its own site",
-            page_origin.unwrap_or_else(|| "no web page".into()),
-            fill.origin
-        )));
-    }
-    let refs = snapshot
-        .get("refs")
-        .and_then(Value::as_array)
-        .and_then(|r| pick_login_refs(r))
-        .ok_or_else(|| {
-            KvError::NotFound(format!(
-                "no password field on {}; open the site's sign-in page first",
-                fill.origin
-            ))
-        })?;
-    if let Some(u) = &refs.username
-        && !fill.username.is_empty()
-    {
-        // Selection-based replace does not apply to type=email inputs.
-        let replace = u.kind != "email";
-        call_ok(
-            d,
-            "browser_type",
-            with(json!({"ref": u.r#ref, "text": fill.username, "replace": replace})),
-            secret,
-        )
-        .await?;
-    }
-    call_ok(
+    let field = password_field(d, &browser, &fill.origin).await?;
+    let call = cdp_sealed(
         d,
-        "browser_type",
-        with(json!({"ref": refs.password.r#ref, "text": secret, "replace": true})),
-        secret,
+        &recipient,
+        &browser,
+        "Runtime.callFunctionOn",
+        json!({
+            "objectId": field,
+            "functionDeclaration": FILL_FORM,
+            "arguments": [
+                {"value": fill.origin}, {"value": fill.username}, {"value": fill.password.as_str()},
+            ],
+            "returnByValue": true,
+        }),
     )
-    .await?;
-    let submitted = match &refs.submit {
-        Some(r) => {
-            call_ok(
-                d,
-                "browser_click",
-                with(json!({"ref": r, "delivery_mode": "foreground"})),
-                secret,
-            )
-            .await?;
-            true
-        }
-        None => false,
+    .await;
+    // Navigation can already have released the old document.
+    let _ = cdp(
+        d,
+        &browser,
+        "Runtime.releaseObject",
+        json!({"objectId": field}),
+    )
+    .await;
+    let submitted = match call?["result"]["value"].as_str() {
+        Some("submitted") => true,
+        Some("filled") => false,
+        Some("stale") => return Err(wrong_origin()),
+        _ => return Err(driver_error("browser_cdp")),
     };
-    // Where the tab went (best effort: navigation may still be settling).
-    let mut page_url = String::new();
-    for _ in 0..8 {
-        d.pause(Duration::from_millis(250)).await;
-        if let Ok(s) = call_ok(d, "get_browser_state", ids.clone(), secret).await
-            && let Some(u) = str_at(&s, "/url")
-        {
-            page_url = u.to_string();
-            if !submitted
-                || s.get("refs")
-                    .and_then(Value::as_array)
-                    .is_none_or(|r| pick_login_refs(r).is_none())
-            {
-                break;
-            }
-        }
-    }
+    // Never return URL credentials, query parameters or fragments from the
+    // sign-in redirect. A missing post-navigation URL does not undo a fill.
+    let page_url = cdp(d, &browser, "Page.getFrameTree", json!({}))
+        .await
+        .ok()
+        .and_then(|tree| url::Url::parse(tree["frameTree"]["frame"]["url"].as_str()?).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .map(|url| format!("{}{}", url.origin().ascii_serialization(), url.path()))
+        .filter(|url| !reveals(url, &fill.password) && !reveals(url, &fill.username))
+        .unwrap_or_default();
     Ok(LoginFilled {
         submitted,
         page_url,
-        browser: BrowserRef {
-            session: Some(session),
-            target_id: Some(target_id),
-            tab_id: Some(tab_id),
-        },
+        browser,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_machine_seal::{MachineKeypair, ReplayGuard, SealedEnvelope};
     use std::sync::Mutex;
 
-    fn refs() -> Vec<Value> {
-        serde_json::from_value(json!([
-            {"frame": "main", "label": null, "node": "label", "ref": "p1:0"},
-            {"frame": "main", "label": "name=q id=q type=search", "node": "input", "ref": "p1:9"},
-            {"frame": "main", "label": "name=username id=username type=email", "node": "input", "ref": "p1:1"},
-            {"frame": "main", "label": null, "node": "label", "ref": "p1:2"},
-            {"frame": "main", "label": "name=password id=password type=password", "node": "input", "ref": "p1:3"},
-            {"frame": "main", "label": "type=button", "node": "button", "ref": "p1:5"},
-            {"frame": "main", "label": "type=submit", "node": "button", "ref": "p1:4"}
-        ]))
-        .unwrap()
+    const ORIGIN: &str = "https://login.example.test";
+    const TEST_PASSWORD: &str = "synthetic-secret";
+    const GUEST: &str = "guest-1";
+
+    struct FakeDriver {
+        keypair: MachineKeypair,
+        replay: ReplayGuard,
+        /// Why this Space has no key to seal to, when it has none.
+        no_recipient: Option<fn() -> KvError>,
+        /// The Space's key is not the one the login was sealed to.
+        other_key: bool,
+        /// The answer is not one the Space sealed.
+        forged_answer: bool,
+        calls: Mutex<Vec<String>>,
+        frame: Option<Value>,
+        outcome: Option<&'static str>,
+        no_field: bool,
     }
 
-    #[test]
-    fn picks_the_username_before_the_password_and_the_submit_after() {
-        let r = pick_login_refs(&refs()).unwrap();
-        assert_eq!(r.password.r#ref, "p1:3");
-        assert_eq!(
-            r.username,
-            Some(Field {
-                r#ref: "p1:1".into(),
-                kind: "email".into()
-            })
-        );
-        assert_eq!(r.submit.as_deref(), Some("p1:4"));
-        assert!(pick_login_refs(&refs()[..2]).is_none(), "no password field");
+    impl Default for FakeDriver {
+        fn default() -> Self {
+            Self {
+                keypair: MachineKeypair::generate(),
+                replay: ReplayGuard::new(),
+                no_recipient: None,
+                other_key: false,
+                forged_answer: false,
+                calls: Mutex::default(),
+                frame: None,
+                outcome: None,
+                no_field: false,
+            }
+        }
     }
 
-    /// A scripted cua-driver: answers each tool from a table, records calls.
-    struct Scripted {
-        page_url: Mutex<String>,
-        calls: Mutex<Vec<(String, Value)>>,
-        refuse_type: bool,
-    }
-
-    #[async_trait::async_trait]
-    impl Driver for Scripted {
-        async fn call(&self, tool: &str, args: Value) -> KvResult<DriverReply> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((tool.to_string(), args.clone()));
-            let structured = match tool {
-                "browser_prepare" => json!({"status": "ok", "prepared_pid": 42}),
-                "list_windows" => json!({"windows": [{"pid": 42, "window_id": 7}]}),
-                "get_browser_state" if args.get("pid").is_some() => json!({
-                    "status": "ok", "target_id": "bt-1",
-                    "tabs": [{"tab_id": "tab-1", "active": true, "url": "about:blank"}]}),
-                "get_browser_state" => json!({
-                    "status": "ok", "url": self.page_url.lock().unwrap().clone(),
-                    "refs": refs()}),
-                "browser_navigate" => {
-                    *self.page_url.lock().unwrap() = args["url"].as_str().unwrap().to_string();
-                    json!({"status": "ok"})
+    impl FakeDriver {
+        fn run(&self, tool: &str, args: Value) -> KvResult<DriverReply> {
+            let operation = args["method"].as_str().unwrap_or(tool);
+            self.calls.lock().unwrap().push(operation.to_owned());
+            if tool == "browser_cdp" {
+                assert_eq!(args["target_id"], "bt-1");
+                assert_eq!(args["tab_id"], "tab-1");
+                assert_eq!(args["session"], "login");
+            }
+            let params = &args["params"];
+            let result = match operation {
+                "browser_prepare" => json!({"prepared_pid": 42}),
+                "list_windows" => {
+                    json!({"windows":[{"pid":42, "window_id":"8150598731930175945"}]})
                 }
-                "browser_type" if self.refuse_type && args["ref"] == "p1:3" => {
-                    return Ok(DriverReply {
-                        is_error: true,
-                        structured: json!({"status": "refused",
-                            "refusal": {"code": "browser_ref_stale"}}),
-                        text: format!("could not type {}", args["text"].as_str().unwrap()),
-                    });
+                "get_browser_state" => {
+                    assert_eq!(args["window_id"], 8_150_598_731_930_175_945_i64);
+                    json!({"target_id":"bt-1","tabs":[{"tab_id":"tab-1","active":true}]})
                 }
-                _ => json!({"status": "ok"}),
+                "Page.navigate" => {
+                    assert_eq!(params["url"], "https://login.example.test/signin");
+                    json!({})
+                }
+                "Page.getFrameTree" => {
+                    json!({"frameTree":{"frame": self.frame.clone().unwrap_or_else(|| json!({
+                        "url":format!("{ORIGIN}/signin?password={TEST_PASSWORD}#token"),"securityOrigin":ORIGIN
+                    }))}})
+                }
+                "Runtime.evaluate" => {
+                    let expression = params["expression"].as_str().unwrap();
+                    assert!(expression.contains(&format!("location.origin === {}", json!(ORIGIN))));
+                    assert!(!expression.contains(TEST_PASSWORD));
+                    if self.no_field {
+                        json!({"result":{"subtype":"null"}})
+                    } else {
+                        json!({"result":{"subtype":"node","objectId":"field-1"}})
+                    }
+                }
+                "Runtime.callFunctionOn" => {
+                    assert_eq!(params["objectId"], "field-1");
+                    assert_eq!(params["arguments"][0]["value"], ORIGIN);
+                    assert!(params["arguments"][1]["value"] == "test-user");
+                    assert!(params["arguments"][2]["value"] == TEST_PASSWORD);
+                    assert!(
+                        !params["functionDeclaration"]
+                            .as_str()
+                            .unwrap()
+                            .contains(TEST_PASSWORD)
+                    );
+                    match self.outcome {
+                        Some("refuse") => {
+                            return Ok(DriverReply {
+                                is_error: false,
+                                structured: json!({"status":"refused", "refusal":{"code":TEST_PASSWORD}}),
+                            });
+                        }
+                        Some("error") => return Err(KvError::Backend(TEST_PASSWORD.into())),
+                        Some("exception") => {
+                            json!({"result":{"type":"object"}, "exceptionDetails":{"text":TEST_PASSWORD}})
+                        }
+                        outcome => json!({"result":{"value": outcome.unwrap_or("submitted")}}),
+                    }
+                }
+                "Runtime.releaseObject" => json!({}),
+                _ => panic!("unexpected operation"),
             };
             Ok(DriverReply {
                 is_error: false,
-                structured,
-                text: String::new(),
+                structured: if tool == "browser_cdp" {
+                    json!({"status":"ok","result":result})
+                } else {
+                    result
+                },
             })
         }
-        async fn pause(&self, _d: Duration) {}
     }
 
-    fn fill(url: &str, browser: BrowserRef) -> LoginFill {
+    #[async_trait::async_trait]
+    impl Driver for FakeDriver {
+        async fn call(&self, tool: &str, args: Value) -> KvResult<DriverReply> {
+            let text = args.to_string();
+            assert!(!text.contains(TEST_PASSWORD) && !text.contains("test-user"));
+            assert_ne!(args["method"], "Runtime.callFunctionOn");
+            self.run(tool, args)
+        }
+
+        async fn recipient(&self) -> KvResult<Recipient> {
+            if let Some(why) = self.no_recipient {
+                return Err(why());
+            }
+            let key = if self.other_key {
+                MachineKeypair::generate().public()
+            } else {
+                self.keypair.public()
+            };
+            Ok(Recipient {
+                guest_id: GUEST.into(),
+                key,
+            })
+        }
+
+        /// Opens the envelope the way cua-spacesd does.
+        async fn call_sealed(&self, wire: Vec<u8>) -> KvResult<Vec<u8>> {
+            assert!(
+                !wire
+                    .windows(TEST_PASSWORD.len())
+                    .any(|w| w == TEST_PASSWORD.as_bytes())
+            );
+            assert!(!wire.windows(9).any(|w| w == b"test-user"));
+            let envelope = SealedEnvelope::from_bytes(&wire).unwrap();
+            let (call, reply) = cua_machine_seal::open_for_reply(
+                &self.keypair,
+                GUEST,
+                purpose::KEYVAULT_SITE_LOGIN,
+                &self.replay,
+                &envelope,
+            )
+            .map_err(|e| KvError::Backend(e.to_string()))?;
+            let mut call: Value = serde_json::from_slice(&call).unwrap();
+            assert_eq!(call["name"], "browser_cdp");
+            let r = self.run("browser_cdp", call["arguments"].take())?;
+            let result = json!({"is_error": r.is_error, "structured": r.structured});
+            if self.forged_answer {
+                return Ok(result.to_string().into_bytes());
+            }
+            reply
+                .seal(result.to_string().as_bytes())
+                .map_err(|e| KvError::Backend(e.to_string()))
+        }
+
+        async fn pause(&self, _: Duration) {}
+    }
+
+    fn fill() -> LoginFill {
         LoginFill {
-            url: url.into(),
-            origin: origin_of(url).unwrap(),
-            username: "ada@example.test".into(),
-            password: cua_keyvault::Zeroizing::new("s3cret-Pa55".into()),
-            browser,
-            relay_plaintext_ack: false,
+            url: format!("{ORIGIN}/signin"),
+            origin: ORIGIN.into(),
+            username: "test-user".into(),
+            password: TEST_PASSWORD.to_owned().into(),
+            browser: BrowserRef {
+                session: Some("login".into()),
+                target_id: Some("bt-1".into()),
+                tab_id: Some("tab-1".into()),
+            },
         }
     }
 
     #[tokio::test]
-    async fn opens_its_own_tab_types_both_fields_and_submits() {
-        let d = Scripted {
-            page_url: Mutex::new(String::new()),
-            calls: Mutex::new(vec![]),
-            refuse_type: false,
-        };
-        let out = fill_with_driver(
-            &d,
-            &fill("http://login.example.test:8000/", BrowserRef::default()),
-        )
-        .await
-        .unwrap();
+    async fn opens_its_own_tab_and_submits_once() {
+        let driver = FakeDriver::default();
+        let mut request = fill();
+        request.browser.target_id = None;
+        request.browser.tab_id = None;
+        let out = fill_with_driver(&driver, &request).await.unwrap();
         assert!(out.submitted);
         assert_eq!(out.browser.tab_id.as_deref(), Some("tab-1"));
-        let calls = d.calls.lock().unwrap().clone();
-        let tools: Vec<&str> = calls.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(out.page_url, request.url);
         assert_eq!(
-            &tools[..5],
+            *driver.calls.lock().unwrap(),
             [
                 "browser_prepare",
                 "list_windows",
                 "get_browser_state",
-                "browser_navigate",
-                "get_browser_state"
+                "Page.navigate",
+                "Page.getFrameTree",
+                "Runtime.evaluate",
+                "Runtime.callFunctionOn",
+                "Runtime.releaseObject",
+                "Page.getFrameTree",
             ]
         );
-        let typed: Vec<&Value> = calls
-            .iter()
-            .filter(|(t, _)| t == "browser_type")
-            .map(|(_, a)| a)
-            .collect();
-        assert_eq!(typed[0]["ref"], "p1:1");
-        assert_eq!(typed[0]["text"], "ada@example.test");
-        assert_eq!(typed[0]["replace"], false, "email inputs are not replaced");
-        assert_eq!(typed[1]["ref"], "p1:3");
-        assert_eq!(typed[1]["text"], "s3cret-Pa55");
-        let click = calls.iter().find(|(t, _)| t == "browser_click").unwrap();
-        assert_eq!(click.1["ref"], "p1:4");
-        // The prepared profile is the Keyvault's own, never the user's.
-        assert_eq!(calls[0].1["profile"]["name"], KEYVAULT_PROFILE);
     }
 
     #[tokio::test]
-    async fn refuses_a_tab_on_another_origin_before_typing() {
-        let d = Scripted {
-            page_url: Mutex::new("https://login.example.test.evil.test/".into()),
-            calls: Mutex::new(vec![]),
-            refuse_type: false,
+    async fn refuses_foreign_or_opaque_frames_before_sending_credentials() {
+        for frame in [
+            json!({"url":"https://login.example.test.evil.test/", "securityOrigin": ORIGIN}),
+            json!({"url":"https://login.example.test:8080/", "securityOrigin": ORIGIN}),
+            json!({"url":ORIGIN, "securityOrigin":"null"}),
+            json!({"url":ORIGIN}),
+        ] {
+            let driver = FakeDriver {
+                frame: Some(frame),
+                ..Default::default()
+            };
+            assert!(matches!(
+                fill_with_driver(&driver, &fill()).await,
+                Err(KvError::Forbidden(_))
+            ));
+            assert_eq!(*driver.calls.lock().unwrap(), ["Page.getFrameTree"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn requires_a_field_but_does_not_require_a_submit_button() {
+        let driver = FakeDriver {
+            no_field: true,
+            ..Default::default()
         };
-        let err = fill_with_driver(
-            &d,
-            &fill(
-                "http://login.example.test:8000/",
-                BrowserRef {
-                    session: Some("s".into()),
-                    target_id: Some("bt-9".into()),
-                    tab_id: Some("tab-9".into()),
-                },
-            ),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, KvError::Forbidden(_)), "{err:?}");
-        assert!(err.to_string().contains("evil.test"), "{err}");
+        assert!(matches!(
+            fill_with_driver(&driver, &fill()).await,
+            Err(KvError::NotFound(_))
+        ));
         assert!(
-            !d.calls
+            !driver
+                .calls
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(t, _)| t == "browser_type"),
-            "nothing typed"
+                .any(|op| op == "Runtime.callFunctionOn")
         );
+        let driver = FakeDriver {
+            outcome: Some("filled"),
+            ..Default::default()
+        };
+        assert!(!fill_with_driver(&driver, &fill()).await.unwrap().submitted);
     }
 
     #[tokio::test]
-    async fn a_driver_refusal_never_carries_the_password() {
-        let d = Scripted {
-            page_url: Mutex::new("http://login.example.test:8000/".into()),
-            calls: Mutex::new(vec![]),
-            refuse_type: true,
+    async fn never_retries_or_exposes_credentials_on_error_or_document_change() {
+        for outcome in ["refuse", "error", "exception", "stale"] {
+            let driver = FakeDriver {
+                outcome: Some(outcome),
+                ..Default::default()
+            };
+            let err = fill_with_driver(&driver, &fill()).await.unwrap_err();
+            assert!(!err.to_string().contains(TEST_PASSWORD));
+            let calls = driver.calls.lock().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|op| op.as_str() == "Runtime.callFunctionOn")
+                    .count(),
+                1
+            );
+            assert_eq!(calls.last().unwrap(), "Runtime.releaseObject");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_space_that_cannot_open_a_sealed_call_is_refused_before_any_call() {
+        let driver = FakeDriver {
+            no_recipient: Some(cannot_seal),
+            ..Default::default()
         };
-        let err = fill_with_driver(
-            &d,
-            &fill(
-                "http://login.example.test:8000/",
-                BrowserRef {
-                    session: Some("s".into()),
-                    target_id: Some("bt-1".into()),
-                    tab_id: Some("tab-1".into()),
-                },
-            ),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("browser_ref_stale"), "{err}");
-        assert!(!err.contains("s3cret-Pa55"), "{err}");
+        assert!(matches!(
+            fill_with_driver(&driver, &fill()).await,
+            Err(KvError::Unsupported(_))
+        ));
+        assert!(driver.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_login_sealed_to_another_key_types_nothing_and_is_not_sent_again() {
+        let driver = FakeDriver {
+            other_key: true,
+            ..Default::default()
+        };
+        let err = fill_with_driver(&driver, &fill()).await.unwrap_err();
+        assert!(!err.to_string().contains(TEST_PASSWORD));
+        assert_eq!(
+            *driver.calls.lock().unwrap(),
+            [
+                "Page.getFrameTree",
+                "Runtime.evaluate",
+                "Runtime.releaseObject"
+            ]
+        );
+    }
+
+    /// Whatever carries the connection cannot report a sign-in of its own.
+    #[tokio::test]
+    async fn an_answer_the_space_did_not_seal_is_a_failure() {
+        let driver = FakeDriver {
+            forged_answer: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            fill_with_driver(&driver, &fill()).await,
+            Err(KvError::Backend(_))
+        ));
+    }
+
+    #[test]
+    fn a_credential_in_the_page_path_is_noticed_when_it_is_encoded() {
+        for path in [
+            "/a/p@ss w+rd&1",
+            "/a/p%40ss%20w+rd&1",
+            "/%70%40ss%20w%2Brd%261/b",
+        ] {
+            assert!(reveals(path, "p@ss w+rd&1"), "{path}");
+        }
+        assert!(!reveals("/home", "p@ss w+rd&1"));
+        assert!(!reveals("/home", ""));
     }
 }

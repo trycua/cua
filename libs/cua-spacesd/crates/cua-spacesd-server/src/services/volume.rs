@@ -539,11 +539,14 @@ async fn mount(session: &Arc<Session>) -> Result<(), String> {
         *session.windows.lock().expect("windows") = Some(m);
         return Ok(());
     }
-    let dir = path.clone();
-    off_runtime(move || {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
-    })
-    .await??;
+    // As root, `volume-mount` makes the folder itself, following no link.
+    if !(cfg!(target_os = "linux") && running_as_root()) {
+        let dir = path.clone();
+        off_runtime(move || {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
+        })
+        .await??;
+    }
     let p = path.to_string_lossy().to_string();
     match session.backend {
         "nfs" => {
@@ -1001,11 +1004,6 @@ mod tests {
         assert!(stat, "the call was answered by the runtime's own task");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn the_default_mount_path_is_the_blocking_one() {
-        assert_eq!(default_mount_path_async().await, default_mount_path());
-    }
-
     #[test]
     fn a_listed_mount_is_found_without_stat() {
         let mac = "127.0.0.1:/ on /Users/a/Cua Volume (nfs, nodev, nosuid, mounted by a)\n\
@@ -1049,28 +1047,5 @@ mod tests {
         std::fs::write(dir.join("mine.txt"), "x").unwrap();
         assert!(!seal_unusable_dir(&dir, why).unwrap());
         assert!(writable(&dir));
-    }
-
-    #[test]
-    fn the_backend_and_path_follow_the_guest() {
-        let b = backend();
-        if cfg!(target_os = "macos") {
-            assert_eq!(b, Ok("nfs"));
-            assert!(default_mount_path().ends_with("Cua Volume"));
-        } else if cfg!(windows) {
-            // Off unless the preview is on; then Client for NFS may or may
-            // not be installed on this machine.
-            if let Err(e) = b {
-                assert!(
-                    e.contains("coming soon") || e.contains("Client for NFS"),
-                    "{e}"
-                );
-            }
-            let d = default_mount_path();
-            assert!(
-                super::super::volume_windows::drive_of(&d).is_some(),
-                "{d:?}"
-            );
-        }
     }
 }

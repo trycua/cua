@@ -7,40 +7,39 @@ Example - Defining an app:
 
     # cua_bench/apps/godot.py
     from cua_bench.apps import App, install, launch
+    from cua_bench.apps._download import posix_install, run_install
 
     class Godot(App):
         name = "godot"
         description = "Godot game engine"
 
         @install("linux")
-        async def install_linux(session, *, with_shortcut=True, version="4.2.1"):
-            await session.run_command(
-                f"cd ~/Desktop && "
-                f"wget -q https://github.com/godotengine/godot/releases/download/{version}-stable/Godot_v{version}-stable_linux.x86_64.zip && "
-                f"unzip -q Godot_v{version}-stable_linux.x86_64.zip"
+        async def install_linux(self, *, with_shortcut=True):
+            # Pin the SHA-256 of everything an installer downloads: the file is
+            # verified before the last argument (sh code) sees it as $file.
+            await run_install(
+                self.session,
+                posix_install(GODOT_URL, GODOT_SHA256, 'unzip -oq "$file" -d "$HOME/Desktop"'),
+                "Godot",
             )
             if with_shortcut:
-                await session.run_command(
+                await self.session.run_command(
                     "ln -sf ~/Desktop/Godot_v*_linux.x86_64 ~/Desktop/Godot"
                 )
 
-        @install("windows")
-        async def install_windows(session, *, with_shortcut=True, version="4.2.1"):
-            await session.run_command(f"choco install godot --version={version} -y")
-
         @launch("linux", "windows")
-        async def launch_editor(session, *, project_path=None):
-            cmd = "~/Desktop/Godot" if session.os_type == "linux" else "godot"
+        async def launch_editor(self, *, project_path=None):
+            cmd = "~/Desktop/Godot" if self.platform == "linux" else "godot"
             if project_path:
                 cmd += f" --editor --path {project_path}"
-            await session.run_command(f"{cmd} &")
+            await self.session.run_command(f"{cmd} &")
 
 Example - Using in a task:
 
     @cb.setup_task(split="train")
     async def start(task_cfg: cb.Task, session: cb.DesktopSession):
         # Install app (auto-selects platform)
-        await session.install_app("godot", with_shortcut=True, version="4.2.1")
+        await session.install_app("godot", with_shortcut=True)
 
         # Launch app
         await session.launch_app("godot", project_path="~/project")

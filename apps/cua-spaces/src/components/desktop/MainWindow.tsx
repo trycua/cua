@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { FIXTURE_SPACES } from '../../model/fixtures';
-import type { Space } from '../../model/types';
+import { FIXTURE_SPACES } from "../../model/fixtures";
+import type { Space } from "../../model/types";
 import {
-  deleteFailedText,
   powerButton,
   mainChrome,
   sidebar as buildSidebar,
@@ -17,39 +16,42 @@ import {
   type SidebarRow,
   type SpaceDetailView,
   type SpaceUsage,
-} from '../../model/window';
-import { createFileSendBridge, type FileSendBridge } from '../../native/fileSend';
+} from "../../model/window";
+import { createFileSendBridge, type FileSendBridge } from "../../native/fileSend";
 import {
   type GpuChoice,
   createSpacesBridge,
   type SpacesBridge,
   type ViewerWindowRequest,
-} from '../../native/spacesBridge';
-import { createTeleportBridge, type TeleportBridge } from '../../native/teleport';
+} from "../../native/spacesBridge";
+import { createTeleportBridge, type TeleportBridge } from "../../native/teleport";
+import { createHostBridge, type HostBridge, type HostStatus, type OnboardingState } from "../../native/host";
+import { createInstallerBridge, type InstallerBridge } from "../../native/installer";
+import { createAgentsBridge, type AgentsBridge } from "../../native/persistent";
+import { createDriveBridge, type DriveBridge } from "../../native/drive";
+import { AgentsPage, DrivePage, NotificationsPage, useAgentNotifications } from "./AgentsPages";
+import { createDevicesBridge, type DevicesBridge } from "../../native/devices";
+import { createShareBridge, type ShareBridge } from "../../native/share";
 import {
-  createHostBridge,
-  type HostBridge,
-  type HostStatus,
-  type OnboardingState,
-} from '../../native/host';
-import { createInstallerBridge, type InstallerBridge } from '../../native/installer';
-import { createAgentsBridge, type AgentsBridge } from '../../native/persistent';
-import { createDriveBridge, type DriveBridge } from '../../native/drive';
-import { AgentsPage, DrivePage, NotificationsPage, useAgentNotifications } from './AgentsPages';
-import { createDevicesBridge, type DevicesBridge } from '../../native/devices';
-import { createShareBridge, type ShareBridge } from '../../native/share';
-import { connectedClouds, createCloudBridge, isCloudWord, type CloudBridge, type CloudStatusWire } from '../../native/cloud';
-import { ConnectCloudSheet } from '../ConnectCloudSheet';
-import { ShareRemovalBanner, ShareSheet } from '../ShareSheet';
-import { hasFeature } from '../../model/spaces';
-import { canRunContainer, canRunMacos, type LocalStatus } from '../../native/local';
-import { createWindowDragBridge, type WindowDragBridge } from '../../native/windowDrag';
-import type { PortalAction } from '../../state/portal';
-import { useSpacesSync } from '../../state/cloud';
-import { createFromPlan } from '../../state/createSpace';
-import { RadialProgress } from '../RadialProgress';
-import { InstallerFlow } from '../InstallerFlow';
-import { SettingsPanel } from '../SettingsPanel';
+  connectedClouds,
+  createCloudBridge,
+  isCloudWord,
+  type CloudBridge,
+  type CloudStatusWire,
+} from "../../native/cloud";
+import { ConnectCloudSheet } from "../ConnectCloudSheet";
+import { ShareRemovalBanner, ShareSheet } from "../ShareSheet";
+import { hasFeature } from "../../model/spaces";
+import { canRunContainer, canRunMacos, type LocalStatus } from "../../native/local";
+import { createWindowDragBridge, type WindowDragBridge } from "../../native/windowDrag";
+import type { PortalAction } from "../../state/portal";
+import { useSpacesSync } from "../../state/cloud";
+import { useAppUpdate } from "../../state/appUpdate";
+import { createFromPlan } from "../../state/createSpace";
+import { useDeleteSpace } from "../../state/deleteSpace";
+import { RadialProgress } from "../RadialProgress";
+import { InstallerFlow } from "../InstallerFlow";
+import { SettingsPanel } from "../SettingsPanel";
 import {
   ApproveSheet,
   ConfirmMachineSheet,
@@ -59,23 +61,23 @@ import {
   RenameSheet,
   RevokeSheet,
   useDevices,
-} from '../Devices';
-import type { ApprovalPrompt, DeviceRow, UnconfirmedMachine } from '../../model/devices';
-import { readMenuBar, writeMenuBar } from '../../state/settings';
-import { SpaceAgentList } from '../SpaceAgentList';
-import type { WriteText } from '../CopyButton';
-import { FactList } from '../FactList';
-import { OsIconMark } from '../OsIcon';
-import { SpaceWindowList } from '../SpaceWindowList';
-import TeleportDropZone from '../TeleportDropZone';
-import { ThisMachinePanel } from '../ThisMachinePanel';
-import { THIS_MACHINE_ID } from '../../model/host';
-import { Thumbnail } from '../Thumbnail';
-import { NewSpaceWizard, type CreatePlan, type SpaceHost } from './NewSpaceWizard';
-import { useExperiments } from '../../state/experiments';
-import { createLoginItemBridge, type LoginItemBridge } from '../../native/loginItem';
-import { launchPlan, readLaunchChoice, writeLaunchChoice } from '../../model/loginItem';
-import { Sym } from './Sym';
+} from "../Devices";
+import type { ApprovalPrompt, DeviceRow, UnconfirmedMachine } from "../../model/devices";
+import { readMenuBar, writeMenuBar } from "../../state/settings";
+import { SpaceAgentList } from "../SpaceAgentList";
+import type { WriteText } from "../CopyButton";
+import { FactList } from "../FactList";
+import { OsIconMark } from "../OsIcon";
+import { SpaceWindowList } from "../SpaceWindowList";
+import TeleportDropZone from "../TeleportDropZone";
+import { ThisMachinePanel } from "../ThisMachinePanel";
+import { THIS_MACHINE_ID } from "../../model/host";
+import { Thumbnail } from "../Thumbnail";
+import { NewSpaceWizard, type CreatePlan, type SpaceHost } from "./NewSpaceWizard";
+import { useExperiments } from "../../state/experiments";
+import { createLoginItemBridge, type LoginItemBridge } from "../../native/loginItem";
+import { launchPlan, readLaunchChoice, writeLaunchChoice } from "../../model/loginItem";
+import { Sym } from "./Sym";
 import { tMsg, useT } from "../../i18n";
 
 export interface MainWindowProps {
@@ -104,19 +106,19 @@ export interface MainWindowProps {
   forceOnboarding?: boolean;
 }
 
-type Banner = { tone: 'info' | 'error'; text: string } | null;
+type Banner = { tone: "info" | "error"; text: string } | null;
 
 const SCREENSHOT_MS = 5_000;
 
 function viewerRequest(space: Space): ViewerWindowRequest {
-  return { id: space.id, name: space.name, controller: 'you', os: space.os };
+  return { id: space.id, name: space.name, controller: "you", os: space.os };
 }
 
 /** The selected Space's detail (the app core's `spaces::sidebar::detail`). */
 function detailOf(
   space: Space,
   usage: SpaceUsage | null | undefined,
-  hostArch: string | null | undefined
+  hostArch: string | null | undefined,
 ): SpaceDetailView {
   return spaceDetail(space, usage, hostArch);
 }
@@ -150,6 +152,8 @@ export function MainWindow({
 }: MainWindowProps) {
   const t = useT("spaces");
   const tc = useT("common");
+  const td = useT("devices");
+  const te = useT("errors");
   const bridge = useMemo(() => bridgeProp ?? createSpacesBridge(), [bridgeProp]);
   const host = useMemo(() => hostProp ?? createHostBridge(), [hostProp]);
   const installer = useMemo(() => installerProp ?? createInstallerBridge(), [installerProp]);
@@ -168,19 +172,52 @@ export function MainWindow({
   const agentsBridge = useMemo(() => agentsProp ?? createAgentsBridge(), [agentsProp]);
   const driveBridge = useMemo(() => driveProp ?? createDriveBridge(), [driveProp]);
   const loginItem = useMemo(() => loginItemProp ?? createLoginItemBridge(), [loginItemProp]);
-  const postNotification = useCallback((title: string, body: string) => devicesBridge.notify(title, body), [devicesBridge]);
+  const postNotification = useCallback(
+    (title: string, body: string) => devicesBridge.notify(title, body),
+    [devicesBridge],
+  );
   const feed = useAgentNotifications(agentsBridge, postNotification);
   const [sharing, setSharing] = useState<Space | null>(null);
   const live = bridge.isNative;
 
   const [spaces, setSpaces] = useState<Space[]>(live ? [] : FIXTURE_SPACES);
   const dispatch = useCallback((action: PortalAction) => {
-    if (action.type === 'sync-spaces') setSpaces(action.spaces);
+    if (action.type === "sync-spaces") setSpaces(action.spaces);
   }, []);
   const sync = useSpacesSync(bridge, dispatch, now);
   // Devices: read quietly while signed in; a device asking for approval
   // posts a notification and opens the approval sheet.
   const devices = useDevices(devicesBridge, Boolean(sync.identity), now);
+  const [banner, setBanner] = useState<Banner>(null);
+  // Stable, so Settings and first run keep one subscription to the auth events
+  // (a new object each render would resubscribe and could miss one).
+  const { refreshAccount } = sync;
+  // The sidebar's Sign in started the attempt under way: its failure is ours to show.
+  const sidebarSignIn = useRef(false);
+  const auth = useMemo(
+    () =>
+      bridge.isNative
+        ? {
+            beginSignIn: () => {
+              sidebarSignIn.current = false;
+              return bridge.beginSignIn();
+            },
+            signOut: async () => {
+              try {
+                await bridge.signOut();
+              } catch (error) {
+                // Show who the shell says is signed in now, not a guess.
+                void refreshAccount();
+                throw error;
+              }
+            },
+            onSignedIn: (h: (identity?: string) => void) => bridge.onSignedIn(h),
+            onSignInFailed: (h: (reason: string) => void) => bridge.onSignInFailed(h),
+            onSignedOut: (h: () => void) => bridge.onSignedOut(h),
+          }
+        : undefined,
+    [bridge, refreshAccount],
+  );
   // The row's Deny (no sheet): revokes a still-pending device in one
   // click, or (a device due for re-verification) only dismisses it.
   const denyApproval = useCallback(
@@ -189,9 +226,20 @@ export function MainWindow({
         devices.dismiss(prompt.deviceId);
         return;
       }
-      void devicesBridge.revoke(prompt.deviceId).then(() => void devices.refresh());
+      setBanner(null);
+      devicesBridge.revoke(prompt.deviceId).then(
+        () => void devices.refresh(),
+        (error: unknown) =>
+          setBanner({
+            tone: "error",
+            text: td("devices.deny.failed", {
+              name: prompt.name,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          }),
+      );
     },
-    [devices, devicesBridge],
+    [devices, devicesBridge, td],
   );
   const [enrolling, setEnrolling] = useState(false);
   const [renaming, setRenaming] = useState<DeviceRow | null>(null);
@@ -207,17 +255,13 @@ export function MainWindow({
           fn();
         };
         void bridge.onSignedIn(() => done(resolve)).then((off) => offs.push(off));
-        void bridge
-          .onSignInFailed((reason) => done(() => reject(new Error(reason))))
-          .then((off) => offs.push(off));
+        void bridge.onSignInFailed((reason) => done(() => reject(new Error(reason)))).then((off) => offs.push(off));
         bridge.beginSignIn().catch((e: unknown) => done(() => reject(e)));
       }),
-    [bridge]
+    [bridge],
   );
 
-  const [onboarding, setOnboarding] = useState<OnboardingState | null>(
-    forceOnboarding ? { completed: false } : null
-  );
+  const [onboarding, setOnboarding] = useState<OnboardingState | null>(forceOnboarding ? { completed: false } : null);
   const [hostStatus, setHostStatus] = useState<HostStatus | null>(null);
   const [local, setLocal] = useState<LocalStatus | null>(null);
   const [gpus, setGpus] = useState<GpuChoice[] | null>(null);
@@ -227,15 +271,14 @@ export function MainWindow({
   // `?view=new-space|settings|this-machine|host-setup|drive|onboarding-presentation|onboarding-drive|onboarding-done` opens that
   // view on load (the shell sets it from CUA_SPACES_START_VIEW, for demos
   // and captures), as the SwiftUI app's start views do.
-  const startView =
-    typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('view');
+  const startView = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("view");
   const [selectedId, setSelectedId] = useState<string | null>(
-    startView === 'this-machine' || startView === 'host-setup' ? THIS_MACHINE_ID : null
+    startView === "this-machine" || startView === "host-setup" ? THIS_MACHINE_ID : null,
   );
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState("");
   const [newMenu, setNewMenu] = useState(false);
-  const [wizard, setWizard] = useState<boolean | 'linux' | 'macos' | 'address'>(
-    startView === 'new-space' || startView === 'new-space-resources'
+  const [wizard, setWizard] = useState<boolean | "linux" | "macos" | "address">(
+    startView === "new-space" || startView === "new-space-resources",
   );
   useEffect(() => {
     if (wizard) refreshClouds();
@@ -243,31 +286,27 @@ export function MainWindow({
   // Captures: `?view=new-space-resources&image=..&on=..&disk=..` opens on
   // the Resources step (the SwiftUI app's CUA_SPACES_START_VIEW does the same).
   const [startActions] = useState(() => {
-    if (startView !== 'new-space-resources') return undefined;
+    if (startView !== "new-space-resources") return undefined;
     const q = new URLSearchParams(window.location.search);
     const actions: ({ type: string } & Record<string, unknown>)[] = [];
-    if (q.get('image')) actions.push({ type: 'choose-image', ref: q.get('image') });
-    actions.push({ type: 'set-placement', placement: 'local' });
-    actions.push({ type: 'next' });
-    if (Number(q.get('disk'))) actions.push({ type: 'set-disk', diskGb: Number(q.get('disk')) });
-    if (Number(q.get('cpus'))) actions.push({ type: 'set-cpus', cpus: Number(q.get('cpus')) });
-    if (Number(q.get('memory')))
-      actions.push({ type: 'set-memory', memoryGb: Number(q.get('memory')) });
+    if (q.get("image")) actions.push({ type: "choose-image", ref: q.get("image") });
+    actions.push({ type: "set-placement", placement: "local" });
+    actions.push({ type: "next" });
+    if (Number(q.get("disk"))) actions.push({ type: "set-disk", diskGb: Number(q.get("disk")) });
+    if (Number(q.get("cpus"))) actions.push({ type: "set-cpus", cpus: Number(q.get("cpus")) });
+    if (Number(q.get("memory"))) actions.push({ type: "set-memory", memoryGb: Number(q.get("memory")) });
     return actions;
   });
-  const [banner, setBanner] = useState<Banner>(null);
-  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
-  const [view, setView] = useState<'spaces' | 'settings' | 'agents' | 'drive' | 'notifications'>(
-    startView === 'settings'
-      ? 'settings'
-      : startView === 'drive'
-        ? 'drive'
-        : 'spaces'
+  const deletion = useDeleteSpace(spaces, sync, (text) => setBanner({ tone: "error", text }));
+  const { update: appUpdate, restart: restartToUpdate } = useAppUpdate();
+  const [updateHidden, setUpdateHidden] = useState(false);
+  const [view, setView] = useState<"spaces" | "settings" | "agents" | "drive" | "notifications">(
+    startView === "settings" ? "settings" : startView === "drive" ? "drive" : "spaces",
   );
   const [menuBar, setMenuBar] = useState<boolean>(() => readMenuBar());
   const openSpace = useCallback((id: string) => {
     setSelectedId(id);
-    setView('spaces');
+    setView("spaces");
   }, []);
 
   useEffect(() => {
@@ -307,7 +346,7 @@ export function MainWindow({
   }, [agentsBridge, loginItem, view]);
   const serves = useMemo(
     () => ({ providesSpaces: Boolean(hostStatus?.configured && hostStatus.provideSpaces), runsAgents }),
-    [hostStatus, runsAgents]
+    [hostStatus, runsAgents],
   );
 
   // Launch at login, once per launch after the first run: an install that
@@ -324,7 +363,7 @@ export function MainWindow({
         readLaunchChoice(),
         true,
         Boolean(hostStatus.configured && hostStatus.provideSpaces) || agents.length > 0,
-        status
+        status,
       );
       if (plan.register) await loginItem.set(true);
       if (plan.record !== null) writeLaunchChoice(plan.record);
@@ -377,15 +416,15 @@ export function MainWindow({
     if (!live) return;
     const offs: Array<() => void> = [];
     let cancelled = false;
-    void import('@tauri-apps/api/event')
+    void import("@tauri-apps/api/event")
       .then(async ({ listen }) => {
-        const a = await listen<{ spaceId?: string | null }>('main:select', (event) => {
+        const a = await listen<{ spaceId?: string | null }>("main:select", (event) => {
           if (event.payload?.spaceId) openSpace(event.payload.spaceId);
         });
-        const b = await listen('main:new-space', () => setWizard(true));
-        const c = await listen('main:settings', () => setView('settings'));
+        const b = await listen("main:new-space", () => setWizard(true));
+        const c = await listen("main:settings", () => setView("settings"));
         // The menu bar item's Cua Volume conflicts.
-        const d = await listen('main:volume', () => setView('drive'));
+        const d = await listen("main:volume", () => setView("drive"));
         if (cancelled) {
           a();
           b();
@@ -401,10 +440,7 @@ export function MainWindow({
   }, [live, openSpace]);
 
   // Sections, search and the selection fallback are the app core's.
-  const sidebar = useMemo(
-    () => buildSidebar(spaces, query, selectedId),
-    [spaces, query, selectedId]
-  );
+  const sidebar = useMemo(() => buildSidebar(spaces, query, selectedId), [spaces, query, selectedId]);
   const byId = useMemo(() => new Map(spaces.map((s) => [s.id, s])), [spaces]);
   const selected = (sidebar.selectedId ? byId.get(sidebar.selectedId) : undefined) ?? null;
   // Memory and storage of the Space whose detail shows, at the core's low rate.
@@ -416,7 +452,7 @@ export function MainWindow({
     const read = () =>
       teleport.spaceUsage?.(usageId).then(
         (u) => !cancelled && u && setUsage({ id: usageId, usage: u }),
-        () => {}
+        () => {},
       );
     void read();
     const timer = window.setInterval(read, USAGE_REFRESH_MS);
@@ -452,7 +488,7 @@ export function MainWindow({
             void bridge.openSpaceWindow({
               id,
               name: plan.name || plan.image.name,
-              controller: 'you',
+              controller: "you",
               os: plan.image.os,
             });
           }
@@ -461,7 +497,7 @@ export function MainWindow({
           // The row says why (the core's pending row keeps the error).
         });
     },
-    [bridge, sync, openSpace]
+    [bridge, sync, openSpace],
   );
 
   // The power button: the row says Suspending (and the like) at once; a
@@ -471,32 +507,42 @@ export function MainWindow({
       const space = byId.get(id);
       if (space) void sync.setPower(space, on);
     },
-    [byId, sync]
+    [byId, sync],
   );
 
-  const deleteSpace = useCallback(
-    (space: Space, removeOnly = false) => {
-      setConfirmDelete(null);
-      sync.deleteSpace(space, removeOnly).catch((error: unknown) => {
-        setBanner({
-          tone: 'error',
-          text: deleteFailedText(
-            space.name,
-            error instanceof Error ? error.message : String(error)
-          ),
-        });
-      });
+  const signInFailed = useCallback(
+    (reason: string) => {
+      if (!sidebarSignIn.current) return;
+      sidebarSignIn.current = false;
+      setBanner({ tone: "error", text: te("errors.settings.sign_in_failed_reason", { reason }) });
     },
-    [sync]
+    [te],
   );
-
+  const signInFailedRef = useRef(signInFailed);
+  signInFailedRef.current = signInFailed;
+  // The browser part can fail long after `beginSignIn` answered.
+  useEffect(() => {
+    let cancelled = false;
+    const offs: Array<() => void> = [];
+    const track = (pending: Promise<() => void>) =>
+      void pending.then((off) => (cancelled ? off() : offs.push(off))).catch(() => {});
+    track(bridge.onSignInFailed((reason) => signInFailedRef.current(reason)));
+    track(
+      bridge.onSignedIn(() => {
+        sidebarSignIn.current = false;
+      }),
+    );
+    return () => {
+      cancelled = true;
+      for (const off of offs) off();
+    };
+  }, [bridge]);
   const signIn = useCallback(() => {
-    bridge.beginSignIn().catch((error: unknown) => {
-      setBanner({
-        tone: 'error',
-        text: `Sign-in failed: ${error instanceof Error ? error.message : String(error)}`,
-      });
-    });
+    sidebarSignIn.current = true;
+    setBanner(null);
+    bridge
+      .beginSignIn()
+      .catch((error: unknown) => signInFailedRef.current(error instanceof Error ? error.message : String(error)));
   }, [bridge]);
 
   if (onboarding && !onboarding.completed) {
@@ -509,25 +555,17 @@ export function MainWindow({
             host={host}
             drive={driveBridge}
             loginItem={loginItem}
-            auth={
-              bridge.isNative
-                ? {
-                    beginSignIn: bridge.beginSignIn,
-                    onSignedIn: bridge.onSignedIn,
-                    onSignInFailed: bridge.onSignInFailed,
-                  }
-                : undefined
-            }
+            auth={auth}
             installerMode={onboarding.installerMode}
             identity={sync.identity}
             onOpenExternal={(url) => void bridge.openExternal(url).catch(() => {})}
             initialStep={
-              startView === 'onboarding-done'
-                ? 'done'
-                : startView === 'onboarding-presentation'
-                  ? 'presentation'
-                  : startView === 'onboarding-drive'
-                    ? 'drive'
+              startView === "onboarding-done"
+                ? "done"
+                : startView === "onboarding-presentation"
+                  ? "presentation"
+                  : startView === "onboarding-drive"
+                    ? "drive"
                     : undefined
             }
             onDone={(mode) => {
@@ -543,37 +581,33 @@ export function MainWindow({
     );
   }
 
-  const detail = selected
-    ? detailOf(
-        selected,
-        usage?.id === selected.id ? usage.usage : null,
-        sync.hostArch
-      )
-    : null;
+  const detail = selected ? detailOf(selected, usage?.id === selected.id ? usage.usage : null, sync.hostArch) : null;
   const isHost = Boolean(detail?.isHost);
+  // The question belongs to the Space on screen.
+  const deleting = deletion.asking?.space.id === selected?.id ? deletion.asking?.confirm : undefined;
   const runAction = (id: DetailActionId, space: Space) => {
     switch (id) {
-      case 'teleport':
+      case "teleport":
         void bridge.openTeleportPicker(viewerRequest(space));
         break;
-      case 'pip':
+      case "pip":
         void bridge.pinSpacePip(viewerRequest(space));
         break;
-      case 'share':
+      case "share":
         setSharing(space);
         break;
-      case 'power': {
+      case "power": {
         const button = powerButton(space);
         if (button) powerSpace(space.id, button.turnOn);
         break;
       }
-      case 'delete':
-        setConfirmDelete(space.id);
+      case "delete":
+        deletion.ask(space);
         break;
-      case 'open':
+      case "open":
         void bridge.openSpaceWindow(viewerRequest(space));
         break;
-      case 'cancel':
+      case "cancel":
         // The row shows Cancelling, then goes (or says why the cancel failed).
         void sync.cancelCreate(space.id);
         break;
@@ -603,7 +637,7 @@ export function MainWindow({
               title={t("spaces.main.new_more")}
               onClick={() => setNewMenu((o) => !o)}
               onBlur={() => setNewMenu(false)}
-              onKeyDown={(event) => event.key === 'Escape' && setNewMenu(false)}
+              onKeyDown={(event) => event.key === "Escape" && setNewMenu(false)}
             >
               <Sym name="chevron.down" size={12} />
             </button>
@@ -617,7 +651,7 @@ export function MainWindow({
                   onMouseDown={(event) => {
                     event.preventDefault();
                     setNewMenu(false);
-                    setWizard('address');
+                    setWizard("address");
                   }}
                 >
                   {t("spaces.wizard.add_address")}
@@ -643,7 +677,7 @@ export function MainWindow({
             <ul className="dw-nav-list" role="listbox" aria-label={sidebar.thisMachine.name}>
               <SpaceRowItem
                 row={sidebar.thisMachine}
-                selected={view === 'spaces' && selected?.id === sidebar.thisMachine.id}
+                selected={view === "spaces" && selected?.id === sidebar.thisMachine.id}
                 onSelect={openSpace}
               />
             </ul>
@@ -656,7 +690,7 @@ export function MainWindow({
                   <SpaceRowItem
                     key={row.id}
                     row={row}
-                    selected={view === 'spaces' && selected?.id === row.id}
+                    selected={view === "spaces" && selected?.id === row.id}
                     onSelect={openSpace}
                     onPower={powerSpace}
                   />
@@ -670,9 +704,9 @@ export function MainWindow({
           <ul className="dw-nav-list" aria-label={t("spaces.main.agents_label")}>
             {(
               [
-                ['agents', 'Agents'],
-                ...(chrome.volumeLabel ? [['drive', chrome.volumeLabel] as const] : []),
-                ['notifications', 'Notifications'],
+                ["agents", "Agents"],
+                ...(chrome.volumeLabel ? [["drive", chrome.volumeLabel] as const] : []),
+                ["notifications", "Notifications"],
               ] as const
             ).map(([id, label]) => (
               <li key={id}>
@@ -695,8 +729,8 @@ export function MainWindow({
             className="dw-icon-btn"
             aria-label={chrome.settingsLabel}
             title={t("spaces.main.settings_hint", { label: chrome.settingsLabel, shortcut: chrome.settingsShortcut })}
-            aria-pressed={view === 'settings'}
-            onClick={() => setView((v) => (v === 'settings' ? 'spaces' : 'settings'))}
+            aria-pressed={view === "settings"}
+            onClick={() => setView((v) => (v === "settings" ? "spaces" : "settings"))}
           >
             <Sym name="gearshape" />
           </button>
@@ -704,21 +738,21 @@ export function MainWindow({
       </aside>
 
       <main className="dw-main">
-        {view === 'agents' ? (
+        {view === "agents" ? (
           <AgentsPage
             bridge={agentsBridge}
-            thisMachine={sidebar.thisMachine?.id.startsWith('relay:') ? sidebar.thisMachine.id : null}
+            thisMachine={sidebar.thisMachine?.id.startsWith("relay:") ? sidebar.thisMachine.id : null}
             now={now}
           />
-        ) : view === 'drive' && volumeShown ? (
+        ) : view === "drive" && volumeShown ? (
           <DrivePage bridge={agentsBridge} />
-        ) : view === 'notifications' ? (
+        ) : view === "notifications" ? (
           <NotificationsPage feed={feed} bridge={agentsBridge} now={now} />
         ) : (
           <>
             <header className="dw-toolbar" data-tauri-drag-region>
               <div className="dw-toolbar-title" data-tauri-drag-region>
-                {view === 'settings' ? (
+                {view === "settings" ? (
                   <h1>{chrome.settingsLabel}</h1>
                 ) : selected ? (
                   <h1>{selected.name}</h1>
@@ -726,7 +760,7 @@ export function MainWindow({
                   <h1>{chrome.title}</h1>
                 )}
               </div>
-              {view === 'spaces' && selected && detail && detail.actions.length > 0 && (
+              {view === "spaces" && selected && detail && detail.actions.length > 0 && (
                 <div className="dw-toolbar-actions">
                   {detail.actions.map((a) =>
                     a.primary ? (
@@ -769,35 +803,67 @@ export function MainWindow({
                           a.label
                         )}
                       </button>
-                    )
+                    ),
                   )}
                 </div>
               )}
             </header>
 
-            {view === 'spaces' && selected && detail && confirmDelete === selected.id && (
-              <div className="dw-banner" role="alertdialog" aria-label={detail.confirm.title}>
+            {view === "spaces" && deleting && (
+              <div className="dw-banner" role="alertdialog" aria-label={deleting.title}>
                 <span>
-                  <strong>{detail.confirm.title}</strong> {detail.confirm.message}
+                  <strong>{deleting.title}</strong> {deleting.message}
                 </span>
-                <button type="button" className="dw-btn" onClick={() => setConfirmDelete(null)}>
-                  {detail.confirm.cancelLabel}
+                <button type="button" className="dw-btn" onClick={deletion.cancel}>
+                  {deleting.cancelLabel}
                 </button>
-                {detail.confirm.removeLabel && (
+                {deleting.removeLabel && (
                   // A Space in your cloud: forget it, keep it running there.
-                  <button type="button" className="dw-btn" onClick={() => deleteSpace(selected, true)}>
-                    {detail.confirm.removeLabel}
+                  <button type="button" className="dw-btn" onClick={() => deletion.confirm(true)}>
+                    {deleting.removeLabel}
                   </button>
                 )}
                 <button
                   type="button"
                   className="dw-btn dw-btn-danger"
-                  disabled={detail.confirm.confirmEnabled === false}
-                  title={detail.confirm.disabledReason ?? undefined}
-                  onClick={() => deleteSpace(selected)}
+                  disabled={!deleting.confirmEnabled}
+                  title={deleting.disabledReason ?? undefined}
+                  onClick={() => deletion.confirm()}
                 >
-                  {detail.confirm.confirmLabel}
+                  {deleting.confirmLabel}
                 </button>
+              </div>
+            )}
+
+            {appUpdate && !(updateHidden && appUpdate.phase === "ready") && (
+              <div
+                className="dw-banner"
+                data-tone={appUpdate.phase === "failed" ? "error" : undefined}
+                role={appUpdate.phase === "failed" ? "alert" : "status"}
+              >
+                <span>
+                  {t(appUpdate.phase === "failed" ? "spaces.update.failed" : "spaces.update.ready", {
+                    version: appUpdate.version,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  className="dw-btn"
+                  disabled={appUpdate.phase === "installing"}
+                  onClick={restartToUpdate}
+                >
+                  {t(appUpdate.phase === "installing" ? "spaces.update.installing" : "spaces.update.restart")}
+                </button>
+                {appUpdate.phase === "ready" && (
+                  <button
+                    type="button"
+                    className="dw-icon-btn"
+                    aria-label={tc("common.action.dismiss")}
+                    onClick={() => setUpdateHidden(true)}
+                  >
+                    <Sym name="xmark" size={12} />
+                  </button>
+                )}
               </div>
             )}
 
@@ -809,7 +875,7 @@ export function MainWindow({
                 spaceId={sharing.id}
                 spaceName={sharing.name}
                 signedIn={Boolean(sync.identity)}
-                shareable={sharing.id.startsWith('relay:') || hasFeature(sharing, 'relay_attach')}
+                shareable={sharing.id.startsWith("relay:") || hasFeature(sharing, "relay_attach")}
                 onClose={() => setSharing(null)}
                 onOpenExternal={(url) => void bridge.openExternal(url).catch(() => {})}
               />
@@ -828,11 +894,7 @@ export function MainWindow({
             )}
 
             {banner && (
-              <div
-                className="dw-banner"
-                data-tone={banner.tone}
-                role={banner.tone === 'error' ? 'alert' : 'status'}
-              >
+              <div className="dw-banner" data-tone={banner.tone} role={banner.tone === "error" ? "alert" : "status"}>
                 <span>{banner.text}</span>
                 <button
                   type="button"
@@ -846,38 +908,28 @@ export function MainWindow({
             )}
 
             <div className="dw-content">
-              {view === 'settings' ? (
+              {view === "settings" ? (
                 <div className="dw-content-inner dw-settings">
                   <SettingsPanel
                     menuBar={menuBar}
                     onMenuBarMode={(enabled) => {
                       writeMenuBar(enabled);
                       setMenuBar(enabled);
-                      void import('@tauri-apps/api/event')
-                        .then(({ emit }) => emit('settings:changed', { menuBar: enabled }))
+                      void import("@tauri-apps/api/event")
+                        .then(({ emit }) => emit("settings:changed", { menuBar: enabled }))
                         .catch(() => {});
                     }}
                     signedInIdentity={sync.identity}
-                    auth={
-                      bridge.isNative
-                        ? {
-                            beginSignIn: () => bridge.beginSignIn(),
-                            signOut: () => bridge.signOut(),
-                            onSignedIn: (h) => bridge.onSignedIn(h),
-                            onSignInFailed: (h) => bridge.onSignInFailed(h),
-                            onSignedOut: (h) => bridge.onSignedOut(h),
-                          }
-                        : undefined
-                    }
+                    auth={auth}
                     onOpenExternal={(url) => void bridge.openExternal(url).catch(() => {})}
                     drive={driveBridge}
                     loginItem={loginItem}
                     serves={serves}
                     onShowWelcome={() => {
-                      setView('spaces');
+                      setView("spaces");
                       setOnboarding({ ...(onboarding ?? {}), completed: false });
                     }}
-                    onClose={() => setView('spaces')}
+                    onClose={() => setView("spaces")}
                   />
                   {devicesBridge.isNative && (
                     <DevicesSection
@@ -904,12 +956,22 @@ export function MainWindow({
                     <>
                       <p>{chrome.emptyDetail}</p>
                       <div className="dw-empty-tiles">
-                        {([
-                          ['linux', chrome.emptyAction, chrome.emptyLinuxDetail],
-                          ['macos', chrome.emptyMacosAction, chrome.emptyMacosDetail],
-                        ] as const).map(([os, name, detail]) => (
-                          <button key={os} type="button" className="wz-tile" aria-label={t("spaces.main.os_tile_label", { name, detail })} onClick={() => setWizard(os)}>
-                            <span className="wz-tile-icon"><OsIconMark id={`os-${os}`} size={24} /></span>
+                        {(
+                          [
+                            ["linux", chrome.emptyAction, chrome.emptyLinuxDetail],
+                            ["macos", chrome.emptyMacosAction, chrome.emptyMacosDetail],
+                          ] as const
+                        ).map(([os, name, detail]) => (
+                          <button
+                            key={os}
+                            type="button"
+                            className="wz-tile"
+                            aria-label={t("spaces.main.os_tile_label", { name, detail })}
+                            onClick={() => setWizard(os)}
+                          >
+                            <span className="wz-tile-icon">
+                              <OsIconMark id={`os-${os}`} size={24} />
+                            </span>
                             <span className="wz-tile-title">{name}</span>
                             <span className="wz-tile-desc">{detail}</span>
                           </button>
@@ -917,7 +979,9 @@ export function MainWindow({
                       </div>
                     </>
                   )}
-                  <button type="button" className="dw-btn dw-btn-quiet" onClick={() => setWizard(true)}>{chrome.newSpaceLabel}</button>
+                  <button type="button" className="dw-btn dw-btn-quiet" onClick={() => setWizard(true)}>
+                    {chrome.newSpaceLabel}
+                  </button>
                 </div>
               ) : isHost ? (
                 <div className="dw-content-inner">
@@ -926,7 +990,7 @@ export function MainWindow({
                       host={host}
                       identity={sync.identity}
                       onStatus={setHostStatus}
-                      initialSetup={startView === 'host-setup'}
+                      initialSetup={startView === "host-setup"}
                     />
                   </section>
                 </div>
@@ -955,13 +1019,11 @@ export function MainWindow({
             if (event.target === event.currentTarget) setWizard(false);
           }}
           onKeyDown={(event) => {
-            if (event.key === 'Escape') setWizard(false);
+            if (event.key === "Escape") setWizard(false);
           }}
         >
           <NewSpaceWizard
-            defaultLocation={
-              isCloudWord(sync.defaultLocation.value) ? 'yours' : 'local'
-            }
+            defaultLocation={isCloudWord(sync.defaultLocation.value) ? "yours" : "local"}
             clouds={clouds}
             hosts={hosts}
             experiments={experiments}
@@ -973,8 +1035,8 @@ export function MainWindow({
             storage={live ? local?.storage : undefined}
             gpus={live ? gpus : null}
             onOpenExternal={(url) => void bridge.openExternal(url).catch(() => {})}
-            quick={typeof wizard === 'string' && wizard !== 'address' ? wizard : undefined}
-            startActions={wizard === 'address' ? [{ type: 'show-address' }] : startActions}
+            quick={typeof wizard === "string" && wizard !== "address" ? wizard : undefined}
+            startActions={wizard === "address" ? [{ type: "show-address" }] : startActions}
             onCreate={startCreate}
             onAddByAddress={async (url, token, name) => {
               const id = await sync.addSpace(url, token, name);
@@ -1052,7 +1114,7 @@ export function MainWindow({
           onClose={() => setConfirmingMachine(null)}
         />
       )}
-      <Shortcuts onNew={() => setWizard(true)} onSettings={() => setView('settings')} />
+      <Shortcuts onNew={() => setWizard(true)} onSettings={() => setView("settings")} />
     </div>
   );
 }
@@ -1061,16 +1123,16 @@ function Shortcuts({ onNew, onSettings }: { onNew: () => void; onSettings: () =>
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey)) return;
-      if (event.key.toLowerCase() === 'n') {
+      if (event.key.toLowerCase() === "n") {
         event.preventDefault();
         onNew();
-      } else if (event.key === ',') {
+      } else if (event.key === ",") {
         event.preventDefault();
         onSettings();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, [onNew, onSettings]);
   return null;
 }
@@ -1085,7 +1147,7 @@ function PowerRowButton({ button, onPress }: { button: PowerButton; onPress: () 
       aria-label={tMsg(button.help)}
       title={tMsg(button.help)}
       disabled={!button.enabled}
-      data-busy={button.busy ? 'true' : undefined}
+      data-busy={button.busy ? "true" : undefined}
       onClick={onPress}
     >
       {button.busy ? <span className="dw-spinner" aria-hidden="true" /> : <Sym name={button.symbol} />}
@@ -1107,14 +1169,14 @@ function SpaceRowItem({
 }) {
   const power = row.power;
   return (
-    <li className="dw-row-wrap" data-power={power && onPower ? 'true' : undefined}>
+    <li className="dw-row-wrap" data-power={power && onPower ? "true" : undefined}>
       <button
         type="button"
         role="option"
         aria-selected={selected}
         className="dw-row"
-        data-dim={row.dim ? 'true' : undefined}
-        data-nested={row.nested ? 'true' : undefined}
+        data-dim={row.dim ? "true" : undefined}
+        data-nested={row.nested ? "true" : undefined}
         onClick={() => onSelect(row.id)}
       >
         <OsIconMark id={row.osIcon} size={13} className="dw-row-os" />
@@ -1142,9 +1204,7 @@ function SpaceRowItem({
           </>
         )}
       </button>
-      {power && onPower && (
-        <PowerRowButton button={power} onPress={() => onPower(row.id, power.turnOn)} />
-      )}
+      {power && onPower && <PowerRowButton button={power} onPress={() => onPower(row.id, power.turnOn)} />}
     </li>
   );
 }
@@ -1189,7 +1249,7 @@ function SpaceDetail({
 
   const section = (title: string) => {
     switch (title) {
-      case 'Stream':
+      case "Stream":
         return (
           <div className="dw-card">
             <SpaceWindowList
@@ -1199,26 +1259,19 @@ function SpaceDetail({
               onClosePipDesktop={() => void bridge.unpinSpacePip(space.id).catch(() => {})}
               onPipWindow={(win, options) =>
                 void teleport
-                  .streamRemoteWindow(
-                    space.id,
-                    space.name,
-                    win.id,
-                    win.appName,
-                    win.title,
-                    options.replica
-                  )
+                  .streamRemoteWindow(space.id, space.name, win.id, win.appName, win.title, options.replica)
                   .catch(() => {})
               }
             />
           </div>
         );
-      case 'Agents':
+      case "Agents":
         return (
           <div className="dw-card">
             <SpaceAgentList spaceId={space.id} teleport={teleport} />
           </div>
         );
-      case 'Teleport':
+      case "Teleport":
         return (
           <TeleportDropZone
             spaceId={space.id}
@@ -1235,7 +1288,7 @@ function SpaceDetail({
 
   return (
     <div className="dw-content-inner">
-      <div className={shot ? 'dw-preview dw-preview-live' : 'dw-preview'}>
+      <div className={shot ? "dw-preview dw-preview-live" : "dw-preview"}>
         {shot ? (
           <img src={shot} alt={t("spaces.detail.preview_alt", { name: space.name })} />
         ) : space.sdk ? (

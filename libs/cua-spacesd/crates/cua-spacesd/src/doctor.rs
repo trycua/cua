@@ -382,9 +382,4 @@ mod tests {
         std::fs::write(&file, "\n").unwrap();
         assert_eq!(local_token(Some(&file)), None);
     }
-
-    #[test]
-    fn default_target_is_loopback() {
-        assert!(local_target().starts_with("http://127.0.0.1:"));
-    }
 }

@@ -62,7 +62,6 @@ describe("packaging", () => {
     expect(config.mac.extraResources).toContainEqual({ from: "native/darwin-${arch}", to: "native", filter: ["**/*"] });
     expect(config.win.extraResources).toContainEqual({ from: "native/win32-${arch}", to: "native", filter: ["**/*"] });
     expect(config.linux.extraResources).toContainEqual({ from: "native/linux-${arch}", to: "native", filter: ["**/*"] });
-    expect(typeof config.afterPack).toBe("function");
   });
 });
 

@@ -73,7 +73,8 @@ and backend provenance; an X11 run does not establish native Hyprland coverage.
 Environment failures and failed cells remain failures, not permission to skip
 tests or change expected results. In the same desktop, also run
 `cargo test -p cua-driver-e2e --test hyprland_foreground_test -- --ignored --test-threads=1`
-and the same command for `hyprland_native_observation_test`. No automated lane
+and the same command for `hyprland_native_observation_test` and
+`hyprland_user_admission_test` (which needs `python3` with PyQt6). No automated lane
 runs these foreground-safety and exact-identity rows, so
 `tests/manual-e2e-allowlist.txt` records them as a manual native-Hyprland gate.
 
@@ -225,7 +226,6 @@ These run without a repo-local GUI application and normally run without
 | `protocol_*_test.rs`                   | MCP handshake, tool calls, sessions, media, and errors        |
 | `schema_*_test.rs`                     | Shared schema and backend consistency                         |
 | `transport_config_persistence_test.rs` | CLI configuration persistence across processes                |
-| `protocol_element_token_test.rs`       | Element-token protocol behavior                               |
 | `tool_boundary_fuzz_smoke.rs`          | Tool-call boundary fuzz targets over seeds and random bytes   |
 
 These tests should be fast, deterministic, and safe to run on ordinary CI
@@ -236,8 +236,7 @@ The fuzz smoke test drives the target bodies in
 `cua_driver_testkit::boundary_fuzz` (JSON-RPC parsing, reserved-argument
 stripping, argument normalisation, authorization, typed contract inputs, and
 `ToolRegistry` dispatch against stubs). The same bodies run under libFuzzer
-from `rust/fuzz/`; see `rust/fuzz/README.md` and
-`docs/2026-09-04-tool-call-boundary-fuzzing-design.md`.
+from `rust/fuzz/`; see `rust/fuzz/README.md`.
 
 ### Harness E2E Tests
 
@@ -263,7 +262,7 @@ The canonical E2E suite has two behavior owners:
 | Shared app     | Same web behavior tested through Electron and Tauri  |
 | Native harness | Toolkit-specific controls and native window behavior |
 
-WebView, CDP, and page-tool integration stays inside the shared or native
+WebView and browser CDP integration stays inside the shared or native
 owner that exercises it. It is not a third public test family or command.
 
 Delivery is not a test family. It is a dimension on each action row: an action
@@ -309,6 +308,24 @@ Canonical runner: `libs/cua-driver/tests/runners/macos-lume/run-all.sh`
 For focused native development, the maintainer runner also accepts an exact
 AppKit cell in single-cell mode. See [the runner instructions](../tests/runners/macos-lume/README.md#focused-appkit-development).
 This keeps native preflights and evidence checks but does not certify the full matrix.
+
+For the manual `agent_display` layout regressions (#9185), use a disposable
+logged-in desktop. These tests create virtual monitors and deliberately configure
+a temporary mirror set; do not run them on a shared desktop runner. Run each in
+its own process:
+
+```sh
+cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --lib virtual_display::tests::native_layout_repairs_an_unwanted_mirror_set -- --ignored --exact --test-threads=1
+cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --lib virtual_display::tests::native_layout_multiple_displays_preserve_the_primary_and_cleanup -- --ignored --exact --test-threads=1
+```
+
+The first fixture makes the temporary display primary and mirrors it on the
+original screen. It checks that repair restores the original primary, bounds
+and mode. The second checks two simultaneous displays and cancellation of an
+invalid configuration. Both attempt to restore the captured layout on exit.
+Check the physical display's primary status, bounds and resolution independently
+after each process exits. Running both fixtures in one process can prevent
+registration of the third virtual display on macOS 15.7.
 
 Canonical Actions wrapper: manually dispatch
 `.github/workflows/e2e-rust-macos.yml` in `lume` mode at the exact source SHA. It runs the
@@ -395,8 +412,25 @@ GNOME requires the optional WinRects Shell helper for
 authoritative frame and buffer geometry, observation, capture, and verified
 target activation. A portal/libei grant persists until the user revokes it, so
 subsequent driver processes do not reopen the consent dialog.
-KDE requires a future target-addressable KWin adapter; portal availability by
-itself is not evidence that input can be sent safely to a named window.
+KDE requires the optional Cua KWin helper with its input gate (protocol 2),
+built against the host's KWin. Portal availability by itself is not evidence
+that input can be sent safely to a named window.
+The `gnome` and `kde` lanes run GNOME Shell on Mutter's headless backend and
+KWin on its virtual backend, with the distribution's portal and PipeWire. Their
+observer reads focus, stacking and geometry from the compositor's Cua helper,
+which the driver reads too, so those two lanes have no second source for window
+state; delivery is still judged by the fixture's own state. The runner consents
+once per session, by pressing the button of the portal's real dialog, and every
+test's daemon starts from that grant. Neither lane runs the GTK4 selection
+fixture, which is X11-only, and GNOME has no overlay-idle rows, because Mutter
+has no layer shell. Both limits are written to the artifacts as typed
+limitations.
+On KDE two shared contracts differ. A right or double click addressed by element
+must refuse with `foreground_unavailable` in the foreground, because the KWin
+input gate takes only a point the caller verified; the same gestures by pixel are
+delivered. And the typed SDK cell uses the daemon that launched the fixture
+instead of an in-process runtime, as on macOS: KWin grants its interfaces only to
+the registered driver binary.
 Standard Wayland does not expose the physical pointer position, so canonical
 Wayland rows do not claim the real-cursor preservation oracle. Focus, full
 occlusion, sentinel input isolation, liveness, and fixture-state oracles remain
@@ -433,6 +467,10 @@ publish a performance number. Read it accordingly:
   superseded within the same refresh is never shown. It is retained as evidence
   but measures no presentation, so the cell repeats that action instead of
   counting it, and fails only if it cannot gather its samples at all;
+- feedback must arrive after the presentation it reports. The headless KDE
+  session gets 1 ms of slack: its output has no display to measure, so KWin
+  stamps the next frame boundary and waits for it with a timer in whole
+  milliseconds, rounded down;
 - a compositor with an incomparable presentation clock, or one that cannot
   attribute a presentation, records a typed limitation
   (`wayland-presentation-latency-limitation.json`) instead of a missing
@@ -471,7 +509,8 @@ Unsupported background routes require an explicit refusal contract with an
 allowed structured code and desktop-side-effect oracles. A desktop-scope
 gesture that the platform's pointer route cannot carry uses the same contract
 with the fixture under the gesture as its oracle; today that is only a modified
-drag on native Wayland (`modified_pointer_unavailable`). A refusal fails a
+drag on native Wayland (`foreground_unavailable` with the reason
+`modified_pointer_unavailable`). A refusal fails a
 cell that requires delivery. There should not be a separate "delivery" family
 whose only purpose is to repeat those same actions in the background.
 
@@ -608,12 +647,12 @@ hierarchy:
    [`action-support.md`](action-support.md).
 2. **Preserve exact-source validation.** Every accepted platform run must record
    one immutable source SHA and retain the typed evidence contract.
-3. **Close representative-desktop gaps.** Hosted Sway passes the complete
-   Electron, Tauri, GTK3, capture, and desktop-scope catalogs. A real GNOME 46
-   session passes GTK3, capture, and desktop scope, but still needs the shared
-   renderer catalog and portal-video parity. Plasma 6 still needs a verified
-   KWin activation adapter and its first accepted behavioral lane. Issue `#1922`
-   tracks the grouped backend work.
+3. **Close representative-desktop gaps.** Hosted Sway, niri, GNOME, and KDE
+   sessions pass the complete Electron, Tauri, GTK3, capture, and desktop-scope
+   catalogs. They have one output at scale 1 and no GPU. A real GNOME 46 login
+   passes GTK3, capture, and desktop scope, but still needs the shared renderer
+   catalog and portal-video parity; a real Plasma 6 login still needs its first
+   accepted lane. Issue `#1922` tracks the grouped backend work.
 4. **Add representative toolkit surfaces.** GTK4, Qt5/Qt6, VTE, VCL, and GL
    canvases remain optional real-app gaps; shared Electron/Tauri coverage does
    not substitute for those native stacks.
@@ -685,7 +724,7 @@ Rust tests in the driver workspace use one layout:
 | --- | --- |
 | Small unit suite | Inline `#[cfg(test)] mod tests { ... }` at the end of the module |
 | Large unit suite | `src/<module>/tests.rs`, declared as `#[cfg(test)] mod tests;` in `src/<module>.rs` |
-| Several suites for one large module | `src/<module>/<name>_tests.rs`, one `#[cfg(test)] mod <name>_tests;` each, for example `platform-{linux,windows}/src/tools/impl_/` |
+| Several suites for one large module | `src/<module>/<name>_tests.rs`, one `#[cfg(test)] mod <name>_tests;` each, for example `platform-linux/src/os/click/` |
 | Crate-root suites | `src/tests/`, for example `cua-driver-sdk/src/tests/` |
 | Integration test in `cua-driver` or its E2E suites | `tests/<subject>_test.rs`; shared helpers go in `tests/support/` |
 
@@ -711,7 +750,80 @@ Perception tests have four owners, and each tests different code:
 | `libs/cua-driver/rust/crates/cua-perception/scripts/tests/` | Model artifact tooling and quality measurement scripts | `ci-cua-perception-release.yml` |
 | `libs/cua-driver/tests/perception-demo/` | Visual demo evidence sanitizing, caching, and envelopes | `ci-test-scripts.yml` |
 | `.github/scripts/tests/test_cua_perception_*.py`, `test_perception_release.py` | Perception release, review-trigger, and review-pipeline workflows and `.github/scripts` helpers | `ci-test-scripts.yml`, `ci-cua-perception-release.yml` |
-| `libs/cua-driver/rust/crates/cua-driver-e2e/tests/perception_capture_loop_test.rs` | Driver's desktop capture, parse, capture-bound click, and reobserve loop, with a deterministic developer-only worker and with the published extension installed from its signed release catalog | Capture lane of the canonical macOS, Windows, and Linux X11 desktop E2E |
+| `libs/cua-driver/rust/crates/cua-driver-e2e/tests/perception_capture_loop_test.rs` | Driver's desktop capture, parse, capture-bound click, and reobserve loop, with a deterministic local worker and with the published release that `cua-driver perception install` downloads | Capture lane of the canonical macOS, Windows, and Linux X11 desktop E2E |
 | `libs/cua-driver/rust/crates/cua-driver-e2e/tests/perception_s1_decision_loop_test.rs` | The same loop with the published extension (OmniParser) and a resident Cua-S1-4B choosing the region, plus consumed and expired capture refusals | `s1-perception` lane of the Linux X11 runner, selected only by `ci-cua-s1-weights.yml` |
 
 Add a perception test to the directory that owns the code it exercises.
+
+## niri multi-output desktop frame (manual)
+
+niri 26.04 has no API to create an output. On a single-output host, load the
+kernel's virtual KMS module as a second output:
+
+```sh
+sudo modprobe vkms                 # root: creates Virtual-1
+niri msg outputs                   # eDP-2 + Virtual-1
+```
+
+niri hotplugs it automatically. To put a window on it, name its workspace and
+move the window there:
+
+```sh
+niri msg action focus-monitor-right
+niri msg action set-workspace-name multi
+niri msg action focus-window --id <window>
+niri msg action move-window-to-workspace multi
+niri msg action focus-workspace multi
+```
+
+Then `cua-driver call get_desktop_state` should report a frame spanning both
+outputs (for 1920x1080 + 1024x768 at x=1920: 2944x1080), list the window at its
+global frame coordinates, and accept a desktop-scope click there. Use a
+session label on the capture and click to exercise `capture_id` admission:
+
+```sh
+cid=$(cua-driver call get_desktop_state '{"session":"multi"}' | jq -r .capture_id)
+cua-driver call click "{\"scope\":\"desktop\",\"x\":2505,\"y\":494,\"capture_id\":\"$cid\",\"session\":\"multi\"}"
+```
+
+Turn the output off when done (`niri msg output Virtual-1 off`). The module can
+stay loaded until the compositor releases it; a reboot clears it. This is a
+manual host check, not a CI lane: CI has no second output.
+
+## niri tiled windows (manual, niri#4711+)
+
+Release 26.04 does not populate `tile_pos_in_workspace_view` for tiled
+windows. To exercise that path before the next niri release, build niri `main`
+and run it nested inside the current session:
+
+```sh
+git clone --depth 1 https://github.com/niri-wm/niri.git /tmp/niri-main
+cd /tmp/niri-main && cargo build --release
+```
+
+Start it with a script that launches a normal (not dialog) app and runs the
+driver, using the nested session's `WAYLAND_DISPLAY`/`NIRI_SOCKET`:
+
+```sh
+env WAYLAND_DISPLAY=wayland-1 \
+  NIRI_CONFIG=/tmp/niri-nested.kdl \
+  /tmp/niri-main/target/release/niri -- /tmp/nested-test.sh
+```
+
+Inside the nested session, `cua-driver list_windows` must report a non-zero
+tiled window rect (for example `16,16 453x998`), `get_window_state` must
+return that size with `frame_suppressed` unset, and window-coordinate typing
+and clicking must reach the app. `get_window_state` and a coordinate click
+must share a `session` label. On 26.04 the same tiled window must refuse
+window capture and window-coordinate input with `surface_identity_unproven`
+and `foreground_unavailable`.
+
+The same niri build carries `ext_foreign_toplevel_image_capture_source_manager_v1`
+(niri#4599), which the driver prefers for every niri window. With
+`CUA_LOG=platform_linux=debug`, the daemon log must contain
+`captured window <id> through ext-image-copy-capture toplevel source` for the
+tiled window.
+Browser identity has the same dependency: start Chrome with
+`--remote-debugging-port`, run `browser_prepare`, then `get_browser_state`;
+a tiled window must report `binding_quality: exact` and
+`binding_route: native_cdp_window`.

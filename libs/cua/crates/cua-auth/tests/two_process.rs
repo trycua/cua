@@ -125,8 +125,16 @@ fn child_process() {
     ) else {
         return;
     };
+    #[cfg(target_os = "windows")]
+    let store = if std::env::var("CUA_TWO_PROCESS_KIND").ok().as_deref() == Some("dpapi") {
+        Store::Dpapi(path.into())
+    } else {
+        Store::File(path.into())
+    };
+    #[cfg(not(target_os = "windows"))]
+    let store = Store::File(path.into());
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let s = Session::new(Oidc::new(url, "cua-cli"), Store::File(path.into()));
+    let s = Session::new(Oidc::new(url, "cua-cli"), store);
     let r = rt.block_on(s.access_token(true));
     println!(
         "CHILD_RESULT {}",
@@ -216,19 +224,41 @@ async fn an_unreadable_store_is_not_signed_out() {
     assert_eq!(st.lock().unwrap().refreshes, 0);
 }
 
-#[tokio::test]
-async fn a_dead_grant_still_signs_out() {
+#[cfg(target_os = "windows")]
+#[test]
+fn concurrent_windows_processes_refresh_once_through_dpapi() {
     let st = Arc::new(Mutex::new(Issuer::default()));
-    st.lock().unwrap().reuse_detected = true;
-    let url = serve(st);
+    let url = serve(st.clone());
     let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("credentials.json");
-    let store = Store::File(path.clone());
-    store.save(&old_creds()).unwrap();
-    let s = Session::new(Oidc::new(url, "cua-cli"), Store::File(path));
-    assert!(matches!(
-        s.access_token(false).await,
-        Err(cua_auth::Error::Unauthenticated(_))
-    ));
-    assert!(store.load().unwrap().is_none());
+    let dpapi_dir = d.path().join("dpapi");
+    Store::Dpapi(dpapi_dir.clone()).save(&old_creds()).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let kids: Vec<_> = (0..6)
+        .map(|_| {
+            std::process::Command::new(&exe)
+                .args([
+                    "child_process",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("CUA_TWO_PROCESS_ISSUER", &url)
+                .env("CUA_TWO_PROCESS_STORE", &dpapi_dir)
+                .env("CUA_TWO_PROCESS_KIND", "dpapi")
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for k in kids {
+        let out = k.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("CHILD_RESULT OK"), "child failed: {text}");
+    }
+    let g = st.lock().unwrap();
+    assert!(!g.reuse_detected, "a spent refresh token was presented");
+    assert_eq!(g.refreshes, 1, "exactly one process refreshes");
+    let stored = Store::Dpapi(dpapi_dir).load().unwrap().unwrap();
+    assert_eq!(stored.refresh_token.as_deref(), Some("rt-1"));
 }

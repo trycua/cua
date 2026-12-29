@@ -23,7 +23,7 @@ and reports 42 from the app itself.
 
 ## Before you start
 
-- macOS 14+ (macOS 26+ for Cua Spaces), Windows 10/11, or a 64-bit Linux desktop (x86_64 or ARM64) (X11 or XWayland, with AT-SPI 2)
+- macOS 14+, Windows 10/11, or a 64-bit Linux desktop (x86_64 or ARM64) (X11, [a supported Wayland compositor](/cua-driver/concepts/platform-support#linux-window-systems) or XWayland, with AT-SPI 2)
 - An agent that supports MCP or skills, such as Claude Code or Codex
 - A desktop calculator app. On Linux, use your distribution's, such as GNOME Calculator.
 
@@ -31,26 +31,9 @@ Run every step in the desktop session you want the agent to drive.
 
 ## 1. Install and start Cua Driver
 
-### Get Cua Driver with Cua Spaces (recommended)
-
-On a Mac with macOS 26 or later, install Cua Spaces. It carries Cua Driver,
-keeps it up to date and connects your agent.
-
-1. Download Cua Spaces from the [download page](https://cua.ai/download) and open it.
-2. Press **Add this computer** to sign in if you want your other computers. **Skip for now** skips it.
-3. Allow Accessibility and Screen Recording when asked.
-4. Leave Claude Code or Codex ticked and press **Continue**.
-
-[How the install works](/cua-driver/guides/cua-spaces) explains what is installed,
-how it updates and how to check or repair it. With Cua Spaces, check Cua Driver on
-its **Cua Driver** page, with **Test now**, instead of the commands in step 2.
-Then go to [step 4](#4-ask-your-agent).
-
-### Install Cua Driver on its own
-
-Use this on Windows and Linux, on a Mac with an older macOS, or if you don't
-want Cua Spaces. No administrator access is needed. The installer picks the
-right path for your platform.
+Install the Cua Driver CLI on macOS 14+, Windows, or Linux (no Cua Spaces, no VM,
+no sandbox, and no administrator access needed). The installer picks the right
+binary for your platform.
 
 <Tabs items={['macOS', 'Windows', 'Linux']}>
   <Tab value="macOS">
@@ -135,6 +118,10 @@ this walkthrough. Before a real workload, read [Permissions](/cua-driver/guides/
 to decide whether it should be `bounded`. If macOS grants look stale, see
 [Troubleshoot](/cua-driver/guides/troubleshoot#reset-stale-macos-permissions).
 
+Already using Cua Spaces on macOS 26+? Cua Spaces bundles Cua Driver: see
+[Get Cua Driver with Cua Spaces](/cua-driver/guides/cua-spaces), check it with
+**Test now**, and skip to [step 4](#4-ask-your-agent).
+
 ## 2. Check that it sees your apps
 
 Run these in a second terminal. First confirm the daemon is reachable. You
@@ -163,53 +150,34 @@ any permission or display error `doctor` reports before you go on.
 
 ## 3. Connect your agent
 
-The install line from step 1 already ran `cua-driver connect`, which connects
-Claude Code, Codex and Cursor if they are installed, so you can skip this step
-for those. Run `cua-driver connect` yourself to connect an agent you installed
-later; it is safe to run again. For any other agent, pick one way in below. A skill teaches the agent to run the Cua Driver CLI. An MCP
-registration exposes Cua Driver as a tool server. `mcp-config` prints the
-registration command, which you run, and installs the skill for that agent
-(add `--no-skills` to skip it). It uses the paths on your machine, not the
-example paths below.
+Connect every agent on this computer with the [Cua CLI](/cua-cli). It adds the
+`cua-driver` MCP server and installs the skill, which teaches the agent to use
+Cua Driver well:
 
-To set up every agent on the machine at once (skill and MCP server), run
-`curl -fsSL https://cua.ai/install.sh | sh -s -- --select cua-driver` instead.
-It also installs the `cua` CLI.
+```bash test="cli-shape" id="cua-connect-setup-driver"
+cua connect setup --cua-driver
+```
 
-<Tabs items={['Claude Code', 'Codex', 'Prime Agent', 'OpenClaw', 'Hermes', 'Other']}>
+If you do not have the CLI, this installs it and connects your agents:
+
+```bash skip="host-install"
+curl -fsSL https://cua.ai/install.sh | sh -s -- --select cua-driver
+```
+
+Then start a fresh agent session. To register one agent by hand instead, use
+the absolute path that `command -v cua-driver` prints:
+
+<Tabs items={['Claude Code', 'Codex', 'OpenClaw', 'Hermes', 'Other']}>
   <Tab value="Claude Code">
 
-Install the Cua Driver skill:
-
-```bash test="cli-shape" id="cua-driver-skills-install"
-cua-driver skills install
-cua-driver skills status
-```
-
-Confirm that the status lists a Claude Code skill link, then start a fresh
-Claude Code session. If the link is missing, see
-[Install the agent skill](/cua-driver/guides/connect-your-agent#install-the-agent-skill).
-
-To use plain MCP instead of the skill, print the registration command:
-
-```bash test="cli-shape" id="cua-driver-mcp-config-claude"
-cua-driver mcp-config --client claude
-```
-
-```bash output
-claude mcp add-json --scope user cua-driver '{"args":["mcp"],"command":"/Users/you/.local/bin/cua-driver"}'
+```bash skip="third-party-cli"
+claude mcp add --transport stdio cua-driver -- /Users/you/.local/bin/cua-driver mcp
 ```
 
   </Tab>
   <Tab value="Codex">
 
-```bash test="cli-shape" id="cua-driver-mcp-config-codex"
-cua-driver mcp-config --client codex
-```
-
-Run the command it prints, which uses the absolute path of the installed binary:
-
-```bash output
+```bash skip="third-party-cli"
 codex mcp add cua-driver -- /Users/you/.local/bin/cua-driver mcp
 ```
 
@@ -218,30 +186,9 @@ session and use `/mcp` to check that the server is active. See the
 [official Codex MCP instructions](https://learn.chatgpt.com/docs/extend/mcp).
 
   </Tab>
-  <Tab value="Prime Agent">
-
-Install the skill pack. Prime Agent finds it in its own skill directory and
-calls Cua Driver from its persistent IPython environment, so it needs no MCP
-registration.
-
-```bash test="cli-shape" id="cua-driver-skills-install-2"
-cua-driver skills install
-cua-driver skills status
-```
-
-Run `/reload` in Prime Agent or start a new session so the skill appears. Use
-`/skill:cua-driver` to load it explicitly.
-
-  </Tab>
   <Tab value="OpenClaw">
 
-```bash test="cli-shape" id="cua-driver-mcp-config-openclaw"
-cua-driver mcp-config --client openclaw
-```
-
-Run the command it prints:
-
-```bash output
+```bash skip="third-party-cli"
 openclaw mcp set cua-driver '{"command":"/Users/you/.local/bin/cua-driver","args":["mcp"]}'
 ```
 
@@ -289,9 +236,8 @@ Name the setup you chose in place of "the Cua Driver skill":
 
 | Your setup | Say |
 | --- | --- |
-| Claude Code or Prime Agent, with the skill | the Cua Driver skill |
-| Claude Code, with MCP registration | the cua-driver MCP server |
-| Codex or OpenClaw | the cua-driver MCP server |
+| `cua connect setup --cua-driver` | the Cua Driver skill |
+| MCP registration by hand | the cua-driver MCP server |
 | Hermes | the computer_use toolset |
 
 The app name, the controls, and the steps differ by platform and calculator.

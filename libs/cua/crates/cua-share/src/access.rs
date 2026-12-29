@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::{Access, Share};
 
 /// The header the host's cua-spacesd sets from the relay's verified
-/// identity (and removes from anything a client sent).
+/// identity (and removes from anything a client sent): a [`Caller`] as JSON
+/// in printable ASCII, with every other character written as `\uXXXX`.
 pub const CALLER_HEADER: &str = "x-cua-share-caller";
 
 /// A verified account opening a share.
@@ -176,6 +177,31 @@ mod tests {
             decide(&s, Some(&caller("bob", "shared", &[]))),
             Verdict::Forbidden
         );
+    }
+
+    #[test]
+    fn an_escaped_caller_reads_back_as_the_same_text() {
+        // What cua-spacesd sends for these names (its `http/share.rs` tests
+        // hold the writing side to the same text).
+        for (wire, name) in [
+            (r"Zo\u00eb", "Zo\u{eb}"),
+            (r"Fran\u00e7ois", "Fran\u{e7}ois"),
+            (r"\u7530\u4e2d", "\u{7530}\u{4e2d}"),
+            (r"\ud83e\udd80\ud842\udfb7", "\u{1f980}\u{20bb7}"),
+            (
+                r"\u0000\t\r\n\u001f\u007f\u0080",
+                "\0\t\r\n\u{1f}\u{7f}\u{80}",
+            ),
+        ] {
+            let json = format!(
+                r#"{{"account":"alice","name":"{wire}","role":"owner","teams":["t1"],"via":"relay"}}"#
+            );
+            let header = http::HeaderValue::from_str(&json).unwrap();
+            let c: Caller = serde_json::from_str(header.to_str().unwrap()).unwrap();
+            assert_eq!(c.name.as_deref(), Some(name));
+            assert_eq!(decide(&share(Access::Private), Some(&c)), Verdict::Allow);
+            assert_eq!(decide(&share(Access::Team), Some(&c)), Verdict::Allow);
+        }
     }
 
     #[test]

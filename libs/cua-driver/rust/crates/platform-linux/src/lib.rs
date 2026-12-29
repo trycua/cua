@@ -17,16 +17,12 @@
 // host) but its native backends are cfg'd out, which strands the shared
 // helpers they call. They are live on Linux, where dead_code stays enforced.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-// Tool helpers return `Result<_, ToolResult>`: the error arm is the finished
-// tool reply (see the note in cua-driver-core), not a propagated error.
-#![allow(clippy::result_large_err)]
-
-use cua_driver_core::tool::ToolRegistry;
+use cua_driver_core::wire::Wire;
 
 pub mod health_report;
 pub mod overlay;
 pub mod overlay_capture;
-pub mod tools;
+pub mod registry;
 
 #[cfg(target_os = "linux")]
 pub mod x11;
@@ -34,33 +30,40 @@ pub mod x11;
 #[cfg(any(target_os = "linux", test))]
 mod x11_client_pid;
 
+// Pure X11 spare-keycode planning, contiguous keymap-run batching, and
+// non-ASCII typing pacing; un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_text_plan;
+
+// Pure X11 MPX master/uinput-slave pooling and hotplug-guard decisions;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_mpx_pool;
+
 #[cfg(target_os = "linux")]
 pub mod input;
 
 #[cfg(target_os = "linux")]
+mod os;
+
+#[cfg(target_os = "linux")]
+mod toolkit;
+#[cfg(target_os = "linux")]
 pub mod tty;
+#[cfg(target_os = "linux")]
+mod window_target;
 
 #[cfg(target_os = "linux")]
 pub mod proc_fs;
 
 #[cfg(target_os = "linux")]
-pub mod history;
-
-#[cfg(target_os = "linux")]
 pub mod browser_platform;
-
-#[cfg(target_os = "linux")]
-mod browser_setup_ui;
-
-#[cfg(target_os = "linux")]
-mod browser_consent_ui;
 
 #[cfg(target_os = "linux")]
 pub mod installed_apps;
 
 #[cfg(target_os = "linux")]
 pub mod capture;
-mod capture_action_frame;
 #[cfg(target_os = "linux")]
 mod clipboard;
 #[cfg(target_os = "linux")]
@@ -68,6 +71,25 @@ mod interaction;
 
 #[cfg(target_os = "linux")]
 pub mod atspi;
+
+// Pure AT-SPI checked/expanded/selected state derivation and formatting;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod atspi_state;
+
+// AT-SPI cold-bridge retry policy; un-gated so its unit tests run on every
+// host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod atspi_bridge_retry;
+
+// Chromium/Electron identity matching; un-gated so its unit tests run on every
+// host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod chromium;
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod atspi_bounds;
 
 #[cfg(any(target_os = "linux", test))]
 mod snapshot_queries;
@@ -77,20 +99,40 @@ pub mod a11y;
 
 #[cfg(target_os = "linux")]
 pub mod recording_hooks;
+#[cfg(target_os = "linux")]
+pub mod security_prompt;
 
 #[cfg(target_os = "linux")]
-pub mod video_wayland;
+mod video;
 
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
+// Pure WAYLAND_DISPLAY validation and missing-display diagnostics; un-gated so
+// their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod wayland_display;
+
+// Pure generic-Wayland foreign-toplevel PID correlation, systemd user unit
+// parsing, XDG desktop-entry Exec parsing, and capture ownership verification;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod foreign_toplevel_pid;
+
+// Pure generic wlroots foreign-toplevel target selection, ownership checks,
+// activation confirmation, and focus-restore decisions; un-gated so unit tests
+// run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod wlr_foreign_toplevel;
+
 pub mod desktop;
 
-mod routes;
+// Pure KWin desktop-entry registration diagnostics; un-gated so their unit
+// tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod kwin_registration;
 
-// Pure AT-SPI role / X cursor name tables for presence cursor shapes; tested
-// on every host.
-pub mod pointer_shape_map;
+mod routes;
 
 #[cfg(target_os = "linux")]
 pub mod pointer_shape;
@@ -118,6 +160,27 @@ pub mod terminal;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod at_point_policy;
 
+// Pure post-write AT-SPI type_text read-back classification, settling, and
+// result formatting; un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod type_text_readback;
+
+// Pure screen-lock probe ordering, session matching, admission decisions, and
+// guard wrapper; un-gated so their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod screen_lock;
+
+// Pure X11 foreground keyboard focus-readiness policy and state machine;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_focus_ready;
+
+// Pure KWin Wayland foreground keyboard readiness, gate-verdict, and
+// focus-guarded read-back state machines; un-gated so unit tests run on every
+// host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod kwin_input_ready;
+
 #[cfg(target_os = "linux")]
 pub mod xauth;
 
@@ -129,10 +192,50 @@ pub mod session_bus;
 /// writers are serialized and the prior values are restored even on panic.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_env {
-    use std::ffi::OsString;
-    use std::sync::{Mutex, MutexGuard};
+    use std::{
+        ffi::OsString,
+        path::Path,
+        process::Command,
+        sync::{Mutex, MutexGuard},
+    };
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// `test` run again in a child process, in the session of `runtime` and
+    /// without the host's session variables. The child must not start another:
+    /// one that misses its own case would run itself again without end.
+    pub(crate) fn child(test: &str, runtime: &Path) -> Command {
+        const CHILD: &str = "CUA_TEST_CHILD";
+        assert!(std::env::var_os(CHILD).is_none(), "{test} missed its case");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", runtime)
+            .env("XDG_RUNTIME_DIR", runtime);
+        if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+            child.env("LD_LIBRARY_PATH", path);
+        }
+        child
+    }
+
+    /// Wait for a [`child`], which has to run its test and pass it.
+    pub(crate) fn assert_passes(child: &mut Command) {
+        let result = child.output().unwrap();
+        let said = String::from_utf8_lossy(&result.stdout);
+        let passed = result.status.success() && said.contains("1 passed");
+        let errors = String::from_utf8_lossy(&result.stderr);
+        assert!(passed, "{child:?}: {said}{errors}");
+    }
+
+    static X11_FOCUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Serialize live-X11 unit tests that share the process `DISPLAY` and
+    /// mutate input focus, window mapping, or root EWMH properties.
+    pub(crate) fn x11_focus_lock() -> &'static tokio::sync::Mutex<()> {
+        &X11_FOCUS_LOCK
+    }
 
     pub(crate) struct DisplayOverride {
         display: Option<OsString>,
@@ -179,7 +282,7 @@ pub(crate) mod test_env {
     }
 }
 
-/// Pure WSL-detection predicate, split out from [`is_wsl`] so both branches
+/// Pure WSL-detection predicate, split out from `is_wsl` so both branches
 /// are unit-testable without the process-global env / `OnceLock` cache.
 /// `wsl_env` mirrors `$WSL_DISTRO_NAME`/`$WSL_INTEROP` being set; `osrelease`
 /// is the `/proc/sys/kernel/osrelease` contents.
@@ -197,17 +300,12 @@ fn detect_wsl(wsl_env_set: bool, osrelease: Option<&str>) -> bool {
 
 /// True when this process is running under WSL (Windows Subsystem for Linux).
 /// WSL leaks its identity through the kernel release string ("microsoft" /
-/// "WSL") and `/proc/sys/kernel/osrelease`. Cheap, side-effect-free, cached
-/// after the first probe.
-pub fn is_wsl() -> bool {
-    use std::sync::OnceLock;
-    static IS_WSL: OnceLock<bool> = OnceLock::new();
-    *IS_WSL.get_or_init(|| {
-        let env_set = std::env::var_os("WSL_DISTRO_NAME").is_some()
-            || std::env::var_os("WSL_INTEROP").is_some();
-        let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
-        detect_wsl(env_set, osrelease.as_deref())
-    })
+/// "WSL") and `/proc/sys/kernel/osrelease`.
+fn is_wsl() -> bool {
+    let env_set =
+        std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some();
+    let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+    detect_wsl(env_set, osrelease.as_deref())
 }
 
 /// Actionable hint appended to "no usable display" errors. Tailored for WSL,
@@ -232,32 +330,27 @@ pub fn no_display_hint() -> String {
     }
 }
 
-pub fn register_tools() -> ToolRegistry {
+pub fn register_tools() -> Wire {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
-    tools::build_registry(false)
+    registry::build_registry()
 }
 
-/// `compat` is a legacy Claude Code compatibility flag with no current
-/// tool-surface effect. It remains accepted for launch compatibility.
-pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig, compat: bool) -> ToolRegistry {
-    register_tools_with_cursor_and_provider(None, cfg, compat)
+pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> Wire {
+    register_tools_with_cursor_and_provider(None, cfg)
 }
 
 pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
-    compat: bool,
-) -> ToolRegistry {
+) -> Wire {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
-    #[cfg(target_os = "linux")]
-    wayland::overlay::set_config(cfg.clone());
-    if cfg.enabled {
-        overlay::init(cfg.clone());
-        overlay::run_on_thread();
+    let cursor_overlay_enabled = cfg.enabled;
+    if cursor_overlay_enabled {
+        overlay::init(cfg);
     }
-    tools::build_registry_with_provider(compat, provider)
+    registry::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled)
 }
 
 /// Standalone daemon startup recovery. Keep this out of registry construction:

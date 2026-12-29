@@ -1661,15 +1661,19 @@ cua skills record [OPTIONS]
 | <span id="cua-skills-record--viewer-url"></span>`--viewer-url` | `-u` | string |  | Viewer URL to record (a `cua sb view --no-open` link). Alias: `--vnc-url`. |
 | <span id="cua-skills-record--provider"></span>`--provider` | `-p` | `anthropic` \| `openai` | `anthropic` | Captioning provider. |
 | <span id="cua-skills-record--model"></span>`--model` | `-m` | string |  | Captioning model. |
-| <span id="cua-skills-record--api-key"></span>`--api-key` | `-k` | string |  | API key for the captioning provider. |
+| <span id="cua-skills-record--api-key-file"></span>`--api-key-file` |  | path |  | Read the captioning provider's API key from this file (default: the `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` environment variable). |
 | <span id="cua-skills-record--name"></span>`--name` | `-n` | string |  | Skill name. |
 | <span id="cua-skills-record--description"></span>`--description` | `-d` | string |  | Skill description. |
+| <span id="cua-skills-record--api-key-stdin"></span>`--api-key-stdin` |  | boolean | `false` | Read the captioning provider's API key from the first line of stdin. |
 
 **Examples**
 
 ```bash test="cli-shape" id="ref-cua-skills-record"
 # Record on the sandbox dev and caption with Anthropic
 cua skills record --sandbox dev --name export-invoice
+
+# Read the captioning key from a file only you can read
+cua skills record --sandbox dev --api-key-file ~/.config/anthropic-key
 ```
 
 ## Exit codes

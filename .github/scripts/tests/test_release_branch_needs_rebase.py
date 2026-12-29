@@ -110,3 +110,43 @@ def test_branch_changing_only_its_own_manifest_entry_keeps(tmp_path, monkeypatch
     commit(tmp_path, "docs/readme.md", "unrelated\n")
     monkeypatch.chdir(tmp_path)
     assert mod.decide(CONFIG, BRANCH, "main", "release")[0] == "keep"
+
+
+def test_pinned_driver_moves_only_for_a_new_pin_bump_or_conflict(tmp_path, monkeypatch):
+    repo = tmp_path
+    run(repo, "init", "-q", "-b", "main")
+    commit(repo, mod.driver.VERSION_FILE, "1.0.0\n")
+    run(repo, "checkout", "-q", "-b", "release")
+    commit(repo, mod.driver.VERSION_FILE, "1.0.1\n")
+    run(repo, "checkout", "-q", "main")
+    monkeypatch.chdir(repo)
+    branch = mod.driver.RELEASE_BRANCH
+    pin = mod.git("rev-parse", "main").stdout.strip()
+    commit(repo, "libs/cua-driver/rust/src/main.rs", "for later\n")
+    commit(repo, ".github/scripts/example.py", "tooling\n")
+    newer = mod.git("rev-parse", "main").stdout.strip()
+
+    def action(onto, **kwargs):
+        return mod.decide(CONFIG, branch, "main", "release", onto=onto, **kwargs)[0]
+
+    assert action(pin) == "keep"
+    unfinished = {"autoMergeRequest": None, "isInMergeQueue": False, "mergeable": "MERGEABLE"}
+    assert action(pin, pr=unfinished) == "rebase"  # the engine wrote VERSION but sync never wrote the lock
+    assert action(newer) == "rebase"
+    for status in ({"autoMergeRequest": {"enabledAt": "now"}, "isInMergeQueue": False},
+                   {"autoMergeRequest": None, "isInMergeQueue": True}):
+        assert action(newer, pr=dict(status, mergeable="MERGEABLE")) == "keep"
+        assert action(newer, pr=dict(status, mergeable="CONFLICTING")) == "rebase"
+    commit(repo, mod.driver.VERSION_FILE, "1.3.0\n")
+    assert action(pin) == "rebase"
+
+
+def test_explicit_driver_version_override_refreshes_only_when_needed(tmp_path, monkeypatch):
+    run(tmp_path, "init", "-q", "-b", "main")
+    commit(tmp_path, mod.driver.VERSION_FILE, "1.0.0\n")
+    run(tmp_path, "checkout", "-q", "-b", "release")
+    commit(tmp_path, mod.driver.VERSION_FILE, "1.0.1\n")
+    monkeypatch.chdir(tmp_path)
+    args = (CONFIG, mod.driver.RELEASE_BRANCH, "main", "release")
+    assert mod.decide(*args, release_as="1.0.1")[0] == "keep"
+    assert mod.decide(*args, release_as="1.1.0")[0] == "rebase"

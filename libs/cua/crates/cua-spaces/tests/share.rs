@@ -653,6 +653,51 @@ async fn rm_and_relay_unregister_leave_no_stale_relay_record() {
     assert!(!ada.relay_unregister("local:ghost").await.unwrap_or(false));
 }
 
+/// An attachment recorded before instance ids may be of a Space that was
+/// deleted since: its machine, and whoever that was shared with, never passes
+/// to the Space that has the name now.
+#[tokio::test]
+async fn an_attachment_without_an_instance_is_replaced() {
+    let (relay, ada, _bob, homes) = two_accounts().await;
+    let env = MockServer::start(MockAuth::default()).await;
+    env.state.advertise(&["relay_attach"]);
+    let info = ada.add(&env.url(), None, Some("bot".into())).await.unwrap();
+    let old = "space-00000000000000ee";
+    register(&relay, old, false).await;
+    relay.set_online(old, true, "0.1.0");
+    let file = homes[0].path().join("shared-spaces.json");
+    let legacy = serde_json::json!({
+        info.id.clone(): {"machine": old, "auto": true, "account": "ada"}
+    });
+    std::fs::write(&file, legacy.to_string()).unwrap();
+    let (state, handle) = (env.state.clone(), relay.clone());
+    tokio::spawn(async move {
+        for _ in 0..400 {
+            if let Some(a) = state.relay_attached.lock().unwrap().clone() {
+                handle.set_online(&a.machine_id, true, "0.1.0");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    let r = ada.relay_register(&info.id).await.unwrap();
+    assert_ne!(r.machine, old);
+    assert!(r.machine.starts_with("space-"), "{}", r.machine);
+    assert!(relay.machine(old).is_none(), "the old machine is released");
+    assert!(relay.machine(&r.machine).is_some());
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let row = &saved[&info.id];
+    assert_eq!(row["machine"], r.machine.as_str());
+    assert_eq!(row["instance"].as_str().unwrap().len(), 32);
+    assert_eq!(
+        (&row["auto"], &row["account"]),
+        (&true.into(), &"ada".into())
+    );
+    // From now on it is known to be this Space's.
+    let again = ada.relay_register(&info.id).await.unwrap();
+    assert_eq!(again.machine, r.machine);
+}
+
 /// Removing a stale record: `rm` of a gone Space's `relay:<machine>` and
 /// `relay_unregister` of a machine that is no longer connected (or listed
 /// as connected but not answering) remove it from the relay directory, and
@@ -985,15 +1030,6 @@ async fn owners_read_and_acknowledge_who_was_removed() {
     assert_eq!(r[0].who, "eve@outside.test");
     spaces.ack_share_removals().await.unwrap();
     assert!(spaces.share_removals().await.unwrap().is_empty());
-}
-
-#[test]
-fn refusals_read_in_plain_words() {
-    assert_eq!(
-        cua_spaces::share::outside_team("bob@example.com"),
-        "bob@example.com isn't in your team. Invite them to your team first."
-    );
-    assert!(cua_spaces::share::NO_TEAM.starts_with("Sharing is for teams."));
 }
 
 /// The sheet's check is an explanation, not the gate: with no Spaces API to

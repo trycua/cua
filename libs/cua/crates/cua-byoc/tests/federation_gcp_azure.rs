@@ -110,7 +110,7 @@ impl IssuerClient for FakeIssuer {
                 "{}.{}.sig",
                 b64(&json!({"alg": "RS256", "kid": "k1"})),
                 b64(&json!({
-                    "iss": format!("https://oidc.cua.ai/a/{ACCT}"),
+                    "iss": format!("https://oidc.example/a/{ACCT}"),
                     "sub": format!("account:{ACCT}"),
                     "aud": req.audience,
                     "cua_conn": req.connection,
@@ -126,7 +126,7 @@ impl IssuerClient for FakeIssuer {
     async fn account(&self) -> Result<IssuerAccount, IssuerError> {
         Ok(IssuerAccount {
             account: ACCT.into(),
-            issuer: format!("https://oidc.cua.ai/a/{ACCT}"),
+            issuer: format!("https://oidc.example/a/{ACCT}"),
             subject: format!("account:{ACCT}"),
         })
     }
@@ -1312,8 +1312,7 @@ async fn an_agent_signed_in_to_the_clouds_cli_gets_the_exact_command() {
     assert_eq!(
         next.run.unwrap(),
         format!(
-            "cua cloud trust gcp | bash -s -- --project {PROJECT} --account {ACCT} --issuer-host {}",
-            trust::issuer_host(&cua_byoc::federation::issuer_url())
+            "cua cloud trust gcp | bash -s -- --project {PROJECT} --account {ACCT} --issuer-host oidc.example"
         )
     );
 

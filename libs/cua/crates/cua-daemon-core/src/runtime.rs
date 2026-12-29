@@ -151,6 +151,10 @@ pub struct CreateRequest {
     /// shared file, so its checkpoints take milliseconds and forks of them
     /// share its pages. Other kinds ignore it.
     pub forkable: bool,
+    /// A local gVisor container keeps its files across a stop and a start
+    /// (`Some(true)`, the default) or may lose them (`Some(false)`: it starts
+    /// warm and can take memory checkpoints). Other kinds ignore it.
+    pub keep_files: Option<bool>,
 }
 
 impl std::fmt::Debug for CreateRequest {
@@ -190,6 +194,7 @@ impl std::fmt::Debug for CreateRequest {
             .field("spacesd", &self.spacesd)
             .field("profile", &self.profile)
             .field("forkable", &self.forkable)
+            .field("keep_files", &self.keep_files)
             .finish()
     }
 }
@@ -332,9 +337,11 @@ struct Handle {
 
 /// What the persisted state says about the sandbox behind a handle key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Incarnation {
+pub(crate) enum Incarnation {
     /// The state file of this very ref: its creation time and ports, which
-    /// are written once, when the sandbox is created.
+    /// say which sandbox it is (up to the first `|`, written once, when it
+    /// is created) and where its current run listens (the rest, written on
+    /// every boot).
     Is(String),
     /// No state file (an ephemeral sandbox, an orphan the local runtime
     /// lists, a direct connection kept in memory).
@@ -351,11 +358,29 @@ impl Incarnation {
     /// was before handles carried one.
     fn replaced_by(&self, now: &Incarnation) -> bool {
         match (self, now) {
-            (Incarnation::Is(was), Incarnation::Is(is)) => was != is,
+            (Incarnation::Is(was), Incarnation::Is(is)) => {
+                was.split('|').next() != is.split('|').next()
+            }
             (Incarnation::Is(_), Incarnation::Absent) => true,
             _ => false,
         }
     }
+
+    /// Whether a handle made for `self` dials an earlier run of the same
+    /// sandbox: it booted again behind this runtime, on another address.
+    fn moved_to(&self, now: &Incarnation) -> bool {
+        !self.replaced_by(now)
+            && matches!((self, now), (Incarnation::Is(was), Incarnation::Is(is)) if was != is)
+    }
+}
+
+/// The run of a Space a share's port forward leads to
+/// ([`Runtime::share_run`]).
+#[cfg(feature = "spaces")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShareRun {
+    incarnation: Incarnation,
+    off: bool,
 }
 
 struct Inner {
@@ -364,10 +389,13 @@ struct Inner {
     env_probe_timeout: Duration,
     handles: Mutex<HashMap<String, Handle>>,
     envs: tokio::sync::Mutex<HashMap<String, SpacesdAttachment>>,
-    forwards: Mutex<HashMap<String, Forward>>,
+    /// Open forwards by id, each with the ref of the sandbox it goes to.
+    forwards: Mutex<HashMap<String, (String, Forward)>>,
     /// Local public URLs this runtime hosts (the daemon's; an embedded
     /// runtime's only when no daemon can be reached).
     shares: crate::shares::Shares,
+    /// Service credentials the daemon's passthrough accepts.
+    service_grants: crate::service_grants::ServiceGrants,
     /// This runtime is the daemon's: it hosts local public URLs itself.
     share_host: std::sync::atomic::AtomicBool,
     /// `cua share` records and gateway, once the daemon serves.
@@ -485,6 +513,7 @@ impl Runtime {
                 envs: tokio::sync::Mutex::new(HashMap::new()),
                 forwards: Mutex::new(HashMap::new()),
                 shares: Default::default(),
+                service_grants: Default::default(),
                 share_host: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "spaces")]
                 share_hub: std::sync::OnceLock::new(),
@@ -496,6 +525,11 @@ impl Runtime {
     #[cfg(feature = "spaces")]
     pub fn share_hub(&self) -> Option<&Arc<crate::share_hub::ShareHub>> {
         self.inner.share_hub.get()
+    }
+
+    #[cfg(all(test, feature = "spaces", unix))]
+    pub(crate) fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
     }
 
     /// Opens the share records under `home` and starts the share gateway
@@ -785,10 +819,52 @@ impl Runtime {
         }
         Incarnation::Is(match &state {
             cua_sandbox_core::SandboxState::Local(l) => {
-                format!("{}|{}|{:?}", l.created_at, l.api_port, l.exposed_ports)
+                format!(
+                    "{}|{}|{}|{:?}",
+                    l.created_at, l.host, l.api_port, l.exposed_ports
+                )
             }
             _ => state.name().to_string(),
         })
+    }
+
+    /// Which run of `key` this is ([`crate::service_grants::RunMark`]).
+    fn run_mark(&self, key: &str) -> crate::service_grants::RunMark {
+        crate::service_grants::RunMark {
+            incarnation: self.incarnation(key),
+            stops: self
+                .inner
+                .sandboxes
+                .state()
+                .load(&Self::state_name(key))
+                .map_or(0, |s| s.stops()),
+            #[cfg(feature = "spaces")]
+            ends: self.inner.spaces.run_ends(key),
+            #[cfg(not(feature = "spaces"))]
+            ends: 0,
+        }
+    }
+
+    /// The qualified ref a service route names a sandbox by: a bare name
+    /// could mean another sandbox later.
+    pub async fn route_key(&self, name: &str) -> Result<String> {
+        self.key(name).await
+    }
+
+    /// The credential of the passthrough route `prefix` (one service of the
+    /// Space `key`), good for that route only and until the Space stops, is
+    /// suspended or is deleted.
+    pub fn grant_service(&self, prefix: &str, key: &str) -> String {
+        self.inner
+            .service_grants
+            .issue(prefix, key, self.run_mark(key))
+    }
+
+    /// Whether `token` is the live credential of the route `prefix`.
+    pub fn service_granted(&self, prefix: &str, token: &str) -> bool {
+        self.inner
+            .service_grants
+            .admits(prefix, token, |key| self.run_mark(key))
     }
 
     /// Drops what is cached for `key` (the handle, its env connection and its
@@ -803,7 +879,19 @@ impl Runtime {
             Some(h) => h.incarnation.clone(),
             None => return false,
         };
-        if !held.replaced_by(&self.incarnation(key)) {
+        let now = self.incarnation(key);
+        if held.moved_to(&now) {
+            // The same sandbox: its shares stay, and only what reached the
+            // earlier run goes.
+            self.refresh_handle(key).await;
+            let mut handles = self.inner.handles.lock().unwrap();
+            if handles.get(key).is_some_and(|h| h.incarnation == held) {
+                // It could not be connected to at its new address.
+                handles.remove(key);
+            }
+            return true;
+        }
+        if !held.replaced_by(&now) {
             return false;
         }
         tracing::debug!(
@@ -822,9 +910,57 @@ impl Runtime {
         }
     }
 
+    /// The run of the Space `key` a port forward made now goes to: the
+    /// sandbox, where it listens and whether it is on. Read from its state,
+    /// so it changes whoever stops or starts it: this runtime, the Spaces
+    /// runtime or another process.
+    #[cfg(feature = "spaces")]
+    pub(crate) fn share_run(&self, key: &str) -> ShareRun {
+        ShareRun {
+            incarnation: self.incarnation(key),
+            off: self.owns_state(key)
+                && self
+                    .inner
+                    .sandboxes
+                    .power_state(&Self::state_name(key))
+                    .is_some_and(cua_sandbox_core::PowerState::is_off),
+        }
+    }
+
+    /// [`Self::share_run`] of a Space that is on, or why nothing of it can
+    /// be reached: the ports of one that is off may be another program's by
+    /// now. A record that says off is checked with the engine first.
+    #[cfg(feature = "spaces")]
+    pub(crate) async fn share_run_on(&self, key: &str) -> Result<ShareRun> {
+        let mut run = self.share_run(key);
+        if run.off {
+            let _ = self.inner.sandboxes.get(&Self::state_name(key)).await;
+            run = self.share_run(key);
+        }
+        if run.off {
+            return Err(Error::InvalidArgument(format!(
+                "{key} is not running; start it to share its ports"
+            )));
+        }
+        Ok(run)
+    }
+
+    /// Closes the forwards the share gateway holds into the Space `key`: they
+    /// lead to a run that ended. Its shares stay and reach the next run.
+    fn close_share_forwards(&self, key: &str) {
+        #[cfg(feature = "spaces")]
+        if let Some(hub) = self.inner.share_hub.get() {
+            hub.close_forwards(self, key);
+        }
+        #[cfg(not(feature = "spaces"))]
+        let _ = key;
+    }
+
     /// Drops everything this runtime caches for `key`.
     async fn evict(&self, key: &str) {
         self.forget(key).await;
+        #[cfg(feature = "spaces")]
+        let _ = self.spaces().forget_connection(key).await;
         self.inner.shares.revoke_sandbox(key);
         #[cfg(feature = "spaces")]
         if let Some(hub) = self.inner.share_hub.get() {
@@ -1168,6 +1304,12 @@ impl Runtime {
         let key = self.key(name).await?;
         let ended = self.delete_sandbox(&key).await;
         if ended.is_ok() {
+            // A port the sandbox had may be another one's next.
+            self.inner
+                .forwards
+                .lock()
+                .unwrap()
+                .retain(|_, (of, _)| *of != key);
             self.forget_space(&key).await;
         }
         ended
@@ -1241,11 +1383,23 @@ impl Runtime {
                 "checkpoints are for local sandboxes ({key} is not one)"
             )));
         }
-        Ok(self
+        let state_name = Self::state_name(&key);
+        let snap = || match self.inner.sandboxes.state().load(&state_name)? {
+            cua_sandbox_core::SandboxState::Local(l) => {
+                Some((l.status, l.host, l.api_port, l.exposed_ports))
+            }
+            _ => None,
+        };
+        let before = snap();
+        let res = self
             .inner
             .sandboxes
-            .checkpoint_with(&Self::state_name(&key), checkpoint, pin)
-            .await?)
+            .checkpoint_with(&state_name, checkpoint, pin)
+            .await;
+        if snap() != before {
+            self.refresh_handle(&key).await;
+        }
+        Ok(res?)
     }
 
     /// Creates and starts `new_name` from a local sandbox or a checkpoint.
@@ -1537,6 +1691,7 @@ impl Runtime {
     /// Suspends.
     pub async fn suspend(&self, name: &str) -> Result<()> {
         let key = self.key(name).await?;
+        self.inner.service_grants.revoke(&key);
         let sandbox = match self.handle(&key).await {
             Ok(s) => s,
             // Already suspended (nothing to attach to): nothing to do but go
@@ -1546,6 +1701,7 @@ impl Runtime {
                 if !self.owns_state(&key) {
                     return Err(e);
                 }
+                self.close_share_forwards(&key);
                 return Ok(self
                     .inner
                     .sandboxes
@@ -1553,25 +1709,50 @@ impl Runtime {
                     .await?);
             }
         };
-        Ok(sandbox.suspend().await?)
+        let suspended = sandbox.suspend().await;
+        self.close_share_forwards(&key);
+        Ok(suspended?)
     }
 
     /// Resumes.
     pub async fn resume(&self, name: &str) -> Result<()> {
         let key = self.key(name).await?;
-        match self.handle(&key).await {
+        let target = match self.handle(&key).await {
             // A local VM that was stopped boots with a new address (Lume,
             // a Mac microVM) or new host ports (a Linux microVM):
             // `refresh_handle` below points the cached handle at them.
-            Ok(sandbox) => sandbox.resume().await?,
+            Ok(sandbox) => Ok(sandbox),
             // A stopped local VM or container is not connected to (connect
             // wants it running): the manager resumes it by its record.
             Err(e) => match self.stopped_local(&key).await {
-                Some(state_name) => self.inner.sandboxes.resume(&state_name).await?,
+                Some(stopped) => Err(stopped),
                 None => return Err(e),
             },
+        };
+        #[cfg(feature = "spaces")]
+        let boot_paused = match &target {
+            Err((_, paused)) => Some(*paused),
+            Ok(_) => match self.inner.sandboxes.power_state(&Self::state_name(&key)) {
+                Some(cua_sandbox_core::PowerState::Stopped) => Some(false),
+                Some(cua_sandbox_core::PowerState::Suspended) => Some(true),
+                _ => None,
+            },
+        };
+        self.inner.envs.lock().await.remove(&key);
+        #[cfg(feature = "spaces")]
+        if let Some(paused) = boot_paused {
+            self.prepare_space_boot(&key, paused).await;
         }
+        let res = match target {
+            Ok(sandbox) => sandbox.resume().await,
+            Err((state_name, _)) => self.inner.sandboxes.resume(&state_name).await,
+        };
         self.refresh_handle(&key).await;
+        res?;
+        #[cfg(feature = "spaces")]
+        if boot_paused.is_some() {
+            self.spaces().after_local_boot(&key).await;
+        }
         Ok(())
     }
 
@@ -1581,14 +1762,37 @@ impl Runtime {
         for name in self.inner.sandboxes.mend_local().await {
             if let Ok(key) = self.key(&name).await {
                 self.refresh_handle(&key).await;
+                #[cfg(feature = "spaces")]
+                self.spaces().after_local_boot(&key).await;
             }
         }
     }
 
-    /// A sandbox that booted again may listen on new host ports (a microVM
-    /// picks them on every boot): point its cached handle and env connection
-    /// at the endpoints its record now holds.
+    /// Drops a registered local Space's cached connection, hotspot, and
+    /// extension attachments (such as Cua Volume) before a sandbox-level
+    /// reboot. When `paused` is true, forgets only the cached connection so we
+    /// do not wait on a `DetachVolume` RPC against a frozen guest.
+    #[cfg(feature = "spaces")]
+    async fn prepare_space_boot(&self, key: &str, paused: bool) {
+        self.close_share_forwards(key);
+        if paused {
+            let _ = self.spaces().forget_connection(key).await;
+        } else {
+            self.spaces().before_local_boot(key).await;
+        }
+    }
+
+    /// A sandbox that booted again may listen on new host ports (a container
+    /// or microVM picks them on every boot): point its cached handle and env
+    /// connection at the endpoints its record now holds.
     async fn refresh_handle(&self, key: &str) {
+        self.close_share_forwards(key);
+        // Direct handles keep their bearer token only in memory (the state file
+        // records only the URL) and never have local container/VM ports to
+        // re-read; never replace or evict them here.
+        if key.starts_with("direct:") {
+            return;
+        }
         self.inner.envs.lock().await.remove(key);
         // The Space of this sandbox caches its own connection (what the
         // Space env passthrough, and so an SDK's `Space.spacesd()`, goes
@@ -1598,25 +1802,50 @@ impl Runtime {
         // resume must too. Not a Space: nothing is cached.
         #[cfg(feature = "spaces")]
         let _ = self.spaces().forget_connection(key).await;
-        let Ok(r) = SandboxRef::parse(key) else {
-            return;
+        let incarnation = self.incarnation(key);
+        let fresh = match SandboxRef::parse(key) {
+            Ok(r) => match self.inner.sandboxes.resolve_ref_among(&r, vec![]).await {
+                Ok(r) => self.inner.sandboxes.connect_ref(&r).await.ok(),
+                Err(_) => None,
+            },
+            Err(_) => None,
         };
-        let Ok(r) = self.inner.sandboxes.resolve_ref_among(&r, vec![]).await else {
-            return;
-        };
-        let Ok(fresh) = self.inner.sandboxes.connect_ref(&r).await else {
-            return;
-        };
-        if let Some(h) = self.inner.handles.lock().unwrap().get_mut(key) {
-            h.sandbox = fresh;
+        let mut handles = self.inner.handles.lock().unwrap();
+        if handles
+            .get(key)
+            .is_some_and(|h| h.incarnation.moved_to(&incarnation))
+        {
+            // Local public URLs name the host port of the run they were made
+            // for.
+            self.inner.shares.revoke_sandbox(key);
+        }
+        match fresh {
+            Some(fresh) => {
+                if let Some(h) = handles.get_mut(key) {
+                    h.sandbox = fresh;
+                    h.incarnation = incarnation;
+                }
+            }
+            None => {
+                // Drop a stale local persisted handle so a failed reconnect
+                // after a partial restart cannot keep dialing the old port;
+                // non-local handles can keep their existing handle intact.
+                if key.starts_with("local:")
+                    && handles
+                        .get(key)
+                        .is_some_and(|h| matches!(h.incarnation, Incarnation::Is(_)))
+                {
+                    handles.remove(key);
+                }
+            }
         }
     }
 
-    /// The state name of `key` when it is a local or provider sandbox (a
-    /// cloud VM) with a state file whose instance is not running (stopped,
-    /// or suspended by another process), so lifecycle calls go through the
-    /// manager instead of a handle.
-    async fn stopped_local(&self, key: &str) -> Option<String> {
+    /// The state name of `key` and whether it is paused (`Suspended`) when it
+    /// is a local or provider sandbox (a cloud VM) with a state file whose
+    /// instance is not running (stopped, or suspended by another process), so
+    /// lifecycle calls go through the manager instead of a handle.
+    async fn stopped_local(&self, key: &str) -> Option<(String, bool)> {
         if key.starts_with("cloud:") || key.starts_with("direct:") || key.starts_with("relay:") {
             return None;
         }
@@ -1625,7 +1854,7 @@ impl Runtime {
         (matches!(info.provider, ProviderKind::Local | ProviderKind::Contrib)
             && info.id == key
             && matches!(info.status, Status::Stopped | Status::Suspended))
-        .then_some(state_name)
+        .then_some((state_name, info.status == Status::Suspended))
     }
 
     /// Drops the handle and the cached connection of `name` (a bare name
@@ -1653,6 +1882,7 @@ impl Runtime {
     }
 
     async fn forget(&self, name: &str) {
+        self.inner.service_grants.revoke(name);
         self.inner.envs.lock().await.remove(name);
         self.inner.handles.lock().unwrap().remove(name);
     }
@@ -1660,15 +1890,32 @@ impl Runtime {
     /// Restarts.
     pub async fn restart(&self, name: &str) -> Result<()> {
         let key = self.key(name).await?;
-        self.inner.envs.lock().await.remove(&key);
-        match self.handle(&key).await {
-            Ok(sandbox) => sandbox.restart().await?,
+        let target = match self.handle(&key).await {
+            Ok(sandbox) => Ok(sandbox),
             Err(e) => match self.stopped_local(&key).await {
-                Some(state_name) => self.inner.sandboxes.restart(&state_name).await?,
+                Some(stopped) => Err(stopped),
                 None => return Err(e),
             },
-        }
+        };
+        #[cfg(feature = "spaces")]
+        let paused = match &target {
+            Err((_, paused)) => *paused,
+            Ok(_) => {
+                self.inner.sandboxes.power_state(&Self::state_name(&key))
+                    == Some(cua_sandbox_core::PowerState::Suspended)
+            }
+        };
+        self.inner.envs.lock().await.remove(&key);
+        #[cfg(feature = "spaces")]
+        self.prepare_space_boot(&key, paused).await;
+        let res = match target {
+            Ok(sandbox) => sandbox.restart().await,
+            Err((state_name, _)) => self.inner.sandboxes.restart(&state_name).await,
+        };
         self.refresh_handle(&key).await;
+        res?;
+        #[cfg(feature = "spaces")]
+        self.spaces().after_local_boot(&key).await;
         Ok(())
     }
 
@@ -1676,15 +1923,32 @@ impl Runtime {
     /// its own disk (see [`cua_sandbox_core::Sandboxes::resize`]).
     pub async fn resize(&self, name: &str, shape: &cua_vmm::Resize) -> Result<()> {
         let key = self.key(name).await?;
-        self.inner.envs.lock().await.remove(&key);
-        match self.handle(&key).await {
-            Ok(sandbox) => sandbox.resize(shape).await?,
+        let target = match self.handle(&key).await {
+            Ok(sandbox) => Ok(sandbox),
             Err(e) => match self.stopped_local(&key).await {
-                Some(state_name) => self.inner.sandboxes.resize(&state_name, shape).await?,
+                Some(stopped) => Err(stopped),
                 None => return Err(e),
             },
-        }
+        };
+        #[cfg(feature = "spaces")]
+        let paused = match &target {
+            Err((_, paused)) => *paused,
+            Ok(_) => {
+                self.inner.sandboxes.power_state(&Self::state_name(&key))
+                    == Some(cua_sandbox_core::PowerState::Suspended)
+            }
+        };
+        self.inner.envs.lock().await.remove(&key);
+        #[cfg(feature = "spaces")]
+        self.prepare_space_boot(&key, paused).await;
+        let res = match target {
+            Ok(sandbox) => sandbox.resize(shape).await,
+            Err((state_name, _)) => self.inner.sandboxes.resize(&state_name, shape).await,
+        };
         self.refresh_handle(&key).await;
+        res?;
+        #[cfg(feature = "spaces")]
+        self.spaces().after_local_boot(&key).await;
         Ok(())
     }
 
@@ -1887,7 +2151,8 @@ impl Runtime {
 
     /// Forwards a loopback port to guest `port`.
     pub async fn forward(&self, name: &str, port: u16) -> Result<ForwardInfo> {
-        let fwd = self.handle(name).await?.tunnel().forward(port).await?;
+        let key = self.key(name).await?;
+        let fwd = self.handle(&key).await?.tunnel().forward(port).await?;
         let info = ForwardInfo {
             id: String::new(),
             guest_port: fwd.guest_port,
@@ -1898,7 +2163,11 @@ impl Runtime {
             return Ok(info);
         }
         let id = format!("fwd-{:016x}", rand::random::<u64>());
-        self.inner.forwards.lock().unwrap().insert(id.clone(), fwd);
+        self.inner
+            .forwards
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (key, fwd));
         Ok(ForwardInfo { id, ..info })
     }
 
@@ -1986,7 +2255,11 @@ pub(crate) fn options_from(
         .map_err(Error::InvalidArgument)?;
     let mut o = CreateOptions::new(provider, req.image.clone());
     o.name = req.name.clone().filter(|n| !n.is_empty());
-    if let Some(os) = req.os.filter(|s| !s.is_empty()) {
+    if let Some(os) = req
+        .os
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| crate::local::catalog_os_of(&req.image))
+    {
         o.os = os;
     }
     let (mut cpus_given, mut memory_given) = (false, false);
@@ -2021,6 +2294,7 @@ pub(crate) fn options_from(
     o.headless = req.headless;
     o.spacesd = req.spacesd;
     o.forkable = req.forkable;
+    o.keep_files = req.keep_files;
     o.kind = kind;
     o.runtime = runtime;
     o.apply_profile(profile, cpus_given, memory_given);

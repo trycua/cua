@@ -3,12 +3,10 @@
 
 //! Capture the daemon's overlay window content directly via PrintWindow.
 
-#[cfg(target_os = "windows")]
-use std::io::{Read, Write};
-#[cfg(target_os = "windows")]
-use std::time::{Duration, Instant};
+#[cfg(windows)]
+pub mod support;
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 fn main() {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -16,45 +14,22 @@ fn main() {
     use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    // Send the daemon a move command first.
-    let mut pipe = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(r"\\.\pipe\cua-driver")
-        .expect("open pipe");
-    fn req(p: &mut std::fs::File, json: &str) {
-        p.write_all(format!("{json}\n").as_bytes()).unwrap();
-        p.flush().ok();
-        let mut buf = [0u8; 8192];
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut out = Vec::new();
-        loop {
-            if Instant::now() > deadline {
-                break;
-            }
-            let n = p.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n]);
-            if out.contains(&b'\n') {
-                break;
-            }
-        }
+    use serde_json::json;
+    use std::time::Duration;
+    let mut client = support::Client::connect(2);
+    client.exchange(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    for (id, name, arguments) in [
+        (
+            2,
+            "set_agent_cursor",
+            json!({"session":"overlay","enabled":true}),
+        ),
+        (3, "hover", json!({"session":"overlay","x":700.0,"y":500.0})),
+    ] {
+        client.exchange(&json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}
+        }));
     }
-    req(
-        &mut pipe,
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-    );
-    req(
-        &mut pipe,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_agent_cursor_enabled","arguments":{"enabled":true}}}"#,
-    );
-    req(
-        &mut pipe,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"move_cursor","arguments":{"x":700.0,"y":500.0}}}"#,
-    );
-
     std::thread::sleep(Duration::from_millis(1500));
 
     // Find overlay HWND (class name matches what overlay.rs registers).

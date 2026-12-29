@@ -45,5 +45,3 @@ A crash lands in `artifacts/<target>/`. Reproduce it with
 fix the bug, then copy the file into `corpus/<target>/` so the smoke test keeps
 it as a regression case. Only hand-picked seeds are committed; libFuzzer's
 generated corpus entries stay local.
-
-See `libs/cua-driver/docs/2026-09-04-tool-call-boundary-fuzzing-design.md`.

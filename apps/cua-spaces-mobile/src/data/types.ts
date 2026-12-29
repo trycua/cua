@@ -199,7 +199,9 @@ export interface Backend {
   /** What can start a task now: machines (online, room) and agents (connected). */
   taskOptions?(): Promise<TaskOptions>;
   /** Starts a task: the machine's daemon makes the Space (or finds the agent's home) and posts the job. Idempotent on `client_id`. */
-  startTask?(req: TaskRequest): Promise<TaskResult>;
+  startTask?(req: TaskRequest, opts?: { host?: string | null }): Promise<TaskResult>;
+  /** The computer a task with no place of its own ("Let Cua decide") goes to now. It is written down with the task, so every try goes to the same one. */
+  taskHost?(): string | null;
   /** How a task that was still being made is coming (`task_status`): the Space when it exists, or why it failed. */
   taskStatus?(clientId: string): Promise<TaskResult>;
   /** The files an agent changed in a Space, one file's diff, and a file to preview. */

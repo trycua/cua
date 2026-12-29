@@ -7,9 +7,21 @@ import { describe, expect, it, vi } from "vitest";
 import type { TelemetryBridge } from "../native/telemetry";
 
 // A stand-in session: no socket, fixed counters, one geometry callback.
+const lastOptions: {
+  current: { onGeometry?: (w: number, h: number) => void; onBeforePaste?: () => Promise<unknown> | void } | null;
+} = {
+  current: null,
+};
 vi.mock("@cua/spacesd-html5/core/mediaSession", () => {
   class MediaSession {
-    constructor(private readonly options: { onGeometry?: (w: number, h: number) => void }) {}
+    constructor(
+      private readonly options: {
+        onGeometry?: (w: number, h: number) => void;
+        onBeforePaste?: () => Promise<unknown> | void;
+      },
+    ) {
+      lastOptions.current = options;
+    }
     start() {
       this.options.onGeometry?.(1920, 1080);
     }
@@ -67,5 +79,34 @@ describe("MediaCanvas stream telemetry", () => {
     const view = render(<MediaCanvas interactive={false} audio={false} telemetry={t} />);
     view.unmount();
     expect(recordStream).not.toHaveBeenCalled();
+  });
+
+  it("forwards onBeforePaste only for interactive streams", async () => {
+    const { t } = bridge();
+    const onBeforePaste = vi.fn(async () => {});
+    const v1 = render(
+      <MediaCanvas
+        ticket={{ wsUrl: "ws://127.0.0.1:1/media?ticket=x" }}
+        interactive={false}
+        audio={false}
+        onBeforePaste={onBeforePaste}
+        telemetry={t}
+      />,
+    );
+    expect(lastOptions.current?.onBeforePaste).toBeUndefined();
+    v1.unmount();
+
+    const v2 = render(
+      <MediaCanvas
+        ticket={{ wsUrl: "ws://127.0.0.1:1/media?ticket=x" }}
+        interactive
+        audio={false}
+        onBeforePaste={onBeforePaste}
+        telemetry={t}
+      />,
+    );
+    await lastOptions.current?.onBeforePaste?.();
+    expect(onBeforePaste).toHaveBeenCalledTimes(1);
+    v2.unmount();
   });
 });

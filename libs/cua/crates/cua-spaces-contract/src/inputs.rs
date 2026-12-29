@@ -184,6 +184,14 @@ pub struct CreateSpace {
     /// else fails with `invalid_placement`, listing the valid values.
     #[serde(default)]
     pub runtime: Option<String>,
+    /// Whether a local container Space keeps its files when it stops:
+    /// `keep` (default; they are there after `start_space`, except `/tmp`,
+    /// which gVisor keeps in memory) or `discard` (the Space starts warm and
+    /// can take memory checkpoints, and its root filesystem is gone after a
+    /// stop). Other kinds keep their disk, and a Space on a cloud or another
+    /// computer ignores it. Anything else fails with `invalid_input`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
     /// Name. Default: a generated friendly name such as `brave-otter`.
     #[serde(default)]
     pub name: Option<String>,
@@ -1090,6 +1098,7 @@ pub struct ThreadRead {
     #[serde(default)]
     pub limit: Option<u32>,
     /// Advance your read cursor to the last entry returned. Default false.
+    /// Over `cua mcp` it needs the permission `spaces:thread_mark_read`.
     #[serde(default)]
     pub mark_read: Option<bool>,
     /// With `after`: wait up to this many milliseconds (at most 25000) for
@@ -1545,11 +1554,6 @@ pub struct RequestSiteLogin {
     /// most 120.
     #[serde(default)]
     pub wait_secs: Option<u32>,
-    /// Sends the password over a relay connection that predates end-to-end
-    /// sealing even though the relay could read it in transit. Default
-    /// `false`: such a Space refuses the fill instead (S1).
-    #[serde(default)]
-    pub relay_plaintext_ack: bool,
 }
 
 /// `hotspot_start`: route the Space's egress through this computer.
@@ -2016,7 +2020,8 @@ pub struct CloudPlan {
     /// Only the user's own devices.
     #[serde(default)]
     pub devices_only: Option<bool>,
-    /// A $/hour cap for this plan (default: the budget's).
+    /// A lower $/hour cap for this plan (default: the budget's, which it
+    /// never raises).
     #[serde(default)]
     pub max_usd_per_hour: Option<f64>,
     /// Add the machines the plan needs (they join the pool; create the
@@ -2055,10 +2060,16 @@ pub struct CloudRemoveHost {
     pub names: Vec<String>,
 }
 
-/// `cloud_budget`: the elastic pool's caps and switches; reads them, and
-/// sets those given.
+/// `cloud_budget`: reads the elastic pool's caps and switches, and the
+/// spend. It takes no arguments: [`CloudBudgetSet`] changes them.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-pub struct CloudBudget {
+pub struct CloudBudget {}
+
+/// `cloud_budget_set`: a person sets the elastic pool's caps and switches;
+/// those not given stay.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloudBudgetSet {
     /// Most USD per hour your clouds may cost at once.
     #[serde(default)]
     pub max_usd_per_hour: Option<f64>,

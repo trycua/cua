@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { MODULES, dropTableColumn, fixFragments, pageAnchors, postProcess } from './typescript-sdk';
+import { dropTableColumn, fixFragments, pageAnchors, postProcess } from './typescript-sdk';
 
 test('the H1 is dropped and module links become site routes', () => {
   const out = postProcess(
@@ -42,13 +42,6 @@ test('word-internal escaped underscores are unescaped', () => {
   assert.equal(
     postProcess('`x` and spacesd\\_not\\_available\n', 'index-1.md'),
     '`x` and spacesd_not_available\n'
-  );
-});
-
-test('every package entry point has one page', () => {
-  assert.deepEqual(
-    MODULES.map((m) => m.importPath),
-    ['@trycua/cua', '@trycua/cua/spaces', '@trycua/cua/spaces/transport', '@trycua/cua/spaces/host']
   );
 });
 

@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::error;
 use crate::assertion::{now_secs, remove_stale_temps};
 use crate::directory::{hash_token, MACHINE_TOKEN_PREFIX};
+use crate::erasure::{Erased, Holds, ERASED};
 use crate::persist::{Durable, Pending, StateFile};
 use crate::server::{bearer, Relay};
 use crate::storage::{store, Storage};
@@ -239,21 +240,21 @@ impl PendingDeletions {
             .any(|t| !t.expired(now) && t.spaces.iter().any(|s| s.id == space))
     }
 
-    /// The computer whose record names `token_sha256`, if any (and not
-    /// expired).
-    fn computer_for_token(&self, token_sha256: &str) -> Option<String> {
+    /// The owner of the computer whose record names `token_sha256`, if any
+    /// (and not expired).
+    fn owner_for_token(&self, token_sha256: &str) -> Option<String> {
         use subtle::ConstantTimeEq as _;
         let now = now_secs();
         self.computers
             .lock()
             .expect("pending deletions")
-            .iter()
-            .find(|(_, t)| {
+            .values()
+            .find(|t| {
                 !t.expired(now)
                     && !t.token_sha256.is_empty()
                     && bool::from(t.token_sha256.as_bytes().ct_eq(token_sha256.as_bytes()))
             })
-            .map(|(id, _)| id.clone())
+            .map(|t| t.owner.clone())
     }
 
     /// `computer` deleted `space`: it leaves the record, and the last one
@@ -322,19 +323,31 @@ fn authorize(relay: &Relay, headers: &HeaderMap, id: &str) -> Result<(), Respons
         ));
     }
     let hashed = hash_token(token);
-    if let Some(t) = relay.pending_deletions.get(id) {
+    let recorded = || {
         use subtle::ConstantTimeEq as _;
-        if bool::from(t.token_sha256.as_bytes().ct_eq(hashed.as_bytes())) {
+        relay
+            .pending_deletions
+            .get(id)
+            .filter(|t| bool::from(t.token_sha256.as_bytes().ct_eq(hashed.as_bytes())))
+    };
+    if let Some(t) = recorded() {
+        // The computer acts for its owner, like with a current token.
+        relay
+            .erasures
+            .hold(&[&t.owner], Holds::Caller)
+            .map_err(|Erased| error(StatusCode::UNAUTHORIZED, ERASED))?;
+        // Looked up again: the owner may have been erased before the hold.
+        if recorded().is_some_and(|now| now.owner == t.owner) {
             return Ok(());
         }
     }
-    let other = match relay.directory.machine_for_token(token) {
+    let other = match relay.machine_for_token(token) {
         Some(r) if r.id == id => return Ok(()),
         Some(_) => true,
         None => relay
             .pending_deletions
-            .computer_for_token(&hashed)
-            .is_some(),
+            .owner_for_token(&hashed)
+            .is_some_and(|owner| !relay.erasures.is_erasing(&owner)),
     };
     if other {
         return Err(error(
@@ -445,6 +458,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_removed_computers_token_is_refused_while_its_owner_is_erased() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let token = format!("{MACHINE_TOKEN_PREFIX}c1");
+        relay
+            .pending_deletions
+            .record("c1", "ada", &hash_token(&token), None, vec![space("s1")])
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let ask = |id: &'static str| {
+            let (relay, headers) = (&relay, &headers);
+            async move {
+                let asked = relay
+                    .erasures
+                    .run(async { authorize(relay, headers, id).map_err(|r| r.status()) })
+                    .await;
+                asked.unwrap()
+            }
+        };
+        assert_eq!(ask("c1").await, Ok(()));
+        assert_eq!(ask("c2").await, Err(StatusCode::FORBIDDEN));
+
+        let erasing = relay.begin_erase("ada");
+        assert_eq!(ask("c1").await, Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(ask("c2").await, Err(StatusCode::UNAUTHORIZED));
+        relay.pending_deletions.erase_account("ada").await.unwrap();
+        drop(erasing);
+        assert_eq!(ask("c1").await, Err(StatusCode::UNAUTHORIZED));
+
+        // Let in before the erasure, it is ended by it.
+        relay
+            .pending_deletions
+            .record("c1", "ada", &hash_token(&token), None, vec![space("s1")])
+            .await
+            .unwrap();
+        let ended = relay
+            .erasures
+            .run(async {
+                authorize(&relay, &headers, "c1").unwrap();
+                let _erasing = relay.begin_erase("ada");
+                std::future::pending::<()>().await;
+            })
+            .await;
+        assert_eq!(ended, Err(Holds::Caller));
+    }
+
+    #[tokio::test]
     async fn persists_drops_expired_on_load_and_erases_by_account() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.pending-deletions.json");
@@ -478,7 +542,7 @@ mod tests {
         assert!(p.get("old").is_none(), "expired on load");
         assert!(p.get("c1").is_some() && p.get("c2").is_some());
         assert!(p.is_pending_space("s1") && !p.is_pending_space("s0"));
-        assert_eq!(p.computer_for_token("h2").as_deref(), Some("c2"));
+        assert_eq!(p.owner_for_token("h2").as_deref(), Some("bob"));
 
         assert_eq!(p.erase_account("ada").await.unwrap(), 1);
         assert_eq!(p.erase_account("ada").await.unwrap(), 0);

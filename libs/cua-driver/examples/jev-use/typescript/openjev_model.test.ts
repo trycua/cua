@@ -69,10 +69,7 @@ test('config is explicit and bounded', () => {
 });
 
 test('API key requires HTTPS and URL credentials are rejected', () => {
-  assert.throws(
-    () => validateOpenJevBaseUrl('http://jev.example', true),
-    /https/
-  );
+  assert.throws(() => validateOpenJevBaseUrl('http://jev.example', true), /https/);
   assert.throws(
     () => validateOpenJevBaseUrl('https://user:pass@jev.example', false),
     /embed credentials/
@@ -86,14 +83,8 @@ test('API key requires HTTPS and URL credentials are rejected', () => {
 });
 
 test('System One endpoint is canonical', () => {
-  assert.equal(
-    openJevSystemOneUrl('https://jev.example/v1'),
-    'https://jev.example/v1/systemone'
-  );
-  assert.equal(
-    openJevSystemOneUrl('https://jev.example'),
-    'https://jev.example/v1/systemone'
-  );
+  assert.equal(openJevSystemOneUrl('https://jev.example/v1'), 'https://jev.example/v1/systemone');
+  assert.equal(openJevSystemOneUrl('https://jev.example'), 'https://jev.example/v1/systemone');
   assert.equal(
     openJevSystemOneUrl('https://jev.example/v1/systemone'),
     'https://jev.example/v1/systemone'
@@ -151,7 +142,7 @@ test('unknown candidate is rejected', async () => {
   };
   const model = new OpenJevDecisionModel(
     { baseUrl: 'https://jev.example', apiKey: '', model: 'openjev', timeoutMs: 1000 },
-    async () => bad,
+    async () => bad
   );
   await assert.rejects(model.score(request()), OpenJevError);
 });
@@ -167,7 +158,7 @@ test('bad probability mass and argmax are rejected', async () => {
   };
   const model = new OpenJevDecisionModel(
     { baseUrl: 'https://jev.example', apiKey: '', model: 'openjev', timeoutMs: 1000 },
-    async () => bad,
+    async () => bad
   );
   await assert.rejects(model.score(request()), /argmax/);
 });
@@ -175,7 +166,7 @@ test('bad probability mass and argmax are rejected', async () => {
 test('missing answers is bounded invalid_response', async () => {
   const model = new OpenJevDecisionModel(
     { baseUrl: 'https://jev.example', apiKey: '', model: 'openjev', timeoutMs: 1000 },
-    async () => ({ model: 'x' }),
+    async () => ({ model: 'x' })
   );
   await assert.rejects(
     model.score(request()),
@@ -190,9 +181,7 @@ type Deferred<T> = {
 };
 
 function deferred<T>(): Deferred<T> {
-  return (
-    Promise as PromiseConstructor & { withResolvers<T>(): Deferred<T> }
-  ).withResolvers<T>();
+  return (Promise as PromiseConstructor & { withResolvers<T>(): Deferred<T> }).withResolvers<T>();
 }
 
 type Loopback = {

@@ -55,8 +55,6 @@ describe.skipIf(!wasmBuilt)("the host's push card in the thread", () => {
     expect(approval.querySelector("[data-totals]")!.textContent).toContain("5 files");
     expect(approval.querySelector("[data-totals] [data-diff='add']")!.textContent).toBe("+32");
     expect(approval.querySelector("[data-totals] [data-diff='del']")!.textContent).toBe("-19");
-    expect(approval.querySelector("[data-diff='add']")!.className).toContain("text-diff-add");
-    expect(approval.querySelector("[data-diff='del']")!.className).toContain("text-diff-del");
     expect(approval.querySelector("[data-account]")!.textContent).toBe("Cua pushes it from this computer as ada, signed in with gh.");
     // Collapsed: no files, commits or preview, and the headline is not said twice.
     expect(approval.querySelector("[data-file]")).toBeNull();

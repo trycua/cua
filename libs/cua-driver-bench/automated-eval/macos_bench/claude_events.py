@@ -106,7 +106,7 @@ CU_HELPER_CLASSES = {
     "app_key": "key",
     "app_scroll": "scroll",
     "app_drag": "drag",
-    "app_hover": "other",  # like Cua Driver's move_cursor
+    "app_hover": "other",  # like a buttonless driver click
 }
 
 

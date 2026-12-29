@@ -47,7 +47,7 @@ pub struct AppRec {
     pub deployment_version: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SecretRec {
     pub id: String,
     pub key_id: String,
@@ -56,6 +56,17 @@ pub struct SecretRec {
     pub created_at: f64,
     pub app_id: Option<String>,
     pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SecretRec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRec")
+            .field("id", &self.id)
+            .field("key_id", &self.key_id)
+            .field("name", &self.name)
+            .field("env", &self.env.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,9 +244,13 @@ pub struct Db {
 struct Flush {
     state: Mutex<(bool, bool)>, // (dirty, stop)
     cv: std::sync::Condvar,
+    /// Held from reading the data to having written it, so an older state is
+    /// never written over a newer one.
+    saving: Mutex<()>,
 }
 
-fn save(path: &std::path::Path, data: &Mutex<Data>) {
+fn save(path: &std::path::Path, data: &Mutex<Data>, saving: &Mutex<()>) {
+    let _saving = saving.lock().unwrap_or_else(|e| e.into_inner());
     let body = serde_json::to_vec(&*data.lock().expect("db lock")).expect("objects");
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -249,16 +264,7 @@ impl Db {
     /// Loads `path` (missing: empty). `None`: in memory (tests).
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Db> {
         let data = match &path {
-            Some(p) => match std::fs::read(p) {
-                Ok(b) => serde_json::from_slice(&b).map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("{}: {e}", p.display()),
-                    )
-                })?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
-                Err(e) => return Err(e),
-            },
+            Some(p) => crate::tls::read_json(p)?,
             None => Data::default(),
         };
         let data = std::sync::Arc::new(Mutex::new(data));
@@ -282,7 +288,7 @@ impl Db {
                         let dirty = std::mem::take(&mut st.0);
                         drop(st);
                         if dirty {
-                            save(&p, &data);
+                            save(&p, &data, &flush.saving);
                         }
                         stop
                     };
@@ -318,7 +324,7 @@ impl Db {
     pub fn flush(&self) {
         if let Some(p) = &self.path {
             self.flush.state.lock().expect("flush").0 = false;
-            save(p, &self.data);
+            save(p, &self.data, &self.flush.saving);
         }
     }
 }

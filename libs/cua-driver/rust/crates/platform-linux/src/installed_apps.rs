@@ -96,6 +96,109 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
     out
 }
 
+fn parse_desktop_entry_info(
+    path: &Path,
+    bundle_id: &str,
+) -> Option<crate::foreign_toplevel_pid::DesktopEntryInfo> {
+    if bundle_id.is_empty() {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let entry = extract_desktop_entry_section(&text)?;
+    if bool_key(&entry, "Hidden") {
+        return None;
+    }
+    let type_ = string_key(&entry, "Type").unwrap_or_default();
+    if !type_.is_empty() && type_ != "Application" {
+        return None;
+    }
+    let exec = match string_key(&entry, "Exec") {
+        Some(exec_raw) => crate::foreign_toplevel_pid::parse_desktop_exec(&exec_raw),
+        None if bool_key(&entry, "DBusActivatable") => {
+            crate::foreign_toplevel_pid::ParsedDesktopExec::default()
+        }
+        None => return None,
+    };
+    Some(crate::foreign_toplevel_pid::DesktopEntryInfo {
+        desktop_id: bundle_id.to_owned(),
+        name: string_key(&entry, "Name").unwrap_or_default(),
+        startup_wm_class: string_key(&entry, "StartupWMClass").filter(|c| !c.is_empty()),
+        exec,
+    })
+}
+
+/// Look up XDG `.desktop` entry metadata for `app_ids`, including
+/// `NoDisplay=true` entries (which PWAs, demo apps, and helper launchers often
+/// set) while still skipping `Hidden=true` and non-`Application` entries.
+///
+/// Checks exact `<app_id>.desktop` paths first; scans the standard XDG
+/// application directories once only when any requested `app_id` was not found
+/// directly (for case differences, `StartupWMClass=`, or Flatpak IDs).
+pub(crate) fn lookup_desktop_entries_for_app_ids(
+    app_ids: &[&str],
+) -> Vec<crate::foreign_toplevel_pid::DesktopEntryInfo> {
+    let mut wanted: Vec<String> = app_ids
+        .iter()
+        .map(|id| crate::foreign_toplevel_pid::strip_desktop_suffix(id).to_owned())
+        .filter(|id| !id.is_empty())
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+
+    let dirs = xdg_application_dirs();
+    let mut seen: std::collections::HashMap<String, crate::foreign_toplevel_pid::DesktopEntryInfo> =
+        std::collections::HashMap::new();
+    let mut missing = false;
+
+    for id in &wanted {
+        if id.contains('/') || id.contains('\\') || id == "." || id.contains("..") {
+            missing = true;
+            continue;
+        }
+        let mut found = false;
+        for root in &dirs {
+            let candidate = root.join(format!("{id}.desktop"));
+            if let Some(info) = parse_desktop_entry_info(&candidate, id) {
+                seen.entry(info.desktop_id.clone()).or_insert(info);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            missing = true;
+        }
+    }
+
+    if missing {
+        for root in &dirs {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                    continue;
+                }
+                let id = desktop_file_id(root, &path);
+                if id.is_empty() || seen.contains_key(&id) {
+                    continue;
+                }
+                let Some(info) = parse_desktop_entry_info(&path, &id) else {
+                    continue;
+                };
+                seen.entry(info.desktop_id.clone()).or_insert(info);
+            }
+        }
+    }
+
+    let mut out: Vec<_> = seen.into_values().collect();
+    out.sort_unstable_by(|a, b| a.desktop_id.cmp(&b.desktop_id));
+    out
+}
+
 /// Build the search-path list per the XDG Base Directory Specification.
 fn xdg_application_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -366,5 +469,34 @@ Exec=/opt/demo/bin/demo %U
         let root = Path::new("/usr/share/applications");
         let other = Path::new("/opt/something.desktop");
         assert_eq!(desktop_file_id(root, other), "");
+    }
+
+    #[test]
+    fn dbus_activatable_entry_without_exec_keeps_name_and_wm_class() {
+        let dir = std::env::temp_dir().join(format!("cua-driver-rs-dbus-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dbus_path = dir.join("org.example.DbusApp.desktop");
+        std::fs::write(
+            &dbus_path,
+            "[Desktop Entry]\nType=Application\nName=D-Bus App\nStartupWMClass=dbus-app\nDBusActivatable=true\n",
+        )
+        .unwrap();
+        let parsed =
+            parse_desktop_entry_info(&dbus_path, "org.example.DbusApp").expect("should parse");
+        assert_eq!(parsed.name, "D-Bus App");
+        assert_eq!(parsed.startup_wm_class.as_deref(), Some("dbus-app"));
+        assert_eq!(
+            parsed.exec,
+            crate::foreign_toplevel_pid::ParsedDesktopExec::default()
+        );
+
+        let no_exec_path = dir.join("org.example.NoExec.desktop");
+        std::fs::write(
+            &no_exec_path,
+            "[Desktop Entry]\nType=Application\nName=No Exec\n",
+        )
+        .unwrap();
+        assert!(parse_desktop_entry_info(&no_exec_path, "org.example.NoExec").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

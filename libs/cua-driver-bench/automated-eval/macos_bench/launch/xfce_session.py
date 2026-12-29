@@ -6,6 +6,8 @@
 #
 # Usage: xfce_session.py --task ID --run-index N --condition foreground|background --out DIR
 #                        [--timeout S] -- COMMAND [ARG...]
+# {lab_pid} in COMMAND names the BenchLab process. For pack tasks {app_pids} names the launched GUI
+# processes as role=pid pairs. Neither placeholder includes the sentinel, a service or a window title.
 #
 # One Bench v2 trial on an existing X11 desktop with an EWMH window manager (XFCE/xfwm4 here), run as the desktop
 # user with the session's environment. The X11 counterpart of windows_session.py for the ten public tasks:
@@ -25,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -34,6 +37,8 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import hyprland_session as hs  # noqa: E402
+
+import desktop_runtime as desktop  # noqa: E402
 
 v2, cdb_fairness, summarize_sentinel = hs.v2, hs.cdb_fairness, hs.summarize_sentinel
 BENCH = hs.BENCH
@@ -187,6 +192,8 @@ class LinuxCdbTask:
         "gnucash",
         "chrome",
         "google-chrome",
+        "chromium",
+        "chromium-browse",
     )
 
     def __init__(self, spec: dict[str, Any], artifacts: Path, seed: int | None = None) -> None:
@@ -202,6 +209,7 @@ class LinuxCdbTask:
         )
         self.procs: list[tuple[dict[str, Any], subprocess.Popen]] = []
         self.windows: dict[str, int] = {}
+        self.browser: dict[str, Any] | None = None
         self.log: list[str] = []
 
     def values(self, **extra: str) -> dict[str, str]:
@@ -291,6 +299,16 @@ class LinuxCdbTask:
             cwd = self.sub(app["cwd"]) if app.get("cwd") else str(self.bundle)
             Path(cwd).mkdir(parents=True, exist_ok=True)
             argv = [self.sub(p) for p in app["command"]]
+            if app.get("kind") == "browser":
+                argv = desktop.linux_browser_argv(argv, path=env.get("PATH"))
+                if argv:
+                    facts = desktop.linux_browser_facts(
+                        argv[0], path=env.get("PATH"), allow_env=False
+                    )
+                    if facts is not None:
+                        self.browser = facts
+            elif app.get("kind") == "electron" and desktop.is_linux_electron(argv):
+                argv = desktop.with_linux_password_store(argv, append=True)
             for p in argv:  # runtime dirs named in the arguments (GnuCash --logto)
                 if p.startswith("--logto="):
                     Path(p.split("=", 1)[1]).parent.mkdir(parents=True, exist_ok=True)
@@ -305,7 +323,7 @@ class LinuxCdbTask:
                 start_new_session=True,
             )
             self.procs.append((app, proc))
-            ready = (app.get("ready") or {}).get("url")
+            ready = (app.get("ready") or {}).get("url") or (app.get("ready") or {}).get("http")
             if ready:
                 self._wait_http(self.sub(ready), float(app["ready"].get("timeout_seconds", 20)))
             self.log.append(f"started {app['id']} pid={proc.pid}")
@@ -341,9 +359,20 @@ class LinuxCdbTask:
                         break
             time.sleep(0.5)
         if pending:
+            proc_by_id = {a["id"]: p for a, p in self.procs}
+            status = []
+            for a in pending:
+                proc = proc_by_id.get(a["id"])
+                if proc is None:
+                    state = "not-started"
+                elif proc.poll() is None:
+                    state = f"pid={proc.pid} alive"
+                else:
+                    state = f"pid={proc.pid} exited rc={proc.returncode}"
+                status.append(f"{a['id']} ({state})")
             raise RuntimeError(
                 "windows did not appear: "
-                + ", ".join(a["id"] for a in pending)
+                + ", ".join(status)
                 + f" (visible: {[X.title(w) for w in X.visible()][:20]})"
             )
         time.sleep(1.5)
@@ -351,6 +380,24 @@ class LinuxCdbTask:
             app = next(a for a in self.apps() if a["id"] == app_id)
             X.place(window, app["window"]["bounds"])
         time.sleep(0.5)
+
+    def app_pids(self) -> str:
+        """Resolve only placed windows belonging to our own per-app launches."""
+        targets = []
+        for app, proc in self.procs:
+            role = app["id"]
+            if role not in self.windows:
+                continue
+            # npm and LibreOffice may start a child as the real GUI process.
+            # Each launcher is a session leader. A title match alone cannot
+            # authorize a different process on the desktop.
+            pid = _out(["xdotool", "getwindowpid", str(self.windows[role])]).strip()
+            if not re.fullmatch("[1-9][0-9]*", pid) or os.getsid(int(pid)) != proc.pid:
+                raise RuntimeError(f"unexpected window owner for {role}")
+            targets.append(f"{role}={pid}")
+        if not targets or len(targets) != len(self.windows):
+            raise RuntimeError("missing app window owners")
+        return ",".join(targets)
 
     def evaluate(self, agent_exit_code: int) -> dict[str, Any]:
         result = self.artifacts / "cdb-result.json"
@@ -534,6 +581,7 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
     for stale in (state, events, log):
         stale.unlink(missing_ok=True)
     procs: list[subprocess.Popen] = []
+    codex_tmp = None
     env = {**os.environ, "GDK_BACKEND": "x11", "NO_AT_BRIDGE": "0"}
     try:
         w, h = X.screen()
@@ -546,18 +594,24 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
             row["harness_error"] = f"pointer park failed: {row['pointer_parked']}"
             return row
         first_window = None
+        lab_pid = ""
+        app_pids = ""
         if cdb is not None:
             row["workspace"] = str(cdb.workspace)
             try:
                 cdb.reset()
                 cdb.start_apps()
                 cdb.place_windows()
+                if "{app_pids}" in command:
+                    app_pids = cdb.app_pids()
                 row["health"] = cdb.health_check()
             except Exception as error:  # noqa: BLE001 - setup failure = harness error, never scored
                 row["harness_error"] = f"setup: {type(error).__name__}: {str(error)[:600]}"
                 return row
             finally:
                 row["setup_log"] = list(cdb.log)
+                if cdb.browser is not None:
+                    row["browser"] = cdb.browser
             first_window = next(iter(cdb.windows.values()), None)
         else:
             lab = subprocess.Popen(
@@ -579,6 +633,7 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
                 stderr=subprocess.STDOUT,
             )
             procs.append(lab)
+            lab_pid = str(lab.pid)
             if not hs.wait_for(lambda: state.exists() and X.windows_of(lab.pid), 30):
                 row["harness_error"] = "BenchLab did not start"
                 return row
@@ -613,12 +668,26 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
             .replace("{out}", str(out))
             .replace("{seed}", str(seed))
             .replace("{mode}", mode)
+            .replace("{lab_pid}", lab_pid)
+            .replace("{app_pids}", app_pids)
             for a in command
         ]
+        extra = {}
+        if os.environ.get("CDB_XFCE_AGENT") == "codex":
+            # Own this directory in the runner, outside the evidence tree. A
+            # timed-out CLI process cannot clean up its own temporary login link.
+            codex_tmp = tempfile.TemporaryDirectory(prefix="cdb-codex-", dir=Path.home())
+            extra["CDB_CODEX_TMP"] = codex_tmp.name
+            (out / "codex-metrics.json").unlink(missing_ok=True)
         agent = subprocess.Popen(
             argv,
             cwd=str(out),
-            env={**os.environ, "CDB_BRIEF_FILE": str(out / "brief.md")},
+            env={
+                **os.environ,
+                "CDB_BRIEF_FILE": str(out / "brief.md"),
+                "CDB_CONDITION": args.condition,
+                **extra,
+            },
             start_new_session=True,
         )
         procs.append(agent)
@@ -627,6 +696,17 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
         )
         row["agent_exit"] = agent.returncode
         row["agent_wall_s"] = round(time.monotonic() - t0, 1)
+        if codex_tmp is not None and (out / "codex-metrics.json").is_file():
+            metrics = json.loads((out / "codex-metrics.json").read_text("utf-8"))
+            row["codex"] = {
+                k: metrics[k] for k in ("version", "model", "effort", "tool_calls", "tokens")
+            }
+            if not (timed_out or violations) and (
+                agent.returncode or not metrics["turn_completed"]
+            ):
+                row["harness_error"] = "Codex did not complete the benchmark turn"
+        elif codex_tmp is not None and not (timed_out or violations):
+            row["harness_error"] = "missing Codex trial metrics"
         row["timed_out"] = timed_out
         toggle(sentinel, log, "disarmed")
         time.sleep(0.3)
@@ -687,6 +767,8 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
         for proc in procs:
             if proc.poll() is None:
                 hs.kill_group(proc)
+        if codex_tmp is not None:
+            codex_tmp.cleanup()
         if cdb is not None:
             cdb.stop_apps()
             cdb.clean_workspace()

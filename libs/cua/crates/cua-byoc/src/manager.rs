@@ -46,6 +46,16 @@ pub struct Clouds {
     pub(crate) sealed: Arc<crate::sealed::SealedTokens>,
 }
 
+/// Drops any secret staged on a provider when the scope exits (including early
+/// returns, errors, or cancelled futures).
+pub(crate) struct StagedGuard<'a>(pub(crate) &'a dyn CloudApi);
+
+impl Drop for StagedGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unstage_secret();
+    }
+}
+
 impl Clouds {
     /// `apis` with their state under `home`.
     pub fn new(home: &Path, apis: Vec<Arc<dyn CloudApi>>, store: Arc<Store>) -> Self {
@@ -263,11 +273,7 @@ impl Clouds {
                     conn.region
                 ))
             } else {
-                let mut there = conn.clone();
-                if !rec.region.is_empty() && rec.region != conn.region {
-                    there.region = rec.region.clone();
-                    there.zone = String::new();
-                }
+                let there = conn.at(&rec);
                 match p.describe(&there, &rec).await {
                     Ok(Some((state, _))) if state != "terminated" => None,
                     Ok(_) => continue,
@@ -291,7 +297,7 @@ impl Clouds {
         &self,
         provider: Option<&str>,
         dry_run: bool,
-        all: bool,
+        scope: sweep::Scope,
         actor: &str,
     ) -> Result<Vec<CloudSweepItem>> {
         if let Some(n) = provider {
@@ -333,9 +339,8 @@ impl Clouds {
             };
             let opts = sweep::SweepOpts {
                 dry_run,
-                all,
+                scope,
                 actor,
-                forget_missing: actor != sweep::AUTO_ACTOR,
             };
             match sweep::sweep_provider(p.as_ref(), &conn, &self.store, opts).await {
                 Ok(r) => rows.extend(r),
@@ -477,8 +482,8 @@ impl Clouds {
                 .count() as u32,
             approval: String::new(),
             // An AWS link through the CLI sign-in on this device could link
-            // without any key instead (it keeps working until switched).
-            suggest_auth: if cfg!(feature = "federation")
+            // without any key only when an OIDC issuer is configured.
+            suggest_auth: if crate::connect::has_issuer(self)
                 && conn.is_some_and(|c| c.auth.is_cli() && c.provider == "aws")
             {
                 "oidc".into()
@@ -576,8 +581,10 @@ impl CloudManager for Clouds {
     async fn test(&self, target: &CloudTarget) -> Result<CloudTestReport> {
         let p = self.api(&target.provider)?;
         p.stage_secret(target);
+        let _staged = StagedGuard(p.as_ref());
         let conn = p.resolve(target)?;
         let t = p.test(&conn).await;
+        drop(_staged);
         Ok(CloudTestReport {
             provider: p.name().into(),
             ok: t.ok(),
@@ -594,6 +601,7 @@ impl CloudManager for Clouds {
     ) -> Result<CloudConnected> {
         let p = self.api(&target.provider)?;
         p.stage_secret(target);
+        let _staged = StagedGuard(p.as_ref());
         let mut conn = p.resolve(target)?;
         let tested = p.test(&conn).await;
         if !tested.ok() {
@@ -622,6 +630,7 @@ impl CloudManager for Clouds {
         };
         conn.connected_at = model::rfc3339(model::now());
         p.persist_secret()?;
+        drop(_staged);
         self.store.connect(conn.clone()).map_err(Error::Io)?;
         let mut a = audit::entry("connect", p.name(), "user");
         a.detail = format!("{} ttl {}h", conn.label(p.title()), conn.ttl_hours);
@@ -649,10 +658,23 @@ impl CloudManager for Clouds {
         let p = self.api(provider)?;
         let mut deleted = Vec::new();
         if let Some(conn) = self.store.connection(p.name()).map_err(Error::Io)? {
-            if delete {
+            let retired_link = !conn.auth.is_cli() && !crate::connect::has_issuer(self);
+            if retired_link {
+                if delete {
+                    return Err(Error::Cloud(format!(
+                        "{} was NOT disconnected: Cua's hosted OIDC issuer has been retired, so \
+                         Cua cannot delete remote resources through this link. Delete any \
+                         remaining resources in {} (or reconnect with local credentials first), \
+                         then run `cua cloud disconnect {}` without `--delete`.",
+                        p.title(),
+                        p.title(),
+                        p.name()
+                    )));
+                }
+            } else if delete {
                 // 1. Delete everything Cua created there.
                 let rows = self
-                    .sweep_as(Some(p.name()), false, true, "disconnect")
+                    .sweep_as(Some(p.name()), false, sweep::Scope::All, "disconnect")
                     .await?;
                 deleted = rows
                     .iter()
@@ -751,7 +773,12 @@ impl CloudManager for Clouds {
         dry_run: bool,
         all: bool,
     ) -> Result<CloudSweepReport> {
-        let rows = self.sweep_as(provider, dry_run, all, "sweep").await?;
+        let scope = if all {
+            sweep::Scope::All
+        } else {
+            sweep::Scope::Orphans
+        };
+        let rows = self.sweep_as(provider, dry_run, scope, "sweep").await?;
         Ok(sweep::report(dry_run, rows))
     }
 
@@ -784,7 +811,9 @@ impl CloudManager for Clouds {
     }
 
     async fn auto_sweep(&self) -> Result<CloudSweepReport> {
-        let rows = self.sweep_as(None, false, false, sweep::AUTO_ACTOR).await?;
+        let rows = self
+            .sweep_as(None, false, sweep::Scope::Auto, sweep::AUTO_ACTOR)
+            .await?;
         // The daemon's regular pass is also when budgets are checked.
         crate::alerts::check_all(&self.store, model::now());
         Ok(sweep::report(false, rows))

@@ -8,10 +8,10 @@ on:
       - "libs/cua-driver/rust/Cargo.lock"
       - "libs/cua-driver/rust/rust-toolchain.toml"
       - "libs/cua-driver/rust/crates/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver-live/**"
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
       - "libs/cua-driver/rust/crates/cua-driver-contract/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
-      - "libs/cua-driver/rust/crates/cua-cursor-motion/**"
       - "libs/cua-driver/rust/crates/cursor-overlay/**"
       - "libs/cua-driver/rust/crates/platform-macos/**"
       - "libs/cua-driver/rust/crates/cua-driver-testkit/**"
@@ -26,10 +26,10 @@ on:
       - "libs/cua-driver/rust/Cargo.lock"
       - "libs/cua-driver/rust/rust-toolchain.toml"
       - "libs/cua-driver/rust/crates/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver-live/**"
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
       - "libs/cua-driver/rust/crates/cua-driver-contract/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
-      - "libs/cua-driver/rust/crates/cua-cursor-motion/**"
       - "libs/cua-driver/rust/crates/cursor-overlay/**"
       - "libs/cua-driver/rust/crates/platform-macos/**"
       - "libs/cua-driver/rust/crates/cua-driver-testkit/**"
@@ -41,8 +41,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-rust-macos-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: ci-rust-macos-${{ github.workflow }}-${{ github.ref }}
+  # Only superseded pull request runs are cancelled. Let the running main build
+  # finish and save its rust-cache while newer pushes coalesce to the latest commit.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_NET_RETRY: "10"
@@ -63,8 +65,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy
       - uses: ./.github/actions/rust-cache
         with:
@@ -74,6 +77,7 @@ jobs:
       - name: Clippy driver workspace (all targets)
         working-directory: libs/cua-driver/rust
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - uses: ./.github/actions/nextest
       # Run each crate's whole inline suite so new test modules cannot be
       # silently left out by a hand-maintained filter list. Tests that need a
       # logged-in, TCC-authorized desktop are #[ignore] and belong to the Lume
@@ -84,7 +88,17 @@ jobs:
           # The hosted runner's pasteboard is disposable; opt in to the native
           # clipboard round trip that would clobber a developer's clipboard.
           CUA_TEST_ALLOW_CLIPBOARD: "1"
-        run: cargo test --locked -p platform-macos --lib
+        # The shared CI profile retries just the failed tests once. Surface
+        # recoveries in the flaky digest and keep repeat failures blocking.
+        run: >-
+          "$GITHUB_WORKSPACE/.github/scripts/flaky/flaky.sh" run --suite driver-platform-macos --format junit
+          --results target/nextest/ci/junit.xml --
+          cargo nextest run --locked -p platform-macos --lib
+          --config-file "$GITHUB_WORKSPACE/.github/flaky/nextest.toml" --profile ci
+      - uses: ./.github/actions/flaky-upload
+        if: always()
+        with:
+          suite: driver-platform-macos
       - name: Run cua-driver-core unit tests on macOS
         working-directory: libs/cua-driver/rust
         run: cargo test --locked -p cua-driver-core --lib
@@ -103,6 +117,9 @@ jobs:
       - name: Run cua-driver binary unit tests on macOS
         working-directory: libs/cua-driver/rust
         run: cargo test --locked -p cua-driver --bin cua-driver
+      - name: Run MCP live surface tests on macOS
+        working-directory: libs/cua-driver/rust
+        run: cargo test --locked -p cua-driver-live
       # Desktop E2E suites are #[ignore] and run in the Lume harness. Their
       # hermetic oracle and parser tests run here as a whole crate, including
       # the macOS-gated ones that have no other runner: the harness's FIFO

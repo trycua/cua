@@ -18,7 +18,14 @@
 //!   (checkpoints), removed 7 days after the run's last attempt here ended.
 //! - **Caches** `<cua home>/job-cache/` ([`JobDirs::cache_dir`]): uv's cache
 //!   and Python installs, and the Hugging Face cache, shared by the jobs of
-//!   this host's account on purpose (a second run starts fast).
+//!   this host's owner on purpose (a second run starts fast). A member's
+//!   Space gets each tool's directory ([`TOOL_CACHES`]), never the one they
+//!   are in, and nothing the host itself relies on is kept there.
+//! - **Another account's** run data and caches (a job of someone the host is
+//!   shared with, [`JobSpec::shared_with`]) are directories of their own in
+//!   `<cua home>/job-data/` ([`JobDirs::data_dir_of`],
+//!   [`JobDirs::cache_dir_of`]): what one account's jobs leave there, no
+//!   other account's job sees or runs.
 //! - **Tools** `<cua home>/job-tools/<target>/` ([`JobDirs::tools_dir`]):
 //!   `uv` for the guest's OS and CPU, mounted read-only.
 //!
@@ -26,11 +33,17 @@
 //! for a job that never writes one, the last time it wrote output (once it
 //! has written any): a member that goes silent for the gang's stall timeout
 //! is stalled either way.
+//!
+//! A member can change anything in the directories it is given while the
+//! host uses them, so the host never follows a path in them by name
+//! (the `beneath` module), and keeps its own notes (the output log, when a
+//! run's data was last used) where no member can write.
 
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::beneath::{self, open_tree};
 use crate::model::{JobSpec, MAX_BUNDLE, space_name};
 
 /// How long a member gets between SIGTERM and SIGKILL.
@@ -44,7 +57,8 @@ pub const MAX_OUTPUT_CHUNK: usize = 256 * 1024;
 const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
 /// Most files in a bundle.
 const MAX_ENTRIES: usize = 20_000;
-/// The file in a run's data directory whose time says when it was last used.
+/// Where an older version kept when a run's data was last used: in the data.
+/// Read once more for the runs it left, never written.
 const LAST_USED: &str = ".cua-last-used";
 /// The merged output of a member.
 pub const OUTPUT_LOG: &str = "output.log";
@@ -56,6 +70,13 @@ pub const CONTROL: &str = ".cua";
 pub const HEARTBEAT: &str = "heartbeat";
 /// The start barrier directory in [`CONTROL`].
 pub const BARRIER: &str = "barrier";
+
+/// The tools' directories in [`JobDirs::cache_dir_of`]: all a job may write
+/// to there.
+pub const TOOL_CACHES: [&str; 4] = ["uv", "python", "python-downloads", "hf"];
+
+/// Most bytes of a heartbeat read.
+const MAX_HEARTBEAT: u64 = 64 * 1024;
 
 /// Whether a job waits at a start barrier.
 pub fn has_barrier(job: &JobSpec) -> bool {
@@ -165,9 +186,34 @@ impl JobDirs {
         self.data_root().join(run_dir_name(run))
     }
 
-    /// The caches jobs share (uv, Python, Hugging Face).
+    /// The data directory of `job`'s run (`CUA_JOB_DATA`).
+    pub fn data_dir_of(&self, job: &JobSpec) -> PathBuf {
+        self.data_root().join(data_name(job))
+    }
+
+    /// The caches the owner's jobs share (uv, Python, Hugging Face).
     pub fn cache_dir(&self) -> PathBuf {
         self.home.join("job-cache")
+    }
+
+    /// The caches `job` uses: the owner's, or its own account's.
+    pub fn cache_dir_of(&self, job: &JobSpec) -> PathBuf {
+        match shared_cache_name(job) {
+            Some(name) => self.data_root().join(name),
+            None => self.cache_dir(),
+        }
+    }
+
+    /// When each directory of [`JobDirs::data_root`] was last used (the time
+    /// of a file of its name): the host's own, mounted nowhere.
+    fn used_dir(&self) -> PathBuf {
+        self.home.join("job-used")
+    }
+
+    fn mark_used(&self, job: &JobSpec) {
+        for name in std::iter::once(data_name(job)).chain(shared_cache_name(job)) {
+            touch(&self.used_dir().join(name));
+        }
     }
 
     /// Tools for guests of `target` (a uv release target such as
@@ -193,6 +239,8 @@ impl JobDirs {
         ] {
             create_with(&d, self.parents).map_err(|e| at(&d, e))?;
         }
+        let used = self.used_dir();
+        create_with(&used, 0o700).map_err(|e| at(&used, e))?;
         let attempt = self.attempt_dir(&job.job_id, job.attempt);
         if attempt.exists() {
             let _ = open_tree(&attempt);
@@ -208,25 +256,22 @@ impl JobDirs {
         if !job.bundle.is_empty() {
             unpack(&job.bundle, &work)?;
         }
-        let data = self.run_data_dir(run_of(job));
+        let data = self.data_dir_of(job);
         std::fs::create_dir_all(&data).map_err(|e| at(&data, e))?;
-        touch(&data.join(LAST_USED));
-        let cache = self.cache_dir();
-        for sub in ["uv", "python", "hf"] {
-            let d = cache.join(sub);
-            std::fs::create_dir_all(&d).map_err(|e| at(&d, e))?;
-        }
+        let cache = self.cache_dir_of(job);
+        // Passed through, not written to: only the tools' directories are.
+        create_with(&cache, self.parents).map_err(|e| at(&cache, e))?;
+        self.mark_used(job);
         if shared {
-            // The bundle's files, and the top of the run's data and the
-            // caches (what the member makes there it makes open: it runs
-            // with umask 000).
+            // The bundle's files, and the top of the run's data (what the
+            // member makes there it makes open: it runs with umask 000).
             open_tree(&work).map_err(|e| at(&work, e))?;
-            for d in [data.clone(), cache.clone()]
-                .into_iter()
-                .chain(["uv", "python", "hf"].map(|s| cache.join(s)))
-            {
-                open_dir(&d).map_err(|e| at(&d, e))?;
-            }
+            open_dir(&data).map_err(|e| at(&data, e))?;
+        }
+        // Earlier jobs could write here: a link in place of one of these is
+        // an error, not where the cache goes.
+        for sub in TOOL_CACHES {
+            beneath::make_dir(&cache, sub, shared).map_err(|e| at(&cache.join(sub), e))?;
         }
         Ok(())
     }
@@ -241,37 +286,50 @@ impl JobDirs {
             let _ = open_tree(&work);
             let _ = std::fs::remove_dir_all(&work);
         }
-        touch(&self.run_data_dir(run_of(job)).join(LAST_USED));
+        self.mark_used(job);
     }
 
     /// Keeps a long run's data from the sweep.
     pub fn touch_run(&self, job: &JobSpec) {
-        touch(&self.run_data_dir(run_of(job)).join(LAST_USED));
+        self.mark_used(job);
     }
 
     /// Removes run data and attempt directories last used more than `keep`
     /// ago, except `running` attempts. Returns how many went.
     pub fn sweep(&self, keep: Duration, running: &dyn Fn(&str) -> bool) -> usize {
         let now = SystemTime::now();
-        let old = |p: &Path, marker: &str| {
-            let t = std::fs::metadata(p.join(marker))
-                .or_else(|_| std::fs::metadata(p))
-                .ok()
+        let used = self.used_dir();
+        // The first of `at` that is there says when `p` was last used.
+        let old = |p: &Path, at: &[PathBuf]| {
+            let t = at
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([p])
+                .find_map(|m| std::fs::symlink_metadata(m).ok())
                 .and_then(|m| m.modified().ok());
             t.is_some_and(|t| now.duration_since(t).unwrap_or_default() > keep)
         };
         let mut removed = 0;
-        for (dir, marker) in [(self.data_root(), LAST_USED), (self.jobs_dir(), OUTPUT_LOG)] {
+        for (dir, data) in [(self.data_root(), true), (self.jobs_dir(), false)] {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for e in entries.flatten() {
                 let p = e.path();
                 let name = e.file_name().to_string_lossy().into_owned();
-                if p.is_dir() && !running(&name) && old(&p, marker) {
+                let marker = used.join(&name);
+                let at = if data {
+                    vec![marker.clone(), p.join(LAST_USED)]
+                } else {
+                    vec![p.join(OUTPUT_LOG)]
+                };
+                if e.file_type().is_ok_and(|t| t.is_dir()) && !running(&name) && old(&p, &at) {
                     let _ = open_tree(&p);
                     if std::fs::remove_dir_all(&p).is_ok() {
                         removed += 1;
+                        if data {
+                            let _ = std::fs::remove_file(&marker);
+                        }
                     }
                 }
             }
@@ -297,22 +355,74 @@ impl JobDirs {
         attempt: u32,
     ) -> Option<cua_proto::env::v1::HostJobProgress> {
         let work = self.work_dir(job_id, attempt);
-        control_progress(&work.join(CONTROL), &self.output_log(job_id, attempt))
+        control_progress(&work, &self.output_log(job_id, attempt))
     }
 
     /// Releases a member's start barrier (idempotent).
     pub fn release(&self, job_id: &str, attempt: u32) {
-        let barrier = self.work_dir(job_id, attempt).join(CONTROL).join(BARRIER);
-        if barrier.is_dir() && !barrier.join("go").exists() {
-            let tmp = barrier.join(".go.tmp");
-            if std::fs::write(&tmp, b"go\n").is_ok() {
-                let _ = std::fs::rename(&tmp, barrier.join("go"));
-            }
+        let work = self.work_dir(job_id, attempt);
+        let barrier = format!("{CONTROL}/{BARRIER}");
+        let go = format!("{barrier}/go");
+        if beneath::is_dir(&work, &barrier) && !beneath::exists(&work, &go) {
+            let _ = beneath::write(&work, &go, b"go\n");
         }
+    }
+
+    /// Writes `rel` in an attempt's work directory (what a job's host
+    /// services give it), whatever the member put there meanwhile.
+    pub fn write_work_file(
+        &self,
+        job_id: &str,
+        attempt: u32,
+        rel: &str,
+        data: &[u8],
+    ) -> Result<(), String> {
+        beneath::write(&self.work_dir(job_id, attempt), rel, data)
+            .map_err(|e| format!("a job service's file {rel}: {e}"))
     }
 }
 
-fn create_with(dir: &Path, mode: u32) -> std::io::Result<()> {
+/// The name in [`JobDirs::data_root`] of the data of `job`'s run. Another
+/// account's starts with that account's own (never one [`run_dir_name`]
+/// makes: it ends in more digits).
+fn data_name(job: &JobSpec) -> String {
+    match account_name(job) {
+        Some(account) => format!("{account}-{}", digest32(run_of(job))),
+        None => run_dir_name(run_of(job)),
+    }
+}
+
+/// The name in [`JobDirs::data_root`] of the caches of `job`'s account, when
+/// that is not the owner.
+fn shared_cache_name(job: &JobSpec) -> Option<String> {
+    account_name(job).map(|a| format!("{a}-cache"))
+}
+
+fn account_name(job: &JobSpec) -> Option<String> {
+    (!job.shared_with.is_empty()).then(|| format!("shared-{}", digest32(&job.shared_with)))
+}
+
+fn digest32(of: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(&sha2::Sha256::digest(of.as_bytes())[..16])
+}
+
+/// Options for a file of the host's own: only its user reads it.
+pub(crate) fn private_file() -> std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut o = std::fs::OpenOptions::new();
+        o.mode(0o600);
+        o
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+    }
+}
+
+pub(crate) fn create_with(dir: &Path, mode: u32) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -335,39 +445,8 @@ fn open_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Opens `dir` and what is in it to every user (directories 0777, files
-/// 0666 plus their execute bits), without following links. Only for
-/// directories under this user's own private parents.
-pub fn open_tree(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let meta = std::fs::symlink_metadata(dir)?;
-        if meta.file_type().is_symlink() {
-            return Ok(());
-        }
-        let mode = meta.permissions().mode();
-        if meta.is_dir() {
-            if mode & 0o777 != 0o777 {
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777))?;
-            }
-            for e in std::fs::read_dir(dir)?.flatten() {
-                let _ = open_tree(&e.path());
-            }
-        } else if meta.is_file() {
-            let want = (mode & 0o777) | 0o666;
-            if mode & 0o777 != want {
-                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(want));
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
-pub(crate) fn touch(p: &Path) {
-    let _ = std::fs::OpenOptions::new()
+fn touch(p: &Path) {
+    let _ = private_file()
         .create(true)
         .truncate(true)
         .write(true)
@@ -375,14 +454,10 @@ pub(crate) fn touch(p: &Path) {
         .and_then(|f| f.set_modified(SystemTime::now()));
 }
 
-/// Appends `data` to the file `p`.
+/// Appends `data` to the file `p`, one of the host's own (an output log).
 pub fn append(p: &Path, data: &[u8]) {
     use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(p)
-    {
+    if let Ok(mut f) = private_file().create(true).append(true).open(p) {
         let _ = f.write_all(data);
     }
 }
@@ -443,36 +518,36 @@ pub fn tail_of(path: &Path, max: usize) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-fn mtime_ms(p: &Path) -> Option<i64> {
-    let at = std::fs::metadata(p).ok()?.modified().ok()?;
+fn mtime_ms(meta: &std::fs::Metadata) -> Option<i64> {
+    let at = meta.modified().ok()?;
     Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
 }
 
-/// A member's start barrier and progress from its control directory and
-/// output log: `None` when it reports neither (no barrier, no heartbeat
+/// A member's start barrier and progress from the control files in its work
+/// directory and its output log: `None` when it reports neither (no barrier, no heartbeat
 /// with a step, no output yet). A member that never heartbeats is as live
 /// as its output: the last time it wrote any (step -1).
-pub fn control_progress(
-    control: &Path,
-    output: &Path,
-) -> Option<cua_proto::env::v1::HostJobProgress> {
-    let barrier = control.join(BARRIER);
-    let has_barrier = barrier.is_dir();
-    let released = barrier.join("go").exists();
-    let beat = control.join(HEARTBEAT);
+fn control_progress(work: &Path, output: &Path) -> Option<cua_proto::env::v1::HostJobProgress> {
+    let barrier = format!("{CONTROL}/{BARRIER}");
+    let has_barrier = beneath::is_dir(work, &barrier);
+    let released = beneath::exists(work, &format!("{barrier}/go"));
     // Progress is a heartbeat that names a step: setup (imports, a model
     // download) before the first step never counts as stalled.
-    let from_beat = std::fs::read(&beat)
+    let from_beat = beneath::open_file(work, &format!("{CONTROL}/{HEARTBEAT}"))
         .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("step").and_then(serde_json::Value::as_i64))
-        .and_then(|step| Some((mtime_ms(&beat)?, step)));
+        .and_then(|f| {
+            let at = mtime_ms(&f.metadata().ok()?)?;
+            let mut beat = Vec::new();
+            f.take(MAX_HEARTBEAT).read_to_end(&mut beat).ok()?;
+            let beat: serde_json::Value = serde_json::from_slice(&beat).ok()?;
+            Some((at, beat.get("step")?.as_i64()?))
+        });
     // Without one, its output is its progress, once it is past its
     // barrier (a member waiting there is not stalled) and has written some.
     let (last_progress_ms, step) = from_beat
         .or_else(|| {
-            let size = std::fs::metadata(output).ok()?.len();
-            (size > 0 && (!has_barrier || released)).then(|| Some((mtime_ms(output)?, -1)))?
+            let meta = std::fs::metadata(output).ok()?;
+            (meta.len() > 0 && (!has_barrier || released)).then(|| Some((mtime_ms(&meta)?, -1)))?
         })
         .unwrap_or((0, -1));
     if !has_barrier && last_progress_ms == 0 {
@@ -481,7 +556,7 @@ pub fn control_progress(
     Some(cua_proto::env::v1::HostJobProgress {
         job_id: String::new(),
         attempt: 0,
-        ready: barrier.join("ready").exists(),
+        ready: beneath::exists(work, &format!("{barrier}/ready")),
         released,
         last_progress_ms,
         step,
@@ -534,7 +609,7 @@ mod tests {
         assert!(work.join(".cua/barrier").is_dir());
         let data = dirs.run_data_dir("acct/run-1");
         assert!(data.is_dir() && data.ends_with(run_dir_name("acct/run-1")));
-        for sub in ["uv", "python", "hf"] {
+        for sub in TOOL_CACHES {
             assert!(dirs.cache_dir().join(sub).is_dir());
         }
         #[cfg(unix)]
@@ -548,6 +623,10 @@ mod tests {
             assert_eq!(mode(&dirs.jobs_dir()), 0o700);
             assert_eq!(mode(&dirs.attempt_dir(&j.job_id, 2)), 0o700);
             assert_eq!(mode(&dirs.data_root()), 0o700);
+            assert_eq!(mode(&dirs.cache_dir()), 0o700);
+            for sub in TOOL_CACHES {
+                assert_eq!(mode(&dirs.cache_dir().join(sub)), 0o777, "{sub}");
+            }
         }
         // A new attempt of the same job starts from a fresh directory.
         std::fs::write(work.join("left-over"), b"x").unwrap();
@@ -635,5 +714,153 @@ mod tests {
         let p = dirs.progress("j-p", 2).unwrap();
         assert!(p.ready && p.released);
         assert!(p.last_progress_ms > 0);
+    }
+
+    /// The same run and job names from the owner and two other accounts: no
+    /// directory one of them writes to is another's.
+    #[test]
+    fn accounts_share_no_run_data_and_no_caches() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = JobDirs::new(home.path());
+        let of = |account: &str| JobSpec {
+            shared_with: account.into(),
+            ..job("j-1", 1)
+        };
+        let (owner, bob, carol) = (of(""), of("bob"), of("carol"));
+        for j in [&owner, &bob, &carol] {
+            dirs.prepare(j, true).unwrap();
+        }
+        assert_eq!(dirs.data_dir_of(&owner), dirs.run_data_dir("acct/run-1"));
+        assert_eq!(dirs.cache_dir_of(&owner), dirs.cache_dir());
+        let all: std::collections::BTreeSet<PathBuf> = [&owner, &bob, &carol]
+            .iter()
+            .flat_map(|j| [dirs.data_dir_of(j), dirs.cache_dir_of(j)])
+            .collect();
+        assert_eq!(all.len(), 6, "{all:?}");
+        for d in &all {
+            assert!(d.is_dir(), "{}", d.display());
+            assert!(!all.iter().any(|o| o != d && o.starts_with(d)));
+        }
+        // One account's jobs keep its caches from run to run.
+        let next = JobSpec {
+            run_id: "bob/run-2".into(),
+            ..of("bob")
+        };
+        assert_eq!(dirs.cache_dir_of(&next), dirs.cache_dir_of(&bob));
+        assert_ne!(dirs.data_dir_of(&next), dirs.data_dir_of(&bob));
+        // An account's name is never a path.
+        for odd in ["..", "../..", "a/b", "/"] {
+            let j = of(odd);
+            for d in [dirs.data_dir_of(&j), dirs.cache_dir_of(&j)] {
+                assert_eq!(d.parent(), Some(dirs.data_root().as_path()), "{odd}");
+            }
+        }
+    }
+
+    /// What a member puts in its directories never makes the host read,
+    /// write or open anything elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_members_links_lead_the_host_nowhere() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("kept");
+        std::fs::write(&kept, br#"{"step": 9}"#).unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let unchanged = || {
+            assert_eq!(std::fs::read(&kept).unwrap(), br#"{"step": 9}"#);
+            let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        };
+        let dirs = JobDirs::new(home.path());
+        let mut j = job("j-l", 1);
+        j.env.insert("CUA_BARRIER_TIMEOUT".into(), "60".into());
+        dirs.prepare(&j, true).unwrap();
+        let work = dirs.work_dir("j-l", 1);
+
+        // A heartbeat that is a link is not read.
+        symlink(&kept, work.join(".cua/heartbeat")).unwrap();
+        assert_eq!(dirs.progress("j-l", 1).unwrap().step, -1);
+        // Nor is a barrier released, or a service's file written, through one.
+        symlink(&kept, work.join(".cua/barrier/go")).unwrap();
+        dirs.release("j-l", 1);
+        std::fs::remove_dir_all(work.join(".cua/barrier")).unwrap();
+        symlink(outside.path(), work.join(".cua/barrier")).unwrap();
+        dirs.release("j-l", 1);
+        symlink(&kept, work.join("env")).unwrap();
+        dirs.write_work_file("j-l", 1, "env", b"new").unwrap();
+        assert_eq!(std::fs::read(work.join("env")).unwrap(), b"new");
+        symlink(outside.path(), work.join("svc")).unwrap();
+        for bad in ["svc/new", "../new", "/new", ""] {
+            assert!(
+                dirs.write_work_file("j-l", 1, bad, b"x").is_err(),
+                "{bad:?}"
+            );
+        }
+        unchanged();
+
+        // The mark of when data was last used is not in the data.
+        let data = dirs.data_dir_of(&j);
+        symlink(&kept, data.join(LAST_USED)).unwrap();
+        dirs.touch_run(&j);
+        dirs.finish(&j);
+        assert!(!work.exists());
+        unchanged();
+
+        // A cache replaced by a link is refused, not opened.
+        let uv = dirs.cache_dir().join("uv");
+        std::fs::remove_dir(&uv).unwrap();
+        symlink(outside.path(), &uv).unwrap();
+        j.attempt = 2;
+        assert!(dirs.prepare(&j, true).is_err());
+        unchanged();
+
+        // Nor does removing old data follow one.
+        symlink(outside.path(), data.join("dir")).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(dirs.sweep(Duration::ZERO, &|_| false) >= 1);
+        assert!(!data.exists());
+        unchanged();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_host_writes_for_itself_is_its_users_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let dirs = JobDirs::new(home.path());
+        let j = job("j-m", 1);
+        dirs.prepare(&j, true).unwrap();
+        append(&dirs.output_log("j-m", 1), b"x");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dirs.output_log("j-m", 1)), 0o600);
+        assert_eq!(mode(&dirs.used_dir()), 0o700);
+        assert_eq!(mode(&dirs.used_dir().join(data_name(&j))), 0o600);
+    }
+
+    /// Data an older version left has its mark inside; the host's own mark
+    /// counts first.
+    #[test]
+    fn the_sweep_reads_an_older_versions_mark_until_there_is_a_new_one() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = JobDirs::new(home.path());
+        let long_ago = SystemTime::now() - 2 * KEEP;
+        let left = dirs.data_root().join("old-run");
+        std::fs::create_dir_all(&left).unwrap();
+        touch(&left.join(LAST_USED));
+        assert_eq!(dirs.sweep(KEEP, &|_| false), 0, "used just now");
+        let old = std::fs::File::options()
+            .write(true)
+            .open(left.join(LAST_USED))
+            .unwrap();
+        old.set_modified(long_ago).unwrap();
+        std::fs::create_dir_all(dirs.used_dir()).unwrap();
+        touch(&dirs.used_dir().join("old-run"));
+        assert_eq!(dirs.sweep(KEEP, &|_| false), 0, "the host's mark is newer");
+        std::fs::remove_file(dirs.used_dir().join("old-run")).unwrap();
+        assert_eq!(dirs.sweep(KEEP, &|_| false), 1);
+        assert!(!left.exists());
     }
 }

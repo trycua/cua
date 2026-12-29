@@ -5,8 +5,10 @@
 //! capture → chunked upload through `cua.env.v1.TeleportService`.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cua_machine_seal::{MachinePublicKey, PinStore};
 use cua_spacesd_client::{EndpointKind, SpacesdClient, pb};
 use sha2::{Digest, Sha256};
 
@@ -22,56 +24,102 @@ pub const RELAY_UNSEALED_WARNING: &str =
 
 /// Where this sender's per-Space TOFU pins of a guest's sealed-delivery
 /// public key persist (S1): `<CUA_HOME>/machine-seal-pins`, 0600.
-fn open_relay_pin_store() -> Option<cua_machine_seal::PinStore> {
-    let path = cua_home::cua_home().join("machine-seal-pins");
-    match cua_machine_seal::PinStore::open(path) {
-        Ok(store) => Some(store),
-        Err(e) => {
-            // Strictly better than not sealing at all: seal this one
-            // delivery without a persistent pin rather than refuse the
-            // whole send over an unrelated local IO problem.
-            tracing::warn!(error = %e, "machine-seal pin store unavailable; sealing without a persistent pin");
-            None
-        }
+fn relay_pin_path() -> PathBuf {
+    cua_home::cua_home().join("machine-seal-pins")
+}
+
+fn pin_error(message: String) -> Error {
+    Error::Env(cua_spacesd_client::Error::Protocol(message))
+}
+
+/// Opens the pin store at `path`. Only a file that does not exist is an
+/// empty store: with any other file that cannot be read as pins, whether the
+/// relay swapped this Space's key is unknown, so nothing is sent.
+fn open_relay_pin_store(path: &Path) -> Result<PinStore, Error> {
+    PinStore::open(path.to_path_buf()).map_err(|e| {
+        pin_error(format!(
+            "the saved sealed-delivery keys of your Spaces can't be checked, so nothing was \
+             sent: {e}. Restore the file, or remove it only if you accept trusting each \
+             Space's key again on the next send"
+        ))
+    })
+}
+
+/// Checks `key` against the one pinned for `machine_id` in the store at
+/// `path`, pinning it (atomically, 0600) when the Space has none yet. An
+/// error means the key is not trusted.
+fn check_relay_pin(path: &Path, machine_id: &str, key: MachinePublicKey) -> Result<(), Error> {
+    // The store is lines of `<id> <key>`: such an id would corrupt it.
+    if machine_id.is_empty() || machine_id.contains(char::is_whitespace) {
+        return Err(pin_error(format!(
+            "{machine_id:?} is not a Space id a sealed-delivery key can be saved for"
+        )));
     }
+    let pins = open_relay_pin_store(path)?;
+    let saved = match pins.get(machine_id) {
+        Some(_) => Ok(()),
+        // Another send may pin this Space first: `pin` then refuses a
+        // different key and `get` has the one that send saved.
+        None => pins.pin(machine_id, key),
+    };
+    if pins.get(machine_id).is_some_and(|pinned| pinned != key) {
+        return Err(pin_error(format!(
+            "this Space's sealed-delivery key changed unexpectedly: {machine_id} is pinned to a \
+             different key"
+        )));
+    }
+    saved.map_err(|e| {
+        pin_error(format!(
+            "this Space's sealed-delivery key could not be saved, so nothing was sent: {e}"
+        ))
+    })
 }
 
 /// Seals `source`'s full bytes to the destination's pinned sealed-delivery
 /// key (S1), when the destination is a `relay:` Space that reports one.
-/// TOFU-pins a newly seen key; a *different* key for a Space already
-/// pinned is refused outright (its identity changed unexpectedly) rather
-/// than silently sealed to. Returns the sealed wire bytes and their
+/// TOFU-pins a newly seen key. Returns the sealed wire bytes and their
 /// SHA-256 -- what the caller actually transmits and what the guest's
 /// existing integrity check verifies -- or `None` when sealing does not
-/// apply: not a relay destination, the guest predates sealing
-/// (`machine_seal_public_key` empty), or the bundle is larger than this
-/// crate seals in memory ([`cua_machine_seal::MAX_PLAINTEXT_LEN`]). `None`
-/// leaves the existing relay: consent gate as the caller's next check.
+/// apply: not a relay destination, or a guest that reports no key and never
+/// had one pinned (its image predates sealing). `None` leaves the existing
+/// relay: consent gate as the caller's next check.
+///
+/// Everything else on a relay is an error, which no consent overrides: pins
+/// at `pin_path` that cannot be read or saved, a key other than the pinned
+/// one, no key from a Space that has one pinned (the relay may have removed
+/// it to get the bundle unsealed), and a bundle larger than this crate seals
+/// ([`cua_machine_seal::MAX_PLAINTEXT_LEN`]).
 async fn seal_for_relay(
     env: &SpacesdClient,
     import_id: &str,
     source: &mut BundleSource<'_>,
+    pin_path: &Path,
 ) -> Result<Option<(Vec<u8>, String)>, Error> {
     let EndpointKind::Relay { machine_id } = env.endpoint().kind() else {
         return Ok(None);
     };
-    let machine_id = machine_id.clone();
-    let Some(pub_key) = env.machine_seal_public_key().await.map_err(Error::Env)? else {
-        return Ok(None);
-    };
+    let pinned = open_relay_pin_store(pin_path)?.is_pinned(machine_id);
+    let key = env.machine_seal_public_key().await.map_err(Error::Env)?;
+    if pinned && key.is_none() {
+        return Err(pin_error(format!(
+            "this Space no longer reports its sealed-delivery key: {machine_id} has one pinned, \
+             so the relay may have removed it and nothing was sent"
+        )));
+    }
     let total = source.len().await?;
     if total > cua_machine_seal::MAX_PLAINTEXT_LEN as u64 {
+        return Err(pin_error(format!(
+            "the bundle is too large to seal for a Space behind the relay ({total} bytes, at \
+             most {}), so nothing was sent; select fewer items",
+            cua_machine_seal::MAX_PLAINTEXT_LEN
+        )));
+    }
+    let Some(key) = key else {
         return Ok(None);
-    }
+    };
+    let recipient = MachinePublicKey::from_bytes(key).map_err(|e| pin_error(e.to_string()))?;
+    check_relay_pin(pin_path, machine_id, recipient)?;
     let plaintext = source.read_at(0, total as usize).await?;
-    let recipient = cua_machine_seal::MachinePublicKey(pub_key);
-    if let Some(pins) = open_relay_pin_store()
-        && let Err(e) = pins.pin(&machine_id, recipient)
-    {
-        return Err(Error::Env(cua_spacesd_client::Error::Protocol(format!(
-            "this Space's sealed-delivery key changed unexpectedly: {e}"
-        ))));
-    }
     let envelope = cua_machine_seal::seal(
         recipient,
         import_id,
@@ -248,8 +296,9 @@ impl std::fmt::Debug for SendOptions {
     }
 }
 
-/// A captured, not yet uploaded, bundle.
-#[derive(Clone, Debug)]
+/// A captured, not yet uploaded, bundle. `Debug` prints the size, never the
+/// session itself.
+#[derive(Clone)]
 pub struct ExportedBundle {
     /// Provider id (the receiver's importer).
     pub provider_id: String,
@@ -263,6 +312,19 @@ pub struct ExportedBundle {
     pub selected: Vec<ManifestItem>,
     /// Manifest items that were not (default selection only).
     pub withheld: Vec<ManifestItem>,
+}
+
+impl std::fmt::Debug for ExportedBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportedBundle")
+            .field("provider_id", &self.provider_id)
+            .field("scope", &self.scope)
+            .field("bytes_len", &self.bytes.len())
+            .field("sha256", &self.sha256)
+            .field("selected", &self.selected)
+            .field("withheld", &self.withheld)
+            .finish()
+    }
 }
 
 /// The result of a completed send.
@@ -649,7 +711,7 @@ pub async fn upload_bundle(
     // sealed delivery needs no ack and is never refused by the gate below,
     // since the relay only ever sees its ciphertext either way. Only then
     // does an unsealed relay: delivery still need the gate.
-    let sealed = seal_for_relay(env, import_id, &mut source).await?;
+    let sealed = seal_for_relay(env, import_id, &mut source, &relay_pin_path()).await?;
     let (mut source, sha256) = match &sealed {
         Some((bytes, sha)) => (BundleSource::Bytes(bytes), sha.as_str()),
         None => {
@@ -744,6 +806,8 @@ pub async fn upload_bundle(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
 
     fn item(rel: &str, sensitive: bool, default_checked: bool) -> ManifestItem {
@@ -758,6 +822,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn debug_never_prints_the_captured_session() {
+        let text = format!(
+            "{:?}",
+            ExportedBundle {
+                provider_id: "p".into(),
+                scope: TransferScope::FullProfile,
+                bytes: b"AB".to_vec(),
+                sha256: "00".into(),
+                selected: vec![],
+                withheld: vec![],
+            }
+        );
+        assert!(
+            text.contains("bytes_len: 2") && !text.contains("65, 66"),
+            "{text}"
+        );
+    }
+
     fn manifest() -> TransferManifest {
         TransferManifest {
             provider_id: "p".into(),
@@ -767,16 +850,6 @@ mod tests {
             total_est_bytes: 2,
             notes: vec![],
         }
-    }
-
-    #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn relay_sealing_is_enforced_now_that_sealing_and_the_app_dialog_ship() {
-        // Locks in the "launch" state (S1 step 2): end-to-end sealing, the
-        // app's relay-plaintext consent dialog, and this flip landed
-        // together, so a plain unsealed relay teleport is refused unless
-        // acked.
-        assert!(RELAY_SEALING_ENFORCED);
     }
 
     #[test]
@@ -849,5 +922,270 @@ mod tests {
         );
         assert!(random_import_id().starts_with("tp-"));
         assert_ne!(random_import_id(), random_import_id());
+    }
+
+    static KEY: LazyLock<MachinePublicKey> = LazyLock::new(|| key_of([7; 32]));
+    static OTHER: LazyLock<MachinePublicKey> = LazyLock::new(|| key_of([9; 32]));
+
+    fn key_of(bytes: [u8; 32]) -> MachinePublicKey {
+        MachinePublicKey::from_bytes(bytes).unwrap()
+    }
+
+    fn pin_file() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-seal-pins");
+        (dir, path)
+    }
+
+    #[test]
+    fn a_missing_pin_file_pins_on_first_use_and_matches_afterwards() {
+        let (_dir, path) = pin_file();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        check_relay_pin(&path, "m1", *KEY).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        // Another Space gets a pin of its own beside it.
+        check_relay_pin(&path, "m2", *OTHER).unwrap();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
+        // Saving leaves no temporary file behind, only the lock's.
+        let mut left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["machine-seal-pins", "machine-seal-pins.lock"]);
+    }
+
+    #[test]
+    fn a_different_key_is_refused_and_the_pin_kept() {
+        let (_dir, path) = pin_file();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
+        let e = check_relay_pin(&path, "m1", *OTHER)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("changed unexpectedly"), "{e}");
+        check_relay_pin(&path, "m1", *KEY).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_pin_file_is_refused_and_left_as_it_is() {
+        let truncated = format!("m1 {}", &KEY.to_base64url()[..20]);
+        for raw in [
+            b"".as_slice(),
+            b"{\"m1\":",
+            b"\xff\xfe\x00",
+            b"m1",
+            truncated.as_bytes(),
+        ] {
+            let (_dir, path) = pin_file();
+            std::fs::write(&path, raw).unwrap();
+            let e = check_relay_pin(&path, "m1", *KEY).unwrap_err().to_string();
+            assert!(e.contains("can't be checked"), "{raw:?}: {e}");
+            assert_eq!(std::fs::read(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn a_pin_path_that_is_not_a_file_is_refused() {
+        let (_dir, path) = pin_file();
+        std::fs::create_dir(&path).unwrap();
+        let e = check_relay_pin(&path, "m1", *KEY).unwrap_err().to_string();
+        assert!(e.contains("not a regular file"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_pin_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, path) = pin_file();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            return; // root reads it whatever its mode
+        }
+        let e = check_relay_pin(&path, "m1", *OTHER)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("can't be checked"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_pin_file_is_refused() {
+        let (dir, path) = pin_file();
+        let target = dir.path().join("elsewhere");
+        // Dangling, then to a store that would accept the key.
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        for _ in 0..2 {
+            let e = check_relay_pin(&path, "m1", *KEY).unwrap_err().to_string();
+            assert!(e.contains("symlink"), "{e}");
+            check_relay_pin(&target, "m1", *KEY).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_id_that_would_corrupt_the_store_is_refused() {
+        let (_dir, path) = pin_file();
+        for id in ["", "a b", "a\nb"] {
+            assert!(check_relay_pin(&path, id, *KEY).is_err(), "{id:?}");
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_pin_file_without_pins_or_with_conflicting_ones_is_refused() {
+        let conflict = format!("m1 {}\nm1 {}", KEY.to_base64url(), OTHER.to_base64url());
+        for raw in ["\n", "   ", " \n\t\n", conflict.as_str()] {
+            let (_dir, path) = pin_file();
+            std::fs::write(&path, raw).unwrap();
+            let e = check_relay_pin(&path, "m1", *KEY).unwrap_err().to_string();
+            assert!(e.contains("can't be checked"), "{raw:?}: {e}");
+            assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+        }
+    }
+
+    #[test]
+    fn concurrent_first_sends_keep_every_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh/home/machine-seal-pins");
+        let start = std::sync::Barrier::new(3);
+        let (one, two, raced) = std::thread::scope(|s| {
+            let check = |id: &'static str, key| {
+                let (path, start) = (&path, &start);
+                s.spawn(move || {
+                    start.wait();
+                    check_relay_pin(path, id, key)
+                })
+            };
+            let (a, b, c) = (check("m1", *KEY), check("m2", *OTHER), check("m1", *OTHER));
+            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
+        });
+        two.unwrap();
+        check_relay_pin(&path, "m2", *OTHER).unwrap();
+        // Of two keys racing to be the first of m1, exactly one is trusted.
+        let (kept, lost) = match (one, raced) {
+            (Ok(()), Err(e)) => (*KEY, e),
+            (Err(e), Ok(())) => (*OTHER, e),
+            other => panic!("{other:?}"),
+        };
+        assert!(lost.to_string().contains("changed unexpectedly"), "{lost}");
+        check_relay_pin(&path, "m1", kept).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    /// A mock guest behind a relay, as Space `m1`, reporting `key`.
+    async fn relay_guest(key: Vec<u8>) -> (cua_spacesd_client::testing::MockServer, SpacesdClient) {
+        use cua_spacesd_client::testing::{MockAuth, MockServer};
+        use cua_spacesd_client::{ConnectOptions, TransportPreference};
+        let mock = MockServer::start(MockAuth {
+            token: Some("t".into()),
+            prefix: Some("/m/m1".into()),
+            ..Default::default()
+        })
+        .await;
+        mock.state.set_machine_seal_public_key(key);
+        let env = SpacesdClient::connect(
+            ConnectOptions::parse(&format!("{}/m/m1", mock.url()))
+                .unwrap()
+                .token("t")
+                .transport(TransportPreference::Native),
+        )
+        .await
+        .unwrap();
+        (mock, env)
+    }
+
+    async fn seal(env: &SpacesdClient, path: &Path) -> Result<Option<(Vec<u8>, String)>, Error> {
+        seal_for_relay(env, "tp-1", &mut BundleSource::Bytes(b"secret"), path).await
+    }
+
+    /// The whole relay path: a key the pins cannot vouch for seals nothing.
+    #[tokio::test]
+    async fn a_relay_delivery_is_not_sealed_to_an_unverified_key() {
+        let (_mock, env) = relay_guest(OTHER.to_bytes().to_vec()).await;
+
+        let (_dir, path) = pin_file();
+        std::fs::write(&path, "garbage").unwrap();
+        let e = seal(&env, &path).await.unwrap_err().to_string();
+        assert!(e.contains("can't be checked"), "{e}");
+
+        let (_dir, path) = pin_file();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
+        let e = seal(&env, &path).await.unwrap_err().to_string();
+        assert!(e.contains("changed unexpectedly"), "{e}");
+
+        let (_dir, path) = pin_file();
+        assert!(seal(&env, &path).await.unwrap().is_some());
+        check_relay_pin(&path, "m1", *OTHER).unwrap();
+    }
+
+    /// Only a Space with no pin may say it has no key.
+    #[tokio::test]
+    async fn a_missing_key_is_refused_once_the_space_has_a_pin() {
+        let (_mock, env) = relay_guest(vec![]).await;
+
+        let (_dir, path) = pin_file();
+        check_relay_pin(&path, "m2", *KEY).unwrap();
+        assert!(seal(&env, &path).await.unwrap().is_none());
+        check_relay_pin(&path, "m1", *KEY).unwrap();
+        let e = seal(&env, &path).await.unwrap_err();
+        assert!(!matches!(e, Error::RelayUnsealed), "{e}");
+        assert!(e.to_string().contains("no longer reports"), "{e}");
+
+        // Pins that can't be read may hold one of this Space.
+        std::fs::write(&path, "\n").unwrap();
+        let e = seal(&env, &path).await.unwrap_err().to_string();
+        assert!(e.contains("can't be checked"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_key_of_the_wrong_length_is_a_protocol_error() {
+        for len in [1, 31, 33] {
+            let (_mock, env) = relay_guest(vec![7; len]).await;
+            let (_dir, path) = pin_file();
+            let e = seal(&env, &path).await.unwrap_err();
+            assert!(
+                matches!(&e, Error::Env(cua_spacesd_client::Error::Protocol(m))
+                    if m.contains(&format!("{len} bytes"))),
+                "{e}"
+            );
+            assert!(!path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bundle_too_large_to_seal_is_refused_as_such() {
+        // Sparse: nothing of it is read.
+        let big = tempfile::tempfile().unwrap();
+        big.set_len(cua_machine_seal::MAX_PLAINTEXT_LEN as u64 + 1)
+            .unwrap();
+        let mut big = tokio::fs::File::from_std(big);
+        for (key, pinned) in [
+            (KEY.to_bytes().to_vec(), false),
+            (KEY.to_bytes().to_vec(), true),
+            (vec![], false),
+        ] {
+            let (_mock, env) = relay_guest(key).await;
+            let (_dir, path) = pin_file();
+            if pinned {
+                check_relay_pin(&path, "m1", *KEY).unwrap();
+            }
+            let e = seal_for_relay(&env, "tp-1", &mut BundleSource::File(&mut big), &path)
+                .await
+                .unwrap_err();
+            assert!(!matches!(e, Error::RelayUnsealed), "{e}");
+            assert!(e.to_string().contains("too large to seal"), "{e}");
+        }
     }
 }

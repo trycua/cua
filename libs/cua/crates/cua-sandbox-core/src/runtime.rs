@@ -9,6 +9,26 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 
+/// The `files` word of a create request: `keep` or `discard` (empty: the
+/// default, `None`). Anything else is an error naming the valid words.
+pub fn parse_files(word: &str) -> std::result::Result<Option<bool>, String> {
+    match word.trim() {
+        "" => Ok(None),
+        "keep" => Ok(Some(true)),
+        "discard" => Ok(Some(false)),
+        other => Err(format!("files must be `keep` or `discard`, not `{other}`")),
+    }
+}
+
+/// The `files` word of a [`LocalStartSpec::keep_files`] (empty for the default).
+pub fn files_word(keep: Option<bool>) -> &'static str {
+    match keep {
+        None => "",
+        Some(true) => "keep",
+        Some(false) => "discard",
+    }
+}
+
 /// Result of a runtime call; errors are plain strings (the adapter maps
 /// `cua_vmm::VmmError` into this).
 pub type RuntimeResult<T> = std::result::Result<T, RuntimeError>;
@@ -19,6 +39,9 @@ pub enum RuntimeError {
     /// No such instance.
     #[error("instance {0} not found")]
     NotFound(String),
+    /// An instance with this name already exists (e.g. created concurrently).
+    #[error("sandbox '{0}' already exists")]
+    AlreadyExists(String),
     /// The backend cannot do this.
     #[error("{backend} does not support {op}")]
     Unsupported {
@@ -183,6 +206,18 @@ pub struct LocalStartSpec {
     /// when set).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forkable: bool,
+    /// Whether a local gVisor container keeps its files across a stop and a
+    /// start (`Some(true)`), or may lose them (`Some(false)`: it then starts
+    /// warm and can take memory checkpoints). `None`: the runtime's default,
+    /// which keeps them. Other backends keep their disk and ignore it (and an
+    /// external runtime's start request carries it only when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_files: Option<bool>,
+    /// Per-attempt ownership id (`ai.cua.create`) recorded on the instance at
+    /// creation time so rollback on failure or cancel deletes only the instance
+    /// this attempt created. `None` when reusing or starting an existing instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_id: Option<String>,
 }
 
 /// A readiness probe handed to the local backend.
@@ -533,6 +568,23 @@ pub trait LocalRuntime: Send + Sync {
         self.fork(source, new_name).await
     }
 
+    /// [`LocalRuntime::fork`] (or [`LocalRuntime::fork_on`] for a checkpoint
+    /// of the engine `runtime_type` names, when given) into a tree of its own,
+    /// whatever tree `source` is in: the fork is another account's. Default:
+    /// the plain fork, for a runtime whose forks never join their source's
+    /// tree.
+    async fn fork_apart(
+        &self,
+        runtime_type: Option<&str>,
+        source: &str,
+        new_name: &str,
+    ) -> RuntimeResult<()> {
+        match runtime_type {
+            Some(t) => self.fork_on(t, source, new_name).await,
+            None => self.fork(source, new_name).await,
+        }
+    }
+
     /// Deletes a checkpoint made on the engine `runtime_type` names.
     async fn delete_checkpoint(&self, runtime_type: &str, checkpoint: &str) -> RuntimeResult<()> {
         let _ = runtime_type;
@@ -584,7 +636,8 @@ pub trait LocalRuntime: Send + Sync {
     }
 
     /// Starts an instance [`LocalRuntime::fork`] made, with `spec`'s
-    /// environment (its token), ports and probes. Default: resume it.
+    /// environment (its token), network settings (its source's), ports and
+    /// probes. Default: resume it.
     async fn start_fork(
         &self,
         runtime_type: &str,
@@ -619,6 +672,24 @@ pub trait LocalRuntime: Send + Sync {
 
     /// Stops and removes an instance.
     async fn delete(&self, name: &str) -> RuntimeResult<()>;
+
+    /// Stops and removes `name` only when it was created or claimed by the
+    /// create attempt carrying `create_id`.
+    ///
+    /// Returns [`cua_vmm::DeleteOwned::NotOwned`] without modifying `name`
+    /// when it belongs to another create (or carries no create id). Runtimes
+    /// that do not track per-create ownership return [`RuntimeError::Unsupported`].
+    async fn delete_if_owned(
+        &self,
+        name: &str,
+        create_id: &str,
+    ) -> RuntimeResult<cua_vmm::DeleteOwned> {
+        let _ = (name, create_id);
+        Err(RuntimeError::Unsupported {
+            backend: self.backend(),
+            op: "delete_if_owned".into(),
+        })
+    }
 
     /// Endpoints of a running instance.
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints>;
@@ -719,6 +790,26 @@ pub trait LocalRuntime: Send + Sync {
         })
     }
 
+    /// The network settings an engine that does not give them to its forks
+    /// keeps beside instance `name`: what a sandbox recorded before its
+    /// state file held them is forked with. `None`: the engine copies them
+    /// itself. Settings that are missing or cannot be read are an error.
+    async fn kept_network(
+        &self,
+        runtime_type: &str,
+        name: &str,
+    ) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
+        let _ = (runtime_type, name);
+        Ok(None)
+    }
+
+    /// Whether the engine gives a fork its source's network settings itself.
+    /// One that does not is never asked to fork without them.
+    fn copies_network_to_forks(&self, runtime_type: &str) -> bool {
+        let _ = runtime_type;
+        true
+    }
+
     /// Builds `spec` (image layers on the container image `spec.from`)
     /// into this machine's container engine and returns the reference to
     /// run (`container:<ref>`). Cached by the same content hash as remote
@@ -758,5 +849,24 @@ mod guest_display_tests {
             ..d
         };
         assert_eq!(plain.redacted_url(), "vnc://127.0.0.1:5901");
+    }
+
+    /// `files` is `keep` or `discard`; empty is the default; anything else is
+    /// refused with the valid words.
+    #[test]
+    fn the_files_word_parses_and_round_trips() {
+        use super::{files_word, parse_files};
+        assert_eq!(parse_files(""), Ok(None));
+        assert_eq!(parse_files(" keep "), Ok(Some(true)));
+        assert_eq!(parse_files("discard"), Ok(Some(false)));
+        for keep in [None, Some(true), Some(false)] {
+            assert_eq!(parse_files(files_word(keep)), Ok(keep));
+        }
+        let e = parse_files("Keep").unwrap_err();
+        assert!(
+            e.contains("`keep` or `discard`") && e.contains("`Keep`"),
+            "{e}"
+        );
+        assert!(parse_files("forever").is_err());
     }
 }

@@ -6,10 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createDemoAdapter } from "../adapters/demo";
 import { demoRelayUsage } from "../adapters/demo/relay-usage";
-import { createWebkitAdapter } from "../adapters/webkit";
 import { BridgeProvider, UnsupportedOperationError, useRelayUsage, type DataAdapter, type RelayUsage } from "..";
 import { relayUsageView } from "../derive";
-import type { HostWindow } from "../detect";
 import { RELAY_USAGE_POLL_MS } from "../relay-usage";
 import { noCore, testCore, wasmBuilt } from "./testCore";
 
@@ -24,18 +22,6 @@ function Probe({ seen }: { seen: { usage?: RelayUsage | null } }) {
 }
 
 describe("relay.usage", () => {
-  it("the demo host answers a free plan partway through the month, and null signed out", async () => {
-    expect(await createDemoAdapter({ latencyMs: 0 }).call("relay.usage", {})).toEqual(demoRelayUsage());
-    expect(await createDemoAdapter({ latencyMs: 0, signedIn: false }).call("relay.usage", {})).toBeNull();
-  });
-
-  it("the SwiftUI host answers it with the same method", async () => {
-    const postMessage = vi.fn(async (req: { id: string; method: string }) => ({ id: req.id, ok: true, result: demoRelayUsage() }));
-    const win = { webkit: { messageHandlers: { cua: { postMessage } } }, addEventListener: () => {}, removeEventListener: () => {} } as unknown as HostWindow;
-    expect(await createWebkitAdapter(win).call("relay.usage", {})).toEqual(demoRelayUsage());
-    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ method: "relay.usage" }));
-  });
-
   it("a host without it reads as nothing to show", async () => {
     const demo = createDemoAdapter({ latencyMs: 0 });
     const adapter: DataAdapter = {

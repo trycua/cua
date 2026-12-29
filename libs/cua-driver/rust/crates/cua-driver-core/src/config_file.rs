@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Helpers for the persisted `~/.cua-driver/config.json` file that the
-//! per-platform `set_config` / `get_config` tools read and write.
+//! shared `set_config` / `get_config` tools read and write.
 
-/// Canonical `~/.cua-driver/config.json` path matching what the per-platform
+/// Canonical `~/.cua-driver/config.json` path matching what the shared
 /// `set_config` tools write to. Returns `None` when neither `HOME` nor
 /// `USERPROFILE` is set (sandboxed CI).
 pub fn default_config_path() -> Option<std::path::PathBuf> {
@@ -13,7 +13,7 @@ pub fn default_config_path() -> Option<std::path::PathBuf> {
 
 /// Read a single key from `~/.cua-driver/config.json` as a raw JSON value,
 /// returning `None` when the file is missing/malformed or the key is absent.
-/// Used by the per-platform `load_driver_config` helpers to rehydrate the
+/// Used by the `DriverConfig::load` to rehydrate the
 /// in-memory `DriverConfig` at process startup so `set_config` writes survive
 /// across stateless `cua-driver call` invocations.
 pub fn read_config_value(key: &str) -> Option<serde_json::Value> {
@@ -25,7 +25,7 @@ pub fn read_config_value(key: &str) -> Option<serde_json::Value> {
 
 /// Merge a single `key`/`value` into `~/.cua-driver/config.json`,
 /// preserving any other keys that are already there. Used by the
-/// per-platform `set_config` tools to persist settings so the next daemon
+/// shared `set_config` tools to persist settings so the next daemon
 /// restart picks them up.
 pub fn write_config_key(key: &str, value: serde_json::Value) -> Result<(), String> {
     let path = default_config_path().ok_or_else(|| "$HOME is not set".to_string())?;

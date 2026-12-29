@@ -34,6 +34,9 @@ use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver};
 
+#[path = "support/pixels.rs"]
+mod pixels;
+use pixels::{pixel_frame, window_bounds};
 #[path = "support/foreground_text_oracle.rs"]
 mod foreground_text_oracle;
 use foreground_text_oracle::{ascii_escape, normalize_line_endings, stable_text};
@@ -157,7 +160,7 @@ fn harness_winui3_smoke() {
             println!("WinUI3 harness pid={pid}");
             let snap = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode":"ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             assert!(
                 !snap.is_error(),
@@ -192,81 +195,11 @@ fn harness_winui3_smoke() {
 
 #[test]
 #[ignore]
-fn harness_winui3_verify_state() {
-    run_case(
-        native_readonly_case(
-            "winui3",
-            "verify_state",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, wid, driver| {
-            let verified = driver.call(
-                "verify_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "expect": [
-                        {"window": {"exists": true}},
-                        {"element": {
-                            "selector": {"label_contains": "Increment"},
-                            "exists": true,
-                            "enabled": true
-                        }},
-                        {"element": {
-                            "selector": {"label_contains": "I agree"},
-                            "exists": true,
-                            "selected": false
-                        }}
-                    ],
-                    "timeout_ms": 10_000,
-                    "stable_samples": 2,
-                    "include_screenshot": true
-                }),
-            );
-            assert!(
-                !verified.is_error(),
-                "WinUI3 verify_state failed: {}",
-                verified.text()
-            );
-            assert_eq!(
-                verified.structured()["status"],
-                "satisfied",
-                "verify_state outcome: {}",
-                verified.structured()
-            );
-            assert_eq!(
-                verified.structured()["stable"],
-                true,
-                "verify_state outcome: {}",
-                verified.structured()
-            );
-            assert!(
-                verified.structured()["samples"].as_u64().unwrap_or(0) >= 2,
-                "verify_state did not enforce consecutive stable samples: {}",
-                verified.structured()
-            );
-            assert!(
-                verified.raw["result"]["content"]
-                    .as_array()
-                    .is_some_and(|content| content.iter().any(|item| {
-                        item["type"] == "image" && item["mimeType"] == "image/png"
-                    })),
-                "verify_state did not return final visual evidence"
-            );
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
-    );
-}
-
-#[test]
-#[ignore]
 fn harness_winui3_type_text() {
     run_background_case("type_text", DriverRoute::UiaValue, |pid, wid, driver| {
         let snap = driver.call(
             "get_window_state",
-            serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode":"ax"}),
+            serde_json::json!({"pid": pid as i64, "window_id": wid}),
         );
         let idx = element_index_by_id(snap.text(), "txt-input")
             .expect("txt-input not in WinUI3 snapshot");
@@ -281,13 +214,227 @@ fn harness_winui3_type_text() {
         std::thread::sleep(Duration::from_millis(500));
         let post = driver.call(
             "get_window_state",
-            serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode":"ax"}),
+            serde_json::json!({"pid": pid as i64, "window_id": wid}),
         );
         assert!(
             post.text().contains("mirror=winui3-typed"),
             "WinUI3 TextBox mirror did not advance. Snapshot excerpt: {}",
             post.text().chars().take(600).collect::<String>()
         );
+    });
+}
+
+fn cursor_position(driver: &mut McpDriver) -> Option<(f64, f64)> {
+    let state = driver.call("get_agent_cursor_state", serde_json::json!({}));
+    assert!(
+        !state.is_error(),
+        "get_agent_cursor_state failed: {}",
+        state.text()
+    );
+    let pos = &state.structured()["position"];
+    Some((pos["x"].as_f64()?, pos["y"].as_f64()?))
+}
+
+fn wait_for_cursor_near(
+    driver: &mut McpDriver,
+    target: (f64, f64),
+    timeout: Duration,
+) -> (f64, f64) {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    loop {
+        if let Some(pos) = cursor_position(driver) {
+            last = Some(pos);
+            if (pos.0 - target.0).hypot(pos.1 - target.1) <= 4.0 {
+                return pos;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cursor did not reach ({:.1}, {:.1}) within {:?} (last={last:?})",
+            target.0,
+            target.1,
+            timeout
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn wait_for_cursor_settled(driver: &mut McpDriver, timeout: Duration) -> (f64, f64) {
+    let deadline = Instant::now() + timeout;
+    let mut prev: Option<(f64, f64)> = None;
+    let mut stable_count = 0u32;
+    loop {
+        if let Some(pos) = cursor_position(driver) {
+            if prev.is_some_and(|p| (pos.0 - p.0).hypot(pos.1 - p.1) <= 1.0) {
+                stable_count += 1;
+                if stable_count >= 3 {
+                    return pos;
+                }
+            } else {
+                stable_count = 0;
+            }
+            prev = Some(pos);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cursor position did not settle within {timeout:?} (last={prev:?})"
+        );
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+#[test]
+#[ignore]
+fn harness_winui3_type_text_brings_the_cursor_to_its_text_box() {
+    const TRIALS: usize = 3;
+    /// The glide takes 140 ms; the rest is the slowest `type_text` call.
+    const ARRIVAL: Duration = Duration::from_millis(2500);
+
+    let mut case =
+        native_background_case("winui3", "type_text", Targeting::Ax, DriverRoute::UiaValue);
+    case.cell_id.push_str("-cursor-arrival");
+    let cell_id = case.cell_id.clone();
+
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
+        let state_path = state_dir.path().join("fixture-state.json");
+        let mut driver = McpDriver::spawn_named_with_overlay(&cell_id)
+            .expect("required source-built Windows driver with cursor overlay did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+
+        let pid = launch_winui3_with_state_file(&mut driver, Some(&state_path))
+            .expect("required WinUI3 harness did not launch");
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WinUI3")
+            .expect("WinUI3 main window not found");
+        wait_for_winui3_ready(&mut driver, pid, wid);
+
+        let cursor = driver.call("set_agent_cursor", serde_json::json!({"enabled": true}));
+        assert!(!cursor.is_error(), "cursor setup failed: {}", cursor.text());
+
+        let (_, passed) = run_with_background_oracles(
+            &mut driver,
+            TargetWindow {
+                pid,
+                native_id: wid,
+            },
+            |driver| {
+                // Warm up UIA ValuePattern and discover the exact element target
+                // hotspot once the initial glide lands on `txt-input`.
+                let snap = driver.call(
+                    "get_window_state",
+                    serde_json::json!({"pid": pid as i64, "window_id": wid}),
+                );
+                assert!(!snap.is_error(), "warmup snapshot failed: {}", snap.text());
+                let idx = element_index_by_id(snap.text(), "txt-input")
+                    .expect("txt-input not in WinUI3 snapshot");
+                let warmup = driver.call(
+                    "type_text",
+                    serde_json::json!({
+                        "pid": pid as i64,
+                        "window_id": wid,
+                        "element_token": snap.element_token(idx),
+                        "text": "warmup",
+                        "delivery_mode": "background"
+                    }),
+                );
+                assert!(
+                    !warmup.is_error(),
+                    "warmup type_text failed: {}",
+                    warmup.text()
+                );
+                let target = wait_for_cursor_settled(driver, Duration::from_secs(4));
+                let screen = driver.call("get_desktop_state", serde_json::json!({"metadata_only":"display"}));
+                assert!(!screen.is_error(), "display metadata failed: {}", screen.text());
+                let screen_w = screen.structured()["width"].as_f64().unwrap_or(1280.0);
+                let left_x = target.0 - 320.0;
+                let right_x = target.0 + 320.0;
+                let start_x = if left_x >= 40.0 {
+                    left_x
+                } else if right_x <= screen_w - 40.0 {
+                    right_x
+                } else if target.0 >= screen_w * 0.5 {
+                    40.0
+                } else {
+                    (screen_w - 40.0).max(40.0)
+                };
+                let start = (start_x, target.1);
+                assert!(
+                    (start.0 - target.0).abs() >= 120.0,
+                    "screen too narrow to stage a visible move (screen_w={screen_w}, target={target:?}, start={start:?})"
+                );
+
+                let mut arrivals_ms = Vec::with_capacity(TRIALS);
+                for trial in 0..TRIALS {
+                    let snap = driver.call(
+                        "get_window_state",
+                        serde_json::json!({"pid": pid as i64, "window_id": wid}),
+                    );
+                    assert!(!snap.is_error(), "clear snapshot failed: {}", snap.text());
+                    let idx = element_index_by_id(snap.text(), "txt-input")
+                        .expect("txt-input not in WinUI3 snapshot");
+                    let clear = driver.call(
+                        "set_value",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "element_token": snap.element_token(idx),
+                            "value": ""
+                        }),
+                    );
+                    assert!(
+                        !clear.is_error(),
+                        "clear txt-input failed: {}",
+                        clear.text()
+                    );
+
+                    let move_away = driver.call(
+                        "hover",
+                        serde_json::json!({"x": start.0, "y": start.1}),
+                    );
+                    assert!(
+                        !move_away.is_error(),
+                        "Hover to start failed: {}",
+                        move_away.text()
+                    );
+                    wait_for_cursor_near(driver, start, Duration::from_secs(4));
+
+                    let snap = driver.call(
+                        "get_window_state",
+                        serde_json::json!({"pid": pid as i64, "window_id": wid}),
+                    );
+                    assert!(!snap.is_error(), "trial snapshot failed: {}", snap.text());
+                    let idx = element_index_by_id(snap.text(), "txt-input")
+                        .expect("txt-input not in WinUI3 snapshot");
+                    let expected = format!("glide-{trial}");
+
+                    let started = Instant::now();
+                    let resp = driver.call(
+                        "type_text",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "element_token": snap.element_token(idx),
+                            "text": expected,
+                            "delivery_mode": "background"
+                        }),
+                    );
+                    assert!(
+                        !resp.is_error(),
+                        "WinUI3 type_text trial {trial} failed: {}",
+                        resp.text()
+                    );
+
+                    wait_for_cursor_near(driver, target, ARRIVAL.saturating_sub(started.elapsed()));
+                    arrivals_ms.push(started.elapsed().as_millis());
+                    assert_eq!(stable_text(&state_path, "txt-input"), expected);
+                }
+                eprintln!("type_text cursor arrivals_ms={arrivals_ms:?}");
+            },
+        )
+        .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+        Observation::delivered_with_fixture_state(passed)
     });
 }
 
@@ -322,7 +469,7 @@ fn harness_winui3_type_text_foreground_single_line_application_state() {
 
         let snap = driver.call(
             "get_window_state",
-            serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode":"ax"}),
+            serde_json::json!({"pid": pid as i64, "window_id": wid}),
         );
         let idx = element_index_by_id(snap.text(), "txt-input")
             .expect("txt-input not in WinUI3 snapshot");
@@ -399,7 +546,7 @@ fn harness_winui3_type_text_multiline_application_state() {
         let snap = driver.call(
             "get_window_state",
             serde_json::json!({
-                "pid": pid as i64, "window_id": wid, "capture_mode": "ax"
+                "pid": pid as i64, "window_id": wid
             }),
         );
         let idx = element_index_by_id(snap.text(), "txt-multiline-input")
@@ -455,7 +602,7 @@ fn harness_winui3_xaml_popup_open() {
         |pid, wid, driver| {
             let snap = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode":"ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             let idx = element_index_by_id(snap.text(), "btn-open-popup").expect("btn-open-popup");
             let response = driver.call(
@@ -473,7 +620,7 @@ fn harness_winui3_xaml_popup_open() {
             std::thread::sleep(Duration::from_millis(500));
             let post = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode":"ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             assert!(
                 post.text().contains("XAML_POPUP_MARKER_v1"),
@@ -497,7 +644,7 @@ fn harness_winui3_checkbox_toggle() {
         |pid, wid, driver| {
             let snap = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             let idx = element_index_by_id(snap.text(), "chk-agreed").expect("chk-agreed");
             let response = driver.call(
@@ -515,7 +662,7 @@ fn harness_winui3_checkbox_toggle() {
             std::thread::sleep(Duration::from_millis(400));
             let post = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             assert!(
                 post.text().contains("agreed=True"),
@@ -536,7 +683,7 @@ fn harness_winui3_radio_select() {
         |pid, wid, driver| {
             let snap = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             let idx = element_index_by_id(snap.text(), "rdo-high").expect("rdo-high");
             let response = driver.call(
@@ -554,7 +701,7 @@ fn harness_winui3_radio_select() {
             std::thread::sleep(Duration::from_millis(400));
             let post = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             assert!(
                 post.text().contains("prio=High"),
@@ -567,7 +714,7 @@ fn harness_winui3_radio_select() {
 
 /// Documents cua-driver gap: WinUI3 Slider implements
 /// `RangeValuePattern`, not `ValuePattern`. cua-driver's `set_value` tool
-/// queries `ValuePatternId` specifically (tools/set_value.rs), so it silently
+/// queries `ValuePatternId` specifically (os/value.rs), so it silently
 /// fails on RangeValuePattern-only elements. Real fix: cua-driver should
 /// try RangeValuePattern.SetValue (coercing the string to a double) when
 /// ValuePattern isn't found.
@@ -586,7 +733,7 @@ fn harness_winui3_slider_set_value() {
         |pid, wid, driver| {
             let snap = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             let idx = element_index_by_id(snap.text(), "sld-value")
             .expect("sld-value should now be in the UIA flat tree after RangeValuePattern detection fix");
@@ -602,7 +749,7 @@ fn harness_winui3_slider_set_value() {
             std::thread::sleep(Duration::from_millis(400));
             let post = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             let text = post.text();
             let advanced = text
@@ -632,7 +779,7 @@ fn harness_winui3_combo_select() {
         |pid, wid, driver| {
             let snap = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             let combo_idx = element_index_by_id(snap.text(), "cbo-color").expect("cbo-color");
             // Expand the dropdown via ExpandCollapse.
@@ -648,7 +795,7 @@ fn harness_winui3_combo_select() {
             // Re-snapshot — items materialize after expand.
             let snap2 = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             let item_idx = element_index_by_id(snap2.text(), "cbo-item-orange")
                 .expect("cbo-item-orange after expand");
@@ -664,7 +811,7 @@ fn harness_winui3_combo_select() {
             std::thread::sleep(Duration::from_millis(400));
             let post = driver.call(
                 "get_window_state",
-                serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
+                serde_json::json!({"pid": pid as i64, "window_id": wid}),
             );
             assert!(
                 post.text().contains("color=orange"),
@@ -673,4 +820,98 @@ fn harness_winui3_combo_select() {
             println!("✅ harness_winui3_combo_select: color=orange via UIA Expand + Select");
         },
     );
+}
+
+/// Owner test for SendInput drag delivery into WinUI 3 content. The drag must
+/// reach the XAML pointer stack as a press, intermediate moves, and a
+/// release, so a selectable TextBlock ends with a non-empty selection read
+/// from the app's own state. A drag whose moves are positioned with
+/// SetCursorPos arrives as a press and release with no motion, and selects
+/// nothing. Background delivery is refused before any input with the drag's
+/// own event kind.
+#[test]
+#[ignore]
+fn harness_winui3_text_drag_select() {
+    const TEXT: &str =
+        "SELECTABLE_TEXT_MARKER_v1 alpha bravo charlie delta echo foxtrot golf hotel";
+
+    let case = native_foreground_case(
+        "winui3",
+        "drag_select",
+        Targeting::Px,
+        DriverRoute::WindowsSendInput,
+    );
+    let cell_id = case.cell_id.clone();
+
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
+        let state_path = state_dir.path().join("fixture-state.json");
+        let mut driver = McpDriver::spawn_named(&cell_id)
+            .expect("required source-built Windows driver did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+
+        let pid = launch_winui3_with_state_file(&mut driver, Some(&state_path))
+            .expect("required WinUI3 harness did not launch");
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WinUI3")
+            .expect("WinUI3 main window not found");
+        wait_for_winui3_ready(&mut driver, pid, wid);
+        assert_eq!(stable_text(&state_path, "txt-selectable-selection"), "");
+
+        // The default capture carries the screenshot the pixel coordinates
+        // are measured in; `include_screenshot: false` omits it.
+        let snap = driver.call(
+            "get_window_state",
+            serde_json::json!({"pid": pid as i64, "window_id": wid}),
+        );
+        let bounds = window_bounds(&mut driver, pid, wid);
+        let (x, y, width, height) = pixel_frame(&snap, "txt-selectable", bounds);
+        let drag = |delivery: &str| {
+            serde_json::json!({
+                "pid": pid as i64,
+                "window_id": wid,
+                "from_x": x + width * 0.02,
+                "from_y": y + height / 2.0,
+                "to_x": x + width * 0.98,
+                "to_y": y + height / 2.0,
+                "duration_ms": 500,
+                "steps": 20,
+                "delivery_mode": delivery
+            })
+        };
+
+        let refused = driver.call("drag", drag("background"));
+        assert_eq!(
+            refused.structured()["code"],
+            "background_unavailable",
+            "WinUI3 background drag was not refused: {}",
+            refused.text()
+        );
+        assert_eq!(
+            stable_text(&state_path, "txt-selectable-selection"),
+            "",
+            "refused background drag changed the selection"
+        );
+
+        driver.start_behavior_recording();
+        let response = driver.call("drag", drag("foreground"));
+        assert!(
+            !response.is_error(),
+            "WinUI3 foreground drag failed: {}",
+            response.text()
+        );
+
+        let selected = stable_text(&state_path, "txt-selectable-selection");
+        assert!(
+            !selected.is_empty()
+                && TEXT.contains(selected.as_str())
+                && selected.contains("MARKER_v1")
+                && selected.contains("golf"),
+            "WinUI3 TextBlock drag selected {:?}; expected most of {TEXT:?}",
+            ascii_escape(&selected)
+        );
+
+        drop(driver);
+        Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+    });
 }

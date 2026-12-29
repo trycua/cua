@@ -32,6 +32,7 @@ def test_native_archives_ship_executable_programs(tmp_path: Path) -> None:
     native.mkdir(parents=True)
     for name in (
         "cua",
+        "cua-netgw",
         "cua-spacesd-linux-aarch64",
         "cua-microvm-init",
         "libcua_sdk.so",
@@ -46,7 +47,7 @@ def test_native_archives_ship_executable_programs(tmp_path: Path) -> None:
 
     with tarfile.open(tmp_path / "release" / "cua-9.9.9-linux-arm64-gnu.tar.gz") as tar:
         modes = {Path(m.name).name: m.mode & 0o777 for m in tar.getmembers() if m.isfile()}
-    for program in ("cua", "cua-spacesd-linux-aarch64", "cua-microvm-init"):
+    for program in ("cua", "cua-netgw", "cua-spacesd-linux-aarch64", "cua-microvm-init"):
         assert modes[program] == 0o755, (program, oct(modes[program]))
     # Libraries are not programs.
     assert modes["libcua_sdk.so"] == 0o644

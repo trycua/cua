@@ -45,21 +45,17 @@
 #   * Bash 3.2 compatible (macOS default). No associative arrays, no
 #     `[[ =~ ]]` patterns that need bash 4+.
 
-# Flags that take a value, copied from VALUE_FLAGS in
-# libs/cua-driver/rust/crates/cua-driver/src/cli.rs so the subcommand is
-# found the way the CLI finds it. A test keeps the two lists equal.
-CUA_DRIVER_VALUE_FLAGS=" --cursor-theme --cursor-reduced-motion --glide-ms --dwell-ms \
+# Flags that take a value, which older releases accepted before the command. A
+# daemon one of them started can still be running, and upgrade and uninstall
+# must find it to stop it.
+CUA_DRIVER_VALUE_FLAGS=" --cursor-reduced-motion \
 --idle-hide-ms --screenshot-out-file --client --socket \
---permission-mode --grant --capability-manifest \
+--permission-mode --grant --browser --ttl --capability-manifest \
 --pid-file --expected-pid --type --host-bundle-id --pid --strategy \
 --window-id --session --profile-mode --profile-name --archive \
---image --capture --experimental-pip-geometry --style --timing \
---effects --server --label "
-
-# Value flags the CLI has since removed. A daemon an older release started
-# can still be running with one on its command line, and it must still be
-# found so upgrade and uninstall stop it.
-CUA_DRIVER_REMOVED_VALUE_FLAGS=" --session-policy "
+--image --image-format --image-quality --capture \
+--server --label --session-policy --experimental-pip-geometry \
+--cursor-theme --glide-ms --dwell-ms "
 
 # Linux: true when pid runs `cua-driver serve`, judged by its first
 # positional argument so an `mcp` client whose socket path contains
@@ -78,7 +74,7 @@ cua_driver_is_serve_process() {
             skip_next=0
             continue
         fi
-        case "$CUA_DRIVER_VALUE_FLAGS$CUA_DRIVER_REMOVED_VALUE_FLAGS" in
+        case "$CUA_DRIVER_VALUE_FLAGS" in
             *" $arg "*)
                 skip_next=1
                 continue
@@ -186,7 +182,7 @@ stop_cua_driver_daemons() {
             #   1. Running `cua-driver mcp` stdio servers owned by editor/agent
             #      clients safely continue running on their held inode across
             #      the atomic symlink swap; terminating them disrupts active sessions.
-            #   2. The updater itself (`cua-driver update --apply`) runs as `cua-driver`
+            #   2. The updater of an older release (`cua-driver update --apply`) runs as `cua-driver`
             #      and must not kill itself (which would cause exit status 143).
             #   3. Other users' processes or test harnesses must not be signaled.
             # Best-effort backstop for unmanaged `serve` background daemons only:
@@ -399,7 +395,7 @@ cua_driver_bundle_is_release() {
     esac
 }
 
-# This shell and every parent: an installer started by `cua-driver update` or by
+# This shell and every parent: an installer started by an older release's `cua-driver update` or by
 # an agent that runs under a cua-driver process must not stop its own caller.
 cua_driver_ancestor_pids() {
     local pid="$$" depth=0 parent

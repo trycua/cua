@@ -86,17 +86,6 @@ class Agent:
         return structured or {}
 
 
-def refs(snapshot: dict) -> list[dict]:
-    return list(snapshot.get("refs", [])) + list(snapshot.get("content_refs", []))
-
-
-def find_ref(snapshot: dict, role: str, name: str) -> str:
-    for r in refs(snapshot):
-        if r.get("role") == role and (r.get("name") or "") == name:
-            return r["ref"]
-    raise Step(f"no {role} {name!r} in snapshot: {snapshot.get('outline')}")
-
-
 async def run(out: pathlib.Path, result: dict) -> dict:
     cua = os.environ.get("CUA_BIN", "cua")
     params = StdioServerParameters(command=cua, args=["mcp"], env=dict(os.environ))
@@ -138,26 +127,34 @@ async def run(out: pathlib.Path, result: dict) -> dict:
                 result["create_seconds"] = agent.transcript[-1]["seconds"]
 
                 # region docs:helpers
-                async def driver(tool: str, **args) -> dict:
-                    return await agent.ok(
-                        "call_tool", {"space": space, "tool": tool, "arguments": {**ids, **args}}
+                async def cdp(method: str, **params) -> dict:
+                    args = {**ids, "method": method, "params": params}
+                    if method.startswith("Input."):
+                        args["delivery_mode"] = "foreground"
+                    reply = await agent.ok(
+                        "call_tool", {"space": space, "tool": "browser_cdp", "arguments": args}
                     )
+                    if reply.get("status") != "ok":
+                        raise Step(f"{method} refused: {reply.get('refusal')}")
+                    return reply.get("result", {})
 
-                async def read() -> dict:
-                    return await driver("get_browser_state", snapshot_format="semantic_v2")
+                async def evaluate(expression: str):
+                    reply = await cdp("Runtime.evaluate", expression=expression, returnByValue=True)
+                    return reply.get("result", {}).get("value")
 
-                async def click(ref: str) -> None:
-                    # In a sandbox nobody else uses the browser window, so the
-                    # trusted route may activate it (Linux Chromium needs that).
-                    await driver("browser_click", ref=ref, delivery_mode="foreground")
+                async def wait_for(expression: str):
+                    for _ in range(MAX_READS):
+                        if await evaluate(expression):
+                            return
+                        await asyncio.sleep(0.25)
+                    raise Step(f"timed out waiting for {expression}")
 
                 # endregion docs:helpers
 
                 # 3. Read a public page.
                 if external:
-                    page = await read()
-                    find_ref(page, "heading", "Example Domain")
-                    result["external_page"] = page.get("page", {}).get("url")
+                    await wait_for("document.querySelector('h1')?.innerText === 'Example Domain'")
+                    result["external_page"] = await evaluate("location.href")
 
                 # 4. Serve a small form inside the sandbox and fill it.
                 await agent.ok(
@@ -177,48 +174,28 @@ async def run(out: pathlib.Path, result: dict) -> dict:
                     },
                 )
                 # region docs:fill
-                await driver("browser_navigate", url=f"http://127.0.0.1:{FORM_PORT}/")
-                # One read; its refs stay valid until the page changes.
-                page = await read()
-                name_ref = find_ref(page, "textbox", "Name")
-                agree_ref = find_ref(page, "checkbox", "I agree")
-                submit_ref = find_ref(page, "button", "Submit")
-                await driver("browser_type", ref=name_ref, text="Ada Lovelace", replace=True)
-                await click(agree_ref)
-                await click(submit_ref)
+                await cdp("Page.navigate", url=f"http://127.0.0.1:{FORM_PORT}/")
+                await wait_for("document.querySelector('#name') !== null")
+                await evaluate("document.querySelector('#name').focus()")
+                await cdp("Input.insertText", text="Ada Lovelace")
+                await evaluate("document.querySelector('#agree').click()")
+                await evaluate("document.querySelector('#go').click()")
                 # endregion docs:fill
 
-                # 5. Verify the submission landed (bounded polling).
-                for _ in range(MAX_READS):
-                    page = await read()
-                    if "Thanks, Ada Lovelace" in page.get("outline", ""):
-                        break
-                    await asyncio.sleep(0.25)
-                else:
-                    raise Step(f"the form did not submit: {page.get('outline')}")
-                if "agree=yes" not in page.get("outline", ""):
-                    raise Step(f"the checkbox value did not submit: {page.get('outline')}")
-                result["submitted"] = page.get("page", {}).get("url")
+                # 5. Verify both values in the page returned by the server.
+                await wait_for("document.body?.innerText.includes('Thanks, Ada Lovelace')")
+                if not await evaluate("document.body.innerText.includes('agree=yes')"):
+                    raise Step("the checkbox value did not submit")
+                result["submitted"] = await evaluate("location.href")
 
                 # 6. Screenshot of the tab.
-                _, content, err = await agent.call(
-                    "call_tool",
-                    {
-                        "space": space,
-                        "tool": "get_browser_state",
-                        "arguments": {
-                            **ids,
-                            "snapshot_format": "semantic_v2",
-                            "include_screenshot": True,
-                        },
-                    },
-                )
-                shots = [c for c in content if c.type == "image"]
-                if err or not shots:
-                    raise Step("no screenshot came back")
+                shot = await cdp("Page.captureScreenshot", format="png")
+                data = base64.b64decode(shot["data"], validate=True)
+                if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise Step("the screenshot was not a PNG")
                 out.mkdir(parents=True, exist_ok=True)
                 png = out / "browse-result.png"
-                png.write_bytes(base64.b64decode(shots[0].data))
+                png.write_bytes(data)
                 result["screenshot"] = str(png)
             finally:
                 # 7. Clean up, always.

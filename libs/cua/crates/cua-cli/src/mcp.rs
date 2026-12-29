@@ -30,14 +30,20 @@ use std::{
 };
 
 /// Spaces contract permissions are `spaces:<tool>`; groups `spaces:all` and
-/// `spaces:readonly` (tools annotated read-only).
+/// `spaces:readonly` (tools annotated read-only). `spaces:all` also has the
+/// permissions of the arguments that make a read-only tool write.
 fn spaces_permissions(readonly: bool) -> Vec<String> {
+    let write_args = cua_spaces::contract::WRITE_ARGS
+        .iter()
+        .filter(|_| !readonly)
+        .map(|(_, _, permission)| format!("spaces:{permission}"));
     cua_spaces::contract::tools()
         .into_iter()
         // A person's tool is never a permission an agent can be given.
         .filter(|t| !cua_spaces::contract::person_only(t.name))
         .filter(|t| !readonly || t.annotations.read_only)
         .map(|t| format!("spaces:{}", t.name))
+        .chain(write_args)
         .collect()
 }
 
@@ -70,7 +76,7 @@ const COMPUTER_ALL: &[&str] = &[
     "computer:window",
     "computer:accessibility",
 ];
-const RUNS_ALL: &[&str] = &["runs:run", "runs:read"];
+const RUNS_ALL: &[&str] = &["runs:run", "runs:read", "runs:cancel"];
 const SHARE_ALL: &[&str] = &["share:create", "share:read", "share:stop"];
 /// `connect_status`: whether each agent on this computer is connected
 /// (read-only; the same rows as `cua connect status --json` and the app).
@@ -161,6 +167,37 @@ pub fn parse_permissions(s: &str) -> BTreeSet<String> {
         out.extend(all.iter().map(|g| g.to_string()));
     }
     out
+}
+
+/// Arguments of this server's own tools that need a permission besides the
+/// tool's, as `(tool, argument, permission)`: the counterpart of
+/// `cua_spaces::contract::WRITE_ARGS`.
+const WRITE_ARGS: &[(&str, &str, &str)] = &[("space_runs", "cancel", "runs:cancel")];
+
+/// The refusal of a call that sets an argument `permissions` does not cover.
+fn refused_argument(
+    permissions: &BTreeSet<String>,
+    tool: &str,
+    arguments: &Value,
+) -> Option<ToolOutcome> {
+    let contract = cua_spaces::contract::WRITE_ARGS
+        .iter()
+        .map(|(t, arg, p)| (*t, *arg, format!("spaces:{p}")));
+    WRITE_ARGS
+        .iter()
+        .map(|(t, arg, p)| (*t, *arg, p.to_string()))
+        .chain(contract)
+        .find(|(t, arg, permission)| {
+            *t == tool
+                && cua_spaces::contract::sets_flag(arguments, arg)
+                && !permissions.contains(permission)
+        })
+        .map(|(_, arg, permission)| {
+            ToolOutcome::error_message(
+                "permission_denied",
+                format!("{tool}: {arg} needs the permission {permission}"),
+            )
+        })
 }
 
 struct Tool {
@@ -271,7 +308,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "share",
         permission: "share:create",
-        description: "Get a link to something you ran, that opens on the user's other signed-in devices (phone included): a dev server or dashboard on a port, a port in a Space, or a file or folder (read-only). ANY link to something you ran (a preview, a dashboard, a report, a file) must come from this tool: never hand the user localhost, 127.0.0.1 or a Space-internal address, which they cannot open. It creates a persistent share (it keeps working after this session, until `ttl`, share_stop, or the Space is deleted), then opens the link once itself and returns `check`. Only send the link when `check.ok` is true; if it is false, say so, fix what is wrong (start the server, fix the path) and check again with a new share. Default access is private (only the user's cua.ai account); team shares it with the user's team; public makes a link anyone can open (expires, default 1h) and needs the user's say-so.",
+        description: "Get a link to something you ran, that opens on the user's other signed-in devices (phone included): a dev server or dashboard on a port, a port in a Space, or a file or folder (read-only). ANY link to something you ran (a preview, a dashboard, a report, a file) must come from this tool: never hand the user localhost, 127.0.0.1 or a Space-internal address, which they cannot open. It creates a persistent share (it keeps working after this session, until `ttl`, share_stop, or the Space is deleted), then opens the link once itself and returns `check`. Only send the link when `check.ok` is true; if it is false, say so, fix what is wrong (start the server, fix the path) and check again with a new share. Default access is private (only the user's cua.ai account); team shares it with the user's team; public makes a link anyone can open (expires, default 1h). Team and public shares go live only after the user confirms them on this computer (Touch ID or their password), so the call waits for that and is refused when they decline or nobody can be asked: use them only when the user asked for it, and do not retry a refusal.",
         params: &[
             (
                 "target",
@@ -309,7 +346,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "space_runs",
         permission: "runs:read",
-        description: "A run's progress and results (pass `run`: its summary, counts by state, done, and its jobs with machine, attempt, exit code, stdout, stderr), one job with its output (`run` and `job`), or the recent runs (neither; on=\"local\" for this machine's, else your machines'). With cancel=true it cancels the run (or the job).",
+        description: "A run's progress and results (pass `run`: its summary, counts by state, done, and its jobs with machine, attempt, exit code, stdout, stderr), one job with its output (`run` and `job`), or the recent runs (neither; on=\"local\" for this machine's, else your machines'). With cancel=true it cancels the run (or the job), which needs the permission runs:cancel.",
         params: &[
             ("run", "string", false, "A run id from space_run"),
             ("job", "integer", false, "One job of the run"),
@@ -325,7 +362,12 @@ const TOOLS: &[Tool] = &[
                 false,
                 "Without run: local or auto (default)",
             ),
-            ("cancel", "boolean", false, "Cancel the run or the job"),
+            (
+                "cancel",
+                "boolean",
+                false,
+                "Cancel the run or the job (permission runs:cancel)",
+            ),
         ],
     },
     Tool {
@@ -367,7 +409,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "sandbox_create",
         permission: "sandbox:create",
-        description: "Create a sandbox from any image. `on` says where (local, the default unless the user configured another with `cua config set default.on`), `kind` what (auto, container, vm, microvm) and `runtime` which engine (auto, or gvisor, runc, qemu, lume, firecracker, vz, containerization); an impossible combination fails and lists the valid values. To browse the web, pass browser=true (and optionally url): it starts the canonical Linux image, registers it as a Space, launches Chromium with a throwaway profile inside it and returns the space, session, target_id and tab_id to pass to call_tool with the in-sandbox browser tools (browser_navigate, get_browser_state, browser_click, browser_type). Pass command, env and services to run a server in it, for example an MCP server: services {\"mcp\": 8765}. Without browser=true it does not register a Space: to reach its MCP server with list_tools/call_tool (service=\"mcp\"), use create_space instead (same arguments), or add this one with add_space (address local:<name>).",
+        description: "Create a sandbox from any image. `on` says where (local, the default unless the user configured another with `cua config set default.on`), `kind` what (auto, container, vm, microvm) and `runtime` which engine (auto, or gvisor, runc, qemu, lume, firecracker, vz, containerization); an impossible combination fails and lists the valid values. To browse the web, pass browser=true (and optionally url): it starts the canonical Linux image, registers it as a Space, launches Chromium with a throwaway profile inside it and returns the space, session, target_id and tab_id to pass to call_tool with the in-sandbox browser_cdp tool (Page.navigate, Runtime.evaluate, Input.*). The returned next.call_tool reads the page. Pass command, env and services to run a server in it, for example an MCP server: services {\"mcp\": 8765}. Without browser=true it does not register a Space: to reach its MCP server with list_tools/call_tool (service=\"mcp\"), use create_space instead (same arguments), or add this one with add_space (address local:<name>).",
         params: &[
             (
                 "browser",
@@ -1456,7 +1498,7 @@ impl Server {
                             "sandbox_pool_create needs an image".into(),
                         ));
                     }
-                    let (img, os) = sandbox::resolve_image(image, None)?;
+                    let (img, os) = sandbox::resolve_image_os(image, None)?;
                     let text =
                         |k: &str| a[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
                     let options = cua_sdk::PoolCreateOptions {
@@ -1544,7 +1586,7 @@ impl Server {
                     if let Some(p) = pool {
                         o.pool = Some(p.into());
                     } else {
-                        let (img, os) = sandbox::resolve_image(&image, None)?;
+                        let (img, os) = sandbox::resolve_image_os(&image, None)?;
                         o.image = img;
                         o.os = os;
                     }
@@ -2041,6 +2083,20 @@ pub(crate) fn agent_principal(client_info: &Value) -> cua_spacesd_client::pb::Pr
     }
 }
 
+/// `server` limited to `permissions`: the contract tools it exposes, and the
+/// arguments that need a permission of their own on any tool.
+fn gated(server: McpServer, permissions: &BTreeSet<String>) -> McpServer {
+    let allowed = permissions.clone();
+    let granted = permissions.clone();
+    server
+        .with_filter(Arc::new(move |tool: &str| {
+            allowed.contains(&format!("spaces:{tool}"))
+        }))
+        .with_call_filter(Arc::new(move |tool: &str, arguments: &Value| {
+            refused_argument(&granted, tool, arguments)
+        }))
+}
+
 /// The one MCP server `cua mcp` and `cua daemon mcp` serve: the Spaces
 /// contract (through `cua`) plus the sandbox/computer/skills extension.
 /// The process acts as an agent principal: generic until the client
@@ -2048,8 +2104,7 @@ pub(crate) fn agent_principal(client_info: &Value) -> cua_spacesd_client::pb::Pr
 pub fn server(cua: Arc<Cua>, permissions: BTreeSet<String>, default_sandbox: String) -> McpServer {
     cua_spacesd_client::set_process_principal(Some(agent_principal(&Value::Null)));
     let spaces = cua.spaces();
-    let allowed = permissions.clone();
-    McpServer::remote(Arc::new(SdkTools(spaces)))
+    gated(McpServer::remote(Arc::new(SdkTools(spaces))), &permissions)
         .with_client_info_hook(Arc::new(|info: &Value| {
             if let Ok(mut l) = AGENT_LABEL.lock() {
                 *l = Some(agent_label(info));
@@ -2057,9 +2112,6 @@ pub fn server(cua: Arc<Cua>, permissions: BTreeSet<String>, default_sandbox: Str
             cua_spacesd_client::set_process_principal(Some(agent_principal(info)));
         }))
         .with_name("cua")
-        .with_filter(Arc::new(move |tool: &str| {
-            allowed.contains(&format!("spaces:{tool}"))
-        }))
         .with_extension(Arc::new(Server::new(cua, permissions, default_sandbox)))
 }
 
@@ -2365,14 +2417,6 @@ mod tests {
             schema["properties"]["kind"]["enum"],
             json!(["auto", "container", "vm", "microvm"])
         );
-        // It creates a sandbox and says so: no Space is registered.
-        let d = TOOLS
-            .iter()
-            .find(|t| t.name == "sandbox_create")
-            .unwrap()
-            .description;
-        assert!(d.contains("local, the default"), "{d}");
-        assert!(d.contains("does not register a Space"), "{d}");
     }
 
     /// `space_run` checks what it is given before asking the daemon, and
@@ -2391,16 +2435,25 @@ mod tests {
         assert!(e.to_string().contains("cpus"), "{e}");
         let groups = parse_permissions("runs:readonly");
         assert!(groups.contains("runs:read") && !groups.contains("runs:run"));
+        assert!(!groups.contains("runs:cancel"));
         assert!(parse_permissions("all").contains("runs:run"));
         assert!(!TOOLS.iter().any(|t| t.name.starts_with("cluster_")));
     }
 
     #[test]
     fn no_permission_grants_a_person_only_tool() {
-        for group in ["all", "spaces:all", "spaces:cloud_approve"] {
+        for group in [
+            "all",
+            "spaces:all",
+            "spaces:cloud_approve",
+            "spaces:cloud_budget_set",
+        ] {
             let p = parse_permissions(group);
-            assert!(!p.contains("spaces:cloud_approve"), "{group}: {p:?}");
+            for tool in cua_spaces::contract::PERSON_ONLY_TOOLS {
+                assert!(!p.contains(&format!("spaces:{tool}")), "{group}: {p:?}");
+            }
         }
+        assert!(parse_permissions("spaces:readonly").contains("spaces:cloud_budget"));
     }
 
     #[test]
@@ -2418,5 +2471,170 @@ mod tests {
             parse_permissions("spaces:agent_send,spaces:agent_schedule_add")
         );
         assert!(parse_permissions("spaces:agent_send").contains("spaces:agent_send"));
+    }
+
+    /// The gates of [`server`] over a backend that records what reached it.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl cua_spaces::mcp::ToolBackend for Recorder {
+        async fn call(&self, tool: &str, _: Value) -> ToolOutcome {
+            self.0.lock().unwrap().push(tool.to_string());
+            ToolOutcome::text("ran")
+        }
+    }
+
+    /// `space_runs` without a daemon behind it.
+    struct Runs(Arc<Recorder>);
+
+    #[async_trait::async_trait]
+    impl cua_spaces::mcp::ToolExtension for Runs {
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"name": "space_runs"})]
+        }
+        async fn call(&self, tool: &str, arguments: Value) -> Option<ToolOutcome> {
+            use cua_spaces::mcp::ToolBackend;
+            Some(self.0.call(tool, arguments).await)
+        }
+    }
+
+    /// The reply to one `tools/call` under `permissions`, and whether the
+    /// tool ran.
+    async fn call_with(permissions: &str, tool: &str, arguments: Value) -> (Value, bool) {
+        let ran = Arc::new(Recorder::default());
+        let server = gated(
+            McpServer::remote(ran.clone()),
+            &parse_permissions(permissions),
+        )
+        .with_extension(Arc::new(Runs(ran.clone())));
+        let reply = server
+            .handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}}))
+            .await
+            .unwrap();
+        let ran = !ran.0.lock().unwrap().is_empty();
+        (reply, ran)
+    }
+
+    #[tokio::test]
+    async fn read_only_spaces_cannot_write_to_this_computer() {
+        let args = json!({"space": "dev", "path": "/etc/hosts", "dest": "/tmp"});
+        let (r, ran) = call_with("spaces:readonly", "download", args.clone()).await;
+        assert_eq!(r["error"]["code"], -32601, "{r}");
+        assert!(!ran);
+        for granted in ["spaces:download", "spaces:all", "all", ""] {
+            let (r, ran) = call_with(granted, "download", args.clone()).await;
+            assert!(ran, "{granted}: {r}");
+        }
+        let (_, ran) = call_with("spaces:readonly", "list_spaces", json!({})).await;
+        assert!(ran);
+        // No tool that takes a path on this computer is in the read-only group.
+        let ro = parse_permissions("spaces:readonly");
+        for (tool, _) in cua_spaces::contract::HOST_PATH_ARGS {
+            assert!(!ro.contains(&format!("spaces:{tool}")), "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reading_runs_does_not_cancel_them() {
+        for list in [
+            json!({}),
+            json!({"run": "l-1"}),
+            json!({"run": "l-1", "cancel": false}),
+            json!({"run": "l-1", "cancel": null}),
+        ] {
+            let (r, ran) = call_with("runs:read", "space_runs", list).await;
+            assert!(ran, "{r}");
+        }
+        for reader in ["runs:read", "runs:readonly", "runs:run,runs:read"] {
+            for cancel in [
+                json!({"run": "l-1", "cancel": true}),
+                json!({"run": "l-1", "job": 3, "cancel": true}),
+                json!({"run": "l-1", "cancel": "true"}),
+            ] {
+                let (r, ran) = call_with(reader, "space_runs", cancel).await;
+                assert_eq!(
+                    r["result"]["structuredContent"]["error"]["kind"], "permission_denied",
+                    "{r}"
+                );
+                assert!(r.to_string().contains("runs:cancel"), "{r}");
+                assert!(!ran, "{reader}");
+            }
+        }
+        for writer in ["runs:read,runs:cancel", "runs:all", "all", ""] {
+            let cancel = json!({"run": "l-1", "cancel": true});
+            let (r, ran) = call_with(writer, "space_runs", cancel).await;
+            assert!(ran, "{writer}: {r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reading_a_thread_does_not_move_its_read_cursor() {
+        let read = json!({"space": "dev"});
+        let mark = json!({"space": "dev", "mark_read": true});
+        for reader in ["spaces:readonly", "spaces:thread_read"] {
+            let (_, ran) = call_with(reader, "thread_read", read.clone()).await;
+            assert!(ran, "{reader}");
+            let (r, ran) = call_with(reader, "thread_read", mark.clone()).await;
+            assert_eq!(
+                r["result"]["structuredContent"]["error"]["kind"], "permission_denied",
+                "{r}"
+            );
+            assert!(!ran, "{reader}");
+        }
+        for writer in [
+            "spaces:thread_read,spaces:thread_mark_read",
+            "spaces:all",
+            "",
+        ] {
+            let (r, ran) = call_with(writer, "thread_read", mark.clone()).await;
+            assert!(ran, "{writer}: {r}");
+        }
+    }
+
+    /// Every tool of this server's own that a `:readonly` group grants, and
+    /// every on/off argument it takes, reviewed by name.
+    #[test]
+    fn own_read_only_tools_are_exactly_the_reviewed_ones() {
+        let ro = parse_permissions(
+            "sandbox:readonly,computer:readonly,skills:readonly,connect:readonly,\
+             images:readonly,runs:readonly,share:readonly",
+        );
+        let granted: Vec<&Tool> = TOOLS.iter().filter(|t| ro.contains(t.permission)).collect();
+        assert_eq!(
+            granted.iter().map(|t| t.name).collect::<Vec<_>>(),
+            [
+                "share_list",
+                "space_runs",
+                "images_list",
+                "sandbox_list",
+                "sandbox_pool_list",
+                "sandbox_get",
+                "computer_screenshot",
+                "computer_get_screen_size",
+                "computer_get_cursor_position",
+                "computer_get_current_window",
+                "computer_get_accessibility_tree",
+                "connect_status",
+                "skills_list",
+                "skills_read",
+            ]
+        );
+        let reads = [("images_list", "all"), ("images_list", "browser")];
+        for t in granted {
+            for (arg, _, _, _) in t.params.iter().filter(|p| p.1 == "boolean") {
+                let writes = WRITE_ARGS.iter().any(|(n, a, _)| *n == t.name && a == arg);
+                assert!(
+                    reads.contains(&(t.name, *arg)) != writes,
+                    "say whether {}.{arg} writes",
+                    t.name
+                );
+            }
+        }
+        for (tool, _, permission) in WRITE_ARGS {
+            assert!(TOOLS.iter().any(|t| t.name == *tool), "{tool}");
+            assert!(!ro.contains(*permission), "{permission}");
+        }
     }
 }

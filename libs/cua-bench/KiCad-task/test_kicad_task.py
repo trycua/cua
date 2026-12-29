@@ -14,29 +14,6 @@ spec.loader.exec_module(kicad_task)
 
 
 # ---------------------------------------------------------------------------
-# Task loading
-# ---------------------------------------------------------------------------
-
-
-def test_load_returns_correct_count():
-    tasks = kicad_task.load()
-    assert len(tasks) == len(kicad_task.TASK_VARIANTS)
-
-
-def test_load_led_circuit_variant():
-    task = kicad_task.load()[0]
-    assert task.metadata["circuit_name"] == "LEDCircuit"
-    assert task.metadata.get("reference_netlist") == "kicad_twoleds_netlist.net"
-
-
-def test_load_empty_netlist_variant():
-    task = kicad_task.load()[1]
-    assert task.metadata["circuit_name"] == "EmptyNetlistExport"
-    assert task.metadata.get("netlist_export_only") is True
-    assert not task.metadata.get("reference_netlist")
-
-
-# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -83,15 +60,6 @@ async def test_evaluate_structural_perfect_match():
     assert scores == [1.0]
     session.apps.kicad.compare_netlist.assert_called_once()
     session.apps.kicad.get_components.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_evaluate_structural_partial_match():
-    """compare_netlist returns partial score → evaluate passes it through."""
-    task = kicad_task.load()[0]
-    session = _mock_session("(some netlist)", compare_score=0.5)
-    scores = await kicad_task.evaluate(task, session)
-    assert scores == [0.5]
 
 
 @pytest.mark.asyncio

@@ -1,7 +1,5 @@
 import logging
-import signal
 import time
-from contextlib import contextmanager
 from typing import Any, List, Optional, Sequence, Tuple, Union, cast
 
 import cv2
@@ -10,28 +8,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 
+from ..ocr import TimeoutException, run_with_timeout
+
 logger = logging.getLogger(__name__)
-
-
-class TimeoutException(Exception):
-    pass
-
-
-@contextmanager
-def timeout(seconds):
-    def timeout_handler(signum, frame):
-        logger.warning(f"OCR process timed out after {seconds} seconds")
-        raise TimeoutException("OCR processing timed out")
-
-    # Register the signal handler
-    original_handler = signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(seconds)
-
-    try:
-        yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, original_handler)
 
 
 # Initialize EasyOCR with optimized settings
@@ -109,14 +88,12 @@ def check_ocr_box(
     try:
         # Use EasyOCR with timeout
         logger.info("Starting EasyOCR detection with 5 second timeout...")
-        with timeout(5):  # 5 second timeout
-            # EasyOCR's readtext returns a list of tuples, where each tuple is (bbox, text, confidence)
-            raw_result = reader.readtext(image_np, **default_args)
-            result = cast(Sequence[Tuple[List[Tuple[float, float]], str, float]], raw_result)
-            coord = [item[0] for item in result]  # item[0] is the bbox coordinates
-            text = [item[1] for item in result]  # item[1] is the text content
-            logger.info(f"OCR completed successfully. Found {len(text)} text regions")
-            logger.info(f"Detected text: {text}")
+        # EasyOCR's readtext returns a list of tuples, where each tuple is (bbox, text, confidence)
+        raw_result = run_with_timeout(lambda: reader.readtext(image_np, **default_args), 5)
+        result = cast(Sequence[Tuple[List[Tuple[float, float]], str, float]], raw_result)
+        coord = [item[0] for item in result]  # item[0] is the bbox coordinates
+        text = [item[1] for item in result]  # item[1] is the text content
+        logger.info(f"OCR completed successfully. Found {len(text)} text regions")
 
     except TimeoutException:
         logger.error("OCR processing timed out after 5 seconds")

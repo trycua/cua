@@ -84,8 +84,6 @@ pub struct SiteLoginAsk {
     pub agent: Option<String>,
     /// The tab to fill.
     pub browser: BrowserTab,
-    /// See [`cua_spaces_contract::inputs::RequestSiteLogin::relay_plaintext_ack`].
-    pub relay_plaintext_ack: bool,
 }
 
 /// The Keyvault operations `request_site_login` uses. The caller is an
@@ -115,6 +113,27 @@ pub const DEFAULT_WAIT_SECS: u32 = 20;
 /// See [`DEFAULT_WAIT_SECS`].
 pub const MAX_WAIT_SECS: u32 = 120;
 
+/// Reads the tool's arguments. `relay_plaintext_ack`, which once let the
+/// caller send the password unsealed, is refused before anything is filed;
+/// a client that still sends its old default (`false`) asks for nothing.
+pub fn parse_args(mut args: Value) -> Result<cua_spaces_contract::inputs::RequestSiteLogin> {
+    if let Some(ack) = args
+        .as_object_mut()
+        .and_then(|o| o.remove("relay_plaintext_ack"))
+        && !matches!(ack, Value::Null | Value::Bool(false))
+    {
+        return Err(Error::invalid(
+            "request_site_login: relay_plaintext_ack is not supported; a password is only ever \
+             sent sealed to the Space",
+        ));
+    }
+    serde_json::from_value(args).map_err(|e| {
+        Error::invalid(format!(
+            "request_site_login: {e} (see the tool's inputSchema)"
+        ))
+    })
+}
+
 /// The `request_site_login` tool: files a request, or with `request_id`
 /// waits for the decision and signs in. `agent` overrides the argument's
 /// (a caller that knows which agent it acts for passes it here, so the
@@ -143,7 +162,6 @@ pub async fn request_site_login(
             target_id: a.target_id.filter(|x| !x.is_empty()),
             tab_id: a.tab_id.filter(|x| !x.is_empty()),
         },
-        relay_plaintext_ack: a.relay_plaintext_ack,
     };
     let Some(broker) = spaces.site_login_broker() else {
         return Err(Error::host(

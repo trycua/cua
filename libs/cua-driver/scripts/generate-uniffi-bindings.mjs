@@ -32,18 +32,51 @@ function run(command, args, cwd, env = {}) {
   }
 }
 
-function nativeLibraryPath() {
-  const file =
-    process.platform === "darwin"
-      ? "libcua_driver_sdk.dylib"
-      : process.platform === "win32"
-        ? "cua_driver_sdk.dll"
-        : "libcua_driver_sdk.so"
-  // Cargo honors CARGO_TARGET_DIR (relative to the workspace) for the build above.
-  const targetRoot = process.env.CARGO_TARGET_DIR
-    ? resolve(rustRoot, process.env.CARGO_TARGET_DIR)
-    : join(rustRoot, "target")
-  return join(targetRoot, "release", file)
+function buildNativeLibrary() {
+  const result = spawnSync(
+    "cargo",
+    [
+      "build", "--locked", "--release", "-p", "cua-driver-sdk",
+      "--message-format=json-render-diagnostics",
+    ],
+    {
+      cwd: rustRoot,
+      encoding: "utf8",
+      stdio: ["inherit", "pipe", "inherit"],
+      maxBuffer: 16 * 1024 * 1024,
+      env: {
+        ...process.env,
+        CARGO_PROFILE_RELEASE_STRIP: "none",
+        CARGO_PROFILE_RELEASE_LTO: "off",
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16",
+      },
+    },
+  )
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error(`cargo exited with status ${result.status}`)
+
+  // Use this build's artifact, not a guessed target directory or a stale library.
+  // Cargo already resolves config files, environment overrides and target triples.
+  const libraries = new Set()
+  for (const line of result.stdout.split("\n")) {
+    // Procedural macros can write ordinary text alongside Cargo's JSON messages.
+    if (!line.startsWith("{")) continue
+    const artifact = JSON.parse(line)
+    if (
+      artifact.reason !== "compiler-artifact"
+      || artifact.target.name !== "cua_driver_sdk"
+      || !artifact.target.crate_types.includes("cdylib")
+    ) {
+      continue
+    }
+    for (const file of artifact.filenames) {
+      if (/\.(?:dylib|dll|so)$/u.test(file)) libraries.add(resolve(rustRoot, file))
+    }
+  }
+  if (libraries.size !== 1) {
+    throw new Error("expected one built cua-driver-sdk dynamic library in Cargo output")
+  }
+  return [...libraries][0]
 }
 
 function normalizeWhitespace(source) {
@@ -60,22 +93,6 @@ function replaceExact(text, before, after, count = 1) {
     throw new Error(`unexpected UniFFI template: ${before}`)
   }
   return text.replaceAll(before, after)
-}
-
-function normalizePythonCursorEffects(source) {
-  const output = replaceExact(source, ":typing.Optional[CursorEffectSetting]",
-    ":typing.Optional[typing.Union[CursorEffectSetting, bool]]", 5)
-  return replaceExact(output, "        if value == CursorEffectSetting.ON:\n",
-    "        if type(value) is bool:\n            value = CursorEffectSetting.ON if value else CursorEffectSetting.OFF\n        if value == CursorEffectSetting.ON:\n", 2)
-}
-
-function normalizeTypeScriptCursorEffects(source) {
-  let output = replaceExact(source, "?: CursorEffectSetting", "?: CursorEffectSetting | boolean", 5)
-  output = replaceExact(output, "type TypeName = CursorEffectSetting;", "type TypeName = CursorEffectSetting | boolean;")
-  output = replaceExact(output, "            switch (value) {\n                case CursorEffectSetting.On:",
-    "            if (typeof value === \"boolean\") value = value ? CursorEffectSetting.On : CursorEffectSetting.Off;\n            switch (value) {\n                case CursorEffectSetting.On:")
-  return replaceExact(output, "                case CursorEffectSetting.Default: return ordinalConverter.write(3, into);\n",
-    "                case CursorEffectSetting.Default: return ordinalConverter.write(3, into);\n                default: throw new UniffiInternalError.UnexpectedEnumCase();\n")
 }
 
 function normalizePython(source) {
@@ -196,7 +213,14 @@ function normalizeTypeScript(name, source) {
     }
     output = output.replace(needle, 'import lib from "./node-runtime.js";')
   }
-  if (name === "cua_driver_contract.ts") output = normalizeTypeScriptCursorEffects(output)
+  if (name === "cua_driver_sdk.ts") {
+    // UBRN also emits an Interface synonym for each Like type. Publish only
+    // the Like types used by the SDK and its generated implementations.
+    output = output.replace(
+      /\/\*\*\n \* @deprecated Use `(\w+)Like` instead\.\n \*\/\nexport type \1Interface = \1Like;\n/g,
+      "",
+    )
+  }
   if (name === "cua_driver_contract-ffi.ts") {
     const needle = 'crateName: "cua_driver_contract"'
     const matches = output.split(needle).length - 1
@@ -281,12 +305,7 @@ try {
   // must not strip it. The release profile strips symbols and uses fat LTO to shrink
   // the shipped wheels; neither changes the generated bindings, so override both here
   // (strip off, no LTO, parallel codegen) to keep the check fast and readable.
-  run("cargo", ["build", "--locked", "--release", "-p", "cua-driver-sdk"], rustRoot, {
-    CARGO_PROFILE_RELEASE_STRIP: "none",
-    CARGO_PROFILE_RELEASE_LTO: "off",
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16",
-  })
-  const library = nativeLibraryPath()
+  const library = buildNativeLibrary()
   if (!existsSync(library)) throw new Error(`missing built SDK library ${library}`)
 
   const pythonOutput = join(temporaryRoot, "python")
@@ -353,9 +372,9 @@ try {
     "src/cua_driver/_native.py": normalizePython(
       readFileSync(join(pythonOutput, "cua_driver_sdk.py"), "utf8"),
     ),
-    "src/cua_driver/_native_contract.py": normalizePythonCursorEffects(normalizePython(
+    "src/cua_driver/_native_contract.py": normalizePython(
       readFileSync(join(pythonOutput, "cua_driver_contract.py"), "utf8"),
-    )),
+    ),
   })
 
   const typescriptFiles = {}

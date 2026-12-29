@@ -335,7 +335,7 @@ export class Viewer {
       onPrompt: (offer) => {
         const space = this.title.textContent || "The Space";
         const text = offer.direction === "to-host" ? `${space} copied text. Paste it on your Mac?` : `Send your clipboard to ${space}?`;
-        const choices: Array<[string, () => void | Promise<void>]> = [
+        const choices: Array<[string, () => void | Promise<unknown>]> = [
           ["Not now", () => offer.answer("not-now")],
           ["Allow once", () => offer.answer("once")],
         ];
@@ -837,7 +837,7 @@ export class Viewer {
   }
 
   /** A calm prompt with one button per choice; any choice closes it. */
-  private chipChoices(id: string, text: string, choices: Array<[string, () => void | Promise<void>]>): HTMLElement {
+  private chipChoices(id: string, text: string, choices: Array<[string, () => void | Promise<unknown>]>): HTMLElement {
     this.removeChip(id);
     const chip = el("div", "cua-chip");
     chip.dataset.chip = id;

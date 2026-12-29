@@ -7,9 +7,6 @@ extension Server {
     // MARK: - VM Management Handlers
 
     func handleListVMs(storage: String? = nil) async throws -> HTTPResponse {
-        // Record telemetry
-        TelemetryClient.shared.record(event: TelemetryEvent.apiVMList)
-
         do {
             let vmController = LumeController()
             let vms = try vmController.list(storage: storage)
@@ -25,12 +22,16 @@ extension Server {
     }
 
     func handleGetVM(name: String, storage: String? = nil) async throws -> HTTPResponse {
-        // Record telemetry
-        TelemetryClient.shared.record(event: TelemetryEvent.apiVMGet)
-
-        // Check if an async pull is in progress for this VM name
-        let pullProgress = await PullProgressTracker.shared.getPullProgress(for: name)
-        let pullError = await PullProgressTracker.shared.getError(for: name)
+        // Check if an async pull is in progress for this VM
+        let (pullName, target): (String, VMDirectory?)
+        do {
+            (pullName, target) = try Self.pullSubject(name: name, storage: storage)
+        } catch {
+            return .badRequest(message: error.localizedDescription)
+        }
+        let pullProgress = await PullProgressTracker.shared.getPullProgress(
+            for: pullName, target: target)
+        let pullError = await PullProgressTracker.shared.getError(for: pullName, target: target)
 
         if let errorMsg = pullError {
             // Pull failed — surface the error
@@ -50,6 +51,16 @@ extension Server {
         } catch {
             return .badRequest(message: error.localizedDescription)
         }
+    }
+
+    /// How `PullProgressTracker` knows the VM `name`: by the name a pull gives
+    /// it and, when the caller says which storage it means, by its directory.
+    private static func pullSubject(name: String, storage: String?) throws -> (String, VMDirectory?) {
+        let controller = LumeController()
+        return (
+            controller.normalizeVMName(name: name),
+            try storage.map { try controller.pullTarget(image: "", name: name, storage: $0) }
+        )
     }
 
     /// The synthetic `GET /lume/vms/:name` body while an async pull runs:
@@ -73,7 +84,8 @@ extension Server {
         )
     }
 
-    /// `POST /lume/pull/cancel` with `{"name": "<vm>"}`: cancels the async pull
+    /// `POST /lume/pull/cancel` with `{"name": "<vm>"}` and, if VMs share that
+    /// name, `"storage"`: cancels the async pull
     /// started by `/lume/pull/start` for that name and waits (up to
     /// `pullCancelTimeout` seconds) until it stopped and cleaned up. 200 once it
     /// ended, 404 when no async pull runs for the name, 500 if it did not stop
@@ -90,7 +102,15 @@ extension Server {
             )
         }
 
-        let outcome = await PullProgressTracker.shared.cancel(name: request.name, timeout: timeout)
+        let (pullName, target): (String, VMDirectory?)
+        do {
+            (pullName, target) = try Self.pullSubject(
+                name: request.name, storage: request.storage)
+        } catch {
+            return .badRequest(message: error.localizedDescription)
+        }
+        let outcome = await PullProgressTracker.shared.cancel(
+            name: pullName, target: target, timeout: timeout)
         switch outcome {
         case .notFound:
             return HTTPResponse(
@@ -133,19 +153,21 @@ extension Server {
             )
         }
 
-        let imageName = request.image.split(separator: ":").first.map(String.init) ?? request.image
-        // Telemetry: the catalog id or `custom`, never the reference.
-        TelemetryClient.shared.record(event: TelemetryEvent.apiPull, properties: [
-            "image": TelemetryClient.imageId(
-                request.image, registry: request.registry, organization: request.organization)
-        ])
-
-        let vmName = request.name ?? imageName
+        let target: VMDirectory
+        do {
+            target = try LumeController().pullTarget(
+                image: request.image, name: request.name, storage: request.storage)
+        } catch {
+            return .badRequest(message: error.localizedDescription)
+        }
+        let imageId = TelemetryClient.imageId(
+            request.image, registry: request.registry, organization: request.organization)
+        let vmName = target.name
         let tracker = PullProgressTracker.shared
 
-        // A second start for a name that is already pulling joins that pull
+        // A second start for a VM that is already pulling joins that pull
         // instead of racing a duplicate download into the same VM directory.
-        if await tracker.activeCancellableToken(for: vmName) != nil {
+        guard let token = await tracker.beginUnlessPulling(name: vmName, target: target) else {
             return HTTPResponse(
                 statusCode: .accepted,
                 headers: ["Content-Type": "application/json"],
@@ -157,8 +179,8 @@ extension Server {
             )
         }
 
-        let token = await tracker.begin(name: vmName, cancellable: true)
         let pullStartedAt = Date()
+        let telemetry = self.telemetryClient
 
         let task = Task.detached { @MainActor @Sendable in
             let outcome: PullProgressTracker.Outcome
@@ -189,12 +211,13 @@ extension Server {
             }
             let succeeded: Bool
             if case .completed = outcome { succeeded = true } else { succeeded = false }
-            TelemetryClient.shared.recordOperationCompleted(
+            telemetry.recordOperationCompleted(
                 operation: "pull_start",
                 transport: .http,
                 success: succeeded,
                 errorClass: succeeded ? .none : .operationError,
-                elapsed: Date().timeIntervalSince(pullStartedAt)
+                elapsed: Date().timeIntervalSince(pullStartedAt),
+                additionalProperties: ["image": imageId]
             )
             // Last step: a waiting cancel returns once this ran, after cleanup.
             await tracker.finish(name: vmName, token: token, outcome: outcome)
@@ -222,14 +245,6 @@ extension Server {
                 body: try JSONEncoder().encode(APIError(message: "Invalid request body"))
             )
         }
-
-        // Record telemetry
-        TelemetryClient.shared.record(event: TelemetryEvent.apiVMCreate, properties: [
-            "os_type": request.os.lowercased(),
-            "cpu": request.cpu,
-            "memory": request.memory,
-            "disk_size": request.diskSize
-        ])
 
         do {
             let sizes = try request.parse()
@@ -277,9 +292,6 @@ extension Server {
     }
 
     func handleDeleteVM(name: String, storage: String? = nil) async throws -> HTTPResponse {
-        // Record telemetry
-        TelemetryClient.shared.record(event: TelemetryEvent.apiVMDelete)
-
         do {
             let vmController = LumeController()
             try await vmController.delete(name: name, storage: storage)
@@ -302,9 +314,6 @@ extension Server {
                 body: try JSONEncoder().encode(APIError(message: "Invalid request body"))
             )
         }
-
-        // Record telemetry
-        TelemetryClient.shared.record(event: TelemetryEvent.apiVMClone)
 
         do {
             let vmController = LumeController()
@@ -346,9 +355,6 @@ extension Server {
                 body: try JSONEncoder().encode(APIError(message: "Invalid request body"))
             )
         }
-
-        // Record telemetry
-        TelemetryClient.shared.record(event: TelemetryEvent.apiVMUpdate)
 
         do {
             let vmController = LumeController()
@@ -424,9 +430,6 @@ extension Server {
         force: Bool = false,
         timeout: TimeInterval = VM.defaultStopTimeout
     ) async throws -> HTTPResponse {
-        // Record telemetry
-        TelemetryClient.shared.record(event: TelemetryEvent.apiVMStop)
-
         Logger.info(
             "Stopping VM",
             metadata: [
@@ -555,13 +558,6 @@ extension Server {
     func handleRunVM(name: String, body: Data?) async throws -> HTTPResponse {
         Logger.info("Running VM", metadata: ["name": name])
 
-        // Log the raw body data if available
-        if let body = body, let bodyString = String(data: body, encoding: .utf8) {
-            Logger.info("Run VM raw request body", metadata: ["name": name, "body": bodyString])
-        } else {
-            Logger.info("No request body or could not decode as string", metadata: ["name": name])
-        }
-
         do {
             Logger.info("Creating VM controller and parsing request", metadata: ["name": name])
             let request: RunVMRequest
@@ -576,11 +572,6 @@ extension Server {
                     noDisplay: nil, sharedDirectories: nil, recoveryMode: nil, storage: nil,
                     diskPath: nil, nvramPath: nil, network: nil, clipboard: nil, vnc: nil)
             }
-
-            // Record telemetry
-            TelemetryClient.shared.record(event: TelemetryEvent.apiVMRun, properties: [
-                "headless": request.noDisplay ?? false
-            ])
 
             Logger.info(
                 "Parsed request",
@@ -599,6 +590,7 @@ extension Server {
 
             let networkMode = try request.parseNetworkMode()
             let vncPolicy = try request.validatedVNCPolicy(noDisplayDefault: false)
+            let vncListen = try request.parsedVNCListen()
             let noDisplay = request.noDisplay ?? false
             let hostDevices = try request.validatedHostDevices()
             let guestTimePort = try request.validatedTimeVsockPort()
@@ -634,6 +626,7 @@ extension Server {
                 networkMode: networkMode,
                 clipboard: request.clipboard ?? false,
                 vncPolicy: vncPolicy,
+                vncListen: vncListen,
                 forwards: request.forwards ?? [],
                 hostDevices: hostDevices,
                 guestTimePort: guestTimePort
@@ -696,14 +689,16 @@ extension Server {
             )
         }
 
-        // Telemetry: the catalog id or `custom`, never the reference.
-        TelemetryClient.shared.record(event: TelemetryEvent.apiPull, properties: [
-            "image": TelemetryClient.imageId(
-                request.image, registry: request.registry, organization: request.organization)
-        ])
-
-        let vmName = request.name ?? (request.image.split(separator: ":").first.map(String.init) ?? request.image)
-        let token = await PullProgressTracker.shared.begin(name: vmName, cancellable: false)
+        let target: VMDirectory
+        do {
+            target = try LumeController().pullTarget(
+                image: request.image, name: request.name, storage: request.storage)
+        } catch {
+            return .badRequest(message: error.localizedDescription)
+        }
+        let vmName = target.name
+        let token = await PullProgressTracker.shared.begin(
+            name: vmName, target: target, cancellable: false)
         do {
             let vmController = LumeController()
             try await vmController.pullImage(
@@ -727,7 +722,7 @@ extension Server {
                 body: try JSONEncoder().encode([
                     "message": "Image pulled successfully",
                     "image": request.image,
-                    "name": request.name ?? "default",
+                    "name": vmName,
                 ])
             )
         } catch {
@@ -770,9 +765,8 @@ extension Server {
             )
         }
 
-        // Record telemetry
-        TelemetryClient.shared.record(event: TelemetryEvent.apiPush)
         let pushStartedAt = Date()
+        let telemetry = self.telemetryClient
 
         // Trigger push asynchronously, return Accepted immediately
         Task.detached { @MainActor @Sendable in
@@ -794,7 +788,7 @@ extension Server {
                 Logger.info(
                     "Background push completed successfully for image: \(request.imageName):\(request.tags.joined(separator: ","))"
                 )
-                TelemetryClient.shared.recordOperationCompleted(
+                telemetry.recordOperationCompleted(
                     operation: "push",
                     transport: .http,
                     success: true,
@@ -805,7 +799,7 @@ extension Server {
                 Logger.error(
                     "Background push failed for image: \(request.imageName):\(request.tags.joined(separator: ",")) - Error: \(error.localizedDescription)"
                 )
-                TelemetryClient.shared.recordOperationCompleted(
+                telemetry.recordOperationCompleted(
                     operation: "push",
                     transport: .http,
                     success: false,
@@ -828,22 +822,7 @@ extension Server {
     }
 
     func handleGetImages(_ request: HTTPRequest) async throws -> HTTPResponse {
-        // Record telemetry
-        TelemetryClient.shared.record(event: TelemetryEvent.apiImages)
-
-        let pathAndQuery = request.path.split(separator: "?", maxSplits: 1)
-        let queryParams =
-            pathAndQuery.count > 1
-            ? pathAndQuery[1]
-                .split(separator: "&")
-                .reduce(into: [String: String]()) { dict, param in
-                    let parts = param.split(separator: "=", maxSplits: 1)
-                    if parts.count == 2 {
-                        dict[String(parts[0])] = String(parts[1])
-                    }
-                } : [:]
-
-        let organization = queryParams["organization"] ?? "trycua"
+        let organization = extractQueryParam(request: request, name: "organization") ?? "trycua"
 
         do {
             let vmController = LumeController()
@@ -1114,6 +1093,7 @@ extension Server {
         networkMode: NetworkMode? = nil,
         clipboard: Bool = false,
         vncPolicy: VNCPolicy = .enabled,
+        vncListen: VNCListen = .loopback,
         forwards: [UInt16] = [],
         hostDevices: HostDeviceOptions = .all,
         guestTimePort: UInt32? = nil
@@ -1145,6 +1125,7 @@ extension Server {
                     name: name,
                     noDisplay: noDisplay,
                     sharedDirectories: sharedDirectories,
+                    vncListen: vncListen,
                     recoveryMode: recoveryMode,
                     storage: storage,
                     diskPath: diskPath,

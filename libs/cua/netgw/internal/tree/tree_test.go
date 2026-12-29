@@ -166,3 +166,39 @@ func TestDialAndServe(t *testing.T) {
 		t.Fatalf("no ingress: %v", err)
 	}
 }
+
+// Cancelling a dial ends it while the member is still to answer.
+func TestDialEndsWithItsContext(t *testing.T) {
+	// A short folder: a Unix socket path has a small limit.
+	short, err := os.MkdirTemp("/tmp", "cuatree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(short)
+	sock := filepath.Join(short, "m.sock")
+	ln, err := Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = readLine(c)
+		cancel()
+		_, _ = c.Read(make([]byte, 1))
+	}()
+	start := time.Now()
+	if c, err := Dial(ctx, sock, netip.MustParseAddr("198.19.0.1"), 80); err == nil {
+		c.Close()
+		t.Fatal("connected")
+	}
+	if time.Since(start) > 30*time.Second {
+		t.Fatal("waited for the deadline")
+	}
+}

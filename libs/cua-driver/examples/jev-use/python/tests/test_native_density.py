@@ -50,7 +50,10 @@ def plan_for(harness: str, kind: str, payload: dict, cap_order: str = "relevance
         payload, expected_pid=payload["pid"], expected_window_id=payload["window_id"]
     )
     ax = NativeAccessibilitySource.from_observation(
-        observation, HARNESSES[harness].platform, redact=task.redact_text, text_method=task.text_method
+        observation,
+        HARNESSES[harness].platform,
+        redact=task.redact_text,
+        text_method=task.text_method,
     )
     return task.plan(TaskSources(ax=ax))
 
@@ -64,7 +67,9 @@ class ComposeRelevanceTest(unittest.TestCase):
         group = [self.cand(f"ax:button:b{n}") for n in range(MAX_EXECUTABLE_CANDIDATES)]
         plain, _ = compose({"ax": group}, allowed_risks=frozenset())
         ranked, stats = compose(
-            {"ax": group}, allowed_risks=frozenset(), relevance=lambda c: 0 if c.id.endswith("23") else 2
+            {"ax": group},
+            allowed_risks=frozenset(),
+            relevance=lambda c: 0 if c.id.endswith("23") else 2,
         )
         self.assertEqual([c.id for c in plain], [c.id for c in ranked])
         self.assertEqual(stats.dropped, 0)
@@ -73,7 +78,9 @@ class ComposeRelevanceTest(unittest.TestCase):
         group = [self.cand(f"ax:button:b{n}") for n in range(30)]
         relevant = {"ax:button:b29", "ax:button:b27"}
         candidates, stats = compose(
-            {"ax": group}, allowed_risks=frozenset(), relevance=lambda c: 0 if c.id in relevant else 2
+            {"ax": group},
+            allowed_risks=frozenset(),
+            relevance=lambda c: 0 if c.id in relevant else 2,
         )
         ids = [c.id for c in candidates]
         self.assertEqual(len(ids), MAX_EXECUTABLE_CANDIDATES + 2)
@@ -86,7 +93,9 @@ class ComposeRelevanceTest(unittest.TestCase):
         self.assertEqual(ids[-2:], ["reobserve", "abstain"])
         # Deterministic: the same input gives the same set.
         again, _ = compose(
-            {"ax": group}, allowed_risks=frozenset(), relevance=lambda c: 0 if c.id in relevant else 2
+            {"ax": group},
+            allowed_risks=frozenset(),
+            relevance=lambda c: 0 if c.id in relevant else 2,
         )
         self.assertEqual(ids, [c.id for c in again])
 
@@ -155,7 +164,12 @@ class DensityFixtureTest(unittest.TestCase):
             for kind in TASK_KINDS:
                 self.assertEqual(
                     [c.id for c in plan_for(harness, kind, payload).candidates],
-                    [c.id for c in plan_for(harness, kind, payload, cap_order="depth_first").candidates],
+                    [
+                        c.id
+                        for c in plan_for(
+                            harness, kind, payload, cap_order="depth_first"
+                        ).candidates
+                    ],
                 )
 
     def test_relevance_uses_no_values(self) -> None:
@@ -189,7 +203,8 @@ class ExpectedNextTest(unittest.TestCase):
         note = native_task("gtk3-save-note", Path("/nonexistent"))
         self.assertEqual(note.expected_next([]), ["ax:text_input:note:set:note"])
         self.assertEqual(
-            note.expected_next([self.entry(note, "ax:text_input:note:set:note")]), ["ax:button:save-note"]
+            note.expected_next([self.entry(note, "ax:text_input:note:set:note")]),
+            ["ax:button:save-note"],
         )
         size = native_task("gtk3-choose-size", Path("/nonexistent"))
         self.assertEqual(size.expected_next([]), ["ax:radio:large", "ax:checkbox:i-agree"])
@@ -197,7 +212,8 @@ class ExpectedNextTest(unittest.TestCase):
         refused = size.history_entry(1, "ax:radio:large", refusal="background_denied")
         self.assertEqual(size.expected_next([refused]), ["ax:radio:large", "ax:checkbox:i-agree"])
         self.assertEqual(
-            size.expected_next([self.entry(size, "ax:radio:large:foreground")]), ["ax:checkbox:i-agree"]
+            size.expected_next([self.entry(size, "ax:radio:large:foreground")]),
+            ["ax:checkbox:i-agree"],
         )
 
 
@@ -232,33 +248,58 @@ class DistractorLabelTest(unittest.TestCase):
     def test_labels(self) -> None:
         gtk3 = self.gtk3_lists()
         swift = (APPS / "macos/appkit/main.swift").read_text(encoding="utf-8")
-        self.assertEqual(list(gtk3["DISTRACTOR_BUTTONS"]), self.swift_list(swift, "kDistractorButtons"))
-        self.assertEqual(list(gtk3["DISTRACTOR_CHECKBOXES"]), self.swift_list(swift, "kDistractorCheckboxes"))
+        self.assertEqual(
+            list(gtk3["DISTRACTOR_BUTTONS"]), self.swift_list(swift, "kDistractorButtons")
+        )
+        self.assertEqual(
+            list(gtk3["DISTRACTOR_CHECKBOXES"]), self.swift_list(swift, "kDistractorCheckboxes")
+        )
         self.assertEqual(
             [label for group in gtk3["DISTRACTOR_RADIO_GROUPS"] for label in group],
             self.swift_list(swift, "kDistractorRadioGroups"),
         )
-        self.assertEqual(list(gtk3["DISTRACTOR_FIELDS"]), self.swift_list(swift, "kDistractorFields"))
+        self.assertEqual(
+            list(gtk3["DISTRACTOR_FIELDS"]), self.swift_list(swift, "kDistractorFields")
+        )
         self.assertIn("12: (8, 3, 1, 1), 24: (26, 12, 4, 2)", swift)
         self.assertEqual(gtk3["DENSITY_COUNTS"], {12: (8, 3, 1, 1), 24: (26, 12, 4, 2)})
         for harness in ("wpf", "winui3"):
             with self.subTest(harness=harness):
                 source = (APPS / f"windows/{harness}/TaskWindow.cs").read_text(encoding="utf-8")
-                self.assertEqual(list(gtk3["DISTRACTOR_BUTTONS"]), self.csharp_list(source, "DistractorButtons"))
-                self.assertEqual(list(gtk3["DISTRACTOR_CHECKBOXES"]), self.csharp_list(source, "DistractorCheckboxes"))
+                self.assertEqual(
+                    list(gtk3["DISTRACTOR_BUTTONS"]), self.csharp_list(source, "DistractorButtons")
+                )
+                self.assertEqual(
+                    list(gtk3["DISTRACTOR_CHECKBOXES"]),
+                    self.csharp_list(source, "DistractorCheckboxes"),
+                )
                 self.assertEqual(
                     [label for group in gtk3["DISTRACTOR_RADIO_GROUPS"] for label in group],
                     self.csharp_list(source, "DistractorRadioGroups"),
                 )
-                self.assertEqual(list(gtk3["DISTRACTOR_FIELDS"]), self.csharp_list(source, "DistractorFields"))
+                self.assertEqual(
+                    list(gtk3["DISTRACTOR_FIELDS"]), self.csharp_list(source, "DistractorFields")
+                )
                 self.assertIn("[12] = (8, 3, 1, 1), [24] = (26, 12, 4, 2)", source)
                 self.assertIn(f'"CUA_{harness.upper()}_TASK_DENSITY"', source)
         labels = [
-            *gtk3["DISTRACTOR_BUTTONS"], *gtk3["DISTRACTOR_CHECKBOXES"], *gtk3["DISTRACTOR_FIELDS"],
+            *gtk3["DISTRACTOR_BUTTONS"],
+            *gtk3["DISTRACTOR_CHECKBOXES"],
+            *gtk3["DISTRACTOR_FIELDS"],
             *(label for group in gtk3["DISTRACTOR_RADIO_GROUPS"] for label in group),
         ]
         self.assertEqual(len(labels), len(set(labels)))
-        task_labels = {"Increment", "Reset", "I agree", "Small", "Medium", "Large", "Note", "Save note", "Exit"}
+        task_labels = {
+            "Increment",
+            "Reset",
+            "I agree",
+            "Small",
+            "Medium",
+            "Large",
+            "Note",
+            "Save note",
+            "Exit",
+        }
         for label in labels:
             with self.subTest(label=label):
                 self.assertEqual(risk_categories(label), frozenset())
@@ -267,8 +308,10 @@ class DistractorLabelTest(unittest.TestCase):
 
 class MeasureTest(unittest.TestCase):
     def test_bucket_and_classify(self) -> None:
-        self.assertEqual([measure_native.bucket(n) for n in (4, 8, 9, 14, 18, 19, 26)],
-                         ["~4", "~4", "~12", "~12", "~12", "~24", "~24"])
+        self.assertEqual(
+            [measure_native.bucket(n) for n in (4, 8, 9, 14, 18, 19, 26)],
+            ["~4", "~4", "~12", "~12", "~12", "~24", "~24"],
+        )
         self.assertEqual(measure_native.classify("ax:a:foreground", ["ax:a"]), "correct")
         self.assertEqual(measure_native.classify("ax:b", ["ax:a"]), "wrong_action")
         self.assertEqual(measure_native.classify("reobserve", ["ax:a"]), "reobserve")
@@ -282,15 +325,34 @@ class MeasureTest(unittest.TestCase):
                 f"gtk3:12:{FIXTURES / 'gtk3-window-state-density-12-v1.json'}",
                 f"gtk3:24:{FIXTURES / 'gtk3-window-state-density-24-v1.json'}",
             ]
-            args = ["replay", "--provider", "mock", "--reps", "2", "--cap-order", "depth_first",
-                    "--cap-order", "relevance", "--order", "element", "--order", "shuffled", "--out", out,
-                    "--group-by", "density,cap_order,order,bucket"]
+            args = [
+                "replay",
+                "--provider",
+                "mock",
+                "--reps",
+                "2",
+                "--cap-order",
+                "depth_first",
+                "--cap-order",
+                "relevance",
+                "--order",
+                "element",
+                "--order",
+                "shuffled",
+                "--out",
+                out,
+                "--group-by",
+                "density,cap_order,order,bucket",
+            ]
             for spec in specs:
                 args += ["--fixture", spec]
             with contextlib.redirect_stdout(io.StringIO()):
                 measure_native.main(args)
             rows = json.loads((Path(out) / "table.json").read_text())
-            decisions = [json.loads(line) for line in (Path(out) / "decisions.jsonl").read_text().splitlines()]
+            decisions = [
+                json.loads(line)
+                for line in (Path(out) / "decisions.jsonl").read_text().splitlines()
+            ]
         # Seven decision points per repetition: counter 3, save-note 2, choose-size 2.
         self.assertEqual(len(decisions), 3 * 2 * 2 * 2 * 7)
         for row in rows:
@@ -304,37 +366,87 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual({row["bucket"] for row in rows}, {"~4", "~12", "~24"})
         shuffled = [d for d in decisions if d["order"] == "shuffled" and d["density"] == 24]
         element = [d for d in decisions if d["order"] == "element" and d["density"] == 24]
-        self.assertNotEqual({d["request_sha256"] for d in shuffled}, {d["request_sha256"] for d in element})
+        self.assertNotEqual(
+            {d["request_sha256"] for d in shuffled}, {d["request_sha256"] for d in element}
+        )
 
     def test_runner_logs(self) -> None:
         events = [
-            {"event": "start", "task": "gtk3-counter", "language": "python", "provider": "s1", "platform": "linux"},
-            {"event": "step", "step": 1, "candidate": "ax:button:increment", "candidate_count": 26,
-             "expected_ids": ["ax:button:increment"], "expected_offered": True, "confidence": 0.9,
-             "decide_ms": 2000.0, "compose": {"dropped": 4}},
-            {"event": "step", "step": 2, "candidate": "ax:button:refresh", "candidate_count": 26,
-             "expected_ids": ["ax:button:increment"], "expected_offered": True, "confidence": 0.4,
-             "decide_ms": 2100.0},
-            {"event": "step", "step": 3, "candidate": "reobserve", "candidate_count": 26,
-             "expected_ids": ["ax:button:increment"], "expected_offered": True, "confidence": 0.5,
-             "decide_ms": 2050.0},
-            {"event": "outcome", "outcome": "abstained", "step": 4, "candidate_count": 26,
-             "expected_ids": ["ax:button:increment"], "confidence": 0.6, "decide_ms": 1990.0},
-            {"event": "outcome", "outcome": "unknown", "phase": "decide", "step": 5, "candidate_count": 26,
-             "expected_ids": ["ax:button:increment"], "error": "S1ServiceError"},
+            {
+                "event": "start",
+                "task": "gtk3-counter",
+                "language": "python",
+                "provider": "s1",
+                "platform": "linux",
+            },
+            {
+                "event": "step",
+                "step": 1,
+                "candidate": "ax:button:increment",
+                "candidate_count": 26,
+                "expected_ids": ["ax:button:increment"],
+                "expected_offered": True,
+                "confidence": 0.9,
+                "decide_ms": 2000.0,
+                "compose": {"dropped": 4},
+            },
+            {
+                "event": "step",
+                "step": 2,
+                "candidate": "ax:button:refresh",
+                "candidate_count": 26,
+                "expected_ids": ["ax:button:increment"],
+                "expected_offered": True,
+                "confidence": 0.4,
+                "decide_ms": 2100.0,
+            },
+            {
+                "event": "step",
+                "step": 3,
+                "candidate": "reobserve",
+                "candidate_count": 26,
+                "expected_ids": ["ax:button:increment"],
+                "expected_offered": True,
+                "confidence": 0.5,
+                "decide_ms": 2050.0,
+            },
+            {
+                "event": "outcome",
+                "outcome": "abstained",
+                "step": 4,
+                "candidate_count": 26,
+                "expected_ids": ["ax:button:increment"],
+                "confidence": 0.6,
+                "decide_ms": 1990.0,
+            },
+            {
+                "event": "outcome",
+                "outcome": "unknown",
+                "phase": "decide",
+                "step": 5,
+                "candidate_count": 26,
+                "expected_ids": ["ax:button:increment"],
+                "error": "S1ServiceError",
+            },
             {"event": "outcome", "outcome": "verified", "step": 5},
         ]
         with tempfile.TemporaryDirectory() as root:
             log = Path(root) / "python-s1-gtk3-counter-d24.jsonl"
             log.write_text("".join(json.dumps(event) + "\n" for event in events))
             records = measure_native.decisions_from_log(log)
-        self.assertEqual([r["result"] for r in records], ["correct", "wrong_action", "reobserve", "abstain", "error"])
+        self.assertEqual(
+            [r["result"] for r in records],
+            ["correct", "wrong_action", "reobserve", "abstain", "error"],
+        )
         self.assertEqual({r["density"] for r in records}, {24})
         self.assertEqual({r["bucket"] for r in records}, {"~24"})
         rows = measure_native.aggregate(records, ("platform", "provider", "bucket"))
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["accuracy"], 0.2)
-        self.assertIn("| linux | s1 | ~24 | 26 | 5 | 1 | 20.0% |", measure_native.markdown(rows, ("platform", "provider", "bucket")))
+        self.assertIn(
+            "| linux | s1 | ~24 | 26 | 5 | 1 | 20.0% |",
+            measure_native.markdown(rows, ("platform", "provider", "bucket")),
+        )
 
 
 if __name__ == "__main__":

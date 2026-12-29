@@ -52,9 +52,9 @@ class ReplayReleaseBranch(unittest.TestCase):
         git(self.repo, "update-ref", "refs/remotes/origin/release", "release")
         git(self.repo, "checkout", "-q", "release")
 
-    def run_script(self):
+    def run_script(self, *args):
         return subprocess.run(
-            [str(self.repo / ".github/scripts/replay_release_branch.sh"), "origin/release", "--component", "sandbox"],
+            [str(self.repo / ".github/scripts/replay_release_branch.sh"), "origin/release", "--component", "sandbox", *args],
             cwd=self.repo, capture_output=True, text=True,
             env=dict(os.environ, RUNNER_TEMP=str(self.tmp), GIT_EDITOR="true",
                      GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"),
@@ -90,6 +90,25 @@ class ReplayReleaseBranch(unittest.TestCase):
         self.assertEqual((self.repo / "docs/gen.mdx").read_text(), "version 0.9.1 and more\n")
         self.assertEqual(git(self.repo, "log", "--format=%s", "origin/main..HEAD").stdout.strip(),
                          "chore(main): release sandbox 0.9.2")
+
+    def test_onto_older_pin_excludes_source_and_uses_its_manifest(self):
+        pin = git(self.repo, "rev-parse", "main").stdout.strip()
+        write(self.repo, "newer.rs", "not certified\n")
+        git(self.repo, "add", "newer.rs")
+        self.advance_main({SB: "0.9.1", "libs/cua": "0.6.0"}, "unreleased docs\n")
+        # The engine actually starts at the tip, which already has both changes.
+        git(self.repo, "checkout", "-q", "-B", "release", "origin/main")
+        write(self.repo, ".release-please-manifest.json",
+              json.dumps({SB: "0.9.2", "libs/cua": "0.6.0"}, indent=2) + "\n")
+        git(self.repo, "commit", "-qam", "chore(main): release sandbox 0.9.2")
+        git(self.repo, "update-ref", "refs/remotes/origin/release", "release")
+        result = self.run_script("--onto", pin)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(git(self.repo, "merge-base", "HEAD", "origin/main").stdout.strip(), pin)
+        self.assertFalse((self.repo / "newer.rs").exists())
+        self.assertEqual((self.repo / "docs/gen.mdx").read_text(), "version 0.9.1\n")
+        self.assertEqual(json.loads((self.repo / ".release-please-manifest.json").read_text()),
+                         {SB: "0.9.2", "libs/cua": "0.5.0"})
 
     def test_real_conflict_fails(self):
         self.advance_main({SB: "0.9.1", "libs/cua": "0.6.0"}, "x\n")

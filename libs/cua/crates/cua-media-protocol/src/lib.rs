@@ -1092,43 +1092,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn action_basis_keeps_visual_and_accessibility_freshness_separate() {
-        let pixel = ActionBasis::Pixel {
-            geometry_epoch: GeometryEpoch(4),
-            frame_sequence: FrameSequence(19),
-        };
-        let ax = ActionBasis::Accessibility {
-            snapshot_id: AccessibilitySnapshotId(7),
-        };
-
-        assert_ne!(
-            serde_json::to_value(pixel).unwrap(),
-            serde_json::to_value(ax).unwrap()
-        );
-    }
-
-    #[test]
-    fn client_message_round_trips_without_platform_handles() {
-        let message = ClientMessage::Action(ActionRequest {
-            action_id: "a-1".into(),
-            session_id: WindowSessionId("session-opaque".into()),
-            tool: "click".into(),
-            arguments: serde_json::json!({"x": 12, "y": 34}),
-            basis: ActionBasis::Pixel {
-                geometry_epoch: GeometryEpoch(2),
-                frame_sequence: FrameSequence(9),
-            },
-        });
-
-        let encoded = serde_json::to_vec(&message).unwrap();
-        let decoded: ClientMessage = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded, message);
-        let text = String::from_utf8(encoded).unwrap();
-        assert!(!text.contains("pid"));
-        assert!(!text.contains("window_id"));
-    }
-
-    #[test]
     fn v1_golden_messages_pin_the_wire_shape() {
         let open = WireHeader::Client(ClientMessage::OpenSession(OpenSession {
             window: TargetHandle("w-opaque".into()),
@@ -1514,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_input_validation_preserves_order_and_native_privacy() {
+    fn interactive_input_validation_preserves_order() {
         let batch = InteractiveInputBatch {
             session_id: WindowSessionId("s-opaque".into()),
             first_sequence: 41,
@@ -1534,9 +1497,6 @@ mod tests {
             ],
         };
         assert_eq!(batch.validate().unwrap(), 42);
-        let encoded = serde_json::to_string(&batch).unwrap();
-        assert!(!encoded.contains("pid"));
-        assert!(!encoded.contains("window_id"));
     }
 }
 

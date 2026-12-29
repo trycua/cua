@@ -83,6 +83,21 @@ pub const PHONE_GRPC_METHODS: &[&str] = &[
     "/cua.env.v1.HostThreadService/CallThreadTool",
 ];
 
+/// Unary Cua Live companion control calls a phone may make to a desktop host.
+/// Everything else on `cua.live.v1.*` is refused at the relay; the desktop
+/// enforces owner-only access, the mobile device class and ticket lifetimes.
+pub const LIVE_COMPANION_METHODS: &[&str] = &[
+    "/cua.live.v1.LiveCompanion/CreateTicket",
+    "/cua.live.v1.LiveCompanion/Cancel",
+    "/cua.live.v1.LiveCompanion/EmergencyStop",
+    "/cua.live.v1.LiveCompanion/Status",
+];
+
+/// The Cua Live companion WebSocket path on a desktop host, reached with a
+/// machine-minted `cua.ticket.<v1...>` subprotocol instead of an account
+/// bearer.
+pub const LIVE_COMPANION_WS_PATH: &str = "/live/ws";
+
 /// The calls that touch a desktop shared as a Space. A phone makes them on a
 /// computer that shares its desktop, with a role that may touch it.
 pub const PHONE_CONTROL_GRPC_METHODS: &[&str] = &[
@@ -180,13 +195,13 @@ pub enum PhonePath {
 }
 
 /// Classifies `forwarded` (the path on the machine, with or without a query)
-/// requested with `method`. Only exact gRPC method paths, only POST.
+/// requested with `method`. Only exact allowlisted RPC paths, only POST.
 pub fn classify(method: &http::Method, forwarded: &str) -> PhonePath {
     if *method != http::Method::POST {
         return PhonePath::Refused;
     }
     let path = forwarded.split('?').next().unwrap_or(forwarded);
-    if PHONE_GRPC_METHODS.contains(&path) {
+    if PHONE_GRPC_METHODS.contains(&path) || LIVE_COMPANION_METHODS.contains(&path) {
         PhonePath::Allowed
     } else if PHONE_CONTROL_GRPC_METHODS.contains(&path) {
         PhonePath::Control
@@ -373,6 +388,51 @@ mod tests {
             ),
             PhonePath::Refused
         );
+    }
+
+    #[test]
+    fn a_phone_reaches_the_four_live_companion_rpcs_and_nothing_else() {
+        let post = http::Method::POST;
+        for allowed in [
+            "/cua.live.v1.LiveCompanion/CreateTicket",
+            "/cua.live.v1.LiveCompanion/Cancel",
+            "/cua.live.v1.LiveCompanion/EmergencyStop",
+            "/cua.live.v1.LiveCompanion/Status",
+            "/cua.live.v1.LiveCompanion/Status?x=1",
+        ] {
+            assert_eq!(classify(&post, allowed), PhonePath::Allowed, "{allowed}");
+            assert_eq!(
+                classify(&http::Method::GET, allowed),
+                PhonePath::Refused,
+                "GET {allowed}"
+            );
+            assert_eq!(
+                classify(&http::Method::DELETE, allowed),
+                PhonePath::Refused,
+                "DELETE {allowed}"
+            );
+        }
+        for refused in [
+            "/cua.live.v1.LiveCompanion/Confirm",
+            "/cua.live.v1.LiveCompanion/agent.confirm",
+            "/cua.live.v1.LiveCompanion/Start",
+            "/cua.live.v1.LiveCompanion/StatusX",
+            "/cua.live.v1.LiveCompanion/CreateTicket/",
+            "/cua.live.v1.LiveCompanion/Status/../CreateTicket",
+            "/cua.live.v1.LiveCompanion/%53tatus",
+            "/agent.confirm",
+            "/shell",
+            "/terminal",
+            "/files",
+            LIVE_COMPANION_WS_PATH,
+        ] {
+            assert_eq!(classify(&post, refused), PhonePath::Refused, "{refused}");
+            assert_eq!(
+                classify(&http::Method::GET, refused),
+                PhonePath::Refused,
+                "GET {refused}"
+            );
+        }
     }
 
     #[test]

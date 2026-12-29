@@ -49,7 +49,13 @@ function sources(t: NativeTask, payload: any, harness = 'gtk3'): TaskSources {
 
 test('compose keeps relevant candidates over the cap in element order', () => {
   const group = Array.from({ length: 30 }, (_, n) =>
-    immutableCandidate({ id: `ax:button:b${n}`, description: 'd', tool: 'click', arguments: {}, source: 'ax' })
+    immutableCandidate({
+      id: `ax:button:b${n}`,
+      description: 'd',
+      tool: 'click',
+      arguments: {},
+      source: 'ax',
+    })
   );
   const relevant = new Set(['ax:button:b29', 'ax:button:b27']);
   const rank = (c: { id: string }) => (relevant.has(c.id) ? 0 : 2);
@@ -57,7 +63,10 @@ test('compose keeps relevant candidates over the cap in element order', () => {
   const ids = candidates.map((c) => c.id);
   assert.equal(ids.length, MAX_EXECUTABLE_CANDIDATES + 2);
   assert.equal(stats.dropped, 6);
-  assert.deepEqual(ids.slice(0, 22), Array.from({ length: 22 }, (_, n) => `ax:button:b${n}`));
+  assert.deepEqual(
+    ids.slice(0, 22),
+    Array.from({ length: 22 }, (_, n) => `ax:button:b${n}`)
+  );
   assert.deepEqual(ids.slice(22), ['ax:button:b27', 'ax:button:b29', 'reobserve', 'abstain']);
   const within = compose({ ax: group.slice(0, 24) }, new Set(), undefined, undefined, rank);
   assert.deepEqual(
@@ -85,7 +94,10 @@ test('density fixtures reproduce the golden candidate sets', () => {
           );
           const offered = new Set(plan.candidates.map((c) => c.id));
           const present = TARGETS[kind].filter((id) => offered.has(id));
-          assert.equal(present.length, density === 24 && capOrder === 'depth_first' ? 0 : TARGETS[kind].length);
+          assert.equal(
+            present.length,
+            density === 24 && capOrder === 'depth_first' ? 0 : TARGETS[kind].length
+          );
           validateRequest(nativeChoiceRequest(t, src, plan, []));
         }
       }
@@ -98,24 +110,36 @@ test('expectedNext follows the declared steps', () => {
   const history = [] as ReturnType<NativeTask['historyEntry']>[];
   for (let i = 0; i < 3; i += 1) {
     assert.deepEqual(counter.expectedNext(history), ['ax:button:increment']);
-    history.push(counter.historyEntry(i + 1, 'ax:button:increment', undefined, { outcome: 'done' }));
+    history.push(
+      counter.historyEntry(i + 1, 'ax:button:increment', undefined, { outcome: 'done' })
+    );
   }
   assert.deepEqual(counter.expectedNext(history), []);
   const note = task('save-note');
   assert.deepEqual(note.expectedNext([]), ['ax:text_input:note:set:note']);
   assert.deepEqual(
-    note.expectedNext([note.historyEntry(1, 'ax:text_input:note:set:note', undefined, { outcome: 'done' })]),
+    note.expectedNext([
+      note.historyEntry(1, 'ax:text_input:note:set:note', undefined, { outcome: 'done' }),
+    ]),
     ['ax:button:save-note']
   );
   const size = task('choose-size');
   assert.deepEqual(size.expectedNext([]), ['ax:radio:large', 'ax:checkbox:i-agree']);
-  assert.deepEqual(size.expectedNext([size.historyEntry(1, 'ax:radio:large', 'background_denied')]), [
-    'ax:radio:large',
-    'ax:checkbox:i-agree',
-  ]);
   assert.deepEqual(
-    size.expectedNext([size.historyEntry(1, 'ax:radio:large:foreground', undefined, { outcome: 'done' })]),
+    size.expectedNext([size.historyEntry(1, 'ax:radio:large', 'background_denied')]),
+    ['ax:radio:large', 'ax:checkbox:i-agree']
+  );
+  assert.deepEqual(
+    size.expectedNext([
+      size.historyEntry(1, 'ax:radio:large:foreground', undefined, { outcome: 'done' }),
+    ]),
     ['ax:checkbox:i-agree']
   );
-  assert.throws(() => new NativeTask({ ...nativeTask('gtk3-counter', '/tmp/none.json'), capOrder: 'random' as CapOrder }));
+  assert.throws(
+    () =>
+      new NativeTask({
+        ...nativeTask('gtk3-counter', '/tmp/none.json'),
+        capOrder: 'random' as CapOrder,
+      })
+  );
 });

@@ -47,7 +47,9 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
@@ -63,6 +65,7 @@ jobs:
           python -m venv /tmp/cov
           /tmp/cov/bin/pip install -q "daytona==$(cat tests/compat/daytona/PINNED)"
           (cd tests/compat/daytona/ts && npm ci --no-audit --no-fund -q)
+          /tmp/cov/bin/python tests/compat/daytona/test_surface.py
           /tmp/cov/bin/python tests/compat/daytona/surface.py --check
           /tmp/cov/bin/python tests/compat/daytona/catalogue.py
           /tmp/cov/bin/python tests/compat/daytona/surface.py --markdown /tmp/matrix.md
@@ -91,7 +94,9 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
@@ -105,7 +110,8 @@ jobs:
       - name: Latest SDK surface is covered
         run: |
           python -m venv /tmp/latest
-          /tmp/latest/bin/pip install -q -U daytona
+          # SDK 2.x moved the v0 API this gateway speaks behind the v0-sdk extra.
+          /tmp/latest/bin/pip install -q -U "daytona[v0-sdk]"
           mkdir -p /tmp/tslatest && cp tests/compat/daytona/ts/package.json /tmp/tslatest/
           (cd /tmp/tslatest && npm install --no-audit --no-fund -q @daytonaio/sdk@latest)
           # the surface script reads node_modules next to it

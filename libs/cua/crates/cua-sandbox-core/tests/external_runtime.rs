@@ -132,6 +132,8 @@ fn spec(name: &str, runtime: Option<&str>) -> LocalStartSpec {
         warm: None,
         mounts: vec![],
         forkable: false,
+        keep_files: None,
+        create_id: None,
     }
 }
 
@@ -221,6 +223,35 @@ fn discovery_is_cached_and_sees_a_new_provider_without_a_restart() {
     std::thread::sleep(Duration::from_millis(20));
     std::fs::remove_file(dir.path().join("cua-runtime-other")).unwrap();
     assert_eq!(reg.providers().len(), 1);
+}
+
+/// A provider installed within the file system's timestamp granularity of
+/// the last scan leaves the directory's modification time unchanged; the
+/// next discovery still finds it (#8025).
+#[test]
+fn discovery_sees_a_provider_installed_in_the_same_clock_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = Registry::with_dirs(vec![dir.path().to_path_buf()]);
+    let before = std::fs::metadata(dir.path()).unwrap().modified().unwrap();
+    assert!(reg.providers().is_empty());
+
+    Fixture::install(dir.path(), "acme", manifest("acme"));
+    // What a coarse file system clock does: the install lands in the tick
+    // the scan saw.
+    std::fs::File::open(dir.path())
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(dir.path()).unwrap().modified().unwrap(),
+        before
+    );
+    let names: Vec<String> = reg
+        .providers()
+        .iter()
+        .map(|p| p.name().to_string())
+        .collect();
+    assert_eq!(names, ["acme"]);
 }
 
 #[test]
@@ -635,4 +666,47 @@ async fn calls_route_to_the_provider_that_owns_the_instance() {
         ]
     );
     assert_eq!(inner.calls(), ["start b1", "list", "stop b1"]);
+}
+
+/// Replaces the provider `name` in `dir` by a script that answers `info` as
+/// `manifest` says and runs `body` for every other verb.
+fn script(dir: &Path, name: &str, info: &str, body: &str) {
+    let exe = dir.join(format!("cua-runtime-{name}"));
+    let text = format!(
+        "#!/bin/sh\nif [ \"$1\" = info ]; then\n{info}\nprintf '%s' '{}'\nexit 0\nfi\n{body}\n",
+        manifest(name)
+    );
+    std::fs::write(&exe, text).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A provider whose VM process keeps running with the provider's stdout and
+/// stderr: the answer counts when the provider ends, not when the VM does.
+#[tokio::test]
+async fn a_process_the_provider_leaves_running_does_not_hold_the_call() {
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "acme", ":", "sleep 20 &\nprintf '{}'");
+    let rt = runtime(dir.path(), "acme").with_call_timeout(Duration::from_secs(10));
+    let started = Instant::now();
+    rt.stop("s1").await.expect("the provider answered");
+    assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+#[test]
+fn a_process_info_leaves_running_does_not_hold_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "acme", "sleep 20 &", ":");
+    let reg = Registry::with_dirs(vec![dir.path().to_path_buf()]);
+    let started = Instant::now();
+    assert!(reg.get("acme").is_some());
+    assert!(started.elapsed() < Duration::from_secs(9));
+}
+
+#[tokio::test]
+async fn an_answer_without_end_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "acme", ":", "head -c 200000000 /dev/zero");
+    let rt = runtime(dir.path(), "acme");
+    let e = rt.stop("s1").await.unwrap_err().to_string();
+    assert!(e.contains("too large"), "{e}");
 }

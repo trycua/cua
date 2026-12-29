@@ -30,7 +30,9 @@ pub struct CheckpointRecord {
     pub runtime_type: String,
     /// ISO-8601 creation time.
     pub created_at: String,
-    /// The source's state when it was taken: what every fork starts as.
+    /// What every fork starts with: the source's configuration when it was
+    /// taken, without what belonged to the source alone (its lifetime, its
+    /// ports, its status).
     pub template: LocalState,
     /// Pinned: a fork source to keep. [`Sandboxes::delete_checkpoint`]
     /// refuses it and [`Sandboxes::prune_checkpoints`] leaves it until it
@@ -54,6 +56,82 @@ pub struct CheckpointRecord {
 /// Serializes changes to checkpoint holders within this process (forks of
 /// one checkpoint start and end concurrently).
 static HOLDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// State-file keys a fork takes from its source. Any other key stays with the
+/// source (its lifetime, its create attempt, its stop reason, its host files),
+/// also one this build does not know: a new key is inherited only when it is
+/// added here.
+const INHERITED_KEYS: [&str; 5] = [
+    "services",
+    "ready_probes",
+    // Kept only by a fork without an identity of its own (`Sandboxes::fork`).
+    "env_token",
+    IMAGE_INFO_KEY,
+    crate::state::NETWORK_KEY,
+];
+
+/// What a fork of `source` starts with: its configuration, and nothing that
+/// belongs to that one instance. Every field is named, so a field added to
+/// [`LocalState`] does not compile until it is decided here.
+fn fork_template(source: LocalState) -> LocalState {
+    let LocalState {
+        // Names the source in errors; a fork sets its own.
+        name,
+        runtime_type,
+        image,
+        host: _,
+        api_port: _,
+        exposed_ports,
+        vnc_port: _,
+        qmp_port: _,
+        grpc_port: _,
+        adb_serial: _,
+        sdk_root,
+        disk_path: _,
+        os_type,
+        vnc_display: _,
+        memory_mb,
+        cpu_count,
+        arch,
+        status: _,
+        created_at: _,
+        extra,
+    } = source;
+    LocalState {
+        name,
+        runtime_type,
+        image,
+        host: String::new(),
+        api_port: 0,
+        // Which guest ports to publish; the host ports are the source's.
+        exposed_ports: exposed_ports.map(|p| p.into_keys().map(|guest| (guest, 0)).collect()),
+        vnc_port: None,
+        qmp_port: None,
+        grpc_port: None,
+        adb_serial: None,
+        sdk_root,
+        disk_path: None,
+        os_type,
+        vnc_display: None,
+        memory_mb,
+        cpu_count,
+        arch,
+        status: String::new(),
+        created_at: String::new(),
+        extra: extra
+            .into_iter()
+            .filter(|(k, _)| INHERITED_KEYS.contains(&k.as_str()))
+            .collect(),
+    }
+}
+
+/// Reads a checkpoint record. One an earlier Cua wrote holds the source's
+/// whole state: only what a fork takes from it is read.
+fn read_checkpoint(path: &std::path::Path) -> Option<CheckpointRecord> {
+    let mut rec: CheckpointRecord = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    rec.template = fork_template(rec.template);
+    Some(rec)
+}
 
 /// Directory of the checkpoint records, inside the state directory
 /// (hidden from state listings, which read `*.json` at the top).
@@ -91,8 +169,7 @@ impl Sandboxes {
 
     /// The record of checkpoint `name`.
     pub fn checkpoint_record(&self, name: &str) -> Option<CheckpointRecord> {
-        let p = self.checkpoint_path(name).ok()?;
-        serde_json::from_slice(&std::fs::read(p).ok()?).ok()
+        read_checkpoint(&self.checkpoint_path(name).ok()?)
     }
 
     /// Whether `name` is a checkpoint and no sandbox has that name.
@@ -108,13 +185,14 @@ impl Sandboxes {
         let mut v: Vec<CheckpointRecord> = rd
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+            .filter_map(|e| read_checkpoint(&e.path()))
             .collect();
         v.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         v
     }
 
-    /// The local state of a sandbox that can be checkpointed or forked.
+    /// What a checkpoint or a fork of sandbox `name` starts with
+    /// ([`fork_template`]); `None` when there is no such sandbox.
     fn forkable(&self, name: &str) -> Result<Option<LocalState>> {
         match self.inner.state.load(name) {
             None => Ok(None),
@@ -122,7 +200,9 @@ impl Sandboxes {
                 provider: ProviderKind::Contrib,
                 op: "checkpoints and forks (local sandboxes only)".into(),
             }),
-            Some(SandboxState::Local(l)) if l.runtime_type != "direct" => Ok(Some(l)),
+            Some(SandboxState::Local(l)) if l.runtime_type != "direct" => {
+                Ok(Some(fork_template(l)))
+            }
             Some(s) => Err(Error::Unsupported {
                 provider: provider_of(&s),
                 op: "checkpoints and forks (local sandboxes only)".into(),
@@ -147,7 +227,7 @@ impl Sandboxes {
         pin: bool,
     ) -> Result<CheckpointRecord> {
         let path = self.checkpoint_path(checkpoint)?;
-        let template = self
+        let mut template = self
             .forkable(name)?
             .ok_or_else(|| Error::NotFound(name.into()))?;
         if path.exists() || self.inner.state.load(checkpoint).is_some() {
@@ -156,7 +236,19 @@ impl Sandboxes {
             )));
         }
         let rt = self.local()?;
-        let shared_memory = rt.checkpoint_shared(name, checkpoint).await?;
+        // Its forks start with these settings, even once the source is gone.
+        if let Some(n) = self.network_to_fork(&template, name, false).await? {
+            template
+                .extra
+                .insert(crate::state::NETWORK_KEY.into(), serde_json::to_value(n)?);
+        }
+        let shared = rt.checkpoint_shared(name, checkpoint).await;
+        // Checkpointing a running VM (e.g. Lume) can suspend and restart it
+        // behind new gateway ports, or leave it stopped if the restart fails:
+        // keep the source state file in sync with the engine either way.
+        self.reconcile_after_checkpoint(name, &template.runtime_type)
+            .await;
+        let shared_memory = shared?;
         if pin
             && let Err(e) = rt
                 .pin_checkpoint(&template.runtime_type, checkpoint, true)
@@ -365,6 +457,8 @@ impl Sandboxes {
         // copies of one checkpoint from a new one of the same name by it.
         let rec = CheckpointRecord {
             name: name.to_string(),
+            // The other host may run an earlier Cua.
+            template: fork_template(record.template),
             ..record
         };
         std::fs::create_dir_all(path.parent().unwrap_or(self.inner.state.dir()))?;
@@ -402,10 +496,59 @@ impl Sandboxes {
         Ok(deleted)
     }
 
+    /// The network settings a fork of `source` starts with: those recorded in
+    /// its `template`, else, for a sandbox, those the engine keeps beside it.
+    /// Not for a checkpoint: its source may have changed since, or be gone.
+    /// `None` when the engine copies them to its forks; an error when it does
+    /// not and they are not known.
+    async fn network_to_fork(
+        &self,
+        template: &LocalState,
+        source: &str,
+        from_checkpoint: bool,
+    ) -> Result<Option<cua_vmm::network::NetworkSettings>> {
+        if let Some(n) = template.network_settings()? {
+            return Ok(Some(n));
+        }
+        let rt = self.local()?;
+        let kept = if from_checkpoint {
+            None
+        } else {
+            rt.kept_network(&template.runtime_type, source).await?
+        };
+        if kept.is_none() && !rt.copies_network_to_forks(&template.runtime_type) {
+            return Err(Error::InvalidArgument(if from_checkpoint {
+                format!(
+                    "checkpoint {source} does not say which network settings it was taken with \
+                     (an earlier Cua made it), so it is not forked: the fork could be less \
+                     protected. Take a new checkpoint of {} and fork that",
+                    template.name
+                )
+            } else {
+                format!("the network settings of {source} are not known, so it is not forked")
+            }));
+        }
+        Ok(kept)
+    }
+
     /// Starts `new_name`, a copy of sandbox `source` (running or stopped)
     /// or of checkpoint `source`, and waits for it as its source's create
-    /// did. A sandbox of that name wins over a checkpoint of that name.
+    /// did. A sandbox of that name wins over a checkpoint of that name. The
+    /// fork has its source's network settings; when they cannot be read, or
+    /// are not known and the engine does not copy them, nothing is forked. It
+    /// does not have its source's lifetime: it is kept until it is given one
+    /// ([`Sandboxes::set_local_expiry`]).
     pub async fn fork(&self, source: &str, new_name: &str) -> Result<Sandbox> {
+        self.fork_with(source, new_name, false).await
+    }
+
+    /// [`Sandboxes::fork`] for another account than the source's: the fork
+    /// is a tree of its own, sharing no network with the source's tree.
+    pub async fn fork_apart(&self, source: &str, new_name: &str) -> Result<Sandbox> {
+        self.fork_with(source, new_name, true).await
+    }
+
+    async fn fork_with(&self, source: &str, new_name: &str, apart: bool) -> Result<Sandbox> {
         valid_name(new_name)?;
         if self.inner.state.load(new_name).is_some() || self.local_name_in_use(new_name).await {
             return Err(Error::InvalidArgument(format!(
@@ -423,13 +566,19 @@ impl Sandboxes {
                 }
             },
         };
+        let network = self
+            .network_to_fork(&template, source, from_checkpoint)
+            .await?;
         let rt = self.local()?;
         let started = Instant::now();
         let runtime_type = template.runtime_type.clone();
         // Held before the fork starts, so the checkpoint's last other fork
         // ending meanwhile does not take it away.
         let held = from_checkpoint && self.hold(source, new_name).await?;
-        let made = if from_checkpoint {
+        let made = if apart {
+            let engine = from_checkpoint.then_some(runtime_type.as_str());
+            rt.fork_apart(engine, source, new_name).await
+        } else if from_checkpoint {
             rt.fork_on(&runtime_type, source, new_name).await
         } else {
             rt.fork(source, new_name).await
@@ -480,6 +629,8 @@ impl Sandboxes {
             warm: Some(false),
             mounts: vec![],
             forkable: false,
+            keep_files: None,
+            create_id: None,
             name: new_name.to_string(),
             image: template
                 .image
@@ -504,12 +655,17 @@ impl Sandboxes {
             container_runtime: None,
             kind: None,
             runtime: None,
-            restrict_network: false,
+            restrict_network: network
+                .as_ref()
+                .is_some_and(|n| n.preset == cua_vmm::network::NetworkPreset::None),
             // A fork restores the source's memory: headless or not as it was.
             headless: false,
             spacesd: None,
-            egress: Default::default(),
-            network: None,
+            egress: network
+                .as_ref()
+                .map(|n| n.custom.split_domains().0)
+                .unwrap_or_default(),
+            network: network.clone(),
             tree: None,
             gpu: None,
             probes: probes
@@ -538,29 +694,55 @@ impl Sandboxes {
             }
         };
         let ep = &inst.endpoints;
-        let mut l = template;
-        l.name = new_name.to_string();
-        l.runtime_type = inst.backend.clone();
-        l.host = ep.host.clone();
-        l.api_port = ep
-            .ports
-            .get(&ENV_PORT)
-            .copied()
-            .or_else(|| ep.ports.values().next().copied())
-            .unwrap_or(ENV_PORT);
-        l.exposed_ports = Some(ep.ports.iter().map(|(g, h)| (g.to_string(), *h)).collect());
-        l.status = "running".into();
-        l.created_at = python_utc_now();
-        l.extra.remove("env_token");
+        let mut extra = template.extra;
+        // A fork is another sandbox: never its source's instance id.
+        extra.insert(
+            crate::state::INSTANCE_ID_KEY.into(),
+            Value::String(crate::state::new_instance_id()),
+        );
+        extra.remove("env_token");
         if let Some(t) = &token {
-            l.extra.insert("env_token".into(), Value::String(t.clone()));
+            extra.insert("env_token".into(), Value::String(t.clone()));
         }
-        l.extra
-            .insert("forked_from".into(), Value::String(source.to_string()));
-        if let Some(c) = &ep.container_id {
-            l.extra
-                .insert("container_id".into(), Value::String(c.clone()));
+        if let Some(n) = &network {
+            extra.insert(crate::state::NETWORK_KEY.into(), serde_json::to_value(n)?);
         }
+        extra.insert("forked_from".into(), Value::String(source.to_string()));
+        // A fork is a new machine: give it its own identity on first connect
+        // (unless the runtime already initialized it, in which case `spacesd`
+        // sees `caps.initialized == true` and clears the flag).
+        extra.insert(
+            crate::state::NEEDS_NEW_MACHINE_KEY.into(),
+            Value::Bool(true),
+        );
+        for (key, own) in [
+            ("container_id", &ep.container_id),
+            ("serial_log", &ep.serial_log),
+            ("bulk", &ep.bulk),
+        ] {
+            if let Some(v) = own {
+                extra.insert(key.into(), Value::String(v.clone()));
+            }
+        }
+        let l = LocalState {
+            name: new_name.to_string(),
+            runtime_type: inst.backend.clone(),
+            host: ep.host.clone(),
+            api_port: ep
+                .ports
+                .get(&ENV_PORT)
+                .copied()
+                .or_else(|| ep.ports.values().next().copied())
+                .unwrap_or(ENV_PORT),
+            exposed_ports: Some(ep.ports.iter().map(|(g, h)| (g.to_string(), *h)).collect()),
+            vnc_port: endpoint_port(&ep.vnc),
+            qmp_port: endpoint_port(&ep.qmp),
+            status: "running".into(),
+            created_at: python_utc_now(),
+            extra,
+            // Configuration only: see `fork_template`.
+            ..template
+        };
         self.inner.state.save(&SandboxState::Local(l))?;
         let t_start = started.elapsed();
         let ready = async {
@@ -645,7 +827,10 @@ impl Sandbox {
                         })
                         .await;
                     match init {
-                        Ok(_) => return Ok(()),
+                        Ok(_) => {
+                            self.mark_machine_initialized()?;
+                            return Ok(());
+                        }
                         // The driver has not applied the delivered token
                         // yet; a wrong one never heals, past the grace.
                         Err(
@@ -698,6 +883,76 @@ impl Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_template_keeps_configuration_and_nothing_of_the_instance() {
+        let kept = serde_json::json!({
+            "name": "src",
+            "runtime_type": "qemu",
+            "image": {"registry": "img"},
+            "sdk_root": "/sdk",
+            "os_type": "linux",
+            "memory_mb": 4096,
+            "cpu_count": 4,
+            "arch": "arm64",
+            "services": {"env": 3211},
+            "ready_probes": [{"tcp": 3211}],
+            "env_token": "t",
+            "image_info": {"digest": "sha256:abc"},
+            // Unreadable settings stay as they are, for the fork to refuse.
+            "network_settings": {"preset": "sealed"},
+        });
+        let mut full = kept.clone();
+        for (k, v) in serde_json::json!({
+            "host": "192.0.2.1",
+            "api_port": 40001,
+            "exposed_ports": {"3211": 40001},
+            "vnc_port": 40002,
+            "qmp_port": 40003,
+            "grpc_port": 40004,
+            "adb_serial": "emulator-5554",
+            "disk_path": "/disk",
+            "vnc_display": 7,
+            "status": "stopped",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "expires_at_unix": 1,
+            "on_expire": "delete",
+            "create_id": "c",
+            "stop_reason": "crash",
+            "forked_from": "older",
+            "container_id": "cid",
+            "serial_log": "/log",
+            "bulk": "/bulk",
+            "a_key_of_a_later_build": 1,
+        })
+        .as_object()
+        .unwrap()
+        {
+            full[k] = v.clone();
+        }
+        let mut want = kept;
+        for (k, v) in serde_json::json!({
+            "host": "",
+            "api_port": 0,
+            "exposed_ports": {"3211": 0},
+            "vnc_port": null,
+            "qmp_port": null,
+            "grpc_port": null,
+            "adb_serial": null,
+            "disk_path": null,
+            "vnc_display": null,
+            "status": "",
+            "created_at": "",
+        })
+        .as_object()
+        .unwrap()
+        {
+            want[k] = v.clone();
+        }
+        let t = fork_template(serde_json::from_value(full).unwrap());
+        assert_eq!(serde_json::to_value(&t).unwrap(), want);
+        assert_eq!(fork_template(t.clone()), t);
+    }
 
     #[test]
     fn checkpoint_names_are_validated() {

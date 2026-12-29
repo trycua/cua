@@ -36,6 +36,8 @@ mod blobs;
 mod db;
 mod errors;
 #[cfg(test)]
+mod ownership_tests;
+#[cfg(test)]
 mod props;
 mod router;
 mod snapshots;
@@ -138,6 +140,9 @@ impl Default for ModalConfig {
     }
 }
 
+/// Held while the thing it stands for is being started.
+pub type Turn = Arc<Mutex<()>>;
+
 /// A raw tunnel: the loopback address and the task accepting on it.
 pub type RawTunnel = (String, tokio::task::JoinHandle<()>);
 
@@ -160,6 +165,9 @@ pub struct Live {
     pub builds: Mutex<HashMap<String, image::BuildFuture>>,
     /// Image build logs, by image id.
     pub build_logs: Mutex<HashMap<String, Arc<image::BuildLog>>>,
+    /// Execs being started, by `(task id, exec id)`: a retry waits for the
+    /// first attempt instead of starting the command again.
+    pub exec_starts: Mutex<HashMap<(String, String), Turn>>,
     /// Open raw tunnels by `(sandbox id, port)`: the loopback address.
     pub raw_tunnels: Mutex<HashMap<(String, u16), RawTunnel>>,
     /// Volume mounts being synced with the host, by sandbox id or task id.
@@ -267,8 +275,10 @@ impl Modal {
                 .filter_map(|s| s.cua_name.clone())
                 .collect()
         });
+        let mut starting = false;
         if let Ok(f) = self.fns.lock() {
             for q in f.queues.values() {
+                starting |= q.starting > 0;
                 for c in q.containers.values() {
                     if let Some((_, name)) = &c.space {
                         set.insert(name.clone());
@@ -276,11 +286,15 @@ impl Modal {
                 }
             }
         }
-        if !self.live.builds.lock().await.is_empty() {
+        // A container being started has no record yet; it may first build the
+        // layer with the runtime.
+        if starting || !self.live.builds.lock().await.is_empty() {
             set.extend(
                 owned
                     .iter()
-                    .filter(|n| n.starts_with("modal-build-"))
+                    .filter(|n| {
+                        n.starts_with("modal-build-") || (starting && n.starts_with("modal-fn-"))
+                    })
                     .cloned(),
             );
         }
@@ -367,6 +381,15 @@ impl Modal {
             .await
             .insert(rec.id.clone(), c.clone());
         Ok(c)
+    }
+
+    /// A URL that lets its holder `method` blob `id` of the key with id `key`.
+    fn blob_url(&self, key: &str, id: &str, method: &http::Method, max: u64) -> String {
+        format!(
+            "{}{}",
+            self.cfg.api_url,
+            blobs::signed_path(&self.signer, key, id, method, max)
+        )
     }
 
     /// The axum router: both gRPC services and the blob endpoints, behind
@@ -593,10 +616,15 @@ impl Ports {
         })
     }
 
-    /// The claims of a valid connect token in the request head for this
+    /// The claims of a valid connect token in the request for this
     /// sandbox and port.
-    fn connect_claims(&self, id: &str, port: u16, head: &[u8]) -> Option<serde_json::Value> {
-        let auth = crate::host::header_value(head, "authorization")?;
+    fn connect_claims(
+        &self,
+        id: &str,
+        port: u16,
+        headers: &http::HeaderMap,
+    ) -> Option<serde_json::Value> {
+        let auth = headers.get("authorization")?.to_str().ok()?;
         let token = auth.strip_prefix("Bearer ")?;
         let claims = self.0.signer.verify(token, "conn").ok()?;
         (claims["sub"].as_str()?.eq_ignore_ascii_case(id)
@@ -607,22 +635,18 @@ impl Ports {
 
 #[async_trait::async_trait]
 impl crate::host::PortResolver for Ports {
-    async fn traffic_token(&self, _id: &str) -> Option<(String, String)> {
-        None
-    }
-
     /// A declared encrypted port is a public tunnel; any other port is
     /// reachable only with a connect token (`Sandbox.create_connect_token`).
-    async fn traffic_token_for(&self, id: &str, port: u16) -> Option<(String, String)> {
+    async fn traffic_token(&self, id: &str, port: u16) -> Option<(String, String)> {
         if self.public_tunnel(id, port) {
             return None;
         }
-        // Never matches: the token is checked by `alternative_credential_for`.
+        // Never matches: the token is checked by `alternative_credential`.
         Some(("authorization".into(), ids::new_id("deny")))
     }
 
-    async fn alternative_credential_for(&self, id: &str, port: u16, head: &[u8]) -> bool {
-        self.connect_claims(id, port, head).is_some()
+    async fn alternative_credential(&self, id: &str, port: u16, headers: &http::HeaderMap) -> bool {
+        self.connect_claims(id, port, headers).is_some()
     }
 
     fn unauthorized_status(&self) -> http::StatusCode {
@@ -647,48 +671,26 @@ impl crate::host::PortResolver for Ports {
         })
     }
 
-    /// Adds Modal's verified-metadata header for a connect token, takes the
-    /// token out of the request, and ends the connection after the
-    /// response so the next request is authorized again.
-    async fn rewrite_head(&self, id: &str, port: u16, head: bytes::Bytes) -> bytes::Bytes {
-        let Some(claims) = self.connect_claims(id, port, &head) else {
-            return head;
-        };
-        let text = String::from_utf8_lossy(&head).into_owned();
-        let upgrade = crate::host::header_value(&head, "upgrade").is_some();
-        let mut lines: Vec<&str> = text.split("\r\n").collect();
-        // The blank line ends the head.
-        let end = lines
-            .iter()
-            .position(|l| l.is_empty())
-            .unwrap_or(lines.len());
-        let mut out: Vec<String> = Vec::new();
-        for (i, l) in lines.drain(..end).enumerate() {
-            let name = l
-                .split_once(':')
-                .map(|(k, _)| k.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            let drop = i > 0
-                && (name == "authorization"
-                    || name == "x-verified-user-data"
-                    || (!upgrade && name == "connection"));
-            if !drop {
-                out.push(l.to_string());
-            }
+    /// Takes connect tokens and API tokens out of the request, and adds
+    /// Modal's verified-metadata header for a connect token (only the gateway
+    /// may set it).
+    async fn guest_headers(&self, id: &str, port: u16, headers: &mut http::HeaderMap) {
+        let claims = self.connect_claims(id, port, headers);
+        headers.remove("x-verified-user-data");
+        let keys = self.0.keys.read().await;
+        for name in ["authorization", "x-modal-token-secret"] {
+            crate::host::drop_secret(headers, name, |t| {
+                keys.find(t).is_some() || self.0.signer.verify(t, "conn").is_ok()
+            });
         }
-        if let Some(meta) = claims["meta"].as_str().filter(|m| !m.is_empty()) {
-            out.push(format!("X-Verified-User-Data: {meta}"));
+        if let Some(meta) = claims
+            .as_ref()
+            .and_then(|c| c["meta"].as_str())
+            .filter(|m| !m.is_empty())
+            && let Ok(v) = http::HeaderValue::from_bytes(meta.as_bytes())
+        {
+            headers.insert("x-verified-user-data", v);
         }
-        if !upgrade {
-            out.push("Connection: close".into());
-        }
-        let mut s = out.join("\r\n");
-        s.push_str("\r\n\r\n");
-        // Anything after the head (the start of a body) is kept.
-        let body_at = text.find("\r\n\r\n").map(|i| i + 4).unwrap_or(text.len());
-        let mut v = s.into_bytes();
-        v.extend_from_slice(&head[body_at.min(head.len())..]);
-        bytes::Bytes::from(v)
     }
 
     async fn resolve(&self, id: &str, port: u16) -> Result<String, (http::StatusCode, String)> {
@@ -747,13 +749,20 @@ impl Modal {
                     Ok(crate::backend::Liveness::Gone)
                 ),
             };
-            if gone {
+            // One that was still being made has nobody left to finish it.
+            let half_made = rec.state == sandbox::SbState::Scheduling;
+            if gone || half_made {
+                let why = if half_made {
+                    "the gateway restarted while the sandbox was being made"
+                } else {
+                    "the gateway restarted and the sandbox's Space was gone"
+                };
                 self.finish(
                     &rec.id,
                     sandbox::ResultRec {
                         status: sandbox::status::TERMINATED,
                         exitcode: 0,
-                        exception: "the gateway restarted and the sandbox's Space was gone".into(),
+                        exception: why.into(),
                     },
                 )
                 .await;
@@ -790,6 +799,7 @@ impl Modal {
                     a.stopped = true;
                 }
             });
+            self.fn_changed();
             let sbs: Vec<String> = self.db.read(|d| {
                 d.sandboxes
                     .values()
@@ -830,6 +840,8 @@ impl Modal {
                 .retain(|_, x| !x.ephemeral || now - x.heartbeat_at <= self.cfg.heartbeat_grace_s);
         });
         self.expire_images().await;
+        self.drop_old_calls(now);
+        self.blobs.sweep();
     }
 }
 
@@ -948,6 +960,40 @@ mod tests {
             set.contains("modal-build-im-1"),
             "a build in flight claims its Space"
         );
+    }
+
+    /// The guest never gets a connect token or an API token, and only the
+    /// gateway names the verified user.
+    #[tokio::test]
+    async fn guests_get_no_credentials_of_the_gateway() {
+        use crate::host::PortResolver;
+        let (m, _dir) = Modal::for_tests(Arc::new(MockBackend::new())).unwrap();
+        let ports = Ports(m.clone());
+        let token = m.signer.mint_with(
+            "conn",
+            "sb-1",
+            60,
+            serde_json::json!({"port": 8080, "meta": "{\"u\":1}"}),
+        );
+        let headers = |auth: &str| {
+            let mut h = http::HeaderMap::new();
+            h.insert("authorization", auth.parse().unwrap());
+            h.insert("x-verified-user-data", "claimed".parse().unwrap());
+            h.insert("x-modal-token-secret", "modal_test".parse().unwrap());
+            h
+        };
+        let mut h = headers(&format!("Bearer {token}"));
+        assert!(ports.alternative_credential("sb-1", 8080, &h).await);
+        assert!(!ports.alternative_credential("sb-1", 9090, &h).await);
+        assert!(!ports.alternative_credential("sb-2", 8080, &h).await);
+        ports.guest_headers("sb-1", 8080, &mut h).await;
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert_eq!(h["x-verified-user-data"], "{\"u\":1}");
+        // On a public tunnel the application's own header passes.
+        let mut h = headers("Bearer app");
+        ports.guest_headers("sb-1", 8080, &mut h).await;
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert_eq!(h["authorization"], "Bearer app");
     }
 
     /// Calls every RPC with an empty request; the ones the gateway serves

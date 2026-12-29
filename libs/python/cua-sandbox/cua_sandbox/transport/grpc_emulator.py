@@ -1,10 +1,12 @@
 """GRPCEmulatorTransport — screenshots and input via the Android emulator's gRPC service.
 
-The emulator exposes an EmulatorController gRPC service on console_port+3000
-(default 8554 for an emulator on console port 5554). This bypasses ADB entirely,
+The emulator exposes an EmulatorController gRPC service on a loopback port, by
+default console_port+3000 (8554 for an emulator on console port 5554). This bypasses ADB entirely,
 reducing screenshot latency from ~500ms to ~20ms.
 
-Launch the emulator with -grpc <port> or rely on the default console_port+3000.
+Every call carries the bearer token the emulator generated at launch. Without
+an explicit token, connect() reads it from the emulator's discovery file, and it
+refuses to connect when there is none.
 
 Uses the synchronous grpc channel (not grpc.aio) so the stub is safe to call
 from any event loop via run_in_executor — avoids the "Future attached to a
@@ -20,7 +22,7 @@ import shutil
 import subprocess
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional
 
 import grpc
 
@@ -28,6 +30,7 @@ import grpc
 from google.protobuf import empty_pb2  # noqa: F401 isort: skip
 
 # isort: split
+from cua_sandbox._emulator_discovery import find_endpoint
 from cua_sandbox.transport._grpc_emulator import emulator_controller_pb2 as pb2
 from cua_sandbox.transport._grpc_emulator import (
     emulator_controller_pb2_grpc as pb2_grpc,
@@ -50,6 +53,56 @@ def _find_adb(sdk_root: Optional[str] = None) -> str:
     raise FileNotFoundError("adb not found. Install the Android SDK or set ANDROID_HOME.")
 
 
+#: Seconds an RPC to the emulator, or an ``adb forward``, may take.
+_RPC_TIMEOUT = 30.0
+_ADB_TIMEOUT = 15.0
+
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
+
+
+class _CallDetails(NamedTuple):
+    method: str
+    timeout: Optional[float]
+    metadata: Any
+    credentials: Any
+    wait_for_ready: Any
+    compression: Any
+
+
+class _CallDetailsWithToken(_CallDetails, grpc.ClientCallDetails):
+    pass
+
+
+class _BearerTokenInterceptor(
+    grpc.UnaryUnaryClientInterceptor,
+    grpc.UnaryStreamClientInterceptor,
+    grpc.StreamUnaryClientInterceptor,
+    grpc.StreamStreamClientInterceptor,
+):
+    """Adds ``authorization: Bearer <token>`` to every RPC on a channel."""
+
+    def __init__(self, token: str):
+        self._header = ("authorization", f"Bearer {token}")
+
+    def _intercept(self, continuation, details, request):
+        return continuation(
+            _CallDetailsWithToken(
+                details.method,
+                details.timeout,
+                [*(details.metadata or ()), self._header],
+                details.credentials,
+                getattr(details, "wait_for_ready", None),
+                getattr(details, "compression", None),
+            ),
+            request,
+        )
+
+    intercept_unary_unary = _intercept
+    intercept_unary_stream = _intercept
+    intercept_stream_unary = _intercept
+    intercept_stream_stream = _intercept
+
+
 class GRPCEmulatorTransport(Transport):
     """Transport backed by the Android emulator's gRPC EmulatorController service.
 
@@ -64,27 +117,55 @@ class GRPCEmulatorTransport(Transport):
         grpc_port: int = 8554,
         serial: str = "emulator-5554",
         sdk_root: Optional[str] = None,
+        token: Optional[str] = None,
     ):
         self._host = host
         self._grpc_port = grpc_port
         self._serial = serial
         self._sdk_root = sdk_root
+        self._token = token
         self._adb: Optional[str] = None
         self._channel: Optional[grpc.Channel] = None
         self._stub: Optional[pb2_grpc.EmulatorControllerStub] = None
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
+    def _resolve_token(self) -> str:
+        """The emulator's access token; raises rather than connect without one."""
+        if self._token:
+            return self._token
+        console_port = self._serial.removeprefix("emulator-")
+        endpoint = find_endpoint(int(console_port)) if console_port.isdigit() else None
+        if endpoint is None:
+            raise RuntimeError(
+                f"No gRPC access token found for {self._serial}: refusing to connect to the "
+                "emulator without authentication. Is it running, and was it started by this user?"
+            )
+        if endpoint.grpc_port != self._grpc_port:
+            raise RuntimeError(
+                f"{self._serial} serves gRPC on port {endpoint.grpc_port}, not "
+                f"{self._grpc_port}: refusing to send its token to another port"
+            )
+        return endpoint.token
+
     async def connect(self) -> None:
+        if self._host not in _LOOPBACK_HOSTS:
+            raise ValueError(
+                f"Emulator gRPC is unencrypted and only allowed over loopback, not {self._host!r}"
+            )
+        token = self._resolve_token()
         self._adb = _find_adb(self._sdk_root)
+        host = "[::1]" if self._host == "::1" else self._host
         self._channel = grpc.insecure_channel(
-            f"{self._host}:{self._grpc_port}",
+            f"{host}:{self._grpc_port}",
             options=[
                 ("grpc.max_receive_message_length", 32 * 1024 * 1024),
                 ("grpc.max_send_message_length", 32 * 1024 * 1024),
             ],
         )
-        self._stub = pb2_grpc.EmulatorControllerStub(self._channel)
+        self._stub = pb2_grpc.EmulatorControllerStub(
+            grpc.intercept_channel(self._channel, _BearerTokenInterceptor(token))
+        )
 
     async def disconnect(self) -> None:
         if self._channel:
@@ -94,10 +175,12 @@ class GRPCEmulatorTransport(Transport):
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
-    async def _rpc(self, fn, *args, **kwargs):
-        """Run a synchronous gRPC call in the thread executor."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, functools.partial(fn, *args, **kwargs))
+    async def _rpc(self, fn, request):
+        """Run a synchronous gRPC call in the thread executor.
+
+        Without a deadline a hung emulator would block the thread, and the caller, forever.
+        """
+        return await asyncio.to_thread(fn, request, timeout=_RPC_TIMEOUT)
 
     async def _send_touch(self, event: pb2.TouchEvent) -> None:
         await self._rpc(self._stub.sendTouch, event)
@@ -267,6 +350,7 @@ class GRPCEmulatorTransport(Transport):
                 subprocess.run,
                 [self._adb, "-s", self._serial, "forward", "tcp:0", target],
                 capture_output=True,
+                timeout=_ADB_TIMEOUT,
                 check=False,
             ),
         )
@@ -283,6 +367,7 @@ class GRPCEmulatorTransport(Transport):
                 subprocess.run,
                 [self._adb, "-s", self._serial, "forward", "--remove", f"tcp:{info.port}"],
                 capture_output=True,
+                timeout=_ADB_TIMEOUT,
                 check=False,
             ),
         )

@@ -10,6 +10,7 @@ of them, and the producer checks the claim against a real build.
 
 import hashlib
 import importlib.util
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -141,9 +142,21 @@ def test_the_files_outside_the_hashed_tree_are_derived_from_the_code(extra):
 def test_nothing_inside_libs_cua_is_left_out_unless_the_build_reads_it(extra):
     # The skills (embedded by cua-agent-setup) and the proto directory (the
     # contract the build compiles) hold Markdown the hash would otherwise drop,
-    # and so do the bench files cua-cli embeds.
+    # and so do the bench files cua-cli embeds. Fixtures read only by out-of-line
+    # test modules (`#[cfg(test)] mod ...` / `#[cfg(all(test, ...))] mod ...`)
+    # stay out of the slice key.
     inside = [p for p in extra if p.startswith("libs/cua/")]
-    assert inside == ["libs/cua/bench", "libs/cua/proto", "libs/cua/skills"]
+    assert inside == [
+        "libs/cua/bench",
+        "libs/cua/proto",
+        "libs/cua/skills",
+    ]
+    for test_fixture in (
+        "libs/cua/crates/cua-cli/tests/fixtures/upgrade/0.7.0/cli-tree.txt",
+        "libs/cua/crates/cua-cli/tests/fixtures/upgrade/0.7.0/mcp-tools.txt",
+        "libs/cua/crates/cua-spaces-ext/tests/fixtures/guest_home.rs",
+    ):
+        assert test_fixture not in extra
 
 
 # ------------------------------------------------------------------ the key
@@ -184,6 +197,44 @@ def test_what_the_build_does_not_read_does_not_change_the_key(lines):
     assert any(p.startswith("libs/cua/skills/") and p.endswith(".md") for p in paths)
     # Order and duplicates do not matter.
     assert key_of(list(reversed(lines)) + lines[:3]) == key_of(lines)
+
+
+@needs_toml
+def test_ext_integration_tests_are_separate_but_the_daemon_ships(lines):
+    ext = "libs/cua/crates/cua-spaces-ext"
+    paths = {line.split("\t", 1)[1] for line in lines}
+    assert not any(p.startswith(f"{ext}/tests/") for p in paths)
+    for path in (f"{ext}/src/daemon/site_login.rs", f"{ext}/Cargo.toml",
+                 "libs/cua/crates/cua-spaces-ffi/src/lib.rs"):
+        assert key_of(with_changed_blob(lines, path)) != key_of(lines)
+    for event in ("pull_request", "push"):
+        patterns = MACOS[True][event]["paths"]
+        assert patterns.index(f"{ext}/**") < patterns.index(f"!{ext}/tests/**")
+        assert not any(p.startswith("!") and glob_matches(p[1:], f"{ext}/src/daemon/site_login.rs")
+                       for p in patterns)
+
+
+def test_library_reads_of_integration_fixtures_still_count(tmp_path, monkeypatch):
+    crate = tmp_path / "libs/cua/crates/example"
+    (crate / "src").mkdir(parents=True)
+    (crate / "src/lib.rs").write_text('const FIXTURE: &str = include_str!("../tests/fixture");')
+    monkeypatch.setattr(inputs, "closure", lambda root: {"example": crate})
+    assert inputs.extra_inputs(tmp_path) == ["libs/cua/crates/example/tests/fixture"]
+
+
+@pytest.mark.parametrize("mode", ["read", "seed", "none"])
+def test_only_the_producer_forces_recompilation(tmp_path, mode):
+    build = next(s for s in ACTION["runs"]["steps"] if s.get("name") == "Build the slice")
+    assert build["env"]["COMPILE_CACHE"] == "${{ inputs.compile-cache }}"
+    # Exercise the real build script. Even an empty SCCACHE_RECACHE forces a miss.
+    cargo = tmp_path / "cargo"
+    cargo.write_text('#!/bin/sh\necho "${SCCACHE_RECACHE-unset} $*"\n')
+    cargo.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "SCCACHE_RECACHE": "",
+           "COMPILE_CACHE": mode, "TRIPLE": "aarch64-apple-darwin"}
+    cmd = subprocess.check_output(["bash", "-euc", build["run"]], env=env, text=True).split()
+    assert cmd[0] == ("1" if mode == "seed" else "unset")
+    assert cmd[1:8] == ["build", "--locked", "--release", "-p", "cua-spaces-ffi", "-p", "cua-spaces-cli"]
 
 
 def test_the_action_keys_the_cache_on_the_script():
@@ -296,8 +347,10 @@ def test_dep_info_with_escaped_spaces_and_empty_rules():
 def reads_of(tmp_path, files, name="crate"):
     crate = tmp_path / name
     (crate / "src").mkdir(parents=True, exist_ok=True)
-    for name, text in files.items():
-        (crate / name).write_text(text)
+    for rel, text in files.items():
+        target = crate / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
     return {str(p.relative_to(tmp_path)) for p in inputs.source_reads(crate)}
 
 
@@ -369,4 +422,110 @@ def test_a_build_script_reads_every_dot_dot_literal_and_path_attributes(tmp_path
         "skills",
         ".git/HEAD",
         "crate/shared/mod.rs",
+    }
+
+
+def test_compound_cfg_predicates_that_require_test_are_skipped(tmp_path):
+    src = (
+        '#[cfg(all(test, unix))]\nconst A: &str = include_str!("../../a.json");\n'
+        '#[cfg(any(all(test, unix), all(test, windows)))]\nconst B: &str = include_str!("../../b.json");\n'
+        '#[cfg(all(\n    feature = "x",\n    test, // trailing comment\n))]\n'
+        'const C: &str = include_str!("../../c.json");\n'
+        '#[cfg(all(not(test), unix))]\nconst D: &str = include_str!("../../d.json");\n'
+        '#[cfg(feature = "test")]\nconst E: &str = include_str!("../../e.json");\n'
+        '#[cfg(any(test, feature = "x"))]\nconst F: &str = include_str!("../../f.json");\n'
+    )
+    assert reads_of(tmp_path, {"src/lib.rs": src}) == {"d.json", "e.json", "f.json"}
+    assert (
+        reads_of(
+            tmp_path,
+            {"src/lib.rs": '#![cfg(all(test, unix))]\nconst G: &str = include_str!("../../g.json");\n'},
+            name="inner_all",
+        )
+        == set()
+    )
+
+
+def test_out_of_line_test_modules_and_their_submodules_are_skipped(tmp_path):
+    files = {
+        "src/lib.rs": (
+            "mod persistent;\n"
+            "#[cfg(test)]\nmod upgrade_tests;\n"
+            '#[path = "reversed_tests.rs"]\n#[cfg(test)]\nmod reversed;\n'
+        ),
+        "src/persistent/mod.rs": "mod sleep;\n",
+        "src/persistent/sleep.rs": (
+            "#[cfg(all(test, unix))]\n"
+            '#[path = "sleep_tests.rs"]\n'
+            "mod space_tests;\n"
+        ),
+        "src/persistent/sleep_tests.rs": (
+            '#[path = "../../tests/fixtures/guest_home.rs"]\nmod guest_home;\n'
+        ),
+        "src/upgrade_tests.rs": (
+            'mod nested;\nconst TREE: &str = include_str!("../tests/fixtures/tree.txt");\n'
+        ),
+        "src/upgrade_tests/nested.rs": (
+            'const NESTED: &str = include_str!("../../tests/fixtures/nested.txt");\n'
+        ),
+        "src/reversed_tests.rs": (
+            'const REV: &str = include_str!("../tests/fixtures/reversed.txt");\n'
+        ),
+    }
+    assert reads_of(tmp_path, files) == set()
+
+
+def test_out_of_line_module_shared_with_shipping_code_or_unreferenced_still_counts(tmp_path):
+    files = {
+        "Cargo.toml": '[[bin]]\nname = "tool"\npath = "src/tool.rs"\n',
+        "src/lib.rs": (
+            "#[cfg(test)]\nmod shared;\n"
+            "#[cfg(not(test))]\n#[path = \"shared.rs\"]\nmod shared_live;\n"
+            "#[cfg(test)]\n#[path = \"tool.rs\"]\nmod tool_tests;\n"
+            "#[cfg(any(test, feature = \"testing\"))]\nmod dual;\n"
+            "#[cfg(test)]\nmod via_cfg_attr;\n"
+            "#[cfg_attr(unix, path = \"via_cfg_attr.rs\")]\nmod os;\n"
+            "mod sleep;\n"
+        ),
+        # `mod helper;` inside non-root `src/sleep.rs` refers to `src/sleep/helper.rs`, not `src/helper.rs`.
+        "src/sleep.rs": "#[cfg(test)]\nmod helper;\n",
+        "src/sleep/helper.rs": 'const T: &str = include_str!("../../tests/skip.txt");\n',
+        "src/helper.rs": 'const H: &str = include_str!("../tests/keep_helper.txt");\n',
+        "src/shared.rs": 'const S: &str = include_str!("../tests/keep_shared.txt");\n',
+        "src/tool.rs": 'const B: &str = include_str!("../tests/keep_bin.txt");\n',
+        "src/dual.rs": 'const D: &str = include_str!("../tests/keep_dual.txt");\n',
+        "src/via_cfg_attr.rs": 'const C: &str = include_str!("../tests/keep_cfg_attr.txt");\n',
+        # Unreferenced file (for example emitted by a macro) is kept conservatively.
+        "src/orphan.rs": 'const O: &str = include_str!("../tests/keep_orphan.txt");\n',
+    }
+    assert reads_of(tmp_path, files) == {
+        "crate/src/shared.rs",
+        "crate/tests/keep_helper.txt",
+        "crate/tests/keep_shared.txt",
+        "crate/tests/keep_bin.txt",
+        "crate/tests/keep_dual.txt",
+        "crate/tests/keep_cfg_attr.txt",
+        "crate/tests/keep_orphan.txt",
+    }
+
+
+def test_inline_mod_and_include_edges(tmp_path):
+    files = {
+        "src/lib.rs": (
+            "#[cfg(test)]\nmod tests {\n    mod helper;\n}\n"
+            "#[cfg(test)]\nmod included;\n"
+            'const _: () = { include!("included.rs"); };\n'
+            "macro_rules! m { () => { #[cfg(test)] mod in_macro; }; }\n"
+            "mod inner {\n    #![cfg(test)]\n    const IGNORED_IF_SUPPORTED: &str = \"\";\n}\n"
+            'const KEEP: &str = include_str!("../tests/keep_outer.txt");\n'
+        ),
+        "src/tests/helper.rs": 'const T: &str = include_str!("../../tests/skip_inline.txt");\n',
+        "src/included.rs": 'const I: &str = include_str!("../tests/keep_included.txt");\n',
+        "src/in_macro.rs": 'const M: &str = include_str!("../tests/keep_macro.txt");\n',
+    }
+    assert reads_of(tmp_path, files) == {
+        "crate/src/included.rs",
+        "crate/tests/keep_included.txt",
+        "crate/tests/keep_macro.txt",
+        "crate/tests/keep_outer.txt",
     }

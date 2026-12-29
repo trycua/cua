@@ -61,8 +61,9 @@ public protocol SpacesBackend: AnyObject, Sendable {
     /// `gpu_support`), for the New Space wizard; `nil` when unknown.
     func gpuChoices() async -> [AppGpuChoice]?
     /// Your machines that provide Spaces (the SDK's `Spaces.hosts()`), for
-    /// the New Space wizard's Run on menu; none when they cannot be read.
-    func hosts() async -> [AppSpaceHost]
+    /// the New Space wizard's Run on menu. Throws when they cannot be read
+    /// or the lookup times out.
+    func hosts() async throws -> [AppSpaceHost]
     /// The hostname a reachable Space's cua-spacesd reported at the last
     /// `rows()` probe (a relay machine's, to match its enrolled device).
     func reportedHostname(id: String) -> String?
@@ -467,7 +468,7 @@ public extension SpacesBackend {
     func usage(id: String) async -> AppSpaceUsage? { nil }
     func resources(visible: Bool) async -> CuaSDK.ResourcesSnapshot? { nil }
     func gpuChoices() async -> [AppGpuChoice]? { nil }
-    func hosts() async -> [AppSpaceHost] { [] }
+    func hosts() async throws -> [AppSpaceHost] { [] }
     func reportedHostname(id: String) -> String? { nil }
     func localRuntimes() async -> (ready: [String], details: [String: String])? {
         await localBackends().map { (ready: $0, details: [:]) }
@@ -711,12 +712,18 @@ public final class LiveSpacesBackend: SpacesBackend, @unchecked Sendable {
     }
 
     /// Bounded: each machine is asked for its limits (the SDK waits a few
-    /// seconds for each, all at once).
-    public func hosts() async -> [AppSpaceHost] {
-        let result = await withTimeout(seconds: Self.probeSeconds) { [cua] in
-            try await cua.spaces().hosts()
+    /// seconds for each, all at once). Throws on SDK errors or timeout so
+    /// callers can surface discovery failures instead of an empty picker.
+    public func hosts() async throws -> [AppSpaceHost] {
+        try await Self.boundedHosts { [cua] in
+            try await cua.spaces().hosts().map { appSpaceHost(host: $0) }
         }
-        return ((try? result.get()) ?? []).map { appSpaceHost(host: $0) }
+    }
+
+    static func boundedHosts(seconds: Double = probeSeconds,
+                             deadline: DeadlineScheduler = dispatchDeadline,
+                             _ fetch: @escaping @Sendable () async throws -> [AppSpaceHost]) async throws -> [AppSpaceHost] {
+        try await withTimeout(seconds: seconds, deadline: deadline, fetch).get()
     }
 
     public func add(url: String, token: String?, name: String?) async throws {
@@ -1072,10 +1079,32 @@ public final class LiveSpacesBackend: SpacesBackend, @unchecked Sendable {
     public func runningMacosVms() async -> Int? {
         let base = ProcessInfo.processInfo.environment["LUME_API"] ?? "http://127.0.0.1:7777"
         guard let url = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/lume/vms") else { return nil }
-        let request = URLRequest(url: url, timeoutInterval: Self.probeSeconds)
-        let answer = await withTimeout(seconds: Self.probeSeconds) { try await URLSession.shared.data(for: request).0 }
+        var request = URLRequest(url: url, timeoutInterval: Self.probeSeconds)
+        if let token = Self.lumeAPIToken(for: url) {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let answer = await withTimeout(seconds: Self.probeSeconds) { [request] in try await URLSession.shared.data(for: request).0 }
         guard case .success(let data) = answer else { return nil }
         return Self.runningMacosVms(lumeVms: data)
+    }
+
+    /// The API token the `lume serve` at `url` requires: `$LUME_API_TOKEN`,
+    /// else `server.token` in the Lume home. The file holds this Mac's token,
+    /// so it goes to loopback addresses only.
+    static func lumeAPIToken(
+        for url: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> String? {
+        func trimmed(_ value: String?) -> String? {
+            let value = value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value?.isEmpty == false ? value : nil
+        }
+        if let given = trimmed(environment["LUME_API_TOKEN"]) { return given }
+        guard ["localhost", "127.0.0.1", "::1"].contains(url.host() ?? "") else { return nil }
+        let homes = [trimmed(environment["LUME_HOME"]).map { URL(fileURLWithPath: $0) }, home.appending(path: ".lume")]
+        return homes.compactMap { $0 }.lazy.compactMap {
+            trimmed(try? String(contentsOf: $0.appending(path: "server.token"), encoding: .utf8))
+        }.first
     }
 
     /// The running macOS VMs in `GET /lume/vms`.
@@ -1285,8 +1314,9 @@ func withTimeout<T: Sendable>(seconds: Double, isolation: isolated (any Actor)? 
 /// finished, false when it was still running (it keeps running).
 @MainActor
 @discardableResult
-func withDeadline(seconds: Double, _ op: @escaping @MainActor () async -> Void) async -> Bool {
-    let result = await withTimeout(seconds: seconds) { await op() }
+func withDeadline(seconds: Double, deadline: DeadlineScheduler = dispatchDeadline,
+                  _ op: @escaping @MainActor () async -> Void) async -> Bool {
+    let result = await withTimeout(seconds: seconds, deadline: deadline) { await op() }
     if case .success = result { return true }
     return false
 }
@@ -1563,12 +1593,19 @@ public final class FixtureSpacesBackend: SpacesBackend, @unchecked Sendable {
     public var fixtureReaching: UInt32 = 0
     /// Spaces another computer is creating, as its relay meta says.
     public var fixtureCreating: [SpaceCreatingElsewhere] = []
+    /// Optional gate awaited on the main actor before returning the Nth
+    /// `listRead()` snapshot (tests suspend an in-flight read without sleeping).
+    var onListRead: (@MainActor (Int) async -> Void)?
     public func listRead() async throws -> AppListRead {
-        await MainActor.run {
+        let (count, hook, snapshot) = await MainActor.run {
             fixtureListReads += 1
-            return AppListRead(rows: fixtureRows, incomplete: fixtureIncomplete, reaching: fixtureReaching, stale: fixtureIncomplete,
-                                creating: fixtureCreating)
+            let snap = AppListRead(rows: fixtureRows, incomplete: fixtureIncomplete, reaching: fixtureReaching, stale: fixtureIncomplete,
+                                   creating: fixtureCreating)
+            return (fixtureListReads, onListRead, snap)
         }
+        guard let hook else { return snapshot }
+        await hook(count)
+        return snapshot
     }
 
     /// List reads so far (a push reads the list again).
@@ -1601,11 +1638,15 @@ public final class FixtureSpacesBackend: SpacesBackend, @unchecked Sendable {
         held.removeAll()
     }
 
+    /// Optional hook called on the main actor after `create()` records the Nth request.
+    var onCreate: (@MainActor (Int) -> Void)?
+
     public func create(_ args: AppCreateSpaceArgs, createId: String,
                        progress: @escaping @Sendable (SpaceCreateProgress) -> Void) async throws -> String {
         let (phases, hold) = await MainActor.run {
             created.append(args)
             createIds.append(createId)
+            onCreate?(created.count)
             return (createPhases, holdCreates)
         }
         for p in phases.dropLast() { progress(p) }
@@ -1777,7 +1818,14 @@ public final class FixtureSpacesBackend: SpacesBackend, @unchecked Sendable {
     public var fixtureBackends: [String] = ["docker"]
     /// The fixture account's other machines that provide Spaces.
     public var fixtureHosts: [AppSpaceHost] = []
-    public func hosts() async -> [AppSpaceHost] { await MainActor.run { fixtureHosts } }
+    /// When set, `hosts()` throws this error instead of returning `fixtureHosts`.
+    public var fixtureHostsError: Error?
+    public func hosts() async throws -> [AppSpaceHost] {
+        try await MainActor.run {
+            if let error = fixtureHostsError { throw error }
+            return fixtureHosts
+        }
+    }
     /// The fixture Mac's `runtime.lume`.
     public var fixtureLumeSource: String? = "auto"
     public func lumeSource() async -> String? { await MainActor.run { fixtureLumeSource } }

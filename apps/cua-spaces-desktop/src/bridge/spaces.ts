@@ -45,7 +45,13 @@ export function spacesState(model: AppModel) {
  * `NewSpaceOptions` (plus `macosVmsRunning`; `pending` while the launch is
  * still starting, when every probe would wait).
  */
-export function createOptions(env: AppWizardEnv, macosVmsRunning: number | null, pending: boolean, fix: RuntimeFix | null = null) {
+export function createOptions(
+  env: AppWizardEnv,
+  macosVmsRunning: number | null,
+  pending: boolean,
+  fix: RuntimeFix | null = null,
+  hostsError: string | null = null,
+) {
   const out: Record<string, unknown> = {
     local: {
       available: env.localAvailable,
@@ -63,6 +69,7 @@ export function createOptions(env: AppWizardEnv, macosVmsRunning: number | null,
     macosVmsRunning,
   };
   if (pending) out.pending = true;
+  if (hostsError !== null) out.hostsError = hostsError;
   return out;
 }
 
@@ -130,7 +137,7 @@ export function spacesMethods(ctx: BridgeContext): Handlers {
     "spaces.createOptions": async () => {
       if (!model.servicesIn) return createOptions(model.knownNewSpaceEnv(), null, true);
       const env = await model.newSpaceEnv();
-      return createOptions(env, model.runningMacosVms, false, model.runtimeFix);
+      return createOptions(env, model.runningMacosVms, false, model.runtimeFix, model.hostsError);
     },
     "spaces.fixRuntime": (args) => {
       const action = string(args, "action");

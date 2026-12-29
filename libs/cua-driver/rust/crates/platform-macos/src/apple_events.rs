@@ -24,6 +24,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use cua_driver_core::{pacing::poll_until, process::wait_or_kill};
+
+use crate::permissions::panel::host_app_name;
+
 static REFUSE_UNGRANTED_AUTOMATION: AtomicBool = AtomicBool::new(false);
 
 pub fn refuse_ungranted_automation(refuse: bool) {
@@ -115,44 +119,41 @@ pub struct ScriptRefusal {
 /// handler. Arguments never become script source, so a file name cannot
 /// inject AppleScript. Returns the script's result text.
 pub fn run_script(script: &str, args: &[&str], timeout: Duration) -> Result<String, ScriptRefusal> {
-    let mut child = Command::new("/usr/bin/osascript")
-        .arg("-")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| ScriptRefusal {
-            code: "automation_failed",
-            reason: format!("osascript could not start: {error}"),
-        })?;
+    // A script that tells an app which is not running makes LaunchServices
+    // start it with osascript's environment; never hand it the driver's.
+    let mut child =
+        crate::apps::launch_env::isolate_command(&mut Command::new("/usr/bin/osascript"))
+            .arg("-")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| ScriptRefusal {
+                code: "automation_failed",
+                reason: format!("osascript could not start: {error}"),
+            })?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(script.as_bytes());
     }
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ScriptRefusal {
-                    code: "automation_timeout",
-                    reason: format!(
-                        "the app did not answer within {} s (a macOS Automation prompt may be \
-                         waiting for the user)",
-                        timeout.as_secs()
-                    ),
-                });
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(error) => {
-                return Err(ScriptRefusal {
-                    code: "automation_failed",
-                    reason: format!("osascript wait failed: {error}"),
-                })
-            }
-        }
+    let exited = wait_or_kill(
+        &mut child,
+        Instant::now() + timeout,
+        Duration::from_millis(25),
+    )
+    .map_err(|error| ScriptRefusal {
+        code: "automation_failed",
+        reason: format!("osascript wait failed: {error}"),
+    })?;
+    if exited.is_none() {
+        return Err(ScriptRefusal {
+            code: "automation_timeout",
+            reason: format!(
+                "the app did not answer within {} s (a macOS Automation prompt may be \
+                 waiting for the user)",
+                timeout.as_secs()
+            ),
+        });
     }
     let output = child.wait_with_output().map_err(|error| ScriptRefusal {
         code: "automation_failed",
@@ -162,17 +163,19 @@ pub fn run_script(script: &str, args: &[&str], timeout: Duration) -> Result<Stri
         return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    Err(script_error_refusal(&stderr))
+    Err(script_error_refusal(&stderr, host_app_name))
 }
 
 /// Map an osascript error line ("... (-1743)") to a refusal.
-fn script_error_refusal(stderr: &str) -> ScriptRefusal {
+fn script_error_refusal(stderr: &str, host_app: impl FnOnce() -> String) -> ScriptRefusal {
     if stderr.contains("(-1743)") {
         ScriptRefusal {
             code: "automation_denied",
-            reason: "macOS does not allow Cua Driver to control this app (System Settings > \
-                     Privacy & Security > Automation)"
-                .into(),
+            reason: format!(
+                "macOS does not allow {} to control this app (System Settings > \
+                 Privacy & Security > Automation)",
+                host_app()
+            ),
         }
     } else {
         // osascript prints "<offset>: execution error: <message> (<code>)".
@@ -193,6 +196,7 @@ pub(crate) fn ensure_permitted(bundle_id: &str, app_name: &str) -> Result<(), Sc
         REFUSE_UNGRANTED_AUTOMATION.load(Ordering::Acquire),
         bundle_id,
         app_name,
+        host_app_name,
     )
 }
 
@@ -201,13 +205,15 @@ fn check_permission(
     refuse_ungranted: bool,
     bundle_id: &str,
     app_name: &str,
+    host_app: impl FnOnce() -> String,
 ) -> Result<(), ScriptRefusal> {
     match permission {
         AutomationPermission::Denied => Err(ScriptRefusal {
             code: "automation_denied",
             reason: format!(
-                "macOS does not allow Cua Driver to control {app_name}. The user can allow it in \
-                 System Settings > Privacy & Security > Automation"
+                "macOS does not allow {} to control {app_name}. The user can allow it in \
+                 System Settings > Privacy & Security > Automation",
+                host_app()
             ),
         }),
         AutomationPermission::NotRunning => Err(ScriptRefusal {
@@ -294,22 +300,17 @@ pub fn finder_rename(path: &Path, new_name: &str) -> Result<std::path::PathBuf, 
         Duration::from_secs(30),
     )?;
     // Read the folder back: the new name is listed and the old one is gone.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if folder_lists(parent, new_name) && (case_only || !path.exists()) {
-            return Ok(target);
-        }
-        if Instant::now() >= deadline {
-            return Err(ScriptRefusal {
-                code: "rename_unconfirmed",
-                reason: format!(
-                    "Finder accepted the rename, but {} does not list \"{new_name}\"",
-                    parent.display()
-                ),
-            });
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_until(Duration::from_secs(2), Duration::from_millis(50), || {
+        (folder_lists(parent, new_name) && (case_only || !path.exists())).then_some(())
+    })
+    .map(|()| target)
+    .ok_or_else(|| ScriptRefusal {
+        code: "rename_unconfirmed",
+        reason: format!(
+            "Finder accepted the rename, but {} does not list \"{new_name}\"",
+            parent.display()
+        ),
+    })
 }
 
 fn folder_lists(folder: &Path, name: &str) -> bool {
@@ -341,7 +342,11 @@ const SAVE_DOCUMENT_SCRIPT: &str = r#"on run argv
 			end if
 			if theDocumentPath is thePath then
 				«event coresave» theDocument
-				return («property imod» of theDocument) as text
+				try
+					return («property imod» of theDocument) as text
+				on error
+					return "saved-unread"
+				end try
 			end if
 		end repeat
 	end tell
@@ -407,40 +412,82 @@ pub fn save_document(
     app_name: &str,
     path: &Path,
 ) -> Result<SavedDocument, ScriptRefusal> {
-    ensure_permitted(bundle_id, app_name)?;
+    let permission = automation_permission(bundle_id);
+    check_permission(
+        permission,
+        REFUSE_UNGRANTED_AUTOMATION.load(Ordering::Acquire),
+        bundle_id,
+        app_name,
+        host_app_name,
+    )?;
     let before = modified_time(path);
     let path_text = path.to_string_lossy();
     let result = run_script(
         SAVE_DOCUMENT_SCRIPT,
         &[&path_text, bundle_id],
         Duration::from_secs(30),
+    );
+    save_result(
+        result,
+        permission,
+        || automation_permission(bundle_id),
+        app_name,
+        path,
     )?;
-    match result.as_str() {
-        "false" => {}
-        "true" => {
-            return Err(ScriptRefusal {
-                code: "save_unconfirmed",
-                reason: format!(
-                    "{app_name} accepted the save, but still reports unsaved changes in {}",
-                    path.display()
-                ),
-            })
-        }
-        "no-document" => {
-            return Err(ScriptRefusal {
-                code: "automation_failed",
-                reason: format!("{app_name} lists no open document for {}", path.display()),
-            })
-        }
-        other => {
-            return Err(ScriptRefusal {
-                code: "save_unconfirmed",
-                reason: format!("{app_name} answered \"{other}\" to the save"),
-            })
-        }
-    }
     let file_written = wait_for_new_mtime(path, before, Duration::from_millis(1500));
     Ok(SavedDocument { file_written })
+}
+
+pub(crate) fn save_result(
+    result: Result<String, ScriptRefusal>,
+    before: AutomationPermission,
+    after: impl FnOnce() -> AutomationPermission,
+    app_name: &str,
+    path: &Path,
+) -> Result<(), ScriptRefusal> {
+    let answer = match result {
+        Err(refusal) if refusal.code == "automation_timeout" => {
+            let after = (before == AutomationPermission::NeedsConsent).then(after);
+            return Err(match after {
+                Some(AutomationPermission::NeedsConsent) => ScriptRefusal {
+                    code: "automation_consent_pending",
+                    reason: format!(
+                        "Cua Driver still has no Automation permission for {app_name} (a macOS \
+                         consent prompt may be waiting for the user), so no save reached it"
+                    ),
+                },
+                Some(AutomationPermission::Denied) => ScriptRefusal {
+                    code: "automation_consent_declined",
+                    reason: format!(
+                        "the user declined Automation for {app_name}, so no save reached it"
+                    ),
+                },
+                _ => ScriptRefusal {
+                    code: refusal.code,
+                    reason: format!("{app_name} did not answer within 30 s"),
+                },
+            });
+        }
+        result => result?,
+    };
+    match answer.as_str() {
+        "false" => Ok(()),
+        "true" => Err(ScriptRefusal {
+            code: "save_unconfirmed",
+            reason: format!(
+                "{app_name} accepted the save, but still reports unsaved changes in {}",
+                path.display()
+            ),
+        }),
+        "no-document" => Err(ScriptRefusal {
+            code: "automation_failed",
+            reason: format!("{app_name} lists no open document for {}", path.display()),
+        }),
+        other => Err(ScriptRefusal {
+            code: "save_unconfirmed",
+            reason: format!("{app_name} answered \"{other}\" to the save"),
+        }),
+    }
 }
 
 pub fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
@@ -454,17 +501,10 @@ pub fn wait_for_new_mtime(
     before: Option<std::time::SystemTime>,
     timeout: Duration,
 ) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let now = modified_time(path);
-        if now.is_some() && now != before {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    cua_driver_core::pacing::poll_until(timeout, Duration::from_millis(50), || {
+        modified_time(path).filter(|now| Some(*now) != before)
+    })
+    .is_some()
 }
 
 /// The file path of a `file://` URL string, as `AXDocument` and `AXURL`
@@ -492,6 +532,28 @@ pub fn file_url_to_path(url: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_whose_modified_flag_cannot_be_read_is_unconfirmed() {
+        let path = Path::new("/tmp/a.txt");
+        let granted = AutomationPermission::Granted;
+        let after = || AutomationPermission::Granted;
+        let unread = save_result(Ok("saved-unread".into()), granted, after, "TextEdit", path)
+            .expect_err("an unread flag does not confirm the save");
+        assert_eq!(unread.code, "save_unconfirmed");
+        assert_eq!(
+            save_result(Ok("false".into()), granted, after, "TextEdit", path),
+            Ok(())
+        );
+        let failed = ScriptRefusal {
+            code: "automation_failed",
+            reason: "the save raised".into(),
+        };
+        assert_eq!(
+            save_result(Err(failed.clone()), granted, after, "TextEdit", path),
+            Err(failed)
+        );
+    }
 
     #[test]
     fn permission_codes_map_to_states() {
@@ -527,8 +589,19 @@ mod tests {
                     refuse.then_some("automation_consent_required"),
                 ),
             ] {
-                let result = check_permission(permission, refuse, "com.apple.TextEdit", "TextEdit");
+                let result =
+                    check_permission(permission, refuse, "com.apple.TextEdit", "TextEdit", || {
+                        assert_eq!(permission, AutomationPermission::Denied);
+                        "Example Host".into()
+                    });
                 assert_eq!(result.as_ref().err().map(|r| r.code), expected);
+                if expected == Some("automation_denied") {
+                    let reason = &result.as_ref().unwrap_err().reason;
+                    assert!(
+                        reason.contains("allow Example Host to control TextEdit"),
+                        "{reason}"
+                    );
+                }
                 if expected == Some("automation_consent_required") {
                     let reason = result.unwrap_err().reason;
                     for text in [
@@ -550,10 +623,17 @@ mod tests {
     fn script_errors_name_a_denied_permission() {
         let denied = script_error_refusal(
             "0:120: execution error: Not authorized to send Apple events to Finder. (-1743)",
+            || "Example Host".into(),
         );
         assert_eq!(denied.code, "automation_denied");
+        assert!(
+            denied.reason.contains("allow Example Host to control"),
+            "{}",
+            denied.reason
+        );
         let other = script_error_refusal(
             "0:98: execution error: Finder got an error: The name \"b.txt\" is already taken. (-48)",
+            || panic!("unrelated script errors should not look up the host"),
         );
         assert_eq!(other.code, "automation_failed");
         assert!(other.reason.starts_with("Finder got an error"));

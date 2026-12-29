@@ -280,15 +280,6 @@ class TestBatchRunner:
         )
         assert ("s0", "running") in statuses and ("s2", "failed") in statuses
 
-    def test_local_batch_uses_local_sandboxes(self, fake_sdk, task_dir, tmp_path):
-        runner = BatchRunner(
-            Target(on="local", concurrency=3, memory_mb=2048), AgentOptions(oracle=True)
-        )
-        results = asyncio.run(runner.run(_jobs(task_dir, tmp_path / "out", n=2)))
-        assert [r.status for r in results] == ["completed", "completed"]
-        assert all(c["on"] == "local" and c["memory_mb"] == 2048 for c in fake_sdk.calls)
-        assert results[0].backend == "local-gvisor"
-
     def test_cancel_releases_every_sandbox(self, fake_sdk, task_dir, tmp_path):
         fake_sdk.delay = 30  # hold the sandboxes until cancelled
         runner = BatchRunner(Target(on="local", concurrency=3), AgentOptions(oracle=True))

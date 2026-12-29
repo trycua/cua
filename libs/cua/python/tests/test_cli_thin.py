@@ -8,7 +8,9 @@ import importlib.util
 import io
 import os
 import tarfile
+import threading
 import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -57,17 +59,22 @@ def manifest_for(cli, path: Path, base: str) -> dict:
 def served(cli, tmp_path, members=None):
     mirror = tmp_path / "mirror"
     mirror.mkdir()
-    path = archive(mirror, cli.platform_key(), members or {cli.EXE: b"#!/bin/sh\necho cua 9.9.9\n", "cua-vz": b"vz"})
+    netgw = "cua-netgw.exe" if os.name == "nt" else "cua-netgw"
+    default_members = {cli.EXE: b"#!/bin/sh\necho cua 9.9.9\n", "cua-vz": b"vz", netgw: b"gw"}
+    path = archive(mirror, cli.platform_key(), members or default_members)
     return path, manifest_for(cli, path, mirror.as_uri() + "/")
 
 
 def test_first_use_downloads_verifies_and_caches(cli, tmp_path, capsys):
     path, manifest = served(cli, tmp_path)
     exe = cli.fetch(manifest)
+    netgw = "cua-netgw.exe" if os.name == "nt" else "cua-netgw"
     assert exe.read_bytes().startswith(b"#!/bin/sh")
     assert (exe.parent / "cua-vz").read_bytes() == b"vz"
+    assert (exe.parent / netgw).read_bytes() == b"gw"
     if os.name != "nt":
         assert os.access(exe, os.X_OK)
+        assert os.access(exe.parent / netgw, os.X_OK)
     assert "downloading the cua CLI 9.9.9" in capsys.readouterr().err
     # Second use: no download (the archive can even be gone).
     path.unlink()
@@ -116,6 +123,72 @@ def test_unreachable_download_is_a_fetch_error(cli, tmp_path):
     _, manifest = served(cli, tmp_path)
     manifest["base_url"] = (tmp_path / "nowhere").as_uri() + "/"
     with pytest.raises(cli.FetchError, match="cannot download"):
+        cli.fetch(manifest, quiet=True)
+
+
+def test_a_truncated_download_is_a_fetch_error(cli, tmp_path):
+    path, manifest = served(cli, tmp_path)
+    data = path.read_bytes()
+
+    class Truncates(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"%x\r\n" % len(data) + data[: len(data) // 2])
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Truncates)
+    threading.Thread(target=server.handle_request, daemon=True).start()
+    manifest["base_url"] = f"http://127.0.0.1:{server.server_port}/"
+    try:
+        with pytest.raises(cli.FetchError):
+            cli.fetch(manifest, quiet=True)
+    finally:
+        server.server_close()
+
+
+def test_a_mirror_password_is_refused_and_not_printed(cli, tmp_path, monkeypatch):
+    _, manifest = served(cli, tmp_path)
+    monkeypatch.setenv(cli.BASE_ENV, "https://user:hunter2@mirror.example/cua/")
+    with pytest.raises(cli.FetchError) as error:
+        cli.fetch(manifest, quiet=True)
+    assert "hunter2" not in str(error.value)
+    assert cli.BASE_ENV in str(error.value)
+
+
+def test_the_copy_another_process_finished_first_is_used(cli, tmp_path, monkeypatch):
+    _, manifest = served(cli, tmp_path)
+    download = cli._download
+    finished = []
+
+    def slow_download(*args):
+        download(*args)
+        # The other process completes while this one is still working.
+        monkeypatch.setattr(cli, "_download", download)
+        finished.append(cli.fetch(manifest, quiet=True).stat().st_ino)
+
+    monkeypatch.setattr(cli, "_download", slow_download)
+    exe = cli.fetch(manifest, quiet=True)
+    assert [exe.stat().st_ino] == finished
+    assert [p.name for p in exe.parent.parent.iterdir()] == [exe.parent.name]
+
+
+def test_an_incomplete_cached_copy_is_replaced(cli, tmp_path):
+    _, manifest = served(cli, tmp_path)
+    exe = cli.fetch(manifest, quiet=True)
+    (exe.parent / cli.VERIFIED).unlink()
+    exe.write_bytes(b"broken")
+    assert cli.fetch(manifest, quiet=True).read_bytes().startswith(b"#!/bin/sh")
+
+
+def test_an_unwritable_cache_is_a_fetch_error(cli, tmp_path, monkeypatch):
+    _, manifest = served(cli, tmp_path)
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv(cli.CACHE_ENV, str(tmp_path / "file" / "cache"))
+    with pytest.raises(cli.FetchError, match="cannot write"):
         cli.fetch(manifest, quiet=True)
 
 

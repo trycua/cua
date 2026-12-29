@@ -10,7 +10,6 @@ from driver_input_live import MCP
 PROFILE_ENV = (
     'CUA_DRIVER_PERMISSION_MODE', 'CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS',
     'CUA_DRIVER_CAPABILITY_MANIFEST_FILE', 'CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED',
-    'CUA_DRIVER_SESSION_POLICY_FILE', 'CUA_DRIVER_SESSION_POLICY_APPROVED',
 )
 
 
@@ -62,9 +61,6 @@ class DirectMCP(MCP):
     def __init__(self, driver, directory, profile):
         self.directory = directory
         env = profile_environment(profile)
-        # Bounded renderer lifecycle messages distinguish a cold runtime from
-        # one that created layer surfaces. No input payloads are logged here.
-        env['CUA_OVERLAY_DEBUG'] = '1'
         self.log = (directory / 'mcp.stderr').open('w')
         self.process = None
         self.counter = 0

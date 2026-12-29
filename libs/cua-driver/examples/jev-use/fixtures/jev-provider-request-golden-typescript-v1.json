@@ -6,241 +6,241 @@
    {
     "step": 1,
     "request": "d144a9a07f2f3c01",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "7dca951dd791e8c7",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 3,
     "request": "3826ca5aa3a4582f",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 4,
     "request": "60d9f833a0fb1977",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page/linux-page-3-python": [
    {
     "step": 1,
     "request": "d144a9a07f2f3c01",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "7dca951dd791e8c7",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 3,
     "request": "3826ca5aa3a4582f",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 4,
     "request": "60d9f833a0fb1977",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page/linux-page-7-typescript": [
    {
     "step": 1,
     "request": "d144a9a07f2f3c01",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "7dca951dd791e8c7",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 3,
     "request": "3826ca5aa3a4582f",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 4,
     "request": "60d9f833a0fb1977",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page/linux-page-2-python": [
    {
     "step": 1,
     "request": "d144a9a07f2f3c01",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "7dca951dd791e8c7",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page_capture_bound_auto/windows-page-1-python": [
    {
     "step": 1,
     "request": "d144a9a07f2f3c01",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "7dca951dd791e8c7",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 3,
     "request": "3826ca5aa3a4582f",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 4,
     "request": "60d9f833a0fb1977",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page_capture_bound_auto/linux-page-3-python": [
    {
     "step": 1,
     "request": "d144a9a07f2f3c01",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "7dca951dd791e8c7",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 3,
     "request": "3826ca5aa3a4582f",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 4,
     "request": "60d9f833a0fb1977",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page_capture_bound_auto/linux-page-7-typescript": [
    {
     "step": 1,
     "request": "d144a9a07f2f3c01",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "7dca951dd791e8c7",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 3,
     "request": "3826ca5aa3a4582f",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 4,
     "request": "60d9f833a0fb1977",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page_capture_bound_auto/linux-page-2-python": [
    {
     "step": 1,
     "request": "d144a9a07f2f3c01",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "7dca951dd791e8c7",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page_capture_bound_always/windows-page-1-python": [
    {
     "step": 1,
     "request": "f05e1d864efb3c23",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "6cbb6199137b0925",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 3,
     "request": "13d9c8d27fdc73d1",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 4,
     "request": "5c30c0fb3c4b7442",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page_capture_bound_always/linux-page-3-python": [
    {
     "step": 1,
     "request": "f05e1d864efb3c23",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "6cbb6199137b0925",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 3,
     "request": "13d9c8d27fdc73d1",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 4,
     "request": "5c30c0fb3c4b7442",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page_capture_bound_always/linux-page-7-typescript": [
    {
     "step": 1,
     "request": "f05e1d864efb3c23",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "6cbb6199137b0925",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 3,
     "request": "13d9c8d27fdc73d1",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    },
    {
     "step": 4,
     "request": "5c30c0fb3c4b7442",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "page_capture_bound_always/linux-page-2-python": [
    {
     "step": 1,
     "request": "f05e1d864efb3c23",
-    "candidates": "ec571c9800d7b4e8"
+    "candidates": "b1b963ff57a6e10b"
    },
    {
     "step": 2,
     "request": "6cbb6199137b0925",
-    "candidates": "d229b9dd4f676e88"
+    "candidates": "975ce66ed4b60ae0"
    }
   ],
   "visual_capture_bound_auto/linux_python_pre_4255_a": [
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -257,7 +257,7 @@
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -279,7 +279,7 @@
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -296,7 +296,7 @@
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -313,7 +313,7 @@
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -335,7 +335,7 @@
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -352,7 +352,7 @@
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -369,7 +369,7 @@
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -391,117 +391,117 @@
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "5423b86e68446d49",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "d5a8cd04d8624014",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "a68eda5180158762",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_auto/linux_python_post_4255_regression_2": [
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "5423b86e68446d49",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "d5a8cd04d8624014",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "a68eda5180158762",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_auto/linux_python_post_4255_regression_3": [
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "5423b86e68446d49",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "d5a8cd04d8624014",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "a68eda5180158762",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_auto/linux_python_post_4255_regression_4": [
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "5423b86e68446d49",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "d5a8cd04d8624014",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "a68eda5180158762",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_auto/linux_python_post_4255_regression_5": [
    {
     "step": 1,
     "request": "e8d87e3e15e30453",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "5423b86e68446d49",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "d5a8cd04d8624014",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "a68eda5180158762",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_always/linux_python_pre_4255_a": [
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -518,7 +518,7 @@
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -540,7 +540,7 @@
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -557,7 +557,7 @@
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -574,7 +574,7 @@
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -596,7 +596,7 @@
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -613,7 +613,7 @@
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -630,7 +630,7 @@
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -652,117 +652,117 @@
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "b4e5d58c3c0e8f93",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "e6ee50e7e55aee8d",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "cca37a534df52ebb",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_always/linux_python_post_4255_regression_2": [
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "b4e5d58c3c0e8f93",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "e6ee50e7e55aee8d",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "cca37a534df52ebb",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_always/linux_python_post_4255_regression_3": [
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "b4e5d58c3c0e8f93",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "e6ee50e7e55aee8d",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "cca37a534df52ebb",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_always/linux_python_post_4255_regression_4": [
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "b4e5d58c3c0e8f93",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "e6ee50e7e55aee8d",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "cca37a534df52ebb",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_always/linux_python_post_4255_regression_5": [
    {
     "step": 1,
     "request": "cc2331d3ee880e5b",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "b4e5d58c3c0e8f93",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "e6ee50e7e55aee8d",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "cca37a534df52ebb",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_off/linux_python_pre_4255_a": [
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -779,7 +779,7 @@
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -801,7 +801,7 @@
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -818,7 +818,7 @@
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -835,7 +835,7 @@
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -857,7 +857,7 @@
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -874,7 +874,7 @@
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -891,7 +891,7 @@
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
@@ -913,121 +913,121 @@
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "ef44e05f270244a2",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "4b51b7ad29961b42",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "08be10eed5bf3061",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_off/linux_python_post_4255_regression_2": [
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "ef44e05f270244a2",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "4b51b7ad29961b42",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "08be10eed5bf3061",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_off/linux_python_post_4255_regression_3": [
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "ef44e05f270244a2",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "4b51b7ad29961b42",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "08be10eed5bf3061",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_off/linux_python_post_4255_regression_4": [
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "ef44e05f270244a2",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "4b51b7ad29961b42",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "08be10eed5bf3061",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ],
   "visual_capture_bound_off/linux_python_post_4255_regression_5": [
    {
     "step": 1,
     "request": "81a25fcd82f06cf4",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 2,
     "request": "ef44e05f270244a2",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 3,
     "request": "4b51b7ad29961b42",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    },
    {
     "step": 4,
     "request": "08be10eed5bf3061",
-    "candidates": "70875f146d859b36"
+    "candidates": "a4c531a9b6e32db1"
    }
   ]
  },
  "single_requests": {
   "page_other_value": {
    "request": "e1ad8e9440c7d080",
-   "candidates": "ec571c9800d7b4e8"
+   "candidates": "b1b963ff57a6e10b"
   },
   "page_after_with_visual": {
    "request": "ebbcae05b138d8d2",
-   "candidates": "d229b9dd4f676e88"
+   "candidates": "975ce66ed4b60ae0"
   },
   "page_after_no_button": {
    "request": "bc0dcf345fc4ff00",
@@ -1059,7 +1059,7 @@
   },
   "visual_after_other_value": {
    "request": "7906009abc493b1e",
-   "candidates": "3c210f06a8903bc9"
+   "candidates": "0632537df707fbe4"
   }
  },
  "requests": {
@@ -1974,17 +1974,24 @@
   }
  },
  "candidate_tables": {
-  "ec571c9800d7b4e8": [
+  "b1b963ff57a6e10b": [
    {
     "id": "type-verification-value",
     "description": "Type the required verification token into the verification field, replacing its current contents.",
-    "tool": "browser_type",
+    "tool": "browser_cdp",
     "arguments": {
      "target_id": "bt-40b005f3-6f85-41d7-a7d5-47f158a19dc6",
      "tab_id": "tab-e66e7ea2-0fe8-4606-9495-c81518229489",
-     "ref": "p3:0",
-     "text": "jev-guide-live",
-     "replace": true
+     "method": "Runtime.callFunctionOn",
+     "params": {
+      "objectId": "p3:0",
+      "functionDeclaration": "function actOnFixture(value) {\n  if (!this.isConnected || this.ownerDocument !== document ||\n      this.form?.action !== location.origin + '/submit') {\n    throw new Error('stale fixture control');\n  }\n  if (typeof value === 'string' && this.matches('input[name=value]:enabled')) {\n    this.value = value;\n    this.dispatchEvent(new Event('input', { bubbles: true }));\n  } else if (arguments.length === 0 && this.matches('button[type=submit]:enabled')) {\n    this.click();\n  } else {\n    throw new Error('unexpected fixture control');\n  }\n}\n",
+      "arguments": [
+       {
+        "value": "jev-guide-live"
+       }
+      ]
+     }
     },
     "capture_id": null,
     "screenshot_reference": null
@@ -2006,16 +2013,20 @@
     "screenshot_reference": null
    }
   ],
-  "d229b9dd4f676e88": [
+  "975ce66ed4b60ae0": [
    {
     "id": "submit-form",
     "description": "Click the form's Submit button. The observed form state reports that the verification field already contains the required token, so the form is ready to submit.",
-    "tool": "browser_click",
+    "tool": "browser_cdp",
     "arguments": {
      "target_id": "bt-40b005f3-6f85-41d7-a7d5-47f158a19dc6",
      "tab_id": "tab-e66e7ea2-0fe8-4606-9495-c81518229489",
-     "ref": "p4:2",
-     "input_route": "dom_event"
+     "method": "Runtime.callFunctionOn",
+     "params": {
+      "objectId": "p4:2",
+      "functionDeclaration": "function actOnFixture(value) {\n  if (!this.isConnected || this.ownerDocument !== document ||\n      this.form?.action !== location.origin + '/submit') {\n    throw new Error('stale fixture control');\n  }\n  if (typeof value === 'string' && this.matches('input[name=value]:enabled')) {\n    this.value = value;\n    this.dispatchEvent(new Event('input', { bubbles: true }));\n  } else if (arguments.length === 0 && this.matches('button[type=submit]:enabled')) {\n    this.click();\n  } else {\n    throw new Error('unexpected fixture control');\n  }\n}\n",
+      "arguments": []
+     }
     },
     "capture_id": null,
     "screenshot_reference": null
@@ -2037,17 +2048,24 @@
     "screenshot_reference": null
    }
   ],
-  "70875f146d859b36": [
+  "a4c531a9b6e32db1": [
    {
     "id": "type-verification-value",
     "description": "Type the required verification token into the verification field, replacing its current contents.",
-    "tool": "browser_type",
+    "tool": "browser_cdp",
     "arguments": {
      "target_id": "bt-aeb40534-c16c-4da9-9567-aee3d2d4958a",
      "tab_id": "tab-11edc8ea-1185-4d45-be26-6df2f7082d7e",
-     "ref": "p1:0",
-     "text": "jev-guide-live",
-     "replace": true
+     "method": "Runtime.callFunctionOn",
+     "params": {
+      "objectId": "p1:0",
+      "functionDeclaration": "function actOnFixture(value) {\n  if (!this.isConnected || this.ownerDocument !== document ||\n      this.form?.action !== location.origin + '/submit') {\n    throw new Error('stale fixture control');\n  }\n  if (typeof value === 'string' && this.matches('input[name=value]:enabled')) {\n    this.value = value;\n    this.dispatchEvent(new Event('input', { bubbles: true }));\n  } else if (arguments.length === 0 && this.matches('button[type=submit]:enabled')) {\n    this.click();\n  } else {\n    throw new Error('unexpected fixture control');\n  }\n}\n",
+      "arguments": [
+       {
+        "value": "jev-guide-live"
+       }
+      ]
+     }
     },
     "capture_id": null,
     "screenshot_reference": null
@@ -2153,17 +2171,24 @@
     "screenshot_reference": null
    }
   ],
-  "3c210f06a8903bc9": [
+  "0632537df707fbe4": [
    {
     "id": "type-verification-value",
     "description": "Type the required verification token into the verification field, replacing its current contents.",
-    "tool": "browser_type",
+    "tool": "browser_cdp",
     "arguments": {
      "target_id": "bt-aeb40534-c16c-4da9-9567-aee3d2d4958a",
      "tab_id": "tab-11edc8ea-1185-4d45-be26-6df2f7082d7e",
-     "ref": "p2:1",
-     "text": "jev-guide-live",
-     "replace": true
+     "method": "Runtime.callFunctionOn",
+     "params": {
+      "objectId": "p2:1",
+      "functionDeclaration": "function actOnFixture(value) {\n  if (!this.isConnected || this.ownerDocument !== document ||\n      this.form?.action !== location.origin + '/submit') {\n    throw new Error('stale fixture control');\n  }\n  if (typeof value === 'string' && this.matches('input[name=value]:enabled')) {\n    this.value = value;\n    this.dispatchEvent(new Event('input', { bubbles: true }));\n  } else if (arguments.length === 0 && this.matches('button[type=submit]:enabled')) {\n    this.click();\n  } else {\n    throw new Error('unexpected fixture control');\n  }\n}\n",
+      "arguments": [
+       {
+        "value": "jev-guide-live"
+       }
+      ]
+     }
     },
     "capture_id": null,
     "screenshot_reference": null

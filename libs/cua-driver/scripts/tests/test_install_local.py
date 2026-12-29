@@ -20,8 +20,6 @@ SKILL_PACK = INSTALL_LOCAL.parents[1] / "rust/Skills/cua-driver"
 def test_local_installers_stage_the_canonical_skill_pack() -> None:
     windows = WINDOWS_INSTALL_LOCAL.read_text(encoding="utf-8")
 
-    assert 'Join-Path $RepoRoot "Skills\\cua-driver"' in windows
-    assert 'Join-Path $VersionedDir "Skills\\cua-driver"' in windows
     assert "Skills\\cua-driver-rs" not in windows
     assert "Skills/cua-driver-rs" not in INSTALL_LOCAL.read_text(encoding="utf-8")
     assert {path.name for path in SKILL_PACK.iterdir()} >= {
@@ -41,8 +39,6 @@ def test_windows_local_install_reports_missing_release_cli_without_aliasing_it()
     warning = installer.index("if (-not (Test-Path -LiteralPath $releaseBinary -PathType Leaf))")
     assert hints < warning
     assert MIGRATION_WARNING in installer[warning:]
-    assert "$installedBinary mcp-config --client codex" in installer[warning:]
-    assert "irm https://cua.ai/driver/install.ps1 | iex" in installer[warning:]
     assert "New-Item -ItemType SymbolicLink" not in installer[warning:]
 
 
@@ -157,9 +153,7 @@ test "${1:-}" = build
 test "$CARGO_TARGET_DIR" = "$EXPECTED_CARGO_TARGET_DIR"
 mkdir -p "$CARGO_TARGET_DIR/release"
 printf 'fresh custom target\n' > "$CARGO_TARGET_DIR/release/cua-driver"
-printf 'fresh cursor theme compiler\n' > "$CARGO_TARGET_DIR/release/cua-cursor-theme"
 chmod +x "$CARGO_TARGET_DIR/release/cua-driver"
-chmod +x "$CARGO_TARGET_DIR/release/cua-cursor-theme"
 """,
     )
     _write_executable(
@@ -210,13 +204,7 @@ esac
     output = result.stdout
     assert result.returncode == 0, output
     assert (custom_target / "release/cua-driver").read_text() == "fresh custom target\n"
-    assert (
-        custom_target / "release/cua-cursor-theme"
-    ).read_text() == "fresh cursor theme compiler\n"
     assert (install_bin / "cua-driver-local").read_text() == "fresh custom target\n"
-    assert (
-        local_home / "packages/current/cua-cursor-theme"
-    ).read_text() == "fresh cursor theme compiler\n"
     assert (
         local_home / "packages/current/wayland-helper/winrects@cua/metadata.json"
     ).read_text() == '{"version":5}\n'
@@ -236,12 +224,12 @@ esac
     # after the shared hints instead of aliasing the local build to it.
     release_bin = install_bin / "cua-driver"
     assert not release_bin.exists() and not release_bin.is_symlink()
-    hints = output.index(f"{install_bin}/cua-driver-local list-tools")
+    hints = output.index(f"{install_bin}/cua-driver-local doctor")
     note = output.index(f"the published cua-driver CLI is not installed at {release_bin}")
     assert hints < note
     migration = output[note:]
     assert MIGRATION_WARNING in migration
-    assert f"{install_bin}/cua-driver-local mcp-config --client codex" in migration
+    assert f"cua connect setup --cua-driver --mcp-command '{install_bin}/cua-driver-local'" in migration
     assert "https://cua.ai/driver/install.sh" in migration
 
 
@@ -261,9 +249,7 @@ def _linux_fixture(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
         """set -eu
 mkdir -p "$CARGO_TARGET_DIR/debug"
 printf 'fresh driver\n' > "$CARGO_TARGET_DIR/debug/cua-driver"
-printf 'fresh cursor theme compiler\n' > "$CARGO_TARGET_DIR/debug/cua-cursor-theme"
 chmod +x "$CARGO_TARGET_DIR/debug/cua-driver"
-chmod +x "$CARGO_TARGET_DIR/debug/cua-cursor-theme"
 """,
     )
     _write_executable(

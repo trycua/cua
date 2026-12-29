@@ -619,6 +619,7 @@ def review_task(
 def verify(app_id: str, os_type: str | None, apps_dir: str | None) -> None:
     """Run the pytest verification for an app's install script."""
     import subprocess
+    import sys
 
     apps = Path(apps_dir) if apps_dir else Path(__file__).parent / "apps"
     app_dir = apps / app_id
@@ -629,6 +630,7 @@ def verify(app_id: str, os_type: str | None, apps_dir: str | None) -> None:
 
     os_dirs = [app_dir / os_type] if os_type else [d for d in app_dir.iterdir() if d.is_dir()]
 
+    passed = failed = 0
     for od in os_dirs:
         test_file = od / "test_install.py"
         if not test_file.exists():
@@ -636,13 +638,19 @@ def verify(app_id: str, os_type: str | None, apps_dir: str | None) -> None:
             continue
         click.echo(f"  {od.name}: running pytest...")
         result = subprocess.run(
-            ["python", "-m", "pytest", str(test_file), "-v"],
+            [sys.executable, "-m", "pytest", str(test_file), "-v"],
             cwd=str(od),
         )
         if result.returncode == 0:
+            passed += 1
             click.echo(f"  {od.name}: PASSED")
         else:
+            failed += 1
             click.echo(f"  {od.name}: FAILED (exit {result.returncode})")
+
+    if failed or not passed:
+        click.echo(f"{app_id} is not verified: {passed} passed, {failed} failed", err=True)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -57,34 +57,77 @@ pub mod tunnel;
 pub mod viewer;
 pub mod volume;
 
-use crate::{Ctx, Recorder};
+use crate::{BoxFuture, Ctx, Recorder};
 
-/// Runs every group in dependency order.
-pub async fn run_all(ctx: &Ctx, rec: &mut Recorder<'_>) {
-    meta::run(ctx, rec).await;
-    capabilities::run(ctx, rec).await;
-    driver::run(ctx, rec).await;
-    mcp::run(ctx, rec).await;
-    build::run(ctx, rec).await;
-    process::run(ctx, rec).await;
-    files::run(ctx, rec).await;
-    teleport::run(ctx, rec).await;
-    network::run(ctx, rec).await;
-    tunnel::run(ctx, rec).await;
-    volume::run(ctx, rec).await;
-    auth::run(ctx, rec).await;
-    time::run(ctx, rec).await;
-    resources::run(ctx, rec).await;
-    init::run(ctx, rec).await;
-    services::run(ctx, rec).await;
-    software::run(ctx, rec).await;
-    viewer::run(ctx, rec).await;
-    compat::run(ctx, rec).await;
-    annotations::run(ctx, rec).await;
-    stream::run(ctx, rec).await;
-    desktop::run(ctx, rec).await;
-    audio::run(ctx, rec).await;
-    presence::run(ctx, rec).await;
+type GroupFn = for<'a, 'r> fn(&'a Ctx, &'a mut Recorder<'r>) -> BoxFuture<'a, ()>;
+
+/// Runs every group in dependency order. A group that does not come back is
+/// abandoned a while after the run's deadline and reported.
+#[inline(never)]
+pub fn run_all<'a>(ctx: &'a Ctx, rec: &'a mut Recorder<'_>) -> BoxFuture<'a, ()> {
+    Box::pin(run_all_inner(ctx, rec))
+}
+
+async fn run_all_inner(ctx: &Ctx, rec: &mut Recorder<'_>) {
+    // Each group is constructed and boxed inside its own `#[inline(never)]`
+    // function and dispatched through a single loop so debug builds do not
+    // reserve stack slots for all 24 unboxed group futures at once in one
+    // `run_all` frame.
+    macro_rules! entry {
+        ($group:ident) => {{
+            #[inline(never)]
+            fn start<'a>(ctx: &'a Ctx, rec: &'a mut Recorder<'_>) -> BoxFuture<'a, ()> {
+                Box::pin($group::run(ctx, rec))
+            }
+            (stringify!($group), start as GroupFn)
+        }};
+    }
+    const GROUPS: &[(&str, GroupFn)] = &[
+        entry!(meta),
+        entry!(capabilities),
+        entry!(driver),
+        entry!(mcp),
+        entry!(build),
+        entry!(process),
+        entry!(files),
+        entry!(teleport),
+        entry!(network),
+        entry!(tunnel),
+        entry!(volume),
+        entry!(auth),
+        entry!(time),
+        entry!(resources),
+        entry!(init),
+        entry!(services),
+        entry!(software),
+        entry!(viewer),
+        entry!(compat),
+        entry!(annotations),
+        entry!(stream),
+        entry!(desktop),
+        entry!(audio),
+        entry!(presence),
+    ];
+    for &(name, start) in GROUPS {
+        let limit = ctx.remaining() + crate::GROUP_GRACE;
+        if tokio::time::timeout(limit, start(ctx, rec)).await.is_err() {
+            group_hung(rec, name).await;
+        }
+    }
+}
+
+async fn group_hung(rec: &mut Recorder<'_>, group: &str) {
+    use cua_spacesd_client::diagnose::{Check, Status};
+    rec.push(
+        Check::new(
+            format!("{group}.finished"),
+            Status::Fail,
+            "the group was still running long after the run's deadline",
+        )
+        .fix("a service hangs; see the spacesd log"),
+        &["core"],
+    )
+    .await;
 }
 
 /// Short helper: `pass` / `fail` with a message.

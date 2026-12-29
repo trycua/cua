@@ -4,11 +4,12 @@
 use std::{path::Path, process::Command, sync::Arc};
 
 use cua_driver_core::{
-    recording::RecordingSession,
-    recording_tools::{GetRecordingStateTool, StartRecordingTool, StopRecordingTool},
-    tool::Tool,
-    video::set_video_backend_factory,
-    video_ffmpeg::FfmpegVideoBackendFactory,
+    image_utils::{CapturedImage, RgbaFrame},
+    recording::{
+        tools::{get_recording_state, start_recording, stop_recording},
+        RecordingSession,
+    },
+    video::{ffmpeg, set_video_backend},
 };
 use serde_json::{json, Value};
 
@@ -86,6 +87,28 @@ async fn stop_recording_waits_for_a_slow_clean_encoder_shutdown() {
     assert!(state["last_error"].is_null(), "{state}");
 }
 
+/// #6210: the encoder runs through start's 1.5 s startup probe, so the
+/// reported duration counts from its spawn, not from the end of the probe.
+#[tokio::test]
+async fn stop_recording_duration_includes_the_ffmpeg_startup_probe() {
+    if std::env::var_os(CHILD_MODE).is_none() {
+        run_in_child_process(
+            "stop_recording_duration_includes_the_ffmpeg_startup_probe",
+            "success",
+        );
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (response, _) = record_with_encoder(directory.path()).await;
+    assert_ne!(response["isError"], true, "{response}");
+    let session: Value =
+        serde_json::from_slice(&std::fs::read(directory.path().join("session.json")).unwrap())
+            .unwrap();
+    assert_eq!(session["video"]["finalized"], true, "{session}");
+    let duration_ms = session["video"]["duration_ms"].as_u64().unwrap();
+    assert!(duration_ms >= 1000, "duration_ms {duration_ms}");
+}
+
 /// #3713: Chocolatey's ffmpeg.exe is a shim around the real encoder. Killing
 /// only the shim at the deadline left the encoder running, still writing the
 /// file the caller had just been told failed.
@@ -101,7 +124,7 @@ async fn shutdown_timeout_stops_the_encoder_behind_a_shim() {
     let directory = tempfile::tempdir().unwrap();
     let started = Instant::now();
     let (response, _) = record_with_encoder(directory.path()).await;
-    // The fixture encoder ignores `q` for 60 s; returning well before that
+    // The fixture encoder ignores the end of its input for 60 s; returning well before that
     // means stop did not wait for it to exit on its own.
     assert!(started.elapsed() < Duration::from_secs(40), "{response}");
     assert!(
@@ -160,20 +183,27 @@ fn run_in_child_process(test_name: &str, mode: &str) {
 }
 
 async fn record_with_encoder(output_dir: &Path) -> (Value, Value) {
-    set_video_backend_factory(Box::new(FfmpegVideoBackendFactory));
+    set_video_backend(|output_path| {
+        ffmpeg::record(output_path, 30, || {
+            Ok(CapturedImage::Rgba(RgbaFrame {
+                width: 4,
+                height: 2,
+                rgba: vec![0; 4 * 2 * 4],
+            }))
+        })
+    });
     let session = Arc::new(RecordingSession::new());
-    let started = StartRecordingTool::new(session.clone())
-        .invoke(json!({"output_dir": output_dir, "record_video": true}))
-        .await;
+    let started = start_recording(
+        &session,
+        &json!({"output_dir": output_dir, "record_video": true}),
+    );
     assert_eq!(
         started.structured_content.as_ref().unwrap()["video_active"],
         true,
         "{started:?}"
     );
-    let stopped = StopRecordingTool::new(session.clone())
-        .invoke(json!({}))
-        .await;
-    let state = GetRecordingStateTool::new(session).invoke(json!({})).await;
+    let stopped = stop_recording(&session);
+    let state = get_recording_state(&session);
     (
         serde_json::to_value(stopped).unwrap(),
         state.structured_content.unwrap(),

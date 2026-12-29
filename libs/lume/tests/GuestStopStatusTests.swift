@@ -49,7 +49,6 @@ private func withGuestStopFixture(
   config.setMacAddress("00:11:22:33:44:57")
   try vmDir.saveConfig(config)
 
-  defer { SharedVM.shared.removeVM(name: name) }
   try await body(controller, factory, name, storage.path)
 }
 
@@ -78,7 +77,7 @@ func guestInitiatedStopReportsStopped() async throws {
 
     #expect(try controller.getDetails(name: name, storage: storage).status == "stopped")
     #expect(try controller.list(storage: storage).first { $0.name == name }?.status == "stopped")
-    #expect(SharedVM.shared.getVM(name: name) == nil)
+    #expect(SharedVM.shared.liveVMs(named: name).isEmpty)
 
     try await controller.delete(name: name, storage: storage)
     #expect(throws: (any Error).self) { try controller.getDetails(name: name, storage: storage) }
@@ -103,9 +102,12 @@ func staleCachedVMIsNotReportedRunning() async throws {
     let vm = try #require(factory.vms.first)
     service.simulateGuestStop()
     try await run.value
-    SharedVM.shared.setVM(name: name, vm: vm)
+    let vmDir = vm.vmDirContext.dir
+    let stale = try SharedVM.shared.beginRun(of: vmDir)
+    SharedVM.shared.attach(vm, to: stale)
+    defer { SharedVM.shared.endRun(stale) }
 
     #expect(try controller.getDetails(name: name, storage: storage).status == "stopped")
-    #expect(SharedVM.shared.getVM(name: name) == nil)
+    #expect(SharedVM.shared.liveVMs(named: name).isEmpty)
   }
 }

@@ -58,7 +58,7 @@ jobs:
       - name: Install crane and oras
         if: steps.scope.outputs.skip != 'true'
         run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install oras.land/oras/cmd/oras@v1.3.0
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
       - name: Catalog digests vs libs/cua-spacesd/VERSION

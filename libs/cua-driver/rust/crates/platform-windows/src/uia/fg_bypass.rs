@@ -101,7 +101,113 @@ pub fn run_with_uwp_bypass<T>(host_hwnd: isize, action: impl FnOnce() -> T) -> T
     action()
 }
 
-fn make_guard(host_hwnd: isize) -> Option<DisabledHwndGuard> {
+/// Disables the hidden helper windows of a Chromium process for the lifetime of
+/// the guard.
+///
+/// While a Chromium frame is occluded it parks its renderer input window
+/// (`Chrome_RenderWidgetHostHWND`, "Chrome Legacy Window") under a hidden
+/// `Chrome_WidgetWin_0` holder. A UIA action that needs the renderer makes
+/// Chromium show that window, and showing it activates it, which moves the
+/// foreground window even though the frame itself is disabled. A disabled
+/// window cannot be activated, so disabling just those hidden helpers (never a
+/// visible window the user could type into) closes that path. Every window is
+/// re-enabled on drop.
+pub struct HiddenChromiumGuard {
+    windows: Vec<HWND>,
+    // Also marked WS_EX_NOACTIVATE for the same window, so a helper that
+    // Chromium shows during the call still cannot take the foreground.
+    _no_activate: Vec<crate::input::NoActivateGuard>,
+}
+
+impl HiddenChromiumGuard {
+    pub fn disable_for(top: HWND) -> Self {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{LPARAM, TRUE};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumChildWindows, EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+        };
+
+        struct Scan {
+            pid: u32,
+            found: Vec<HWND>,
+        }
+        fn consider(scan: &mut Scan, window: HWND) {
+            use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+            let mut buf = [0u16; 64];
+            let n = unsafe { GetClassNameW(window, &mut buf) };
+            if n <= 0 {
+                return;
+            }
+            let class = String::from_utf16_lossy(&buf[..n as usize]);
+            let chromium_helper =
+                class.starts_with("Chrome_WidgetWin_") || class == "Chrome_RenderWidgetHostHWND";
+            if chromium_helper
+                && !unsafe { IsWindowVisible(window) }.as_bool()
+                && unsafe { IsWindowEnabled(window) }.as_bool()
+            {
+                scan.found.push(window);
+            }
+        }
+        unsafe extern "system" fn child_cb(child: HWND, lparam: LPARAM) -> BOOL {
+            consider(&mut *(lparam.0 as *mut Scan), child);
+            TRUE
+        }
+        unsafe extern "system" fn top_cb(window: HWND, lparam: LPARAM) -> BOOL {
+            let scan = &mut *(lparam.0 as *mut Scan);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if pid == scan.pid {
+                consider(scan, window);
+                let _ = EnumChildWindows(Some(window), Some(child_cb), lparam);
+            }
+            TRUE
+        }
+
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(top, Some(&mut pid)) };
+        let mut scan = Scan {
+            pid,
+            found: Vec::new(),
+        };
+        if pid != 0 {
+            unsafe {
+                let _ = EnumWindows(Some(top_cb), LPARAM(&mut scan as *mut Scan as isize));
+            }
+        }
+        let no_activate = scan
+            .found
+            .iter()
+            .map(|window| crate::input::NoActivateGuard::arm(*window))
+            .collect();
+        for window in &scan.found {
+            unsafe {
+                let _ = EnableWindow(*window, false);
+            }
+        }
+        Self {
+            windows: scan.found,
+            _no_activate: no_activate,
+        }
+    }
+}
+
+impl Drop for HiddenChromiumGuard {
+    fn drop(&mut self) {
+        for window in &self.windows {
+            unsafe {
+                let _ = EnableWindow(*window, true);
+            }
+        }
+    }
+}
+
+/// The shield held around a UIA activation call.
+pub struct ShieldGuard {
+    _hidden: Option<HiddenChromiumGuard>,
+    _top: DisabledHwndGuard,
+}
+
+fn make_guard(host_hwnd: isize) -> Option<ShieldGuard> {
     if host_hwnd == 0 {
         return None;
     }
@@ -128,5 +234,10 @@ fn make_guard(host_hwnd: isize) -> Option<DisabledHwndGuard> {
     // cleanly via the AppFrame root.
     let root = unsafe { GetAncestor(h, GA_ROOT) };
     let target = if root.0.is_null() { h } else { root };
-    Some(DisabledHwndGuard::disable(target))
+    let hidden = crate::input::is_chromium_target_window(host_hwnd as u64)
+        .then(|| HiddenChromiumGuard::disable_for(target));
+    Some(ShieldGuard {
+        _hidden: hidden,
+        _top: DisabledHwndGuard::disable(target),
+    })
 }

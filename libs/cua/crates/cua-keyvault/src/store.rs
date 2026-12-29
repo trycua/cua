@@ -13,8 +13,11 @@
 //! ```
 //!
 //! Every file is written 0600 through a temporary file, `fsync` and rename.
+//! The `meta.sealed` rename is made durable before the anti-rollback counter
+//! (see [`crate::rollback`]) advances: a counter that outlived the index it
+//! counts would make an honest vault look rolled back after a power cut.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +38,12 @@ use crate::{Error, Result};
 pub const FORMAT: u32 = 2;
 /// Largest item payload accepted (bundles above this are refused).
 pub const MAX_ITEM_BYTES: usize = 256 * 1024 * 1024;
+
+/// Largest sealed file read back: [`MAX_ITEM_BYTES`] in base64, plus the
+/// envelope around it.
+const MAX_SEALED_BYTES: u64 = MAX_ITEM_BYTES as u64 / 3 * 4 + 1024 * 1024;
+/// Largest unsealed file read back (`vault.json`, the rollback counter).
+pub(crate) const MAX_PLAIN_FILE_BYTES: u64 = 1024 * 1024;
 
 /// `vault.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,11 +107,30 @@ impl Keys {
     }
 }
 
+// The delivery and its intended log entries become durable together. The
+// extra field is absent outside an unfinished delivery. Older readers ignore it.
+#[derive(Serialize, Deserialize)]
+struct StoredMeta<M, P> {
+    #[serde(flatten)]
+    meta: M,
+    #[serde(default)]
+    pending_delivery: P,
+}
+
+struct MetaCommit {
+    generation: u64,
+    plan: Option<Vec<AuditEntry>>,
+}
+
 /// A vault on disk; locked until [`Vault::unlock`].
 pub struct Vault {
     dir: PathBuf,
     header: Header,
     audit: AuditLog,
+    // A locked suffix cannot be anchored by opening the vault. Resume its
+    // interrupted delivery only when the caller would seal that suffix.
+    deferred_delivery: Vec<AuditEntry>,
+    recovery_blocked: bool,
     keys: Option<Keys>,
     meta: Option<Meta>,
     /// Monotonic generation anchor kept outside the sealed files, to detect a
@@ -121,6 +149,8 @@ impl std::fmt::Debug for Vault {
 }
 
 /// Writes `bytes` to `path` with mode 0600, atomically (tmp, fsync, rename).
+/// An error means `path` was not replaced. The rename itself may still be
+/// lost to a power cut until [`sync_replaced`] succeeds.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
@@ -139,24 +169,107 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        #[cfg(test)]
+        io_trace::push("flush", path);
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
+    #[cfg(test)]
+    io_trace::push("rename", path);
     Ok(())
 }
 
-/// Creates `dir` (and parents) and forces it to 0700.
+/// Reads a file of the vault. The directory is not trusted, so a link or
+/// anything else that is not a file, and a file over `max` bytes, is refused.
+pub(crate) fn read_private(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let refuse = |why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} {why}", path.display()),
+        )
+    };
+    let f = cua_home::open_no_follow(path, std::fs::OpenOptions::new().read(true))?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(refuse("is not a regular file"));
+    }
+    let mut out = Vec::with_capacity(meta.len().min(max) as usize);
+    f.take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(refuse("is too large"));
+    }
+    Ok(out)
+}
+
+/// Overwrites a sealed file, then unlinks it (best effort on copy-on-write
+/// file systems; destroying the wrapped key is what makes this a shred). A
+/// link is unlinked and what it points at is left alone.
+fn shred(path: &Path) -> std::io::Result<()> {
+    let zero = || -> std::io::Result<()> {
+        let mut f = cua_home::open_no_follow(path, std::fs::OpenOptions::new().write(true))?;
+        let meta = f.metadata()?;
+        if meta.is_file() {
+            std::io::copy(&mut std::io::repeat(0).take(meta.len()), &mut f)?;
+            f.sync_data()?;
+        }
+        Ok(())
+    };
+    let _ = zero();
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The directory holding `path` (`.` for a bare file name).
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Makes the rename that last replaced `path` survive power loss.
+pub(crate) fn sync_replaced(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    io_trace::sync(path)?;
+    #[cfg(unix)]
+    sync_dir(parent_dir(path))?;
+    // Windows has no directory sync. A file's name is part of its own
+    // metadata there, so flushing the renamed file commits the rename, and
+    // with it every rename the filesystem journaled earlier.
+    #[cfg(not(unix))]
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    Ok(())
+}
+
+/// Creates `dir` (and parents), 0700 from the start, and forces a `dir`
+/// already there to 0700.
 pub fn private_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
+    cua_home::create_private_dirs(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    Ok(())
+}
+
+/// Syncs a directory so recent entry additions or renames survive power loss.
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
@@ -214,26 +327,37 @@ impl Vault {
             created_ms: crate::now_ms(),
             protectors: records,
         };
-        write_private(
-            &dir.join("vault.json"),
-            &serde_json::to_vec_pretty(&header)?,
-        )?;
         let audit = AuditLog::open(dir.join("audit.log"))?;
         let mut v = Vault {
             dir: dir.to_path_buf(),
             header,
             audit,
+            deferred_delivery: Vec::new(),
+            recovery_blocked: false,
             keys: Some(Keys::from_vmk(vmk)),
             meta: Some(Meta::default()),
             anchor: None,
         };
         v.save_meta()?;
+        // `vault.json` is what makes a vault exist, so it comes last: a crash
+        // before it leaves nothing, not a vault that can never be opened.
+        v.commit_header(v.header.clone())?;
         Ok(v)
+    }
+
+    /// Writes `vault.json` durably, and adopts `header` once it is in place.
+    /// A removed protector must not come back after a power cut, nor a new
+    /// recovery key be lost.
+    fn commit_header(&mut self, header: Header) -> Result<()> {
+        let path = self.dir.join("vault.json");
+        write_private(&path, &serde_json::to_vec_pretty(&header)?)?;
+        self.header = header;
+        sync_replaced(&path)
     }
 
     /// Opens a vault, locked.
     pub fn open(dir: &Path) -> Result<Vault> {
-        let raw = std::fs::read(dir.join("vault.json")).map_err(|e| {
+        let raw = read_private(&dir.join("vault.json"), MAX_PLAIN_FILE_BYTES).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Error::NoVault(format!("no Keyvault at {}", dir.display()))
             } else {
@@ -256,6 +380,8 @@ impl Vault {
             dir: dir.to_path_buf(),
             header,
             audit,
+            deferred_delivery: Vec::new(),
+            recovery_blocked: false,
             keys: None,
             meta: None,
             anchor: None,
@@ -271,6 +397,7 @@ impl Vault {
         anchor: Box<dyn crate::rollback::GenerationAnchor>,
     ) -> Result<Self> {
         if let Some(meta) = &self.meta {
+            sync_replaced(&self.meta_path())?;
             anchor.record(&self.header.vault_id, meta.generation)?;
         }
         self.anchor = Some(anchor);
@@ -304,23 +431,57 @@ impl Vault {
             match protector.unwrap(&self.header.vault_id, rec) {
                 Ok(vmk) => {
                     let keys = Keys::from_vmk(vmk);
-                    let meta = self.load_meta(&keys)?;
-                    // Anti-rollback: refuse state older than the external
-                    // monotonic anchor (red-team F5). Fail closed.
-                    if let Some(anchor) = &self.anchor {
-                        let last = anchor.last(&self.header.vault_id)?;
-                        if meta.generation < last {
-                            return Err(Error::Corrupt(format!(
-                                "the Keyvault was rolled back (its generation {} is below the \
-                                 recorded {last}); refusing to load stale state",
-                                meta.generation
-                            )));
-                        }
-                        anchor.record(&self.header.vault_id, meta.generation)?;
-                    }
+                    let StoredMeta {
+                        meta,
+                        pending_delivery,
+                    } = self.load_current_meta(&keys)?;
+                    // The process that wrote this index may have died before
+                    // syncing it.
+                    self.commit_generation(meta.generation)?;
                     self.keys = Some(keys);
                     self.meta = Some(meta);
+                    if let Err(error) = self.settle_staged_records() {
+                        self.lock();
+                        return Err(error);
+                    }
+                    if !pending_delivery.is_empty()
+                        && let Err(error) = self.resume_delivery(pending_delivery)
+                    {
+                        self.lock();
+                        return Err(error);
+                    }
                     return Ok(());
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Checks that `protector` opens this vault, locked or unlocked, without
+    /// changing anything: a locked vault stays locked, an unlocked one keeps
+    /// its keys.
+    ///
+    /// Unwrapping a record is not enough. `vault.json` is not authenticated,
+    /// so the record could have been planted around some other key. The key it
+    /// yields must be the one in use or, when locked, open the metadata.
+    pub fn verify(&self, protector: &dyn Protector) -> Result<()> {
+        let mut last = Error::WrongCredential;
+        for rec in self
+            .header
+            .protectors
+            .iter()
+            .filter(|r| r.kind == protector.kind())
+        {
+            match protector.unwrap(&self.header.vault_id, rec) {
+                Ok(vmk) => {
+                    return match &self.keys {
+                        Some(keys) if crypto::ct_eq(vmk.expose(), keys.vmk.expose()) => Ok(()),
+                        Some(_) => Err(Error::Corrupt(
+                            "a protector does not hold this vault's key".into(),
+                        )),
+                        None => self.load_current_meta(&Keys::from_vmk(vmk)).map(|_| ()),
+                    };
                 }
                 Err(e) => last = e,
             }
@@ -330,6 +491,8 @@ impl Vault {
 
     /// Forgets every key (they are zeroized on drop).
     pub fn lock(&mut self) {
+        self.deferred_delivery.clear();
+        self.recovery_blocked = false;
         self.keys = None;
         self.meta = None;
     }
@@ -338,8 +501,12 @@ impl Vault {
         self.keys.as_ref().ok_or(Error::Locked)
     }
 
-    fn load_meta(&self, keys: &Keys) -> Result<Meta> {
-        let raw = std::fs::read(self.dir.join("meta.sealed"))?;
+    fn meta_path(&self) -> PathBuf {
+        self.dir.join("meta.sealed")
+    }
+
+    fn load_meta(&self, keys: &Keys) -> Result<StoredMeta<Meta, Vec<AuditEntry>>> {
+        let raw = read_private(&self.meta_path(), MAX_SEALED_BYTES)?;
         let sealed: Sealed = serde_json::from_slice(&raw)
             .map_err(|e| Error::Corrupt(format!("meta.sealed: {e}")))?;
         let plain = crypto::open(&keys.meta, &meta_aad(&self.header.vault_id), &sealed)
@@ -347,20 +514,113 @@ impl Vault {
         serde_json::from_slice(&plain).map_err(|e| Error::Corrupt(format!("meta: {e}")))
     }
 
+    /// [`Self::load_meta`], refusing state older than the external monotonic
+    /// anchor (red-team F5). Fails closed.
+    fn load_current_meta(&self, keys: &Keys) -> Result<StoredMeta<Meta, Vec<AuditEntry>>> {
+        let stored = self.load_meta(keys)?;
+        if let Some(anchor) = &self.anchor {
+            let last = anchor.last(&self.header.vault_id)?;
+            if stored.meta.generation < last {
+                return Err(Error::Corrupt(format!(
+                    "the Keyvault was rolled back (its generation {} is below the \
+                     recorded {last}); refusing to load stale state",
+                    stored.meta.generation
+                )));
+            }
+        }
+        Ok(stored)
+    }
+
     fn save_meta(&mut self) -> Result<()> {
-        let head = self.audit.head().clone();
-        let meta = self.meta.as_mut().ok_or(Error::Locked)?;
-        meta.generation += 1;
-        meta.audit_head = head;
-        let generation = meta.generation;
-        let plain = Zeroizing::new(serde_json::to_vec(meta)?);
+        self.save_with_delivery(&[])
+    }
+
+    fn save_with_delivery(&mut self, pending_delivery: &[AuditEntry]) -> Result<()> {
+        self.persist_meta(pending_delivery, self.audit.head().clone())
+    }
+
+    fn persist_meta(
+        &mut self,
+        pending_delivery: &[AuditEntry],
+        head: crate::audit::Head,
+    ) -> Result<()> {
+        let next = self.meta()?.clone();
+        let generation = self.write_meta(next, pending_delivery, head)?;
+        self.commit_generation(generation)
+    }
+
+    /// Seals `next` as the following generation and adopts it once the write
+    /// lands. On error nothing was committed and the loaded metadata is kept.
+    /// The caller finishes with [`Self::commit_generation`].
+    fn write_meta(
+        &mut self,
+        mut next: Meta,
+        pending_delivery: &[AuditEntry],
+        head: crate::audit::Head,
+    ) -> Result<u64> {
+        next.generation += 1;
+        // Preserve the sealed evidence on unrelated metadata writes, including
+        // pruning on unlock. A mismatched log must never become the new anchor.
+        let pending_delivery = if self.recovery_blocked {
+            &self.deferred_delivery[..]
+        } else {
+            next.audit_head = head;
+            pending_delivery
+        };
+        let plain = Zeroizing::new(if pending_delivery.is_empty() {
+            serde_json::to_vec(&next)?
+        } else {
+            serde_json::to_vec(&StoredMeta {
+                meta: &next,
+                pending_delivery,
+            })?
+        });
+        // What could not be read back must not replace what can.
+        if plain.len() > MAX_ITEM_BYTES {
+            return Err(Error::Invalid(format!(
+                "the Keyvault's index is {} bytes; the limit is {MAX_ITEM_BYTES}",
+                plain.len()
+            )));
+        }
         let keys = self.keys.as_ref().ok_or(Error::Locked)?;
         let sealed = crypto::seal(&keys.meta, &meta_aad(&self.header.vault_id), &plain)?;
-        write_private(&self.dir.join("meta.sealed"), &serde_json::to_vec(&sealed)?)?;
-        // Advance the external anti-rollback high-water mark after the write
-        // lands (red-team F5).
+        write_private(&self.meta_path(), &serde_json::to_vec(&sealed)?)?;
+        let generation = next.generation;
+        self.meta = Some(next);
+        Ok(generation)
+    }
+
+    /// Makes the `meta.sealed` rename durable, then advances the external
+    /// anti-rollback high-water mark (red-team F5). The order matters: if a
+    /// power cut kept the mark but lost the rename, the vault would be refused
+    /// as rolled back for good.
+    fn commit_generation(&self, generation: u64) -> Result<()> {
+        sync_replaced(&self.meta_path())?;
         if let Some(anchor) = &self.anchor {
             anchor.record(&self.header.vault_id, generation)?;
+        }
+        Ok(())
+    }
+
+    fn write_meta_with_deferred(&mut self, draft: Meta) -> Result<MetaCommit> {
+        let plan = if !self.recovery_blocked && !self.deferred_delivery.is_empty() {
+            // The kill switch, revocations, and upserts must persist even when
+            // the log is unwritable. Keep the remaining plan with the changed
+            // index.
+            Some(self.prepare_delivery(std::iter::empty())?)
+        } else {
+            None
+        };
+        let head = self.audit.head().clone();
+        let pending = plan.as_deref().unwrap_or(&[]);
+        let generation = self.write_meta(draft, pending, head)?;
+        Ok(MetaCommit { generation, plan })
+    }
+
+    fn finish_meta_commit(&mut self, commit: MetaCommit) -> Result<()> {
+        self.commit_generation(commit.generation)?;
+        if let Some(plan) = commit.plan {
+            self.try_delivery_recovery(plan);
         }
         Ok(())
     }
@@ -372,22 +632,19 @@ impl Vault {
 
     /// Mutates and persists the metadata.
     pub fn update_meta<T>(&mut self, f: impl FnOnce(&mut Meta) -> Result<T>) -> Result<T> {
-        let meta = self.meta.as_mut().ok_or(Error::Locked)?;
-        let mut draft = meta.clone();
+        let mut draft = self.meta()?.clone();
         let out = f(&mut draft)?;
-        *meta = draft;
-        self.save_meta()?;
+        let commit = self.write_meta_with_deferred(draft)?;
+        self.finish_meta_commit(commit)?;
         Ok(out)
     }
 
     /// Adds a protector (unlocked only).
     pub fn add_protector(&mut self, protector: &dyn Protector) -> Result<ProtectorRecord> {
         let rec = protector.enroll(&self.header.vault_id, &self.keys()?.vmk)?;
-        self.header.protectors.push(rec.clone());
-        write_private(
-            &self.dir.join("vault.json"),
-            &serde_json::to_vec_pretty(&self.header)?,
-        )?;
+        let mut header = self.header.clone();
+        header.protectors.push(rec.clone());
+        self.commit_header(header)?;
         Ok(rec)
     }
 
@@ -403,11 +660,9 @@ impl Vault {
             .iter()
             .position(|r| r.id == id)
             .ok_or_else(|| Error::NotFound(format!("protector {id}")))?;
-        let rec = self.header.protectors.remove(idx);
-        write_private(
-            &self.dir.join("vault.json"),
-            &serde_json::to_vec_pretty(&self.header)?,
-        )?;
+        let mut header = self.header.clone();
+        let rec = header.protectors.remove(idx);
+        self.commit_header(header)?;
         Ok(rec)
     }
 
@@ -437,19 +692,21 @@ impl Vault {
         }
         let hash = hex::encode(crypto::sha256(bytes));
         let path = self.blob_path(&hash)?;
-        if path.exists() {
-            return Ok(hash);
+        if !path.exists() {
+            private_dir(&self.dir.join("blobs"))?;
+            let sealed = crypto::seal(&keys.blob, &blob_aad(&self.header.vault_id, &hash), bytes)?;
+            write_private(&path, &serde_json::to_vec(&sealed)?)?;
         }
-        private_dir(&self.dir.join("blobs"))?;
-        let sealed = crypto::seal(&keys.blob, &blob_aad(&self.header.vault_id, &hash), bytes)?;
-        write_private(&path, &serde_json::to_vec(&sealed)?)?;
+        // Before the durable index names it. A blob already there may be left
+        // from a call that failed at this very step.
+        sync_replaced(&path)?;
         Ok(hash)
     }
 
     /// Reads a blob, checking it against its own name.
     pub fn read_blob(&self, hash: &str) -> Result<Zeroizing<Vec<u8>>> {
         let keys = self.keys()?;
-        let raw = std::fs::read(self.blob_path(hash)?)?;
+        let raw = read_private(&self.blob_path(hash)?, MAX_SEALED_BYTES)?;
         let sealed: Sealed = serde_json::from_slice(&raw)
             .map_err(|e| Error::Corrupt(format!("blob {hash}: {e}")))?;
         let plain = crypto::open(&keys.blob, &blob_aad(&self.header.vault_id, hash), &sealed)
@@ -490,13 +747,13 @@ impl Vault {
         }
         let mut f: crate::record::FileRecord = serde_json::from_str(&payload.record)
             .map_err(|_| Error::Invalid("a file record is not valid".into()))?;
-        let Some(content) = f.content.clone() else {
+        let Some(content) = f.content.clone().map(Zeroizing::new) else {
             meta.blob = f.blob.clone();
             return Ok(payload);
         };
         let bytes = Zeroizing::new(
             base64::engine::general_purpose::STANDARD
-                .decode(content)
+                .decode(content.as_bytes())
                 .map_err(|_| Error::Invalid("a file record is not base64".into()))?,
         );
         if bytes.len() <= crate::record::INLINE_FILE_LIMIT {
@@ -527,9 +784,7 @@ impl Vault {
                 continue;
             };
             if !live.contains(hash) {
-                let len = e.metadata().map(|m| m.len()).unwrap_or(0) as usize;
-                let _ = std::fs::write(e.path(), vec![0u8; len]);
-                let _ = std::fs::remove_file(e.path());
+                let _ = shred(&e.path());
             }
         }
         Ok(())
@@ -576,6 +831,7 @@ impl Vault {
     /// the sealed record is rewritten only when its value changed.
     pub fn upsert_items(&mut self, items: Vec<(ItemMeta, ItemPayload)>) -> Result<Vec<Upsert>> {
         let now = crate::now_ms();
+        self.settle_staged_records()?;
         // (provider, unique key) -> id, for what the vault already holds.
         let mut index: std::collections::HashMap<(String, String), String> = self
             .meta()?
@@ -604,21 +860,36 @@ impl Vault {
         }
         let mut changes = Vec::new();
         let mut created_files: Vec<String> = Vec::new();
+        // Sealed records this batch overwrote, restored if it never commits.
+        let mut overwritten: Vec<(String, Backup)> = Vec::new();
         let mut out = Vec::new();
-        let fail = |this: &Self, files: &[String], e: Error| -> Error {
+        let fail = |this: &Self, files: &[String], old: &[(String, Backup)], e: Error| -> Error {
             for id in files {
                 if let Ok(p) = this.item_path(id) {
                     let _ = std::fs::remove_file(p);
                 }
             }
-            e
+            let mut unrestored = Vec::new();
+            for (id, backup) in old {
+                if let Err(restore) = this.item_path(id).and_then(|p| backup.restore(&p)) {
+                    unrestored.push(format!("{id} ({restore})"));
+                }
+            }
+            if unrestored.is_empty() {
+                e
+            } else {
+                Error::Corrupt(format!(
+                    "{e}; restoring overwritten items also failed: {}",
+                    unrestored.join(", ")
+                ))
+            }
         };
         for k in order {
             let (mut meta, payload) = last.remove(&k).expect("keyed above");
             meta.updated_ms = now;
             let payload = match self.externalize(&mut meta, payload) {
                 Ok(p) => p,
-                Err(e) => return Err(fail(self, &created_files, e)),
+                Err(e) => return Err(fail(self, &created_files, &overwritten, e)),
             };
             match index.get(&k).cloned() {
                 Some(id) => {
@@ -631,9 +902,13 @@ impl Vault {
                         None
                     } else {
                         let rev = cur.rev + 1;
+                        match self.item_path(&id).and_then(|p| Backup::take(&p)) {
+                            Ok(backup) => overwritten.push((id.clone(), backup)),
+                            Err(e) => return Err(fail(self, &created_files, &overwritten, e)),
+                        }
                         match self.write_item(&id, rev, &payload) {
                             Ok(d) => Some((rev, d)),
-                            Err(e) => return Err(fail(self, &created_files, e)),
+                            Err(e) => return Err(fail(self, &created_files, &overwritten, e)),
                         }
                     };
                     out.push(Upsert {
@@ -651,10 +926,13 @@ impl Vault {
                     });
                 }
                 None => {
-                    let id = crypto::random_id()?;
+                    let id = match crypto::random_id() {
+                        Ok(id) => id,
+                        Err(e) => return Err(fail(self, &created_files, &overwritten, e)),
+                    };
                     let digest = match self.write_item(&id, 1, &payload) {
                         Ok(d) => d,
-                        Err(e) => return Err(fail(self, &created_files, e)),
+                        Err(e) => return Err(fail(self, &created_files, &overwritten, e)),
                     };
                     created_files.push(id.clone());
                     meta.id = id.clone();
@@ -670,7 +948,8 @@ impl Vault {
                 }
             }
         }
-        let res = self.update_meta(|m| {
+        let mut draft = self.meta()?.clone();
+        let res = (|m: &mut Meta| -> Result<()> {
             for c in changes {
                 match c {
                     Change::New(meta) => {
@@ -699,14 +978,105 @@ impl Vault {
                 }
             }
             Ok(())
-        });
-        match res {
-            Ok(()) => {
-                self.gc_blobs()?;
-                Ok(out)
+        })(&mut draft)
+        .and_then(|()| {
+            // Persist `items/` additions and renames before `meta.sealed`
+            // references them.
+            if !created_files.is_empty() || !overwritten.is_empty() {
+                sync_dir(&self.dir.join("items"))?;
             }
-            Err(e) => Err(fail(self, &created_files, e)),
+            self.write_meta_with_deferred(draft)
+        });
+        let commit = match res {
+            Ok(commit) => commit,
+            Err(e) => return Err(fail(self, &created_files, &overwritten, e)),
+        };
+        // The committed index now references every written payload, so a
+        // later failure must not delete or restore them. This also persists
+        // the `meta.sealed` rename before `Backup::discard` unlinks any
+        // `.prev` record the previous index still trusts.
+        self.finish_meta_commit(commit)?;
+        let mut discard_err = None;
+        for (_, backup) in &overwritten {
+            if let Err(e) = backup.discard()
+                && discard_err.is_none()
+            {
+                discard_err = Some(e);
+            }
         }
+        let gc = self.gc_blobs();
+        if let Some(e) = discard_err {
+            return Err(e);
+        }
+        gc?;
+        Ok(out)
+    }
+
+    /// Settles records an interrupted upsert staged (`.<id>.sealed.<random>.prev`).
+    /// A staged record the sealed index still references replaces an uncommitted
+    /// one; every other staged record is removed, so a replaced or deleted item's
+    /// old record does not outlive it.
+    fn settle_staged_records(&self) -> Result<()> {
+        let meta = self.meta()?;
+        let entries = match std::fs::read_dir(self.dir.join("items")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let holds = |bytes: &[u8], digest: &str| {
+            crypto::ct_eq(
+                hex::encode(crypto::sha256(bytes)).as_bytes(),
+                digest.as_bytes(),
+            )
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !(name.starts_with('.') && name.ends_with(".prev")) {
+                continue;
+            }
+            let staged = entry.path();
+            let indexed = name[1..]
+                .split_once(".sealed.")
+                .and_then(|(id, _)| Some((self.item_path(id).ok()?, meta.items.get(id)?)));
+            // When the current record is the committed one the staged record is
+            // obsolete. Otherwise the staged record must be read before it can
+            // be discarded, and restored when it is the committed one.
+            if let Some((path, item)) = indexed
+                && !read_private(&path, MAX_SEALED_BYTES)
+                    .is_ok_and(|bytes| holds(&bytes, &item.record_digest))
+                && holds(
+                    &read_private(&staged, MAX_SEALED_BYTES).map_err(|e| {
+                        Error::Corrupt(format!(
+                            "could not read the staged record {}: {e}",
+                            staged.display()
+                        ))
+                    })?,
+                    &item.record_digest,
+                )
+            {
+                // Keep the staged record (the only one the index trusts) until
+                // it is back in place.
+                std::fs::rename(&staged, &path).map_err(|e| {
+                    Error::Corrupt(format!(
+                        "could not restore {} from {}: {e}",
+                        path.display(),
+                        staged.display()
+                    ))
+                })?;
+            }
+            match std::fs::remove_file(&staged) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Error::Corrupt(format!(
+                        "could not remove the staged record {}: {e}",
+                        staged.display()
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Decrypts an item's payload after checking its record against the
@@ -718,7 +1088,7 @@ impl Vault {
             .items
             .get(id)
             .ok_or_else(|| Error::NotFound(format!("item {id}")))?;
-        let bytes = std::fs::read(self.item_path(id)?)?;
+        let bytes = read_private(&self.item_path(id)?, MAX_SEALED_BYTES)?;
         if !crypto::ct_eq(
             hex::encode(crypto::sha256(&bytes)).as_bytes(),
             meta.record_digest.as_bytes(),
@@ -816,28 +1186,191 @@ impl Vault {
             m.favicons.retain(|site, _| live.contains(site));
             Ok(removed)
         })?;
-        for path in paths {
-            if path.exists() {
-                // Overwrite before unlinking (best effort on copy-on-write
-                // file systems; the wrapped key is what makes this a shred).
-                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as usize;
-                let _ = std::fs::write(&path, vec![0u8; len]);
-                std::fs::remove_file(&path)?;
+        // The index no longer names any of them, so nothing would come back
+        // for the rest: one that fails must not keep the others.
+        let mut failed = None;
+        for path in &paths {
+            if let Err(e) = shred(path) {
+                failed = Some(e);
             }
         }
+        // An interrupted upsert's staged record would outlive the delete.
+        self.settle_staged_records()?;
         self.gc_blobs()?;
+        if let Some(e) = failed {
+            return Err(e.into());
+        }
         Ok(removed)
     }
 
     /// Appends an audit event (MAC'd when unlocked) and re-anchors the head
     /// in the sealed metadata.
     pub fn audit(&mut self, event: AuditEvent) -> Result<AuditEntry> {
+        self.finish_deferred_delivery()?;
         let key = self.keys.as_ref().map(|k| &k.audit);
         let entry = self.audit.append(event, key)?;
         if self.keys.is_some() {
             self.save_meta()?;
         }
         Ok(entry)
+    }
+
+    // Only an exact prefix of the sealed plan may be resumed. A damaged
+    // log must stay visible to verify_audit, just as on an ordinary unlock.
+    fn resume_delivery(&mut self, pending: Vec<AuditEntry>) -> Result<()> {
+        let base = &self.meta.as_ref().ok_or(Error::Locked)?.audit_head;
+        let key = &self.keys.as_ref().ok_or(Error::Locked)?.audit;
+        let Some(done) = self.audit.delivery_prefix(key, base, &pending)? else {
+            self.recovery_blocked = true;
+            self.deferred_delivery = pending;
+            return Ok(());
+        };
+        if done > 0
+            && let Err(e) = self.audit.sync()
+        {
+            tracing::warn!(error = %e, "keyvault audit sync failed");
+            self.recovery_blocked = true;
+            self.deferred_delivery = pending;
+            return Ok(());
+        }
+        if self.audit.head().seq > base.seq + done as u64 {
+            if done == pending.len() {
+                // Close the plan at its last authenticated entry. A later
+                // locked event stays outside the anchor until a normal save.
+                let original = base.clone();
+                if let Err(e) = self.persist_meta(&[], pending[done - 1].head()) {
+                    tracing::warn!(error = %e, "keyvault audit close deferred");
+                    self.meta.as_mut().ok_or(Error::Locked)?.audit_head = original;
+                    self.recovery_blocked = true;
+                    self.deferred_delivery = pending;
+                }
+                return Ok(());
+            }
+            self.deferred_delivery = pending.into_iter().skip(done).collect();
+            return Ok(());
+        }
+        self.try_delivery_recovery(pending);
+        Ok(())
+    }
+
+    fn stage_deferred_delivery(&mut self) -> Result<Vec<AuditEntry>> {
+        let pending = self.prepare_delivery(std::iter::empty())?;
+        self.save_with_delivery(&pending)?;
+        Ok(pending)
+    }
+
+    fn append_deferred_delivery(&mut self, pending: Vec<AuditEntry>) -> Result<()> {
+        // Keep the original plan and anchor across later metadata updates
+        // until a fresh unlock can determine how much reached disk.
+        let anchor = self.meta()?.audit_head.clone();
+        if let Err(error) = self.complete_delivery(&pending) {
+            self.meta.as_mut().ok_or(Error::Locked)?.audit_head = anchor;
+            self.recovery_blocked = true;
+            self.deferred_delivery = pending;
+            return Err(error);
+        }
+        self.deferred_delivery.clear();
+        Ok(())
+    }
+
+    fn try_delivery_recovery(&mut self, plan: Vec<AuditEntry>) {
+        if let Err(e) = self.append_deferred_delivery(plan) {
+            tracing::warn!(error = %e, "keyvault audit recovery deferred");
+        }
+    }
+
+    fn finish_deferred_delivery(&mut self) -> Result<()> {
+        if self.recovery_blocked {
+            return Err(Error::Corrupt(
+                "delivery audit incomplete; verify the log and reopen the vault".into(),
+            ));
+        }
+        if self.deferred_delivery.is_empty() {
+            return Ok(());
+        }
+        let plan = self.stage_deferred_delivery()?;
+        self.append_deferred_delivery(plan)
+    }
+
+    fn complete_delivery(&mut self, rest: &[AuditEntry]) -> Result<()> {
+        let written = self.audit.head().seq;
+        for entry in rest.iter().skip_while(|e| e.seq <= written) {
+            if let Err(err) = self.audit.append_prepared(entry) {
+                // A short write can leave an incomplete line. Never append a
+                // second copy if the write completed but its sync failed.
+                let check = self
+                    .audit
+                    .verify(Some(&self.keys()?.audit), Some(self.audit.head()))?;
+                if !check.ok() {
+                    return Err(err);
+                }
+                if entry.seq > self.audit.head().seq {
+                    self.audit.append_prepared(entry)?;
+                } else {
+                    self.audit.sync()?;
+                }
+            }
+        }
+        match self.save_meta() {
+            Err(Error::Io(_)) => self.save_meta(),
+            result => result,
+        }
+    }
+
+    fn prepare_delivery(
+        &self,
+        events: impl IntoIterator<Item = AuditEvent>,
+    ) -> Result<Vec<AuditEntry>> {
+        let key = &self.keys()?.audit;
+        let mut head = if self.recovery_blocked {
+            self.meta()?.audit_head.clone()
+        } else {
+            self.audit.head().clone()
+        };
+        let mut pending = Vec::new();
+        for e in &self.deferred_delivery {
+            let entry = if self.recovery_blocked {
+                e.clone()
+            } else {
+                AuditLog::prepare_at(&head, e.event.clone(), Some(key), e.ts_ms)
+            };
+            head = entry.head();
+            pending.push(entry);
+        }
+        for event in events {
+            let entry = AuditLog::prepare(&head, event, Some(key));
+            if serde_json::to_vec(&entry)?.len() >= crate::audit::MAX_LINE_BYTES {
+                tracing::warn!("keyvault audit entry too large");
+                continue;
+            }
+            head = entry.head();
+            pending.push(entry);
+        }
+        Ok(pending)
+    }
+
+    pub(crate) fn record_delivery(
+        &mut self,
+        events: impl IntoIterator<Item = AuditEvent>,
+        update: impl FnOnce(&mut Meta),
+    ) -> Result<()> {
+        // Another authorized import may have finished while the audit log
+        // was unavailable. Track both imports so either can still be wiped.
+        let pending = self.prepare_delivery(events)?;
+        update(self.meta.as_mut().ok_or(Error::Locked)?);
+        if self.recovery_blocked {
+            self.deferred_delivery = pending;
+            return self.save_meta();
+        }
+        if let Err(error) = self.save_with_delivery(&pending) {
+            // The rename can succeed before the generation anchor fails.
+            self.deferred_delivery = pending;
+            return Err(error);
+        }
+        if !pending.is_empty() {
+            self.try_delivery_recovery(pending);
+        }
+        Ok(())
     }
 
     /// Recent audit entries.
@@ -849,7 +1382,117 @@ impl Vault {
     pub fn verify_audit(&self) -> Result<Verification> {
         let keys = self.keys()?;
         let anchor = self.meta()?.audit_head.clone();
-        self.audit.verify(Some(&keys.audit), Some(&anchor))
+        let mut result = self.audit.verify(Some(&keys.audit), Some(&anchor))?;
+        if result.ok() && !self.deferred_delivery.is_empty() {
+            result.tamper = Some(crate::audit::Tamper {
+                line: result.entries + 1,
+                reason: "delivery audit incomplete".into(),
+            });
+        }
+        Ok(result)
+    }
+}
+
+/// The record an upsert replaces, kept on disk under a staged name until the
+/// batch commits, so a crash before the commit can still restore it. A hard
+/// link keeps it without copying, so restoring needs no free space.
+enum Backup {
+    /// No record was on disk (an already-missing item); restoring removes the new one.
+    Absent,
+    Staged(PathBuf),
+}
+
+impl Backup {
+    fn take(path: &Path) -> Result<Self> {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
+        let staged = path.with_file_name(format!(".{name}.{}.prev", crypto::random_id()?));
+        let staged = match std::fs::hard_link(path, &staged) {
+            Ok(()) => staged,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Backup::Absent),
+            // A filesystem without hard links: stage a durable copy, or refuse
+            // the replacement when even that fails.
+            Err(_) => match std::fs::read(path) {
+                Ok(bytes) => {
+                    write_private(&staged, &bytes)?;
+                    staged
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Backup::Absent),
+                Err(e) => return Err(e.into()),
+            },
+        };
+        // Persist the staged directory entry before the caller replaces `path`
+        // so a power loss cannot reorder the rename ahead of the backup.
+        if let Err(e) = sync_dir(parent_dir(&staged)) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
+        }
+        Ok(Backup::Staged(staged))
+    }
+
+    fn restore(&self, path: &Path) -> Result<()> {
+        match self {
+            Backup::Absent => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            },
+            Backup::Staged(staged) => {
+                std::fs::rename(staged, path)?;
+                // Renaming a link onto another name of the same file is a
+                // no-op that leaves both names (the write failed before
+                // replacing `path`), so drop the staged name explicitly.
+                match std::fs::remove_file(staged) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+
+    fn discard(&self) -> Result<()> {
+        if let Backup::Staged(staged) = self
+            && let Err(e) = std::fs::remove_file(staged)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(Error::Corrupt(format!(
+                "could not remove the staged record {}: {e}",
+                staged.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The order of durability steps on this thread, and a switch to fail syncs.
+#[cfg(test)]
+pub(crate) mod io_trace {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+
+    thread_local! {
+        static STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn push(step: &str, path: &Path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        STEPS.with_borrow_mut(|s| s.push(format!("{step} {name}")));
+    }
+
+    pub(crate) fn sync(path: &Path) -> std::io::Result<()> {
+        if FAIL_SYNC.get() {
+            return Err(std::io::Error::other("injected sync failure"));
+        }
+        push("sync", path);
+        Ok(())
+    }
+
+    pub(crate) fn fail_sync(on: bool) {
+        FAIL_SYNC.set(on);
+    }
+
+    /// The steps since the last call.
+    pub(crate) fn take() -> Vec<String> {
+        STEPS.take()
     }
 }
 
@@ -966,6 +1609,30 @@ mod tests {
     }
 
     #[test]
+    fn verify_refuses_a_planted_protector() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let rk = RecoveryKey::generate().unwrap();
+        drop(Vault::create(&dir, &[&RecoveryProtector(rk.clone())]).unwrap());
+
+        // Someone who can write vault.json adds a passphrase of their own,
+        // around a key of their own.
+        let path = dir.join("vault.json");
+        let mut header: Header = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let planted = pp()
+            .enroll(&header.vault_id, &SecretKey::generate().unwrap())
+            .unwrap();
+        header.protectors.push(planted);
+        std::fs::write(&path, serde_json::to_vec(&header).unwrap()).unwrap();
+
+        let mut v = Vault::open(&dir).unwrap();
+        assert!(matches!(v.verify(&pp()), Err(Error::Corrupt(_))));
+        v.unlock(&RecoveryProtector(rk)).unwrap();
+        assert!(matches!(v.verify(&pp()), Err(Error::Corrupt(_))));
+        assert!(v.is_unlocked());
+    }
+
+    #[test]
     fn swapped_or_rolled_back_items_are_refused() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("kv");
@@ -993,6 +1660,203 @@ mod tests {
         std::fs::write(&meta, serde_json::to_vec(&s).unwrap()).unwrap();
         let mut v2 = Vault::open(&dir).unwrap();
         assert!(matches!(v2.unlock(&pp()), Err(Error::Corrupt(_))));
+    }
+
+    fn delivery(item: &str) -> AuditEvent {
+        AuditEvent {
+            kind: "teleport.deliver".into(),
+            actor: "t".into(),
+            caller_fp: "fp".into(),
+            item: Some(item.into()),
+            target: Some("dev-1".into()),
+            decision: "allow".into(),
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn reopening_an_interrupted_delivery_finishes_only_the_missing_records() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let first = AuditLog::prepare(
+            v.audit.head(),
+            delivery("first"),
+            Some(&v.keys().unwrap().audit),
+        );
+        let last = AuditLog::prepare(
+            &first.head(),
+            delivery("last"),
+            Some(&v.keys().unwrap().audit),
+        );
+        let expected = [first, last];
+        v.save_with_delivery(&expected).unwrap();
+        v.audit.append_prepared(&expected[0]).unwrap();
+        drop(v);
+
+        for _ in 0..2 {
+            let mut reopened = Vault::open(&dir).unwrap();
+            reopened.unlock(&pp()).unwrap();
+            assert_eq!(reopened.audit_tail(3).unwrap(), expected);
+            assert!(reopened.verify_audit().unwrap().ok());
+        }
+    }
+
+    #[test]
+    fn locked_attempt_survives_restart_before_the_next_metadata_write() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let entry = AuditLog::prepare_at(
+            v.audit.head(),
+            delivery("last"),
+            Some(&v.keys().unwrap().audit),
+            42,
+        );
+        v.save_with_delivery(&[entry]).unwrap();
+        v.lock();
+        let mut denied = delivery("denied");
+        denied.kind = "vault.unlock".into();
+        denied.decision = "deny".into();
+        denied.item = None;
+        v.audit(denied.clone()).unwrap();
+        drop(v);
+
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        assert!(!v.verify_audit().unwrap().ok());
+        v.update_meta(|_| Ok(())).unwrap();
+        let entries = v.audit_tail(3).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event, denied);
+        assert_eq!(entries[1].event, delivery("last"));
+        assert_eq!(entries[1].ts_ms, 42);
+        let verified = v.verify_audit().unwrap();
+        assert!(verified.ok());
+        assert_eq!(verified.unauthenticated, 1);
+    }
+
+    #[test]
+    fn interrupted_delivery_does_not_adopt_an_unrelated_entry() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let entry = AuditLog::prepare(
+            v.audit.head(),
+            delivery("expected"),
+            Some(&v.keys().unwrap().audit),
+        );
+        v.save_with_delivery(&[entry]).unwrap();
+        v.audit
+            .append(delivery("other"), Some(&v.keys.as_ref().unwrap().audit))
+            .unwrap();
+        drop(v);
+
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert!(!reopened.verify_audit().unwrap().ok());
+        assert_eq!(reopened.audit_tail(2).unwrap().len(), 1);
+        reopened
+            .update_meta(|m| {
+                m.settings.disabled = true;
+                Ok(())
+            })
+            .unwrap();
+        drop(reopened);
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert!(reopened.meta().unwrap().settings.disabled);
+        assert!(!reopened.verify_audit().unwrap().ok());
+        assert!(reopened.audit(delivery("another")).is_err());
+    }
+
+    #[test]
+    fn unrelated_partial_line_stays_visible_after_unlock() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let entry = AuditLog::prepare(
+            v.audit.head(),
+            delivery("last"),
+            Some(&v.keys().unwrap().audit),
+        );
+        v.save_with_delivery(&[entry]).unwrap();
+        drop(v);
+        let path = dir.join("audit.log");
+        let bad = br#"{"seq":9,"ts_ms":"#;
+        std::fs::write(&path, bad).unwrap();
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        assert!(!v.verify_audit().unwrap().ok());
+        assert_eq!(std::fs::read(path).unwrap(), bad);
+    }
+
+    #[test]
+    fn completed_imports_stay_wipeable_while_the_audit_log_is_unavailable() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let log = dir.join("audit.log");
+        let saved = dir.join("saved.log");
+        std::fs::rename(&log, &saved).unwrap();
+        for id in ["first", "second"] {
+            v.record_delivery([delivery(id)], |m| {
+                m.deliveries.push(crate::model::Delivery {
+                    import_id: id.into(),
+                    target: "local:test".into(),
+                    target_id: None,
+                    provider_id: "chrome".into(),
+                    items: vec![id.into()],
+                    revs: Default::default(),
+                    caller_fp: String::new(),
+                    delivered_ms: 1,
+                    expires_ms: u64::MAX,
+                    wiped: false,
+                });
+            })
+            .unwrap();
+        }
+        std::fs::rename(&saved, &log).unwrap();
+        assert!(!v.verify_audit().unwrap().ok());
+        drop(v);
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        let imports: Vec<_> = reopened
+            .meta()
+            .unwrap()
+            .deliveries
+            .iter()
+            .filter(|d| d.live(2))
+            .map(|d| d.import_id.as_str())
+            .collect();
+        assert_eq!(imports, ["first", "second"]);
+        assert!(reopened.verify_audit().unwrap().ok());
+        let entries = reopened.audit_tail(3).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event, delivery("first"));
+        assert_eq!(entries[1].event, delivery("second"));
+    }
+
+    #[test]
+    fn an_oversized_delivery_does_not_drop_adjacent_audit_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let oversized = "x".repeat(crate::audit::MAX_LINE_BYTES);
+        v.record_delivery(
+            vec![delivery("first"), delivery(&oversized), delivery("last")],
+            |_| {},
+        )
+        .unwrap();
+        drop(v);
+
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        let entries = v.audit_tail(3).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event, delivery("first"));
+        assert_eq!(entries[1].event, delivery("last"));
+        assert!(v.verify_audit().unwrap().ok());
     }
 
     #[test]
@@ -1061,6 +1925,7 @@ mod tests {
             .unwrap()
             .with_anchor(Box::new(FileGenerationAnchor::new(&anchor_path)))
             .unwrap();
+        assert!(matches!(rolled.verify(&pp()), Err(Error::Corrupt(_))));
         let err = rolled.unlock(&pp());
         assert!(
             matches!(err, Err(Error::Corrupt(_))),
@@ -1074,6 +1939,807 @@ mod tests {
         let mut unguarded = Vault::open(&dir).unwrap();
         unguarded.unlock(&pp()).unwrap();
         assert!(!unguarded.meta().unwrap().settings.disabled);
+    }
+
+    /// The steps that make `name` durable, in order.
+    fn durable(name: &str) -> [String; 3] {
+        ["flush", "rename", "sync"].map(|step| format!("{step} {name}"))
+    }
+
+    #[test]
+    fn the_index_is_durable_before_the_generation_anchor_advances() {
+        use crate::rollback::FileGenerationAnchor;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let anchor = || Box::new(FileGenerationAnchor::new(d.path().join("gen.json")));
+        let saved = [durable("meta.sealed"), durable("gen.json")].concat();
+
+        let v = Vault::create(&dir, &[&pp()]).unwrap();
+        io_trace::take();
+        let mut v = v.with_anchor(anchor()).unwrap();
+        assert_eq!(
+            io_trace::take(),
+            [vec!["sync meta.sealed".into()], durable("gen.json").into()].concat()
+        );
+
+        // An ordinary save, with no delivery pending and nothing overwritten.
+        v.update_meta(|m| {
+            m.settings.disabled = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(io_trace::take(), saved);
+        v.save_meta().unwrap();
+        assert_eq!(io_trace::take(), saved);
+
+        // Unlocking may adopt an index whose writer died before syncing it.
+        drop(v);
+        let mut v = Vault::open(&dir).unwrap().with_anchor(anchor()).unwrap();
+        v.unlock(&pp()).unwrap();
+        assert_eq!(
+            io_trace::take(),
+            [vec!["sync meta.sealed".into()], durable("gen.json").into()].concat()
+        );
+
+        // A big file's blob is durable before the index that names it.
+        let bytes = vec![1u8; crate::record::INLINE_FILE_LIMIT + 1];
+        let big = crate::record::file_record("Default/History", 0o600, &bytes)
+            .unwrap()
+            .into_item("chrome", "Chrome", "Default", "full");
+        v.upsert_items(vec![big]).unwrap();
+        let steps = io_trace::take();
+        let at = |prefix: &str, suffix: &str| {
+            steps
+                .iter()
+                .position(|s| s.starts_with(prefix) && s.ends_with(suffix))
+                .unwrap_or_else(|| panic!("no {prefix} {suffix} in {steps:?}"))
+        };
+        assert!(at("sync", ".sealed") < at("rename", "meta.sealed"));
+        assert!(steps.ends_with(&saved), "{steps:?}");
+    }
+
+    #[test]
+    fn a_failed_index_sync_leaves_the_generation_anchor_behind() {
+        use crate::rollback::{FileGenerationAnchor, GenerationAnchor};
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let anchor = FileGenerationAnchor::new(d.path().join("gen.json"));
+        let mut v = Vault::create(&dir, &[&pp()])
+            .unwrap()
+            .with_anchor(Box::new(FileGenerationAnchor::new(
+                d.path().join("gen.json"),
+            )))
+            .unwrap();
+        let vault_id = v.header().vault_id.clone();
+        let before = v.meta().unwrap().generation;
+        let old_index = std::fs::read(dir.join("meta.sealed")).unwrap();
+
+        io_trace::fail_sync(true);
+        let err = v.save_meta();
+        io_trace::fail_sync(false);
+        assert!(matches!(err, Err(Error::Io(_))), "{err:?}");
+        assert_eq!(anchor.last(&vault_id).unwrap(), before);
+
+        // Power is cut and the rename is lost: the old index still opens.
+        drop(v);
+        std::fs::write(dir.join("meta.sealed"), &old_index).unwrap();
+        let mut v = Vault::open(&dir)
+            .unwrap()
+            .with_anchor(Box::new(anchor))
+            .unwrap();
+        v.unlock(&pp()).unwrap();
+        assert_eq!(v.meta().unwrap().generation, before);
+    }
+
+    #[test]
+    fn a_damaged_generation_anchor_refuses_to_unlock() {
+        use crate::rollback::FileGenerationAnchor;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let path = d.path().join("gen.json");
+        drop(
+            Vault::create(&dir, &[&pp()])
+                .unwrap()
+                .with_anchor(Box::new(FileGenerationAnchor::new(&path)))
+                .unwrap(),
+        );
+        std::fs::write(&path, b"{").unwrap();
+        let mut v = Vault::open(&dir)
+            .unwrap()
+            .with_anchor(Box::new(FileGenerationAnchor::new(&path)))
+            .unwrap();
+        assert!(matches!(v.verify(&pp()), Err(Error::Corrupt(_))));
+        assert!(matches!(v.unlock(&pp()), Err(Error::Corrupt(_))));
+        assert!(!v.is_unlocked());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    }
+
+    #[test]
+    fn upsert_keeps_committed_payloads_when_the_anchor_write_fails() {
+        use crate::rollback::FileGenerationAnchor;
+        let ext = tempfile::tempdir().unwrap();
+        let anchor_dir = ext.path().join("anchor");
+        std::fs::create_dir(&anchor_dir).unwrap();
+        let anchor_path = anchor_dir.join("gen.json");
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()])
+            .unwrap()
+            .with_anchor(Box::new(FileGenerationAnchor::new(&anchor_path)))
+            .unwrap();
+        let existing = sample_meta();
+        let seed = v
+            .upsert_items(vec![(existing.clone(), sample_payload("a"))])
+            .unwrap();
+        let e = seed[0].id.clone();
+        let generation = v.meta().unwrap().generation;
+
+        // The anchor write fails after the sealed index lands.
+        std::fs::remove_dir_all(&anchor_dir).unwrap();
+        let mut fresh = ItemMeta::draft(
+            ItemKind::Cookie,
+            "chrome",
+            "Google Chrome",
+            Some("github.com"),
+            "_gh_sess",
+        );
+        fresh.source = "Default".into();
+        let err = v
+            .upsert_items(vec![
+                (existing, sample_payload("b")),
+                (fresh, sample_payload("n")),
+            ])
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+
+        // Every committed item stays readable, in memory and after reopening.
+        assert_eq!(v.meta().unwrap().generation, generation + 1);
+        for vault in [&v, &{
+            let mut reopened = Vault::open(&dir).unwrap();
+            reopened.unlock(&pp()).unwrap();
+            reopened
+        }] {
+            let meta = vault.meta().unwrap();
+            assert_eq!(meta.items.len(), 2);
+            assert_eq!(vault.read_payload(&e).unwrap(), sample_payload("b"));
+            for id in meta.items.keys() {
+                vault.read_payload(id).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn upsert_restores_overwritten_records_when_the_index_write_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let existing = sample_meta();
+        let e = v
+            .upsert_items(vec![(existing.clone(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        let mut fresh = ItemMeta::draft(
+            ItemKind::Cookie,
+            "chrome",
+            "Google Chrome",
+            Some("github.com"),
+            "_gh_sess",
+        );
+        fresh.source = "Default".into();
+
+        // A directory where the sealed index belongs makes its replacement fail
+        // deterministically (even with CAP_DAC_OVERRIDE); items/ stays writable.
+        let index = dir.join("meta.sealed");
+        let committed = std::fs::read(&index).unwrap();
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        std::fs::write(index.join("occupied"), b"").unwrap();
+        let res = v.upsert_items(vec![
+            (existing, sample_payload("b")),
+            (fresh, sample_payload("n")),
+        ]);
+        std::fs::remove_dir_all(&index).unwrap();
+        std::fs::write(&index, committed).unwrap();
+        assert!(matches!(res, Err(Error::Io(_))), "{res:?}");
+
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        for vault in [&v, &reopened] {
+            let meta = vault.meta().unwrap();
+            assert_eq!(meta.items.len(), 1);
+            assert_eq!(vault.read_payload(&e).unwrap(), sample_payload("a"));
+        }
+        assert_eq!(std::fs::read_dir(dir.join("items")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn upsert_repairs_an_indexed_item_whose_record_is_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let e = v
+            .upsert_items(vec![(sample_meta(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        std::fs::remove_file(dir.join("items").join(format!("{e}.sealed"))).unwrap();
+        assert!(v.read_payload(&e).is_err());
+
+        let out = v
+            .upsert_items(vec![(sample_meta(), sample_payload("b"))])
+            .unwrap();
+        assert_eq!(
+            (out[0].id.as_str(), out[0].outcome),
+            (e.as_str(), UpsertOutcome::Updated)
+        );
+        assert_eq!(v.read_payload(&e).unwrap(), sample_payload("b"));
+        // An ordinary update stages the old record; committing removes it.
+        v.upsert_items(vec![(sample_meta(), sample_payload("c"))])
+            .unwrap();
+        assert_eq!(v.read_payload(&e).unwrap(), sample_payload("c"));
+        let names: Vec<_> = std::fs::read_dir(dir.join("items"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(format!("{e}.sealed"))]);
+    }
+
+    #[test]
+    fn restoring_an_unreplaced_record_drops_the_staged_link() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("item.sealed");
+        std::fs::write(&path, b"old record").unwrap();
+        // The write failed before replacing `path`: both names are one file.
+        let backup = Backup::take(&path).unwrap();
+        assert!(matches!(backup, Backup::Staged(_)));
+        backup.restore(&path).unwrap();
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("item.sealed")]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old record");
+    }
+
+    #[test]
+    fn upsert_removes_records_an_interrupted_upsert_staged() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let stale = dir.join("items").join(".0123.sealed.abcd.prev");
+        std::fs::write(&stale, b"old sealed record").unwrap();
+        let id = v
+            .upsert_items(vec![(sample_meta(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        assert!(!stale.exists());
+        // Deleting an item also drops a record staged after the last upsert.
+        std::fs::write(&stale, b"old sealed record").unwrap();
+        v.delete_item(&id).unwrap();
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn unlock_restores_a_staged_record_the_index_still_references() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let e = v
+            .upsert_items(vec![(sample_meta(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        drop(v);
+        // A crash after an update replaced the record but before its index
+        // committed: the staged link holds the committed record.
+        let items = dir.join("items");
+        let record = items.join(format!("{e}.sealed"));
+        std::fs::hard_link(&record, items.join(format!(".{e}.sealed.crash.prev"))).unwrap();
+        write_private(&record, b"uncommitted record").unwrap();
+
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert_eq!(reopened.read_payload(&e).unwrap(), sample_payload("a"));
+        let names: Vec<_> = std::fs::read_dir(&items)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(format!("{e}.sealed"))]);
+    }
+
+    #[test]
+    fn unlock_keeps_a_staged_record_it_cannot_restore() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let e = v
+            .upsert_items(vec![(sample_meta(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        drop(v);
+        let items = dir.join("items");
+        let record = items.join(format!("{e}.sealed"));
+        let staged = items.join(format!(".{e}.sealed.crash.prev"));
+        std::fs::hard_link(&record, &staged).unwrap();
+        // The canonical name cannot be replaced (a non-empty directory).
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        std::fs::write(record.join("occupied"), b"").unwrap();
+
+        let mut reopened = Vault::open(&dir).unwrap();
+        let err = reopened.unlock(&pp()).unwrap_err();
+        assert!(err.to_string().contains("could not restore"), "{err}");
+        assert!(staged.exists(), "the only committed record must survive");
+        assert!(
+            reopened.meta().is_err(),
+            "a failed recovery leaves the vault locked"
+        );
+
+        std::fs::remove_dir_all(&record).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert_eq!(reopened.read_payload(&e).unwrap(), sample_payload("a"));
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn unlock_fails_when_staged_records_cannot_be_settled() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        Vault::create(&dir, &[&pp()]).unwrap();
+        let items = dir.join("items");
+
+        // A staged name that cannot be removed (a non-empty directory).
+        let stuck = items.join(".0123.sealed.abcd.prev");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("occupied"), b"").unwrap();
+        let mut v = Vault::open(&dir).unwrap();
+        let err = v.unlock(&pp()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("could not remove the staged record"),
+            "{err}"
+        );
+        assert!(v.meta().is_err());
+        std::fs::remove_dir_all(&stuck).unwrap();
+
+        // An items directory that cannot be scanned.
+        std::fs::rename(&items, dir.join("items.moved")).unwrap();
+        std::fs::write(&items, b"not a directory").unwrap();
+        assert!(matches!(v.unlock(&pp()), Err(Error::Io(_))));
+        assert!(v.meta().is_err());
+        std::fs::remove_file(&items).unwrap();
+        std::fs::rename(dir.join("items.moved"), &items).unwrap();
+        v.unlock(&pp()).unwrap();
+    }
+
+    #[test]
+    fn unlock_keeps_a_staged_record_it_cannot_read() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let e = v
+            .upsert_items(vec![(sample_meta(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        drop(v);
+        let items = dir.join("items");
+        let record = items.join(format!("{e}.sealed"));
+        // An uncommitted record is in place, and the staged one cannot be read.
+        let staged = items.join(format!(".{e}.sealed.crash.prev"));
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("occupied"), b"").unwrap();
+        write_private(&record, b"uncommitted record").unwrap();
+
+        let mut reopened = Vault::open(&dir).unwrap();
+        let err = reopened.unlock(&pp()).unwrap_err();
+        assert!(err.to_string().contains("could not read"), "{err}");
+        assert!(
+            staged.exists(),
+            "an unreadable staged record must not be discarded"
+        );
+        assert!(reopened.meta().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlock_discards_an_obsolete_staged_record_without_reading_it() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let e = v
+            .upsert_items(vec![(sample_meta(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        drop(v);
+        // The update committed but the process exited before discarding the
+        // staged record; that record cannot be read.
+        // A dangling symlink cannot be read even with CAP_DAC_OVERRIDE, but it
+        // can be removed.
+        let staged = dir.join("items").join(format!(".{e}.sealed.crash.prev"));
+        std::os::unix::fs::symlink(d.path().join("gone"), &staged).unwrap();
+
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert_eq!(reopened.read_payload(&e).unwrap(), sample_payload("a"));
+        assert!(std::fs::symlink_metadata(&staged).is_err());
+    }
+
+    #[test]
+    fn upsert_items_while_recovery_blocked_preserves_pending_delivery_and_audit_head() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let e = v
+            .upsert_items(vec![(sample_meta(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        let expected = AuditLog::prepare(
+            v.audit.head(),
+            delivery("expected"),
+            Some(&v.keys().unwrap().audit),
+        );
+        v.save_with_delivery(std::slice::from_ref(&expected))
+            .unwrap();
+        let original_head = v.meta().unwrap().audit_head.clone();
+        v.audit
+            .append(delivery("other"), Some(&v.keys.as_ref().unwrap().audit))
+            .unwrap();
+        drop(v);
+
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        assert!(v.recovery_blocked);
+        assert_eq!(v.deferred_delivery, vec![expected.clone()]);
+        assert_eq!(v.meta().unwrap().audit_head, original_head);
+        assert!(!v.verify_audit().unwrap().ok());
+
+        v.upsert_items(vec![
+            (sample_meta(), sample_payload("b")),
+            (
+                item(ItemKind::Cookie, Some("github.com"), "_gh_sess"),
+                sample_payload("n"),
+            ),
+        ])
+        .unwrap();
+
+        assert!(v.recovery_blocked);
+        assert_eq!(v.deferred_delivery, vec![expected.clone()]);
+        assert_eq!(v.meta().unwrap().audit_head, original_head);
+        assert_eq!(v.audit_tail(4).unwrap().len(), 1);
+        assert!(!v.verify_audit().unwrap().ok());
+        let stored = v.load_meta(v.keys().unwrap()).unwrap();
+        assert_eq!(stored.pending_delivery, vec![expected.clone()]);
+        assert_eq!(stored.meta.audit_head, original_head);
+        assert_eq!(v.meta().unwrap().items.len(), 2);
+        assert_eq!(v.read_payload(&e).unwrap(), sample_payload("b"));
+        drop(v);
+
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert!(reopened.recovery_blocked);
+        assert_eq!(reopened.deferred_delivery, vec![expected]);
+        assert_eq!(reopened.meta().unwrap().audit_head, original_head);
+        assert!(!reopened.verify_audit().unwrap().ok());
+        assert_eq!(reopened.meta().unwrap().items.len(), 2);
+        assert_eq!(reopened.read_payload(&e).unwrap(), sample_payload("b"));
+        assert!(reopened.audit(delivery("another")).is_err());
+    }
+
+    #[test]
+    fn upsert_items_stages_and_recovers_deferred_delivery() {
+        let mut denied = delivery("denied");
+        denied.kind = "vault.unlock".into();
+        denied.decision = "deny".into();
+        denied.item = None;
+
+        // With the audit log writable, upsert stages and recovers the deferred entry.
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let e = v
+            .upsert_items(vec![(sample_meta(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        let entry = AuditLog::prepare_at(
+            v.audit.head(),
+            delivery("last"),
+            Some(&v.keys().unwrap().audit),
+            42,
+        );
+        v.save_with_delivery(&[entry]).unwrap();
+        v.lock();
+        v.audit(denied.clone()).unwrap();
+        drop(v);
+
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        assert!(!v.recovery_blocked);
+        assert_eq!(v.deferred_delivery.len(), 1);
+        assert!(!v.verify_audit().unwrap().ok());
+
+        v.upsert_items(vec![(sample_meta(), sample_payload("b"))])
+            .unwrap();
+        assert!(v.deferred_delivery.is_empty());
+        assert!(!v.recovery_blocked);
+        assert_eq!(v.read_payload(&e).unwrap(), sample_payload("b"));
+        let entries = v.audit_tail(3).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event, denied);
+        assert_eq!(entries[1].event, delivery("last"));
+        assert_eq!(entries[1].ts_ms, 42);
+        let verified = v.verify_audit().unwrap();
+        assert!(verified.ok());
+        assert_eq!(verified.unauthenticated, 1);
+        assert!(
+            v.load_meta(v.keys().unwrap())
+                .unwrap()
+                .pending_delivery
+                .is_empty()
+        );
+
+        // With the audit log temporarily unavailable, upsert still persists the
+        // staged delivery plan alongside the updated item for later recovery.
+        let d2 = tempfile::tempdir().unwrap();
+        let dir2 = d2.path().join("kv");
+        let mut v2 = Vault::create(&dir2, &[&pp()]).unwrap();
+        let e2 = v2
+            .upsert_items(vec![(sample_meta(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        let entry2 = AuditLog::prepare_at(
+            v2.audit.head(),
+            delivery("last"),
+            Some(&v2.keys().unwrap().audit),
+            99,
+        );
+        v2.save_with_delivery(&[entry2]).unwrap();
+        v2.lock();
+        v2.audit(denied.clone()).unwrap();
+        drop(v2);
+
+        let mut v2 = Vault::open(&dir2).unwrap();
+        v2.unlock(&pp()).unwrap();
+        let log = dir2.join("audit.log");
+        let saved = dir2.join("saved.log");
+        std::fs::rename(&log, &saved).unwrap();
+
+        v2.upsert_items(vec![(sample_meta(), sample_payload("b"))])
+            .unwrap();
+        assert!(v2.recovery_blocked);
+        assert_eq!(v2.deferred_delivery.len(), 1);
+        assert_eq!(
+            v2.load_meta(v2.keys().unwrap())
+                .unwrap()
+                .pending_delivery
+                .len(),
+            1
+        );
+        assert_eq!(v2.read_payload(&e2).unwrap(), sample_payload("b"));
+        drop(v2);
+
+        std::fs::rename(&saved, &log).unwrap();
+        let mut reopened = Vault::open(&dir2).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert_eq!(reopened.read_payload(&e2).unwrap(), sample_payload("b"));
+        let entries = reopened.audit_tail(3).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event, denied);
+        assert_eq!(entries[1].event, delivery("last"));
+        assert_eq!(entries[1].ts_ms, 99);
+        let verified = reopened.verify_audit().unwrap();
+        assert!(verified.ok());
+        assert_eq!(verified.unauthenticated, 1);
+    }
+
+    #[test]
+    fn unlock_settles_staged_records_before_resuming_pending_delivery() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let e = v
+            .upsert_items(vec![(sample_meta(), sample_payload("a"))])
+            .unwrap()[0]
+            .id
+            .clone();
+        let first = AuditLog::prepare(
+            v.audit.head(),
+            delivery("first"),
+            Some(&v.keys().unwrap().audit),
+        );
+        let last = AuditLog::prepare(
+            &first.head(),
+            delivery("last"),
+            Some(&v.keys().unwrap().audit),
+        );
+        let expected = [first, last];
+        v.save_with_delivery(&expected).unwrap();
+        v.audit.append_prepared(&expected[0]).unwrap();
+        drop(v);
+
+        let items = dir.join("items");
+        let record = items.join(format!("{e}.sealed"));
+        let staged = items.join(format!(".{e}.sealed.crash.prev"));
+        std::fs::hard_link(&record, &staged).unwrap();
+
+        // While settling the staged record fails, unlock stays locked and does
+        // not resume pending delivery.
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        std::fs::write(record.join("occupied"), b"").unwrap();
+        let mut reopened = Vault::open(&dir).unwrap();
+        let err = reopened.unlock(&pp()).unwrap_err();
+        assert!(err.to_string().contains("could not restore"), "{err}");
+        assert!(!reopened.is_unlocked());
+        assert_eq!(reopened.audit_tail(3).unwrap(), vec![expected[0].clone()]);
+
+        // Once the canonical slot can be replaced, unlock restores the staged
+        // record and then resumes the remaining pending delivery entry.
+        std::fs::remove_dir_all(&record).unwrap();
+        write_private(&record, b"uncommitted record").unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert_eq!(reopened.read_payload(&e).unwrap(), sample_payload("a"));
+        let names: Vec<_> = std::fs::read_dir(&items)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(format!("{e}.sealed"))]);
+        assert_eq!(reopened.audit_tail(3).unwrap(), expected);
+        assert!(reopened.verify_audit().unwrap().ok());
+    }
+
+    #[test]
+    fn upsert_surfaces_backup_discard_error_without_rollback_or_skipping_anchor() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::rollback::GenerationAnchor;
+
+        struct SabotageStagedOnRecord {
+            items_dir: PathBuf,
+            target_gen: u64,
+            recorded: Arc<AtomicU64>,
+            sabotaged: Arc<AtomicU64>,
+        }
+
+        impl GenerationAnchor for SabotageStagedOnRecord {
+            fn last(&self, _vault_id: &str) -> Result<u64> {
+                Ok(self.recorded.load(Ordering::SeqCst))
+            }
+
+            fn record(&self, _vault_id: &str, generation: u64) -> Result<()> {
+                self.recorded.fetch_max(generation, Ordering::SeqCst);
+                if generation == self.target_gen {
+                    for entry in std::fs::read_dir(&self.items_dir)? {
+                        let entry = entry?;
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if name.starts_with('.') && name.ends_with(".prev") {
+                            let path = entry.path();
+                            std::fs::remove_file(&path)?;
+                            std::fs::create_dir(&path)?;
+                            std::fs::write(path.join("occupied"), b"")?;
+                            self.sabotaged.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        Backup::Absent.discard().unwrap();
+        Backup::Staged(d.path().join("missing.prev"))
+            .discard()
+            .unwrap();
+
+        let dir = d.path().join("kv");
+        let items = dir.join("items");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let big_item = |byte: u8| {
+            let bytes = vec![byte; crate::record::INLINE_FILE_LIMIT + 1];
+            crate::record::file_record("Default/History", 0o600, &bytes)
+                .unwrap()
+                .into_item("chrome", "Chrome", "Default", "full")
+        };
+        let existing = sample_meta();
+        let initial = v
+            .upsert_items(vec![(existing.clone(), sample_payload("a")), big_item(1)])
+            .unwrap();
+        let e = initial[0].id.clone();
+        let big_id = initial[1].id.clone();
+        let old_hash = v.meta().unwrap().items[&big_id]
+            .blob
+            .clone()
+            .expect("big file stored as blob");
+        let old_blob = dir.join("blobs").join(format!("{old_hash}.sealed"));
+        assert!(old_blob.exists());
+        let target_gen = v.meta().unwrap().generation + 1;
+        let recorded = Arc::new(AtomicU64::new(0));
+        let sabotaged = Arc::new(AtomicU64::new(0));
+        let mut v = v
+            .with_anchor(Box::new(SabotageStagedOnRecord {
+                items_dir: items.clone(),
+                target_gen,
+                recorded: Arc::clone(&recorded),
+                sabotaged: Arc::clone(&sabotaged),
+            }))
+            .unwrap();
+
+        let err = v
+            .upsert_items(vec![
+                (existing, sample_payload("b")),
+                big_item(2),
+                (
+                    item(ItemKind::Cookie, Some("github.com"), "_gh_sess"),
+                    sample_payload("n"),
+                ),
+            ])
+            .unwrap_err();
+        assert!(matches!(err, Error::Corrupt(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("could not remove the staged record"),
+            "{err}"
+        );
+        assert_eq!(sabotaged.load(Ordering::SeqCst), 2);
+        assert_eq!(recorded.load(Ordering::SeqCst), target_gen);
+        assert_eq!(v.meta().unwrap().generation, target_gen);
+        assert_eq!(v.meta().unwrap().items.len(), 3);
+        assert_eq!(v.read_payload(&e).unwrap(), sample_payload("b"));
+        let new_hash = v.meta().unwrap().items[&big_id]
+            .blob
+            .clone()
+            .expect("replacement big file stored as blob");
+        assert_ne!(new_hash, old_hash);
+        assert!(
+            !old_blob.exists(),
+            "replaced blob should be garbage-collected even when discard fails"
+        );
+        assert!(
+            dir.join("blobs")
+                .join(format!("{new_hash}.sealed"))
+                .exists()
+        );
+        assert_eq!(
+            &v.read_blob(&new_hash).unwrap()[..],
+            &vec![2u8; crate::record::INLINE_FILE_LIMIT + 1][..]
+        );
+        for id in v.meta().unwrap().items.keys() {
+            v.read_payload(id).unwrap();
+        }
+        drop(v);
+
+        let mut removed = 0;
+        for entry in std::fs::read_dir(&items).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') && name.ends_with(".prev") {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+                removed += 1;
+            }
+        }
+        assert_eq!(removed, 2);
+
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert_eq!(reopened.meta().unwrap().items.len(), 3);
+        assert_eq!(reopened.read_payload(&e).unwrap(), sample_payload("b"));
+        assert_eq!(
+            &reopened.read_blob(&new_hash).unwrap()[..],
+            &vec![2u8; crate::record::INLINE_FILE_LIMIT + 1][..]
+        );
+        for id in reopened.meta().unwrap().items.keys() {
+            reopened.read_payload(id).unwrap();
+        }
     }
 
     #[test]
@@ -1103,62 +2769,6 @@ mod tests {
 
     fn vault(d: &tempfile::TempDir) -> Vault {
         Vault::create(&d.path().join("kv"), &[&pp()]).unwrap()
-    }
-
-    #[test]
-    fn saving_an_app_twice_upserts_by_key_and_never_duplicates() {
-        let d = tempfile::tempdir().unwrap();
-        let mut v = vault(&d);
-        let batch = |tag: &str| {
-            vec![
-                (
-                    item(ItemKind::Cookie, Some("github.com"), "user_session"),
-                    sample_payload(tag),
-                ),
-                (
-                    item(ItemKind::Cookie, Some("github.com"), "_gh_sess"),
-                    sample_payload(tag),
-                ),
-                (
-                    item(ItemKind::File, None, "Default/Bookmarks"),
-                    sample_payload(tag),
-                ),
-            ]
-        };
-        let first = v.upsert_items(batch("a")).unwrap();
-        assert!(first.iter().all(|u| u.outcome == UpsertOutcome::Created));
-        let created = v.meta().unwrap().items.clone();
-        assert_eq!(created.len(), 3);
-
-        // The user unlocks one item between the two saves.
-        let id0 = first[0].id.clone();
-        v.update_meta(|m| {
-            m.items.get_mut(&id0).unwrap().policy.unattended = true;
-            Ok(())
-        })
-        .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(3));
-
-        // Same value: unchanged, timestamps move, nothing duplicates.
-        let again = v.upsert_items(batch("a")).unwrap();
-        assert_eq!(v.meta().unwrap().items.len(), 3);
-        assert!(again.iter().all(|u| u.outcome == UpsertOutcome::Unchanged));
-        assert_eq!(
-            again.iter().map(|u| &u.id).collect::<Vec<_>>(),
-            first.iter().map(|u| &u.id).collect::<Vec<_>>()
-        );
-        let it = &v.meta().unwrap().items[&id0];
-        assert_eq!(it.created_ms, created[&id0].created_ms);
-        assert!(it.updated_ms > created[&id0].updated_ms, "updated-at moves");
-        assert_eq!(it.rev, 1, "an unchanged value is not rewritten");
-        assert!(it.policy.unattended, "saving again keeps the lock state");
-
-        // A changed value: updated in place with a new revision.
-        let changed = v.upsert_items(batch("b")).unwrap();
-        assert!(changed.iter().all(|u| u.outcome == UpsertOutcome::Updated));
-        assert_eq!(v.meta().unwrap().items.len(), 3);
-        assert_eq!(v.meta().unwrap().items[&id0].rev, 2);
-        assert_eq!(v.read_payload(&id0).unwrap(), sample_payload("b"));
     }
 
     #[test]
@@ -1312,5 +2922,103 @@ mod tests {
             .upsert_items(vec![rec("Default/Bookmarks", b"{}")])
             .unwrap();
         assert_eq!(again[0].outcome, UpsertOutcome::Unchanged);
+    }
+
+    fn two_items(v: &mut Vault) -> Vec<String> {
+        v.upsert_items(vec![
+            (
+                item(ItemKind::Cookie, Some("a.example"), "s"),
+                sample_payload("1"),
+            ),
+            (
+                item(ItemKind::Cookie, Some("b.example"), "s"),
+                sample_payload("2"),
+            ),
+        ])
+        .unwrap()
+        .into_iter()
+        .map(|u| u.id)
+        .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_never_writes_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let ids = two_items(&mut v);
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let record = v.item_path(&ids[0]).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        std::os::unix::fs::symlink(&victim, &record).unwrap();
+        v.delete_items(&ids[..1]).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(std::fs::symlink_metadata(&record).is_err());
+    }
+
+    #[test]
+    fn one_record_that_cannot_be_removed_does_not_keep_the_others() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let ids = two_items(&mut v);
+        // A directory in its place cannot be unlinked as a file.
+        let stuck = v.item_path(&ids[0]).unwrap();
+        std::fs::remove_file(&stuck).unwrap();
+        std::fs::create_dir(&stuck).unwrap();
+        assert!(v.delete_items(&ids).is_err());
+        assert!(!v.item_path(&ids[1]).unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_and_oversized_files_are_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        drop(vault(&d));
+        let dir = d.path().join("kv");
+        let path = dir.join("vault.json");
+        let mut header = std::fs::read(&path).unwrap();
+        let moved = d.path().join("moved.json");
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(Vault::open(&dir).is_err());
+        std::fs::remove_file(&path).unwrap();
+        header.resize(MAX_PLAIN_FILE_BYTES as usize + 1, b' ');
+        std::fs::write(&path, &header).unwrap();
+        assert!(Vault::open(&dir).is_err());
+    }
+
+    #[test]
+    fn a_new_vault_exists_only_once_its_index_does() {
+        let d = tempfile::tempdir().unwrap();
+        io_trace::take();
+        drop(vault(&d));
+        let steps = io_trace::take();
+        let at = |s: &str| steps.iter().position(|x| x == s);
+        let header = at("rename vault.json").unwrap();
+        assert!(at("sync meta.sealed").unwrap() < header, "{steps:?}");
+        assert!(header < at("sync vault.json").unwrap(), "{steps:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protector_change_that_was_not_written_did_not_happen() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let rk = || RecoveryProtector(RecoveryKey::generate().unwrap());
+        let first = v.header().protectors[0].id.clone();
+        v.add_protector(&rk()).unwrap();
+        let mode = |m| {
+            let p = std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(d.path().join("kv"), p).unwrap();
+        };
+        mode(0o500);
+        let added = v.add_protector(&rk());
+        let removed = v.remove_protector(&first);
+        mode(0o700);
+        assert!(added.is_err() && removed.is_err());
+        assert_eq!(v.header().protectors.len(), 2);
+        assert_eq!(v.header().protectors[0].id, first);
     }
 }

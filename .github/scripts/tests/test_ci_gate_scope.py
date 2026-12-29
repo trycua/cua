@@ -177,6 +177,29 @@ def test_unmapped_workflow_is_never_ignored():
         assert 'ci-check-emudhra-distrust.yml' not in MAPPED
 
 
+def test_public_containerdisk_guard_is_not_path_filtered_or_area_scoped():
+    # tests/test_public_containerdisk_refs.py scans every tracked file, so the
+    # workflow must run on every PR and stay unmapped and unnarrowed in ci-gate.
+    workflow_name = 'ci-public-containerdisk-refs.yml'
+    workflow = yaml.safe_load((scope.WORKFLOWS / workflow_name).read_text())
+    triggers = workflow[True]
+    assert isinstance(triggers, dict) and 'pull_request' in triggers
+    for event in ('pull_request', 'push'):
+        if event in triggers:
+            cfg = triggers[event] or {}
+            assert isinstance(cfg, dict)
+            assert 'paths' not in cfg and 'paths-ignore' not in cfg
+    assert workflow_name not in MAPPED
+    assert workflow_name not in CFG.get('narrow', {})
+    for files in (
+        ['libs/python/cua-sandbox/tests/test_example.py'],
+        ['libs/cua-spacesd/crates/cua-relay/src/mesh.rs'],
+        ['docs/content/a.mdx'],
+        ['apps/cua-spaces-web/x.ts'],
+    ):
+        assert workflow_name not in ignored(*files)
+
+
 @pytest.mark.parametrize(('glob', 'path', 'hit'), [
     ('libs/a/**', 'libs/a/b/c.rs', True),
     ('libs/a/**', 'libs/ab/c.rs', False),
@@ -376,6 +399,53 @@ def test_workflow_mode_writes_the_skip_output(tmp_path):
     assert decide('ci-quick.yml', SPACES_CORE) == 'false'
     # No file list (a failed diff would be an error, never this) runs everything.
     assert decide('ci-test-python.yml', []) == 'false'
+
+
+def test_driver_platform_requires_an_exclusive_rust_source_diff():
+    prefix = "libs/cua-driver/rust/crates/"
+    windows = prefix + "platform-windows/src/input/mouse.rs"
+    for platform in ("linux", "macos", "windows"):
+        path = prefix + f"platform-{platform}/src/input.rs"
+        assert scope.driver_platform([path]) == platform
+    # The launch_app change also updated its generated CLI spec and reference.
+    spec = "scripts/docs-generators/cli-specs/cua-driver-mcp-windows.json"
+    assert scope.driver_platform([windows, spec, "docs/apps.mdx"]) == "windows"
+    for other in ("libs/cua-driver/rust/Cargo.lock", prefix + "platform-windows/Cargo.toml",
+                  prefix + "platform-linux/src/focus.rs", prefix + "cua-driver-core/src/input.rs",
+                  "scripts/ci/linux/run-rust-e2e.sh", ".github/workflows/ci-quick.yml", "unknown"):
+        assert scope.driver_platform([windows] * 301 + [other]) == "all"
+    for files in ([], [spec], ["docs/news.md"]):
+        assert scope.driver_platform(files) == "all"
+
+
+def test_driver_path_and_platform_share_the_complete_base_diff(tmp_path, monkeypatch):
+    quick = yaml.safe_load((scope.WORKFLOWS / 'ci-quick.yml').read_text())
+    steps = quick['jobs']['scope']['steps']
+    assert '/.github/scripts/cua_driver_e2e_gate_paths.py' in steps[0]['with']['sparse-checkout']
+    assert 'diff --name-only --no-renames "$BASE_SHA" HEAD' in steps[-1]['run']
+    out = tmp_path / 'out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(out))
+    windows = 'libs/cua-driver/rust/crates/platform-windows/src/input.rs'
+    linux = windows.replace('windows', 'linux')
+    for files, platform, gated, proof in [
+        ([windows], 'windows', 'true', 'false'),
+        ([linux], 'linux', 'true', 'true'),
+        ([windows, linux], 'all', 'true', 'true'),  # both sides of a move
+        (['docs/readme.md'] * 3001 + [windows, linux], 'all', 'true', 'true'),
+        ([windows, 'docs/moved.md'], 'windows', 'true', 'false'),
+        (['docs/readme.md'], 'all', 'false', 'false'),
+        (['.cursor/skills/verify-cua-driver/scripts/check-evidence.sh'], 'all', 'false', 'true'),
+        (['libs/cua-driver/python/example.py'], 'all', 'false', 'true'),
+        (['.github/workflows/e2e-rust-linux.yml'], 'all', 'true', 'true'),
+        (['"quoted"'], 'all', 'true', 'false'),
+        ([], 'all', 'true', 'false'),
+    ]:
+        out.write_text('')
+        scope.decide_workflow('e2e-cua-driver-release-gate.yml', files, CFG, GRAPH)
+        result = dict(line.split('=', 1) for line in out.read_text().splitlines())
+        assert result['driver_platform'] == platform
+        assert result['driver_gated'] == gated
+        assert result['driver_proof'] == proof
 
 
 def test_merge_queue_runs_only_the_queue_workflows(tmp_path):

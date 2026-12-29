@@ -11,12 +11,16 @@ on:
     paths:
       - "libs/cua/crates/cua-spacesd-html5/**"
       - "libs/cua/proto/**"
+      - "apps/cua-spaces-mobile/src/data/live/gen/**"
+      - "apps/cua-spaces-mobile/scripts/sync-proto.mjs"
       - ".github/workflows/ci-cua-spacesd-html5.yml"
   push:
     branches: [main]
     paths:
       - "libs/cua/crates/cua-spacesd-html5/**"
       - "libs/cua/proto/**"
+      - "apps/cua-spaces-mobile/src/data/live/gen/**"
+      - "apps/cua-spaces-mobile/scripts/sync-proto.mjs"
       - ".github/workflows/ci-cua-spacesd-html5.yml"
   workflow_dispatch:
 
@@ -44,13 +48,13 @@ jobs:
       run:
         working-directory: libs/cua/crates/cua-spacesd-html5/web
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7 # v1.6.0
         with:
           version: "1.73.0"
           setup_only: true
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
@@ -58,6 +62,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm check
+      # The phone app commits a copy of src/gen, which `pnpm check` just proved current.
+      - name: Phone app's copy of the generated client
+        run: node "$GITHUB_WORKSPACE/apps/cua-spaces-mobile/scripts/sync-proto.mjs" --check
 
   rust:
     if: ${{ !startsWith(github.head_ref, 'release-please--branches--') }}
@@ -67,9 +74,10 @@ jobs:
       run:
         working-directory: libs/cua
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: rustfmt
       - run: cargo fmt -p cua-spacesd-html5 -- --check
       - run: cargo test --locked -p cua-spacesd-html5 --features standalone

@@ -27,6 +27,17 @@ pub fn temp_home() -> &'static std::path::Path {
     .path()
 }
 
+/// Records `name` as a VM this (temp) cua home created, as a start does: Cua
+/// touches no other VM in Lume.
+#[allow(dead_code)]
+pub fn own(name: &str) {
+    temp_home();
+    cua_vmm::lume::OwnedVms::default().mark(name, cua_vmm::lume::OwnedKind::Instance, None);
+}
+
+/// Custom handler for `POST /lume/vms` in [`FakeLume`].
+pub type CreateHandler = fn(&mut FakeLume, &str) -> (u16, Value);
+
 #[derive(Default)]
 pub struct FakeLume {
     pub vms: BTreeMap<String, Value>,
@@ -36,6 +47,21 @@ pub struct FakeLume {
     /// `POST /lume/vms/:name/run` never answers (a boot a cancelled create
     /// cut off).
     pub hang_run: bool,
+    /// `POST /lume/vms` never answers (a create a cancelled start cut off).
+    pub hang_create: bool,
+    /// `DELETE /lume/vms/:name` returns HTTP 500 and keeps the VM.
+    pub fail_delete: bool,
+    /// Requests whose path ends with this are carried out, then answered only
+    /// after a while (a caller that stops waiting meanwhile).
+    pub slow: Option<&'static str>,
+    /// Custom handler for `POST /lume/vms` (Linux VM creation).
+    pub on_create: Option<CreateHandler>,
+    /// Hook run after a `GET /lume/vms/:name` response is computed.
+    pub after_get: Option<fn(&mut FakeLume, &str)>,
+    /// When true, `GET /lume/vms/:name` returns HTTP 500.
+    pub fail_get: bool,
+    /// Observe local metadata at the boot request, before `finish_start`.
+    pub before_run: Option<fn(&str)>,
     /// A booted VM stops on its own before it gets an address (the guest
     /// crashed: "stopped while booting").
     pub boot_fails: bool,
@@ -48,6 +74,15 @@ pub struct FakeLume {
     /// A Lume with vsock forwards: a run with `forwards` reports these host
     /// ports (guest port as a string key) with the guest agent answering.
     pub vsock_forwards: Option<Value>,
+    /// Number of `GET /lume/vms/:name` polls after `suspend` that still report
+    /// `running` before flipping to `stopped` (simulates delayed lock release).
+    pub suspend_running_polls: u32,
+    /// Number of `POST /lume/vms/:name/run` calls that return 202 while
+    /// leaving the VM `stopped` (simulates an async `runVM` failure).
+    pub run_stays_stopped: u32,
+    /// Number of `GET /lume/vms/:name` polls after `run` of a saved-state VM
+    /// that keep `savedState: true` before reporting it consumed.
+    pub restore_polls: u32,
 }
 
 /// An async pull: it reports `step` more bytes of `total` on each
@@ -141,24 +176,65 @@ fn handle(st: &mut FakeLume, method: &str, path: &str, body: Value) -> (u16, Val
         ("POST", "/lume/vms/clone") => {
             let src = body["name"].as_str().unwrap();
             let new = body["newName"].as_str().unwrap().to_string();
+            let with_state = body["withSavedState"].as_bool().unwrap_or(false);
             let Some(mut vm) = st.vms.get(src).cloned() else {
                 return not_found(src);
             };
+            if vm["status"] == "running" {
+                return (
+                    400,
+                    json!({ "message": format!("VM '{src}' is already running") }),
+                );
+            }
             vm["name"] = json!(new);
+            vm["savedState"] = json!(with_state && vm["savedState"].as_bool().unwrap_or(false));
             st.vms.insert(new, vm);
             (200, json!({ "message": "cloned" }))
         }
-        ("GET", "/lume/vms") => (200, Value::Array(st.vms.values().cloned().collect())),
-        ("GET", _) => match st.vms.get_mut(name) {
-            Some(vm) => {
-                let seen = vm.clone();
-                if vm.get("crashing").is_some() {
-                    vm["status"] = json!("stopped");
-                }
-                (200, seen)
+        ("POST", "/lume/vms") => {
+            let vm = body["name"].as_str().unwrap_or("").to_string();
+            if let Some(on_create) = st.on_create {
+                on_create(st, &vm)
+            } else {
+                (404, json!({ "message": "no route POST /lume/vms" }))
             }
-            None => not_found(name),
-        },
+        }
+        ("GET", "/lume/vms") => (200, Value::Array(st.vms.values().cloned().collect())),
+        ("GET", _) => {
+            if st.fail_get {
+                return (500, json!({ "message": "lume error" }));
+            }
+            let resp = match st.vms.get_mut(name) {
+                Some(vm) => {
+                    if let Some(left) = vm.get("stoppingPolls").and_then(Value::as_u64) {
+                        if left > 0 {
+                            vm["stoppingPolls"] = json!(left - 1);
+                        } else {
+                            vm.as_object_mut().unwrap().remove("stoppingPolls");
+                            vm["status"] = json!("stopped");
+                        }
+                    }
+                    if let Some(left) = vm.get("restoringPolls").and_then(Value::as_u64) {
+                        if left > 0 {
+                            vm["restoringPolls"] = json!(left - 1);
+                        } else {
+                            vm.as_object_mut().unwrap().remove("restoringPolls");
+                            vm["savedState"] = json!(false);
+                        }
+                    }
+                    let seen = vm.clone();
+                    if vm.get("crashing").is_some() {
+                        vm["status"] = json!("stopped");
+                    }
+                    (200, seen)
+                }
+                None => not_found(name),
+            };
+            if let Some(after_get) = st.after_get {
+                after_get(st, name);
+            }
+            resp
+        }
         ("PATCH", _) => {
             if st.fail_set {
                 return (400, json!({ "message": "set refused" }));
@@ -179,20 +255,60 @@ fn handle(st: &mut FakeLume, method: &str, path: &str, body: Value) -> (u16, Val
                 json!({ "message": "VM settings updated successfully" }),
             )
         }
-        ("POST", p) if p.ends_with("/run") => {
-            let name = p.trim_start_matches("/lume/vms/").trim_end_matches("/run");
+        ("POST", p) if p.ends_with("/suspend") => {
+            let name = p
+                .trim_start_matches("/lume/vms/")
+                .trim_end_matches("/suspend");
+            let polls = st.suspend_running_polls;
             let Some(vm) = st.vms.get_mut(name) else {
                 return not_found(name);
             };
+            vm["savedState"] = json!(true);
+            vm["ipAddress"] = Value::Null;
+            if polls > 0 {
+                vm["status"] = json!("running");
+                vm["stoppingPolls"] = json!(polls);
+            } else {
+                vm["status"] = json!("stopped");
+            }
+            (200, json!({ "message": "VM suspended", "name": name }))
+        }
+        ("POST", p) if p.ends_with("/run") => {
+            let name = p.trim_start_matches("/lume/vms/").trim_end_matches("/run");
+            if let Some(before_run) = st.before_run {
+                before_run(name);
+            }
+            let stay_stopped = if st.run_stays_stopped > 0 {
+                st.run_stays_stopped -= 1;
+                true
+            } else {
+                false
+            };
+            let restore_polls = st.restore_polls;
+            let boot_fails = st.boot_fails;
+            let vsock_forwards = st.vsock_forwards.clone();
+            let Some(vm) = st.vms.get_mut(name) else {
+                return not_found(name);
+            };
+            if stay_stopped {
+                return (202, json!({ "message": "starting" }));
+            }
             vm["status"] = json!("running");
-            if st.boot_fails {
+            if vm["savedState"].as_bool().unwrap_or(false) {
+                if restore_polls > 0 {
+                    vm["restoringPolls"] = json!(restore_polls);
+                } else {
+                    vm["savedState"] = json!(false);
+                }
+            }
+            if boot_fails {
                 // Seen running once, then stopped, never with an address.
                 vm["crashing"] = json!(true);
             } else {
                 vm["ipAddress"] = json!("192.0.2.10");
             }
             let wants_forwards = body["forwards"].as_array().is_some_and(|f| !f.is_empty());
-            if let (Some(forwards), true) = (&st.vsock_forwards, wants_forwards) {
+            if let (Some(forwards), true) = (&vsock_forwards, wants_forwards) {
                 vm["vsock"] = json!(true);
                 vm["forwards"] = forwards.clone();
             }
@@ -207,6 +323,19 @@ fn handle(st: &mut FakeLume, method: &str, path: &str, body: Value) -> (u16, Val
             vm["ipAddress"] = Value::Null;
             (202, json!({ "message": "stopping" }))
         }
+        ("POST", p) if p.ends_with("/rename") => {
+            let name = p
+                .trim_start_matches("/lume/vms/")
+                .trim_end_matches("/rename");
+            let Some(mut vm) = st.vms.remove(name) else {
+                return not_found(name);
+            };
+            vm["name"] = body["newName"].clone();
+            let new = body["newName"].as_str().unwrap().to_string();
+            st.vms.insert(new, vm);
+            (200, json!({}))
+        }
+        ("DELETE", _) if st.fail_delete => (500, json!({ "message": "lume error" })),
         ("DELETE", _) => match st.vms.remove(name) {
             Some(_) => (200, json!({})),
             None => not_found(name),
@@ -264,8 +393,11 @@ pub async fn serve(state: Arc<Mutex<FakeLume>>) -> String {
                 let mut first = head.lines().next().unwrap_or("").split(' ');
                 let (method, path) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
                 let body = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
-                let hang =
-                    method == "POST" && path.ends_with("/run") && state.lock().unwrap().hang_run;
+                let hang = {
+                    let st = state.lock().unwrap();
+                    (method == "POST" && path.ends_with("/run") && st.hang_run)
+                        || (method == "POST" && path == "/lume/vms" && st.hang_create)
+                };
                 if hang {
                     state
                         .lock()
@@ -280,6 +412,10 @@ pub async fn serve(state: Arc<Mutex<FakeLume>>) -> String {
                     // Wake the accept loop so it sees the serve died.
                     let _ = tokio::net::TcpStream::connect(addr).await;
                     return;
+                }
+                let slow = state.lock().unwrap().slow;
+                if slow.is_some_and(|s| path.ends_with(s)) {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
                 }
                 let resp = resp.to_string();
                 let out = format!(
@@ -301,7 +437,6 @@ pub fn runtime(url: String) -> LumeRuntime {
         channel: cua_home::channel::CuaChannel::Stable,
         url,
         spawn_serve: false,
-        allow_install: false,
         root: home.join("lume-root"),
         ip_timeout: Duration::from_secs(10),
         pull_timeout: Duration::from_secs(10),

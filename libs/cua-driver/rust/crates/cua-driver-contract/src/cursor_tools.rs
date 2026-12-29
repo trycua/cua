@@ -2,44 +2,23 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::{
-    GetAgentCursorStateInput, GetAgentCursorStateOutput, Platform, SchemaMode,
-    SetAgentCursorBadgeInput, SetAgentCursorBadgeOutput, SetAgentCursorEnabledInput,
-    SetAgentCursorEnabledOutput, SetAgentCursorMotionInput, SetAgentCursorMotionOutput,
-    SetAgentCursorThemeInput, SetAgentCursorThemeOutput, ToolAnnotations, ToolContract, ToolInput,
-    ToolOutput,
+    GetAgentCursorStateInput, GetAgentCursorStateOutput, Platform, SchemaMode, SetAgentCursorInput,
+    SetAgentCursorOutput, ToolAnnotations, ToolContract, ToolInput, ToolOutput,
 };
 
 const ALL_PLATFORMS: [Platform; 3] = [Platform::Macos, Platform::Windows, Platform::Linux];
 
 pub fn contracts() -> Vec<ToolContract> {
     vec![
-        contract::<SetAgentCursorEnabledInput, SetAgentCursorEnabledOutput>(
-            "set_agent_cursor_enabled",
-            "Show or hide the agent cursor owned by a session.",
-            &["agent_cursor.set_enabled"],
-            false,
-        ),
-        contract::<SetAgentCursorMotionInput, SetAgentCursorMotionOutput>(
-            "set_agent_cursor_motion",
-            "Configure the movement style, timing, effects and visibility timing for a session cursor.",
-            &["agent_cursor.set_motion"],
-            false,
-        ),
-        contract::<SetAgentCursorThemeInput, SetAgentCursorThemeOutput>(
-            "set_agent_cursor_theme",
-            "Select an already-installed cursor theme for a session.",
-            &["agent_cursor.set_theme"],
-            false,
-        ),
-        contract::<SetAgentCursorBadgeInput, SetAgentCursorBadgeOutput>(
-            "set_agent_cursor_badge",
-            "Show or hide the session label text beneath a session's cursor.",
-            &["agent_cursor.set_badge"],
+        contract::<SetAgentCursorInput, SetAgentCursorOutput>(
+            "set_agent_cursor",
+            "Update the visibility or badge of one session's cursor. Omitted settings are unchanged.",
+            &["agent_cursor.set_enabled", "agent_cursor.set_badge"],
             false,
         ),
         contract::<GetAgentCursorStateInput, GetAgentCursorStateOutput>(
             "get_agent_cursor_state",
-            "Return the session cursor's theme, semantic playback, position, visibility, motion, and badge settings.",
+            "Return the session cursor's position, visibility and badge settings.",
             &["agent_cursor.state"],
             true,
         ),
@@ -77,66 +56,10 @@ fn contract<I: ToolInput, O: ToolOutput>(
 #[cfg(test)]
 mod tests {
     use crate::{
-        CursorBadgeOutput, CursorBadgeSelection, CursorEffectSetting, CursorMotionStyle,
-        GetAgentCursorStateOutput, SetAgentCursorBadgeInput, SetAgentCursorMotionInput,
+        CursorBadgeOutput, CursorBadgeSelection, GetAgentCursorStateOutput, SetAgentCursorInput,
         StartSessionInput, ToolInput,
     };
     use serde_json::json;
-
-    #[test]
-    fn motion_style_schema_lists_public_names_and_accepts_lab_ids() {
-        let schema = SetAgentCursorMotionInput::input_schema();
-        let names: Vec<&str> = schema["properties"]["style"]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|value| value.as_str())
-            .collect();
-        assert_eq!(names, CursorMotionStyle::ALL.map(CursorMotionStyle::as_str));
-        for (alias, style) in [
-            ("dc-signature-arc", CursorMotionStyle::SignatureArc),
-            ("dc-spring-settle", CursorMotionStyle::SpringSettle),
-            ("dc-magnetic", CursorMotionStyle::Magnetic),
-            ("dc-comet-swoop", CursorMotionStyle::CometSwoop),
-            ("adaptive-auto", CursorMotionStyle::Adaptive),
-            ("dubins-glide", CursorMotionStyle::Classic),
-        ] {
-            let input: SetAgentCursorMotionInput =
-                serde_json::from_value(json!({"session": "s", "style": alias})).unwrap();
-            assert_eq!(input.style, Some(style));
-        }
-        assert!(serde_json::from_value::<SetAgentCursorMotionInput>(
-            json!({"session": "s", "effects": {"sparkle": true}})
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn explicit_null_effect_reset_survives_typed_tool_inputs() {
-        let set: SetAgentCursorMotionInput = serde_json::from_value(json!({
-            "session": "s",
-            "effects": {"trail": null, "glow": true}
-        }))
-        .unwrap();
-        let effects = set.effects.as_ref().expect("effects object");
-        assert_eq!(effects.trail, Some(CursorEffectSetting::Default));
-        assert_eq!(effects.glow, Some(CursorEffectSetting::On));
-        assert_eq!(effects.magnet, None);
-        assert_eq!(
-            serde_json::to_value(&set).unwrap()["effects"],
-            json!({"trail": "default", "glow": "on"})
-        );
-
-        let started: StartSessionInput = serde_json::from_value(json!({
-            "session": "s",
-            "cursor_motion": {"effects": {"trail": null}}
-        }))
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(&started).unwrap()["cursor_motion"]["effects"],
-            json!({"trail": "default"})
-        );
-    }
 
     #[test]
     fn session_label_visibility_round_trips_and_is_optional_on_older_daemons() {
@@ -161,46 +84,21 @@ mod tests {
             .get("cursor_badge")
             .is_none());
 
-        let schema = SetAgentCursorBadgeInput::input_schema();
-        assert_eq!(schema["required"], json!(["session", "show_session_label"]));
+        let schema = SetAgentCursorInput::input_schema();
+        assert_eq!(schema["required"], json!(["session"]));
         assert_eq!(
-            schema["properties"]["show_session_label"]["type"],
+            schema["properties"]["badge"]["properties"]["show_session_label"]["type"],
             "boolean"
         );
-        assert!(
-            serde_json::from_value::<SetAgentCursorBadgeInput>(json!({"session": "s"})).is_err()
-        );
+        assert!(serde_json::from_value::<SetAgentCursorInput>(
+            json!({"session":"s", "badge": {"show_session_label": 1}})
+        )
+        .is_err());
 
         let mut state = json!({
             "session": "s",
             "enabled": true,
-            "position": null,
-            "theme": {
-                "id": "cua.default",
-                "version": "1",
-                "profile": "p",
-                "reduced_motion": "auto",
-                "fallback": null
-            },
-            "visual_state": {
-                "requested_action": "idle",
-                "resolved_action": "idle",
-                "modifiers": [],
-                "phase": "idle",
-                "frame": 0,
-                "preempted_count": 0
-            },
-            "motion": {
-                "start_handle": 0.3,
-                "end_handle": 0.3,
-                "arc_size": 0.25,
-                "arc_flow": 0.0,
-                "spring": 0.72,
-                "glide_duration_ms": 0.0,
-                "dwell_after_click_ms": 80.0,
-                "idle_hide_ms": 15000.0,
-                "turn_radius": 80.0
-            }
+            "position": null
         });
         let older: GetAgentCursorStateOutput = serde_json::from_value(state.clone()).unwrap();
         assert_eq!(older.badge, None);
@@ -215,12 +113,16 @@ mod tests {
     }
 
     #[test]
-    fn unset_effects_are_omitted_on_the_wire() {
-        let input: SetAgentCursorMotionInput =
-            serde_json::from_value(json!({"session": "s", "effects": {"trail": false}})).unwrap();
-        assert_eq!(
-            serde_json::to_value(&input).unwrap()["effects"],
-            json!({"trail": "off"})
-        );
+    fn retired_theme_and_motion_settings_are_refused_by_name() {
+        for field in ["theme", "motion"] {
+            let error = serde_json::from_value::<SetAgentCursorInput>(
+                json!({"session": "s", "enabled": true, field: {}}),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
+        }
+        for field in ["cursor_theme", "cursor_motion"] {
+            assert!(serde_json::from_value::<StartSessionInput>(json!({field: {}})).is_err());
+        }
     }
 }

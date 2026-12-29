@@ -238,3 +238,74 @@ def test_exit_cleanup_leaves_a_committed_install_untouched(tmp_path: Path) -> No
     assert result.returncode == 0, result.stderr
     assert (app / "candidate").read_text() == "valid"
     assert not backup.exists()
+
+
+def test_launch_agent_follows_bundle_swap(tmp_path: Path) -> None:
+    """Run the release swap and its EXIT trap with a fake macOS user session."""
+    source = INSTALLER.read_text()
+    setup = source[source.index("LOCK_HELD=0") : source.index("trap 'cleanup_on_exit")]
+    start = source.index("    # Stop the old daemon while its verified bundle still exists")
+    swap = source[start : source.index("\nelse\n    # Linux: versioned-dirs", start)]
+    swap = swap.replace("/usr/libexec/PlistBuddy", "plist_buddy")
+    swap = re.sub(r'LSREGISTER="/System/[^"]+"', 'LSREGISTER=/bin/true', swap)
+    plist = tmp_path / "Library/LaunchAgents/com.trycua.cua-driver.plist"
+    plist.parent.mkdir(parents=True)
+    contents = "user-owned serve arguments and environment"
+    plist.write_text(contents)
+    harness = r"""
+        set -euo pipefail
+        APP_DEST="$HOME/CuaDriver.app"
+        TMP_DIR="$HOME/stage"
+        SRC_APP="$TMP_DIR/CuaDriver.app"
+        BINARY_NAME=cua-driver
+        BIN_LINK="$HOME/bin"
+        STAGED_BUNDLE_ID=com.trycua.driver
+        STAGED_REQUIREMENT=signed
+        PREVIOUS_REQUIREMENT=""
+        REQUIREMENT_COMPATIBILITY=unknown
+        mkdir -p "$APP_DEST" "$SRC_APP/Contents/MacOS"
+        echo old > "$APP_DEST/version"
+        echo new > "$SRC_APP/version"
+        touch "$SRC_APP/Contents/MacOS/cua-driver"
+        chmod +x "$SRC_APP/Contents/MacOS/cua-driver"
+        exec 3>&1
+        launchctl() {
+            echo "$* $(cat "$APP_DEST/version")" >&3
+            case "$1" in
+                print) [[ "$CASE" != unloaded ]] ;;
+                bootout) [[ "$CASE" != busy ]] ;;
+                bootstrap) [[ "$CASE" != failed ]] ;;
+                *) exit 91 ;;
+            esac
+        }
+        log() { :; }
+        err() { echo "$*" >&2; }
+        stop_cua_driver_daemons() { echo stop; }
+        show_cua_driver_daemon_survivors() { :; }
+        ditto() { cp -R "$1" "$2"; }
+        codesign() { [[ "$CASE" != rollback ]]; }
+        plist_buddy() { echo com.trycua.driver; }
+        macos_designated_requirement() { echo signed; }
+        unregister_other_cua_driver_copies() { :; }
+        macos_reset_tcc_after_requirement_change() { :; }
+    """
+    service = f"gui/{os.getuid()}/com.trycua.cua-driver"
+    probe = [f"print {service} old"]
+    paused = [*probe, f"bootout {service} old"]
+    resume = f"bootstrap gui/{os.getuid()} {plist}"
+    for case, code, expected in [
+        ("loaded", 0, [*paused, "stop", f"{resume} new"]),
+        ("unloaded", 0, [*probe, "stop"]),
+        ("rollback", 1, [*paused, "stop", f"{resume} old"]),
+        ("busy", 1, paused),
+        ("failed", 1, [*paused, "stop", f"{resume} new"]),
+    ]:
+        result = subprocess.run(
+            ["/bin/bash", "-c", harness + setup + swap],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "HOME": str(tmp_path), "CASE": case},
+        )
+        assert result.returncode == code, (case, result.stderr)
+        assert result.stdout.splitlines() == expected, case
+        assert plist.read_text() == contents

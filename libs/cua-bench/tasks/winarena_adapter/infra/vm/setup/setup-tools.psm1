@@ -26,25 +26,65 @@ function Get-ToolDetails {
     }
 }
 
+# Downloads a file from the first mirror that has it. The file only appears at
+# $outfile once its SHA-256 matches; without a full SHA-256 nothing is downloaded.
 function Invoke-DownloadFileFromAvailableMirrors {
     param (
         [string[]]$mirrorUrls,
+        [string]$sha256,
         [string]$outfile
     )
+    if ($sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+        Write-Host "Refusing to download ${outfile}: tools_config.json has no SHA-256 for it."
+        return $false
+    }
+
     foreach ($url in $mirrorUrls) {
+        $partial = "$outfile.$([guid]::NewGuid().ToString('N')).partial"
         try {
-            $result = Invoke-DownloadFile -url $url -outfile $outfile
-            if ($result -eq $true) {
-                Write-Host "Downloaded using $url"
-                return $true
+            if (Invoke-DownloadFile -url $url -outfile $partial) {
+                $actual = (Get-FileHash -LiteralPath $partial -Algorithm SHA256 -ErrorAction Stop).Hash
+                if ($actual -eq $sha256) {
+                    Move-Item -LiteralPath $partial -Destination $outfile -Force -ErrorAction Stop
+                    Write-Host "Downloaded using $url"
+                    return $true
+                }
+                Write-Host "Rejected the file from ${url}: SHA-256 is $actual, expected $sha256."
             }
         } catch {
-            Write-Host "Error downloading from $url. Please check and update the mirrors."
+            Write-Host "Error downloading from ${url}: $($_.Exception.Message)"
+        } finally {
+            Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
         }
     }
 
     Write-Host "Downloading from the provided mirrors failed. Please check and update the mirrors."
     return $false
+}
+
+# Installs one executable out of a verified .zip release.
+function Install-ExecutableFromZip {
+    param (
+        $toolDetails,
+        [string]$executable,
+        [string]$destination
+    )
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+    $archive = Join-Path $work "download.zip"
+    try {
+        if (-not (Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $toolDetails.mirrors -sha256 $toolDetails.sha256 -outfile $archive)) {
+            return $false
+        }
+        Expand-Archive -LiteralPath $archive -DestinationPath $work -ErrorAction Stop
+        New-Item -Path (Split-Path -Path $destination -Parent) -ItemType Directory -Force | Out-Null
+        Move-Item -LiteralPath (Join-Path $work $executable) -Destination $destination -Force -ErrorAction Stop
+        return $true
+    } catch {
+        Write-Host "Failed to install ${executable}: $($_.Exception.Message)"
+        return $false
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Invoke-DownloadFile {
@@ -70,7 +110,7 @@ function Invoke-DownloadFile {
 
     while ($retryCount -lt $maxRetries) {
         try {
-            Invoke-RestMethod -Uri $url -OutFile $outfile -Headers @{"User-Agent" = $userAgent}
+            Invoke-RestMethod -Uri $url -OutFile $outfile -Headers @{"User-Agent" = $userAgent} -ErrorAction Stop
             Write-Host "Download successful, file saved to: $outfile"
             break
         } catch {
@@ -140,8 +180,8 @@ function Register-LogonTask {
     )
     
     $scriptDirectory = Split-Path $ScriptPath
-    
-    $taskActionArgument = "-ExecutionPolicy Bypass -windowstyle hidden -Command `"try { . '$ScriptPath' $Arguments } catch { Write `$_.Exception.Message | Out-File $($TaskName)_Log.txt } finally { } `""    
+    # The setup share is mounted read-only, so failure logs stay inside the guest.
+    $taskActionArgument = "-ExecutionPolicy Bypass -windowstyle hidden -Command `"try { . '$ScriptPath' $Arguments } catch { Write `$_.Exception.Message | Out-File 'C:\Users\Public\$($TaskName)_Log.txt' } finally { } `""
     $taskAction = New-ScheduledTaskAction -Execute "$PSHome\powershell.exe" -Argument $taskActionArgument -WorkingDirectory $scriptDirectory
     
     $params = @{

@@ -193,8 +193,6 @@ export interface PointerSettings {
   style: string | null;
   /** `cursor.float` (trycua/cua#6142). */
   float: boolean | null;
-  /** `cursor.marks`. */
-  marks: boolean | null;
   /** `cursor.rotate`. */
   rotate: boolean | null;
   /** `cursor.badges`: `minimal`, `verbose` or `off`. */
@@ -219,7 +217,6 @@ export function pointerSettings(config: DriverConfig | null): PointerSettings {
     show: onOff(at(config, "agent_cursor.enabled")),
     style: typeof style === "string" ? style : null,
     float: onOff(at(config, "cursor.float")),
-    marks: onOff(at(config, "cursor.marks")),
     rotate: onOff(at(config, "cursor.rotate")),
     nameTag: badges === "minimal" || badges === "verbose" || badges === "off" ? badges : null,
   };

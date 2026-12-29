@@ -28,6 +28,10 @@ observed-pin comparison and doctor/CDP/page-info/deny probes remain prerequisite
 | `cc-cua-driver`, `cc-cua-driver-main`, `cc-cua-driver-main-skill` | Internal baselines | Cua Driver 0.34.0 release; main with `run_script` off; main with the skill in the system prompt |
 | `pi-cua-driver`, `pi-cua-driver-main`, `pi-cua-driver-main-skill`, `pi-cua-driver-script` | The four Cua Driver setups above, driven by pi | Not Claude Code: `pi --mode json` (`pi_arms.py`) on `openai-codex` / `gpt-6.1-terra` by default (`CDB_PI_PROVIDER`, `CDB_PI_MODEL`, `CDB_PI_THINKING`), given the driver daemon, MCP entry, skill and system prompt of the matching `cc-*` arm. Tools: `read` (limited to the skill's `SKILL.md`, and the turn cap enforced, by `pi_gate.ts`), `tool_search` and the deferred `cua` server. Linux and macOS. |
 
+The script arms need a driver build that still has `run_script`, as the pinned
+commit does. Later drivers removed the tool, so `--cua-bin` with one of them can
+run only the `run_steps` arms.
+
 Arms `codex-native-cu` and `codex-cua-driver` (`codex exec --json`, from
 `run_pilot.py`) exist behind `--allow-codex-arms` and are not part of Bench v2.
 
@@ -241,7 +245,12 @@ python3 run_bench.py preflight --bench-v2 --build-dir WORK/build            # fu
 python3 run_bench.py run --bench-v2 --condition background --run-id RUN ... # see ../../README.md
 touch WORK/runs/RUN/STOP                                                    # end after the current trial
 python3 tools/analyze_v2.py WORK/runs/RUN --md report.md
+python3 tools/analyze_v2.py --paired-base WORK/runs/BASE --paired-candidate WORK/runs/CAND  # opt-in paired report
 ```
+
+The paired report (`tools/paired_v2.py`) compares two run sets of different Cua Driver revisions trial by trial and
+refuses duplicate, unknown or incompatible pairing keys; its docstring defines the keys and metrics. It is additive and
+not a registered result.
 
 Tests: `python3 -m pytest tests probes/tests swift/tests` (no GUI, no model).
 `--claude-bin PATH` substitutes a stand-in `claude` binary for runner tests.

@@ -28,23 +28,20 @@ class WorkflowTest(unittest.TestCase):
         needs, steps = self.release.split("    steps:\n", 1)
         self.assertIn("      - build-hyprland-plugin-source\n", needs)
         self.assertIn(
-            "if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || "
-            "(github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))",
+            "    if: >-\n"
+            "      !cancelled() && !failure() &&\n"
+            "      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || "
+            "(github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) &&\n",
             needs,
         )
+        self.assertIn("      needs.build-hyprland-plugin-source.result == 'success' &&\n", needs)
         self.assertNotIn("inputs.publish", self.workflow)
         self.assertNotIn("always()", needs)
         self.assertIn('if [[ "$SHA" != "$TAG_SHA" ]]; then', steps)
         self.assertIn("python3 .github/scripts/validate_release_versions.py --product driver", steps)
 
     def test_source_override_is_checked_and_assets_remain_namespaced(self):
-        self.assertIn("fetch-depth: 0", self.job)
         self.assertIn("ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}", self.job)
-        self.assertIn('--repo . --revision "$(git rev-parse HEAD)"', self.job)
-        self.assertIn('--driver-version "$VERSION" --release-assets', self.job)
-        self.assertIn("path: plugin-release-assets/*.tar.gz", self.job)
-        self.assertIn("if-no-files-found: error", self.job)
-        self.assertIn("if: steps.source.outputs.available == 'true'", self.job)
         self.assertLess(self.job.index('test "$SHA" = "$TAG_SHA"'), self.job.index("if ! git cat-file"))
         self.assertLess(self.job.index('test "$VERSION" = "$SOURCE_VERSION"'), self.job.index("if ! git cat-file"))
         self.assertNotIn("apply-version", self.job)

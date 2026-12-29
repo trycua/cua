@@ -48,7 +48,9 @@ stdenv.mkDerivation {
     # install it; generate it from the same wlroots source.
     wayland-scanner server-header ${wlroots_0_19.src}/protocol/wlr-layer-shell-unstable-v1.xml \
       wlr-layer-shell-unstable-v1-protocol.h
-    $CC -DWLR_USE_UNSTABLE -I. cua-compositor.c xdg-shell-protocol.c -o cua-compositor \
+    # Enum mismatches between wlroots and libwayland types compile silently
+    # while the values happen to agree; fail the build instead (#7920).
+    $CC -DWLR_USE_UNSTABLE -Werror=enum-conversion -I. cua-compositor.c xdg-shell-protocol.c -o cua-compositor \
       $(pkg-config --cflags --libs wlroots-0.19 wayland-server xkbcommon pixman-1)
     runHook postBuild
   '';
@@ -67,6 +69,7 @@ stdenv.mkDerivation {
     runHook preInstallCheck
     export XDG_RUNTIME_DIR=$(mktemp -d) WLR_BACKENDS=headless WLR_RENDERER=pixman \
       WLR_LIBINPUT_NO_DEVICES=1 WAYLAND_DISPLAY=wayland-0
+    export CUA_INJECT_SOCKET=$XDG_RUNTIME_DIR/cua-inject.sock
     $out/bin/cua-compositor > compositor.log 2>&1 &
     compositor=$!
     for _ in $(seq 100); do
@@ -74,6 +77,13 @@ stdenv.mkDerivation {
       sleep 0.1
     done
     wayland-info > globals.txt || true
+    # Desktop click and wheel with no window open must be delivered, not
+    # refused with no-surface-at-point.
+    python3 empty_desktop_check.py "$CUA_INJECT_SOCKET" || {
+      kill $compositor
+      cat compositor.log >&2
+      exit 1
+    }
     kill $compositor
     for global in zwlr_layer_shell_v1 zwlr_screencopy_manager_v1 zwlr_foreign_toplevel_manager_v1; do
       grep -q "'$global'" globals.txt || {

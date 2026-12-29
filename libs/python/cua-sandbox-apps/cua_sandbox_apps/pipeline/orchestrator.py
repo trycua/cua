@@ -11,6 +11,7 @@ import json
 import logging
 from pathlib import Path
 
+from ..schema import app_id_of
 from .shared_memory import append_learning, init_memory, read_memory
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,7 @@ async def run_orchestrator(
         limit: Max number of (app, os) pairs to process. None = all.
     """
     from .creator_agent import create_installer_from_entry
+    from .sandbox_tools import cleanup_all_sandboxes
 
     # Detect or filter OS types
     if os_filter:
@@ -143,8 +145,10 @@ async def run_orchestrator(
     skipped_os = 0
     work = []
     for entry in entries:
-        app_id = entry.get("id", entry.get("name", "").lower().replace(" ", "_"))
-        if not app_id:
+        try:
+            app_id = app_id_of(entry)
+        except ValueError as e:
+            logger.warning("Skipping catalog entry: %s", e)
             continue
         # Skip webapps and libraries — nothing to install/run as end-user software
         if entry.get("app_type") in ("webapp", "library"):
@@ -191,7 +195,10 @@ async def run_orchestrator(
             return ok
 
     tasks = [_run_one(entry, os_type) for entry, os_type in work]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        await cleanup_all_sandboxes()
 
     for r in results:
         if r is True:

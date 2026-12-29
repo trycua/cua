@@ -36,6 +36,73 @@ pub fn with_screenshot_frames(elements: Vec<Value>, origin: (f64, f64), scale: f
         .collect()
 }
 
+/// `frame_note` on a window read: which coordinate space each field is in.
+pub const WINDOW_FRAME_NOTE: &str = "x/y for click / drag / scroll on this window are pixels of \
+     THIS screenshot as returned by the driver (window-local, 0..screenshot_width x \
+     0..screenshot_height, also published as coordinate_space), as is each element's \
+     screenshot_frame; an element's frame is in screen coordinates, so pass the centre of its \
+     screenshot_frame, not of its frame, as x/y. If a host or model client rescales the image \
+     before reading coordinates, either convert x/y back to screenshot_width x \
+     screenshot_height or pass coordinate_space:{width,height} with the rescaled image size. \
+     frame_scale < 1 says the window was downsized to this screenshot. window_bounds is where it \
+     sits on the screen. Pass scope:\"desktop\" only for get_desktop_state pixels.";
+
+/// Mark a window read's pointer coordinates as window-local screenshot pixels.
+pub fn publish_window_coordinate_frame(structured: &mut Value) {
+    structured["coordinate_frame"] = json!("window");
+    structured["frame_note"] = json!(WINDOW_FRAME_NOTE);
+}
+
+/// Publish `coordinate_space` (`{width, height}`) naming the exact pixel grid
+/// accepted for coordinates read off the screenshot returned by the driver.
+pub fn publish_coordinate_space(structured: &mut Value, width: u32, height: u32) {
+    if width > 0 && height > 0 {
+        structured["coordinate_space"] = json!({ "width": width, "height": height });
+    }
+}
+
+/// Native-capture pixels per delivered screenshot pixel, falling back to the
+/// height axis when only height was downsized (for example a 1-px-wide window).
+pub fn capture_scale(delivered: (u32, u32), captured: (u32, u32)) -> f64 {
+    let (dw, dh) = delivered;
+    let (cw, ch) = captured;
+    if dw > 0 && cw > 0 && dw != cw {
+        f64::from(cw) / f64::from(dw)
+    } else if dh > 0 && ch > 0 && dh != ch {
+        f64::from(ch) / f64::from(dh)
+    } else {
+        1.0
+    }
+}
+
+/// Publish `frame_scale` (delivered screenshot pixels per captured window
+/// pixel) and the captured width/height, only when the capture was downsized
+/// on either axis. A caller that reads no `frame_scale` can take screenshot
+/// pixels as native captured pixels.
+pub fn publish_frame_dimensions(
+    structured: &mut Value,
+    delivered: (u32, u32),
+    captured: (u32, u32),
+) {
+    let (dw, dh) = delivered;
+    let (cw, ch) = captured;
+    let downsized_w = cw > 0 && dw < cw;
+    let downsized_h = ch > 0 && dh < ch;
+    if !downsized_w && !downsized_h {
+        return;
+    }
+    let scale = if downsized_w {
+        f64::from(dw) / f64::from(cw)
+    } else {
+        f64::from(dh) / f64::from(ch)
+    };
+    structured["frame_scale"] = json!(scale);
+    structured["screenshot_original_width"] = json!(cw);
+    if ch > 0 {
+        structured["screenshot_original_height"] = json!(ch);
+    }
+}
+
 fn screenshot_frame(frame: &Value, (ox, oy): (f64, f64), scale: f64) -> Option<Value> {
     let x = frame.get("x")?.as_f64()?;
     let y = frame.get("y")?.as_f64()?;
@@ -77,6 +144,68 @@ mod tests {
             out[0]["screenshot_frame"],
             json!({"x": 21, "y": 40, "w": 60, "h": 20})
         );
+    }
+
+    #[test]
+    fn frame_scale_is_published_only_for_a_downsized_capture() {
+        let mut downsized = json!({});
+        publish_frame_dimensions(&mut downsized, (1568, 0), (2560, 0));
+        assert_eq!(downsized["frame_scale"], json!(1568.0 / 2560.0));
+        assert_eq!(downsized["screenshot_original_width"], 2560);
+
+        for (delivered, captured) in [(1334, 1334), (100, 0)] {
+            let mut native = json!({});
+            publish_frame_dimensions(&mut native, (delivered, 0), (captured, 0));
+            assert_eq!(native, json!({}), "{delivered}/{captured}");
+        }
+    }
+
+    /// A caller that clicks an element by its screen `frame` lands off target
+    /// whenever the window is not at the screen origin or was downsized
+    /// (cua#3343); the note must point it at `screenshot_frame`.
+    #[test]
+    fn window_frame_note_names_the_click_space() {
+        let mut structured = json!({});
+        publish_window_coordinate_frame(&mut structured);
+        assert_eq!(structured["coordinate_frame"], "window");
+        let note = structured["frame_note"].as_str().unwrap();
+        assert!(note.contains("screenshot_frame"), "{note}");
+        assert!(note.contains("screen coordinates"), "{note}");
+        assert!(note.contains("coordinate_space"), "{note}");
+        assert!(note.contains("rescal"), "{note}");
+    }
+
+    #[test]
+    fn frame_dimensions_and_coordinate_space_cover_both_axes() {
+        let mut downsized = json!({});
+        publish_frame_dimensions(&mut downsized, (1099, 696), (2880, 1824));
+        assert_eq!(downsized["frame_scale"], json!(1099.0 / 2880.0));
+        assert_eq!(downsized["screenshot_original_width"], 2880);
+        assert_eq!(downsized["screenshot_original_height"], 1824);
+        assert_eq!(capture_scale((1099, 696), (2880, 1824)), 2880.0 / 1099.0);
+
+        // Height-only downscale (for example a 1-px-wide window).
+        let mut tall = json!({});
+        publish_frame_dimensions(&mut tall, (1, 1000), (1, 2000));
+        assert_eq!(tall["frame_scale"], json!(0.5));
+        assert_eq!(tall["screenshot_original_width"], 1);
+        assert_eq!(tall["screenshot_original_height"], 2000);
+        assert_eq!(capture_scale((1, 1000), (1, 2000)), 2.0);
+
+        let mut native = json!({});
+        publish_frame_dimensions(&mut native, (800, 600), (800, 600));
+        assert_eq!(native, json!({}));
+        assert_eq!(capture_scale((800, 600), (800, 600)), 1.0);
+
+        let mut space = json!({});
+        publish_coordinate_space(&mut space, 1099, 696);
+        assert_eq!(
+            space["coordinate_space"],
+            json!({"width": 1099, "height": 696})
+        );
+        let mut empty = json!({});
+        publish_coordinate_space(&mut empty, 0, 696);
+        assert_eq!(empty, json!({}));
     }
 
     #[test]

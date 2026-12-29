@@ -42,18 +42,18 @@ struct CliBridgeTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let b = bridge(dir, bundled: try fakeCua(dir))
         let plan = try #require(try await b.handle("cli.plan", [:]) as? [String: Any])
-        #expect(plan["target"] as? String == dir.appendingPathComponent("bin/cua").path)
+        #expect(plan["target"] as? String == dir.appendingPathComponent("bin/cua-spaces").path)
         #expect(plan["onPath"] as? Bool == false)
         #expect(plan["found"] is NSNull)
         // Nothing written by the plan.
-        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("bin/cua").path))
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("bin/cua-spaces").path))
         let settings = b.settings()["cli"] as? [String: Any]
-        #expect(settings?["name"] as? String == "cua")
+        #expect(settings?["name"] as? String == "cua-spaces")
         #expect(settings?["installed"] as? Bool == false)
 
         let done = try #require(try await b.handle("cli.install", ["modifyPath": true]) as? [String: Any])
         #expect(done["upToDate"] as? Bool == true)
-        #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("bin/cua").path))
+        #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("bin/cua-spaces").path))
         #expect(try String(contentsOf: dir.appendingPathComponent(".zshrc"), encoding: .utf8).contains(dir.appendingPathComponent("bin").path))
         #expect((b.settings()["cli"] as? [String: Any])?["installed"] as? Bool == true)
     }

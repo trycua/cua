@@ -98,12 +98,14 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           # The TypeScript SDK build (ubrn) compiles a wasm32 target.
           targets: wasm32-unknown-unknown
       - uses: ./.github/actions/rust-cache
         with:
+          shared-key: libs-cua-compat
           workspaces: |
             libs/cua
             libs/cua-spacesd

@@ -19,6 +19,11 @@ Mechanical adaptations, all recorded in TASKS.md:
   them apart. Each app instead runs from its own copy of the pack's own `Electron.app`, with the app's window
   title as its name and its own bundle id (`com.trycua.cdbbench.<name>`). Same Electron binary, same app code,
   same arguments; only the bundle's name and id differ.
+* `browser` and `electron` apps on Linux: Chromium-family browser names (`google-chrome`, `chromium`, etc.)
+  resolve across the installed candidates on `PATH` or `CDB_BROWSER_BIN` without altering the digest-pinned
+  task pack, and start with `--password-store=basic`, `--no-default-browser-check` and `--disable-gpu` so a
+  fresh profile never blocks on a desktop keyring prompt or headless Xvfb GPU-process failures. Electron apps
+  also receive `--password-store=basic`.
 
 The task manifest (`taskpack/v2-taskset.json`) also covers pack tasks under `tasks/v2/` that share `tasks/v2/_kit`. Their
 descriptors may declare native macOS apps (`kind: native`, exact `process_names`, started with `open -a`) and an
@@ -39,6 +44,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -293,12 +299,7 @@ def with_force_accessibility(
     if kind == "electron":
         return [*argv, flag]
     if kind == "browser":
-        if desktop.detect_platform() == "linux" and Path(argv[0]).name in (
-            "google-chrome",
-            "google-chrome-stable",
-            "chromium",
-            "chromium-browser",
-        ):
+        if desktop.detect_platform() == "linux" and argv and desktop.is_linux_chromium(argv[0]):
             return [argv[0], flag, *argv[1:]]
         for i, part in enumerate(argv):
             if part.endswith(CHROME_EXE):
@@ -315,9 +316,9 @@ def kill_policy(spec: dict[str, Any]) -> tuple[list[str], list[int]]:
     if "Google Chrome" in text:
         names.append("Google Chrome")
     if desktop.detect_platform() == "linux" and any(
-        name in text for name in ("google-chrome", "chromium")
+        name in text for name in desktop.LINUX_BROWSER_CANDIDATES
     ):
-        names += ["chrome", "chromium"]
+        names += ["chrome", "chromium", "chromium-browse"]
     if "soffice" in text or "libreoffice" in text:
         names += ["soffice", "soffice.bin"]
     if "gnucash" in text.lower():
@@ -349,6 +350,81 @@ def clear_leftovers(spec: dict[str, Any]) -> None:
     time.sleep(0.5)
 
 
+def has_browser_window(descriptor: Mapping[str, Any]) -> bool:
+    """True when the descriptor declares a browser app with a titled, bounded window to wait for."""
+    for app in descriptor.get("apps") or ():
+        if app.get("kind") != "browser":
+            continue
+        win = app.get("window") or {}
+        if win.get("bounds") and (win.get("title") or win.get("title_contains")):
+            return True
+    return False
+
+
+def _proc_status(proc: subprocess.Popen[bytes] | None) -> str:
+    if proc is None:
+        return "process=not-started"
+    rc = proc.poll()
+    if rc is None:
+        return f"pid={proc.pid} alive"
+    return f"pid={proc.pid} exited rc={rc}"
+
+
+def _same_app_window(
+    entry: Mapping[str, Any], app: Mapping[str, Any], proc: subprocess.Popen[bytes] | None
+) -> bool:
+    pid = entry.get("pid")
+    if proc is not None and isinstance(pid, int):
+        if pid == proc.pid:
+            return True
+        if hasattr(os, "getsid"):
+            try:
+                if os.getsid(pid) == proc.pid:
+                    return True
+            except OSError:
+                pass
+    if app.get("kind") == "browser":
+        app_name = str(entry.get("app") or "").lower()
+        return any(token in app_name for token in ("chrome", "chromium"))
+    return False
+
+
+def format_window_missing(
+    app: Mapping[str, Any],
+    proc: subprocess.Popen[bytes] | None,
+    observed: Mapping[str, Any] | None = None,
+) -> str:
+    """Describe why an expected app window was not found, including process liveness and seen titles."""
+    win = app.get("window") or {}
+    needle = win.get("title") or win.get("title_contains")
+    parts: list[str] = []
+    if needle:
+        parts.append(f"want={needle!r}")
+    parts.append(_proc_status(proc))
+    if isinstance(observed, Mapping):
+        error = observed.get("error")
+        entries = observed.get("windows") or []
+        if error and not entries:
+            parts.append(f"error={error}")
+        elif entries:
+
+            def _fmt(entry: Mapping[str, Any]) -> str:
+                app_name = entry.get("app")
+                if app_name:
+                    return f"{entry.get('title', '')!r} ({app_name}, pid={entry.get('pid')})"
+                return f"{entry.get('title', '')!r} (pid={entry.get('pid')})"
+
+            mine = [e for e in entries if _same_app_window(e, app, proc)]
+            others = [e for e in entries if e not in mine]
+            if mine:
+                parts.append("app_windows=[" + ", ".join(_fmt(e) for e in mine[:6]) + "]")
+            if others:
+                parts.append("other_windows=[" + ", ".join(_fmt(e) for e in others[:6]) + "]")
+        else:
+            parts.append("windows=[]")
+    return f"window of app {app['id']} did not appear ({'; '.join(parts)})"
+
+
 class CdbTask:
     """One task of the pack, driven by its launch descriptor."""
 
@@ -362,6 +438,7 @@ class CdbTask:
             self.descriptor["workspace_root"].replace("${HOME}", str(Path.home()))
         )
         self.node = node_facts()
+        self.browser: dict[str, Any] | None = None
         self.procs: list[subprocess.Popen[bytes]] = []
         self.log: list[str] = []
 
@@ -436,10 +513,21 @@ class CdbTask:
     def apps(self) -> list[dict[str, Any]]:
         return [a for a in self.descriptor["apps"] if a["kind"] not in SKIP_KINDS]
 
-    def start_apps(self, windows: Any = None, force_accessibility: bool = False) -> None:
-        for app in self.apps():
+    def start_apps(
+        self,
+        windows: Any = None,
+        force_accessibility: bool = False,
+        *,
+        only_kinds: set[str] | None = None,
+    ) -> None:
+        selected = [
+            app for app in self.apps() if only_kinds is None or app.get("kind") in only_kinds
+        ]
+        app_procs: dict[str, subprocess.Popen[bytes]] = {}
+        platform_name = desktop.detect_platform()
+        for app in selected:
             env = desktop.desktop_env(
-                Path.home(), {"PATH": APP_PATH} if desktop.detect_platform() == "macos" else None
+                Path.home(), {"PATH": APP_PATH} if platform_name == "macos" else None
             )
             env.update({k: self.sub(v) for k, v in (app.get("env") or {}).items()})
             cwd = self.sub(app["cwd"]) if app.get("cwd") else str(self.bundle)
@@ -447,7 +535,7 @@ class CdbTask:
             for key in app.get("unset_env", []):
                 env.pop(key, None)
             if (
-                desktop.detect_platform() == "macos"
+                platform_name == "macos"
                 and app.get("kind") == "electron"
                 and os.environ.get("CDB_ELECTRON_SHARED") != "1"
             ):
@@ -460,6 +548,21 @@ class CdbTask:
                 if flagged != argv:
                     self.log.append(f"{app['id']}: {ca.FORCE_ACCESSIBILITY_FLAG}")
                 argv = flagged
+            if platform_name == "linux" and app.get("kind") == "browser":
+                argv = desktop.linux_browser_argv(argv, path=env.get("PATH"))
+                if argv:
+                    facts = desktop.linux_browser_facts(
+                        argv[0], path=env.get("PATH"), allow_env=False
+                    )
+                    if facts is not None:
+                        self.browser = facts
+                    self.log.append(f"browser {app['id']} as {argv[0]}")
+            elif (
+                platform_name == "linux"
+                and app.get("kind") == "electron"
+                and desktop.is_linux_electron(argv)
+            ):
+                argv = desktop.with_linux_password_store(argv, append=True)
             with (self.artifacts / f"app-{app['id']}.log").open("ab") as out:
                 proc = subprocess.Popen(
                     argv,
@@ -471,17 +574,22 @@ class CdbTask:
                     start_new_session=True,
                 )
             self.procs.append(proc)
+            app_procs[app["id"]] = proc
             desktop.record_pid(proc.pid, app["id"])
-            ready = (app.get("ready") or {}).get("http")
+            ready = (app.get("ready") or {}).get("url") or (app.get("ready") or {}).get("http")
             if ready:
                 self._wait_http(self.sub(ready), float(app["ready"].get("timeout_seconds", 20)))
             self.log.append(f"started {app['id']} pid={proc.pid}")
             time.sleep(1.0)
         if windows is not None:
-            for app in self.apps():
+            for app in selected:
                 win = app.get("window")
                 if win and win.get("bounds") and windows(win) is False:
-                    raise RuntimeError(f"window of app {app['id']} did not appear")
+                    message = format_window_missing(
+                        app, app_procs.get(app["id"]), getattr(windows, "last", None)
+                    )
+                    self.log.append(message)
+                    raise RuntimeError(message)
         time.sleep(1.5)
 
     @staticmethod
@@ -604,7 +712,10 @@ class CdbTask:
     def stop_apps(self) -> None:
         for proc in reversed(self.procs):
             desktop.stop_group(proc.pid)
-            proc.wait(timeout=5)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         self.procs.clear()
         clear_leftovers(self.spec)
 

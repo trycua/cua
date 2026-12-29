@@ -96,6 +96,8 @@ pub struct E2b {
     pub watchers: Mutex<HashMap<String, watch::Watcher>>,
     /// The user each sandbox's cua-spacesd runs as.
     pub drivers: crate::guest::Drivers,
+    /// One resume of a sandbox at a time.
+    resuming: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Booted base sandboxes forked for each create ([`golden`]).
     pub golden: golden::Golden,
 }
@@ -107,28 +109,27 @@ impl E2b {
         store: Arc<Store>,
         keys: Arc<RwLock<Keys>>,
         dir: Option<std::path::PathBuf>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> std::io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
             cfg,
             backend,
             store,
             keys,
-            secrets: secrets::Secrets::open(dir.as_ref().map(|d| d.join("secrets.json")))
-                .expect("secrets file"),
+            secrets: secrets::Secrets::open(dir.as_ref().map(|d| d.join("secrets.json")))?,
             templates: templates::Templates::open(
                 dir.as_ref().map(|d| d.join("built-templates.json")),
                 dir.as_ref()
                     .map(|d| d.join("template-uploads"))
                     .unwrap_or_else(|| std::env::temp_dir().join("cua-compat-template-uploads")),
-            )
-            .expect("templates file"),
+            )?,
             clients: Mutex::default(),
             homes: Mutex::default(),
             users: Mutex::default(),
             watchers: Mutex::default(),
             drivers: Default::default(),
+            resuming: Mutex::default(),
             golden: Default::default(),
-        })
+        }))
     }
 
     /// The API key entry for a request (`X-API-KEY`), if valid.
@@ -169,24 +170,67 @@ impl E2b {
     /// "filesystem")`, `connect(on_resume="reboot")`, auto-pause without
     /// memory) comes back as a reboot from its disk: processes and tmpfs
     /// contents are gone.
-    pub async fn resume(&self, r: &Record) -> Result<(), BackendError> {
-        self.backend.resume(&r.identity(), &r.cua_name).await?;
-        self.forget(&r.id).await;
-        self.store.update(&r.id, |r| r.paused = false).await;
-        let reboot = self.store.get(&r.id).await.is_some_and(|r| {
-            r.extra
-                .get("reboot_on_resume")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        });
-        if reboot {
-            self.reboot_guest(r).await?;
-            self.store
-                .update(&r.id, |r| {
-                    r.extra.remove("reboot_on_resume");
-                })
-                .await;
+    ///
+    /// Requests that arrive together resume it once, and a client that hangs
+    /// up does not stop it halfway. The sandbox runs for as long as it was
+    /// made for, or five minutes if that is longer (as at E2B), unless the
+    /// caller then sets another end.
+    pub async fn resume(self: &Arc<Self>, r: &Record) -> Result<(), BackendError> {
+        let (e, id) = (self.clone(), r.id.clone());
+        crate::detached(async move {
+            let turn = e
+                .resuming
+                .lock()
+                .await
+                .entry(id.clone())
+                .or_default()
+                .clone();
+            let out = {
+                let _turn = turn.lock().await;
+                e.resume_now(&id).await
+            };
+            let mut resuming = e.resuming.lock().await;
+            // This task's and the map's: nobody else waits.
+            if Arc::strong_count(&turn) <= 2 {
+                resuming.remove(&id);
+            }
+            out
+        })
+        .await
+    }
+
+    async fn resume_now(&self, id: &str) -> Result<(), BackendError> {
+        let Some(r) = self.store.get(id).await else {
+            return Err(BackendError::NotFound(format!("sandbox {id} not found")));
+        };
+        if !r.paused {
+            return Ok(());
         }
+        let who = r.identity();
+        self.backend.resume(&who, &r.cua_name).await?;
+        self.forget(id).await;
+        let flag = |k: &str| r.extra.get(k).and_then(serde_json::Value::as_bool);
+        if flag("reboot_on_resume") == Some(true)
+            && let Err(err) = self.reboot_guest(&r).await
+        {
+            // Still paused for its owner: it must not run on without an end.
+            let _ = self.backend.suspend(&who, &r.cua_name).await;
+            return Err(err);
+        }
+        self.store
+            .update(id, |r| {
+                r.paused = false;
+                r.extra.remove("reboot_on_resume");
+                let made_for = r
+                    .extra
+                    .get("timeout_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                r.end_at_ms = Some(crate::state::deadline_in(
+                    made_for.max(DEFAULT_TIMEOUT_S * 1000),
+                ));
+            })
+            .await;
         Ok(())
     }
 
@@ -249,6 +293,15 @@ impl E2b {
                 {
                     let driver = self.drivers.of(&r.id, &c).await;
                     code_interpreter::provision(self, &c, &driver).await;
+                }
+                // The rules are routes of the running guest: the reboot lost
+                // them.
+                if let Some(rules) = r.extra.get("network") {
+                    let (policy, _) =
+                        api::network_policy(rules, !r.internet).map_err(BackendError::Other)?;
+                    if !policy.is_empty() {
+                        egress::apply(self, r, &policy).await?;
+                    }
                 }
                 return Ok(());
             }
@@ -348,7 +401,7 @@ impl E2b {
     /// edge gives (502 "sandbox not found", 401 bad token). A paused
     /// sandbox with auto-resume is resumed here.
     pub async fn envd_record(
-        &self,
+        self: &Arc<Self>,
         headers: &HeaderMap,
         host_id: Option<&str>,
     ) -> Result<Record, Response<Body>> {
@@ -358,7 +411,7 @@ impl E2b {
     /// [`Self::envd_record`], optionally without the access-token check
     /// (envd's `/health` answers without one, like E2B's).
     pub async fn envd_record_with(
-        &self,
+        self: &Arc<Self>,
         headers: &HeaderMap,
         host_id: Option<&str>,
         require_token: bool,
@@ -495,10 +548,18 @@ pub struct Ports(pub Arc<E2b>);
 
 #[async_trait::async_trait]
 impl crate::host::PortResolver for Ports {
-    async fn traffic_token(&self, id: &str) -> Option<(String, String)> {
+    async fn traffic_token(&self, id: &str, _port: u16) -> Option<(String, String)> {
         let r = self.0.store.get(id).await?;
         r.traffic_token
             .map(|t| ("e2b-traffic-access-token".to_string(), t))
+    }
+
+    async fn guest_headers(&self, _id: &str, _port: u16, headers: &mut HeaderMap) {
+        headers.remove("e2b-traffic-access-token");
+        let keys = self.0.keys.read().await;
+        for name in ["x-api-key", "authorization"] {
+            crate::host::drop_secret(headers, name, |t| keys.find(t).is_some());
+        }
     }
 
     async fn resolve(&self, id: &str, port: u16) -> Result<String, (StatusCode, String)> {

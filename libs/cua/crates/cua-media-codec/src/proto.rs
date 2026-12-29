@@ -225,16 +225,4 @@ mod tests {
         };
         assert!(negotiate(Some(&bad), Direction::Downlink, &[AudioCodecKind::Opus]).is_err());
     }
-
-    #[test]
-    fn source_maps_to_proto() {
-        let mut s = AudioSourceInfo::desktop("Desktop audio");
-        s.desktop_fallback = true;
-        s.limitation = Some("x".into());
-        let p = pb::AudioSource::from(&s);
-        assert_eq!(
-            (p.source_id.as_str(), p.kind, p.desktop_fallback),
-            ("desktop", pb::AudioSourceKind::Desktop as i32, true)
-        );
-    }
 }

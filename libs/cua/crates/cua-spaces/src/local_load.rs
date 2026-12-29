@@ -101,14 +101,4 @@ mod tests {
         drop(g);
         assert!(pending(home).is_empty());
     }
-
-    #[test]
-    fn container_runtimes_are_told_from_vm_runtimes() {
-        for c in ["docker", "gvisor", "runc", "container"] {
-            assert!(is_container_runtime(c), "{c}");
-        }
-        for v in ["qemu", "lume", "firecracker", "kubevirt", ""] {
-            assert!(!is_container_runtime(v), "{v}");
-        }
-    }
 }

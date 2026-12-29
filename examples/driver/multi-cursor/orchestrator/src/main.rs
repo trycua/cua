@@ -82,10 +82,7 @@ fn job() -> HANDLE {
 fn assign_to_job(child: &Child) {
     use std::os::windows::io::AsRawHandle;
     unsafe {
-        let _ = AssignProcessToJobObject(
-            job(),
-            HANDLE(child.as_raw_handle() as *mut core::ffi::c_void),
-        );
+        let _ = AssignProcessToJobObject(job(), HANDLE(child.as_raw_handle()));
     }
 }
 
@@ -121,7 +118,7 @@ fn main() {
     }
 
     eprintln!("[orch] starting cua-driver daemon…");
-    let mut daemon = Command::new(&cua)
+    let daemon = Command::new(&cua)
         .arg("serve")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -132,7 +129,7 @@ fn main() {
 
     // Launch corners + master.
     let mut kids: Vec<Child> = Vec::new();
-    let mut launch = |kids: &mut Vec<Child>, cmd: &mut Command| {
+    let launch = |kids: &mut Vec<Child>, cmd: &mut Command| {
         if let Ok(c) = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
             assign_to_job(&c);
             kids.push(c);
@@ -255,7 +252,7 @@ fn main() {
             &cua,
             "get_window_state",
             &format!(
-                r#"{{"pid":{},"window_id":{},"capture_mode":"ax","tree_format":"both","session":"{}"}}"#,
+                r#"{{"pid":{},"window_id":{},"tree_format":"both","session":"{}"}}"#,
                 c.pid, c.hwnd.0 as isize, c.session
             ),
         );
@@ -278,7 +275,7 @@ fn main() {
         // Pre-arm a coloured cursor for this session.
         let _ = run_call(
             &cua,
-            "set_agent_cursor_enabled",
+            "set_agent_cursor",
             &format!(r#"{{"enabled":true,"session":"{}"}}"#, c.session),
         );
     }
@@ -296,7 +293,7 @@ fn main() {
         let title = c.title.to_string();
         handles.push(thread::spawn(move || {
             let hwnd = HWND(hwnd_addr as *mut _);
-            let ax = format!(r#"{{"pid":{pid},"window_id":{hwnd_addr},"capture_mode":"ax","tree_format":"both","session":"{session}"}}"#);
+            let ax = format!(r#"{{"pid":{pid},"window_id":{hwnd_addr},"tree_format":"both","session":"{session}"}}"#);
             let mut seen_records: i64 = -1;
             for act in rx {
                 // Re-read the window before each action: element tokens are
@@ -369,7 +366,7 @@ fn main() {
                         for (x0, y0, x1, y1) in MAZE.iter() {
                             if let (Some((fx, fy)), Some((tx, ty))) = (map(*x0, *y0), map(*x1, *y1)) {
                                 if run_call(&cua, "drag", &format!(
-                                    r#"{{"pid":{pid},"window_id":{hwnd_addr},"from_x":{fx},"from_y":{fy},"to_x":{tx},"to_y":{ty},"dispatch":"background","session":"{session}"}}"#)) {
+                                    r#"{{"pid":{pid},"window_id":{hwnd_addr},"from_x":{fx},"from_y":{fy},"to_x":{tx},"to_y":{ty},"delivery_mode":"background","session":"{session}"}}"#)) {
                                     drawn += 1;
                                 }
                             }
@@ -385,7 +382,7 @@ fn main() {
                         let shot = std::env::temp_dir().join(format!("maze_{session}.png"));
                         let _ = std::fs::remove_file(&shot);
                         run_call_shot(&cua, &format!(
-                            r#"{{"pid":{pid},"window_id":{hwnd_addr},"capture_mode":"vision","max_image_dimension":4096,"session":"{session}"}}"#), &shot);
+                            r#"{{"pid":{pid},"window_id":{hwnd_addr},"max_image_dimension":4096,"session":"{session}"}}"#), &shot);
                         match score_maze(hwnd, &shot) {
                             Some(score) => eprintln!("[verify {session}] {title} maze score={score:.2} -> {}",
                                 if score >= MAZE_PASS { "DREW MAZE ✓" } else { "FAIL (lines don't match)" }),
@@ -464,11 +461,9 @@ fn main() {
     for h in handles {
         let _ = h.join();
     }
-    let _ = master.kill();
-    for mut k in kids {
-        let _ = k.kill();
+    for mut child in std::iter::once(master).chain(kids).chain([daemon]) {
+        let _ = child.kill();
     }
-    let _ = daemon.kill();
 }
 
 #[derive(Clone, Debug)]

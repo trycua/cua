@@ -28,7 +28,8 @@ use cua_spacesd_server::config::{self, ServerConfig};
 use cua_spacesd_server::{ServerBuilder, ServerContext};
 
 /// cua-spacesd: the daemon inside every cua sandbox.
-#[derive(Parser, Debug)]
+// No `Debug` here or on what it holds: the arguments include tokens.
+#[derive(Parser)]
 #[command(
     name = "cua-spacesd",
     version,
@@ -45,7 +46,7 @@ struct Cli {
 // Parsed once at startup: the size of the largest variant does not matter
 // (on Windows `JoinArgs` is far larger than the rest).
 #[allow(clippy::large_enum_variant)]
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand)]
 enum Command {
     /// Serve on the local port (the default).
     Serve(ServeArgs),
@@ -118,7 +119,7 @@ enum Command {
     },
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone)]
 struct ServeArgs {
     /// Listen address. Default: 0.0.0.0:<port> with a token, 127.0.0.1:<port> without.
     #[arg(long, env = "CUA_ENV_LISTEN")]
@@ -330,7 +331,7 @@ struct TokenSyncArgs {
     once: bool,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone)]
 struct JoinArgs {
     /// Relay URL, e.g. wss://relay.example.
     #[arg(long, env = "CUA_ENV_RELAY_URL")]
@@ -464,9 +465,8 @@ fn main() {
     }
     // `serve` and `join` build the desktop provider, whose macOS driver
     // registry initializes the agent-cursor overlay when there is a GUI
-    // session. That overlay only runs (and only fires the arrivals an
-    // animated click waits for) on the OS main thread, so the daemon runs on
-    // a spawned thread and main enters the AppKit loop once the registry
+    // session. That overlay only runs on the OS main thread, so the daemon runs
+    // on a spawned thread and main enters the AppKit loop once the registry
     // exists, the same shape as `legacy::main`.
     #[cfg(target_os = "macos")]
     if matches!(command, Command::Serve(_) | Command::Join(_)) {
@@ -647,6 +647,7 @@ fn build_config(
         cursor_probe: args.cursor_probe,
         access_log: !args.no_access_log,
         machine_id_files: machine_id_files(),
+        platform_uuid: cua_spacesd_server::identity::platform_uuid(),
         ..ServerConfig::default()
     };
     config::check_bind_policy(config.listen, has_token, config.insecure_bootstrap)?;
@@ -708,6 +709,7 @@ fn build_await_config(
         cursor_probe: args.cursor_probe,
         access_log: !args.no_access_log,
         machine_id_files: machine_id_files(),
+        platform_uuid: cua_spacesd_server::identity::platform_uuid(),
         ..ServerConfig::default()
     };
     config::check_bind_policy(config.listen, false, true)?;
@@ -768,7 +770,7 @@ pub(crate) const GIT_SHA: &str = env!("CUA_SPACESD_GIT_SHA");
 /// `cua-spacesd build-info`.
 fn build_info() -> serde_json::Value {
     let tools = platform_tools()
-        .map(|t| cua_spacesd_server::services::driver::tool_infos(&t.tools_list()))
+        .map(|t| cua_spacesd_server::services::driver::tool_infos(&t.admission_inventory()))
         .unwrap_or_default();
     let driver_version = cua_driver_core::protocol::initialize_result()["serverInfo"]["version"]
         .as_str()
@@ -791,7 +793,7 @@ fn build_info() -> serde_json::Value {
     })
 }
 
-/// The cua-driver tool registry for this platform.
+/// This platform's cua-driver, which ends its sessions left idle.
 pub(crate) fn platform_tools() -> Option<Arc<dyn cua_driver_core::server::ToolProvider>> {
     // The static headless build has no desktop to drive.
     #[cfg(any(
@@ -801,14 +803,15 @@ pub(crate) fn platform_tools() -> Option<Arc<dyn cua_driver_core::server::ToolPr
     ))]
     {
         #[cfg(target_os = "linux")]
-        let registry = platform_linux::register_tools();
+        let register = platform_linux::register_tools;
         #[cfg(target_os = "macos")]
-        let registry = platform_macos::register_tools();
+        let register = platform_macos::register_tools;
         #[cfg(target_os = "windows")]
-        let registry = platform_windows::register_tools();
-        let registry = Arc::new(registry);
-        registry.init_self_weak();
-        Some(registry)
+        let register = platform_windows::register_tools;
+        let Ok(driver) = cua_driver_core::wire::Wire::for_process(|| {
+            Ok::<_, std::convert::Infallible>(register())
+        });
+        Some(driver)
     }
     #[cfg(not(any(
         all(target_os = "linux", not(cua_headless)),
@@ -1018,7 +1021,7 @@ async fn serve(args: ServeArgs, join: Option<JoinArgs>) -> Result<Exit, BoxError
             if !cua_relay::valid_machine_id(id) {
                 return Err(format!("CUA_ENV_MACHINE_ID: invalid computer id {id:?}").into());
             }
-            write_private_file(&id_file, format!("{id}\n").as_bytes())?;
+            cua_spacesd::write_private_file(&id_file, format!("{id}\n").as_bytes())?;
         }
         let machine_id = cua_relay::client::load_or_create_machine_id(&id_file)?;
         let host_policy = match join
@@ -1030,7 +1033,7 @@ async fn serve(args: ServeArgs, join: Option<JoinArgs>) -> Result<Exit, BoxError
                 serde_json::from_str::<serde_json::Value>(json)
                     .map_err(|e| format!("CUA_HOST_POLICY_JSON: {e}"))?;
                 let path = ctx.config().data_dir.join("host-policy.json");
-                write_private_file(&path, json.as_bytes())?;
+                cua_spacesd::write_private_file(&path, json.as_bytes())?;
                 Some(path)
             }
             None => join.host_policy.clone(),
@@ -1192,7 +1195,32 @@ fn linux_display_available(
         return true;
     }
     let number = rest.split('.').next().unwrap_or("");
-    !number.is_empty() && x11_dir.join(format!("X{number}")).exists()
+    if number.is_empty() {
+        return false;
+    }
+    let path = x11_dir.join(format!("X{number}"));
+    if path.exists() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    return probe_abstract_x11(&path).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+// Linux X servers can listen only on the abstract address, which has the
+// same name as the filesystem socket with a leading NUL. Never block daemon
+// startup waiting for space in the server's connection queue.
+#[cfg(target_os = "linux")]
+fn probe_abstract_x11(path: &std::path::Path) -> std::io::Result<()> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let mut name = std::ffi::OsString::from("\0");
+    name.push(path);
+    let addr = SockAddr::unix(name)?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    socket.connect(&addr)
 }
 
 async fn wait_for_signal() {
@@ -1211,10 +1239,24 @@ async fn wait_for_signal() {
     }
 }
 
+/// Where to start this program again. After an upgrade replaced the binary,
+/// Linux reports the running one as `<path> (deleted)`; the new one is at
+/// `<path>`.
+fn restart_exe(current: PathBuf) -> PathBuf {
+    let replaced = current
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"))
+        .map(PathBuf::from);
+    match replaced {
+        Some(path) if !current.exists() && path.exists() => path,
+        _ => current,
+    }
+}
+
 /// Re-executes the current binary with the same arguments.
 fn restart() {
-    let exe = std::env::current_exe().expect("current executable");
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let exe = restart_exe(std::env::current_exe().expect("current executable"));
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -1234,30 +1276,29 @@ fn restart() {
     }
 }
 
-/// Writes `bytes` to `path` readable by this user only (0600 on Unix),
-/// creating its directory.
-fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    {
-        use std::io::Write as _;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(bytes)?;
-    }
-    std::fs::rename(&tmp, path)
-}
-
 #[cfg(all(test, not(cua_headless)))]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detects_an_abstract_only_x11_display() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("X1");
+        let addr = SocketAddr::from_abstract_name(path.as_os_str().as_bytes()).unwrap();
+        let listener = UnixListener::bind_addr(&addr).unwrap();
+        let avail = |d| super::linux_display_available(Some(d), None, None, dir.path());
+
+        assert!(!path.exists());
+        assert!(avail(":1"));
+        assert!(avail("unix:1.0"));
+        assert!(!avail(":2"));
+        drop(listener);
+        assert!(!avail(":1"));
+    }
+
     #[test]
     fn a_display_needs_its_socket() {
         let dir = tempfile::tempdir().unwrap();
@@ -1534,16 +1575,6 @@ mod tests {
         assert_eq!(token.as_deref(), Some("t"));
     }
 
-    #[test]
-    fn serve_takes_a_direct_host_policy() {
-        let cli = parse(&["--direct-host-policy", "/x/host/host.json"]);
-        assert_eq!(
-            cli.serve.direct_host_policy.as_deref(),
-            Some(std::path::Path::new("/x/host/host.json"))
-        );
-        assert_eq!(parse(&[]).serve.direct_host_policy, None);
-    }
-
     fn public_listen(dir: &tempfile::TempDir) -> ServeArgs {
         let mut args = parse(&["--listen", "0.0.0.0:3211"]).serve;
         args.token_file = dir.path().join("env-token");
@@ -1753,5 +1784,56 @@ mod restart_token_tests {
         ] {
             assert!(restart_token_vars(source, |_| true).is_empty(), "{source}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod private_file_tests {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+    use cua_spacesd::write_private_file;
+
+    /// Whatever sits where the temporary file used to go must not be written
+    /// through, nor lend its permissions to the secret.
+    #[test]
+    fn a_planted_temporary_file_does_not_expose_the_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-policy.json");
+        let planted = dir.path().join("host-policy.tmp");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+
+        std::fs::write(&planted, "").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&path, b"secret").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+        assert_eq!(mode(), 0o600);
+
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        let _ = std::fs::remove_file(&planted);
+        symlink(&victim, &planted).unwrap();
+        write_private_file(&path, b"secret").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert_eq!(mode(), 0o600);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("taken");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_private_file(&path, b"secret").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_restart_after_an_upgrade_starts_the_new_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("cua-spacesd");
+        let deleted = dir.path().join("cua-spacesd (deleted)");
+        assert_eq!(super::restart_exe(deleted.clone()), deleted);
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(super::restart_exe(deleted), exe);
+        assert_eq!(super::restart_exe(exe.clone()), exe);
     }
 }

@@ -48,6 +48,8 @@ fn helper_run_supervisor() {
 struct Case {
     /// The supervisor's standard error is a pipe (owned by whoever runs it).
     pipe_stderr: bool,
+    /// The supervisor's standard error is this.
+    stderr: Option<std::os::fd::OwnedFd>,
     /// The shell that runs `workload` (default `/bin/sh`).
     shell: Option<String>,
     workload: String,
@@ -60,6 +62,7 @@ struct Case {
 fn case(workload: &str) -> Case {
     Case {
         pipe_stderr: false,
+        stderr: None,
         shell: None,
         workload: workload.into(),
         server: None,
@@ -92,6 +95,9 @@ fn start(c: &Case) -> std::process::Child {
     }
     if c.pipe_stderr {
         cmd.stderr(Stdio::piped());
+    }
+    if let Some(fd) = &c.stderr {
+        cmd.stderr(fd.try_clone().unwrap());
     }
     if let Some(u) = &c.user {
         cmd.env("SUP_USER", u);
@@ -423,4 +429,83 @@ fn a_command_running_as_a_user_can_write_to_dev_stderr() {
     std::io::Read::read_to_string(s.stderr.as_mut().unwrap(), &mut seen).unwrap();
     assert_eq!(wait_code(&mut s), 0, "{seen}");
     assert!(seen.contains("logged"), "{seen}");
+}
+
+/// As root: a command that runs as a user is not given `/dev/null`, which
+/// everything else in the Space shares. Its own node is used here.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_running_as_a_user_is_not_given_the_null_device() {
+    use std::os::unix::fs::MetadataExt;
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let null = tempdir().join("null");
+    let path = std::ffi::CString::new(null.to_str().unwrap()).unwrap();
+    let made = unsafe {
+        libc::mknod(
+            path.as_ptr(),
+            libc::S_IFCHR | 0o666,
+            libc::makedev(1, 3) as _,
+        )
+    };
+    let Some(device) = (made == 0)
+        .then(|| std::fs::File::options().write(true).open(&null).ok())
+        .flatten()
+    else {
+        eprintln!("skipped: needs a device node");
+        return;
+    };
+    let mut c = case("exit 0");
+    c.user = Some("65534:65534".into());
+    c.stderr = Some(device.into());
+    assert_eq!(wait_code(&mut start(&c)), 0);
+    assert_eq!(std::fs::metadata(&null).unwrap().uid(), 0);
+}
+
+/// The supervisor has something to say (its server keeps dying), and whoever
+/// read its standard error is gone. It is PID 1: it must not go too.
+#[test]
+fn a_closed_standard_error_does_not_end_the_supervisor() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut c = case("sleep 1; exit 5");
+    c.server = Some("exit 1".into());
+    c.stderr = Some(writer.into());
+    assert_eq!(wait_code(&mut start(&c)), 5);
+}
+
+/// The same, with a reader that has stopped reading: signals are still
+/// forwarded and the command is still reaped.
+#[test]
+fn a_full_standard_error_does_not_stop_the_supervisor() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let fd = writer.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        for size in [4096, 1] {
+            while writer.write(&vec![b'x'; size]).is_ok() {}
+        }
+        libc::fcntl(fd, libc::F_SETFL, flags);
+    }
+    let d = tempdir();
+    let ready = d.join("ready");
+    let died = d.join("died");
+    let mut c = case(&format!(
+        "trap 'exit 42' TERM; touch {}; while :; do sleep 0.05; done",
+        ready.display()
+    ));
+    c.server = Some(format!("touch {}; exit 1", died.display()));
+    c.stderr = Some(writer.into());
+    let mut s = start(&c);
+    wait_for(&ready);
+    wait_for(&died);
+    std::thread::sleep(Duration::from_millis(500));
+    signal(&s, libc::SIGTERM);
+    assert_eq!(wait_code(&mut s), 42);
+    drop(reader);
 }

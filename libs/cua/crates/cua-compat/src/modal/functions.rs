@@ -20,6 +20,9 @@ use tonic::Status;
 
 pub const GENERATOR_DONE: i32 = pb::DataFormat::GeneratorDone as i32;
 
+/// How long results are kept: seven days, as Modal does.
+const CALL_TTL_S: f64 = 7.0 * 24.0 * 3600.0;
+
 pub fn enc<M: Message>(m: &M) -> String {
     base64::engine::general_purpose::STANDARD.encode(m.encode_to_vec())
 }
@@ -323,17 +326,25 @@ impl Modal {
         Ok(rec)
     }
 
+    /// Refuses secrets and mounts that are not the caller's.
+    fn check_owned(&self, c: &Caller, secrets: &[String], mounts: &[String]) -> Result<(), Status> {
+        for id in secrets {
+            if self.secret_of_key(&c.key_id(), id).is_none() {
+                return Err(errors::not_found(format!("Secret {id} not found")));
+            }
+        }
+        for id in mounts {
+            if self.mount_of_key(&c.key_id(), id).is_none() {
+                return Err(errors::not_found(format!("Mount {id} not found")));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses, with Modal's own error, what a Function asks for that Cua
     /// Spaces cannot give.
     fn check_function_definition(&self, c: &Caller, def: &pb::Function) -> Result<(), Status> {
-        for sid in &def.secret_ids {
-            let ok = self
-                .db
-                .read(|d| d.secrets.get(sid).is_some_and(|s| s.key_id == c.key_id()));
-            if !ok {
-                return Err(errors::not_found(format!("Secret {sid} not found")));
-            }
-        }
+        self.check_owned(c, &def.secret_ids, &def.mount_ids)?;
         if !self.db.read(|d| {
             d.images
                 .get(&def.image_id)
@@ -692,6 +703,13 @@ impl Modal {
         }
     }
 
+    /// Forgets calls that are over and older than [`CALL_TTL_S`].
+    pub fn drop_old_calls(&self, now: f64) {
+        self.fns.lock().expect("fns").calls.retain(|_, c| {
+            now - c.created_at < CALL_TTL_S || c.inputs.iter().any(|s| s.state != InputState::Done)
+        });
+    }
+
     pub fn cancel_call(&self, c: &Caller, call_id: &str, terminate: bool) -> Result<(), Status> {
         {
             let mut g = self.fns.lock().expect("fns");
@@ -792,6 +810,9 @@ impl Modal {
         options: Option<&pb::FunctionOptions>,
     ) -> Result<FunctionRec, Status> {
         let base = self.function_of(c, base_id)?;
+        if let Some(o) = options {
+            self.check_owned(c, &o.secret_ids, &o.mount_ids)?;
+        }
         let encoded = base64::engine::general_purpose::STANDARD.encode(params);
         let rec = self.db.write(|d| {
             if let Some(x) = d.functions.values().find(|x| {

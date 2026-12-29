@@ -154,8 +154,8 @@ struct Fixtures {
 
         // In-Space MCP services (the driver's fake registry).
         let catalog = try await space.services.tools()
-        XCTAssertTrue(catalog.tools.contains { $0.name == "get_screen_size" })
-        let parts = try await space.services.call("get_screen_size")
+        XCTAssertTrue(catalog.tools.contains { $0.name == "get_desktop_state" })
+        let parts = try await space.services.call("get_desktop_state", ["metadata_only": .string("display")])
         XCTAssertEqual(ToolContent.text(of: parts), "1280x800")
 
         // No desktop in this driver: a stream is refused, naming the feature,
@@ -241,7 +241,7 @@ struct Fixtures {
         let tools = try await connection.availableTools()
         // Person-only tools (`PERSON_ONLY_TOOLS`) are in the contract but
         // never served as tools.
-        let personOnly: Set<String> = ["cloud_approve", "agent_threads", "agent_thread_read", "agent_sign_in"]
+        let personOnly: Set<String> = ["cloud_approve", "cloud_budget_set", "agent_threads", "agent_thread_read", "agent_sign_in"]
         XCTAssertEqual(Set(tools), Set(SpacesConnection.contractTools).subtracting(personOnly))
         try await exercise(connection, fx, work: work, keyvault: false)
     }

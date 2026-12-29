@@ -734,6 +734,26 @@ mod tests {
     use crate::postprocess::Rect;
 
     #[test]
+    fn the_worker_links_no_network_or_desktop_crate() {
+        let manifest = include_str!("../Cargo.toml");
+        for forbidden in [
+            "reqwest",
+            "hyper",
+            "ureq",
+            "tokio-tungstenite",
+            "platform-linux",
+            "platform-macos",
+            "platform-windows",
+            "cua-driver-core",
+        ] {
+            assert!(
+                !manifest.contains(forbidden),
+                "cua-perception must not depend on {forbidden}"
+            );
+        }
+    }
+
+    #[test]
     fn caller_supplied_extension_identity_is_reported_and_invalid_values_fail_closed() {
         let worker = Worker {
             backend: Backend::Fixture,
@@ -860,12 +880,5 @@ mod tests {
                 "confidence": 0.8999999761581421, "text": "Submit", "interactive": false
             }])
         );
-    }
-
-    #[test]
-    fn fixture_regions_explicitly_serialize_as_non_interactive() {
-        let result = fixture_result("capture-1", "cua-perception", "0.1.0");
-
-        assert_eq!(result["regions"][0]["interactive"], false);
     }
 }

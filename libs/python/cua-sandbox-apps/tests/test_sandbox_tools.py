@@ -62,11 +62,17 @@ class FileApi:
     async def write_text(self, path: str, content: str) -> None:
         (self.cwd / path).write_text(content, encoding="utf-8")
 
+    async def size(self, path: str) -> int:
+        return (self.cwd / path).stat().st_size
+
     async def read_text(self, path: str) -> str:
         return (self.cwd / path).read_text(encoding="utf-8")
 
 
 class NoFileApi:
+    async def size(self, path: str) -> int:
+        raise NotImplementedError("no file API on this image")
+
     async def write_text(self, path: str, content: str) -> None:
         raise NotImplementedError("no file API on this image")
 
@@ -157,6 +163,65 @@ def test_read_missing_file_is_error(tmp_path):
     out = _text(_run(read({"name": "sb", "path": "missing.txt"})))
     assert out.startswith("ERROR")
     assert "missing.txt" in out
+
+
+def test_a_huge_file_is_not_read_whole(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_tools, "MAX_FILE_BYTES", 100, raising=False)
+    shell = LocalShell(tmp_path)
+    sb = SimpleNamespace(shell=shell, files=FileApi(tmp_path))
+    (tmp_path / "big.log").write_text("line\n" * 100)
+    _, read = _tools(sb)
+    assert _text(_run(read({"name": "sb", "path": "big.log", "max_lines": 2}))) == "line\n" * 2
+    assert shell.commands == ["head -n 2 -- big.log"]
+
+
+@pytest.mark.parametrize("args, timeout", [({}, 120), ({"timeout": 900}, 900)])
+def test_run_gives_the_command_its_whole_timeout(args, timeout):
+    seen = []
+
+    class Shell:
+        async def run(self, command, timeout=30, background=False):  # as in cua_sandbox
+            seen.append(timeout)
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+
+    tools = {
+        t.name: t.handler
+        for t in sandbox_tools.make_sandbox_tools(
+            sandbox_registry={"sb": SimpleNamespace(shell=Shell())}
+        )
+    }
+    _run(tools["sandbox_run"]({"name": "sb", "command": "apt-get install x", **args}))
+    assert seen == [timeout]
+
+
+class Undeletable:
+    """A sandbox whose first ``failures`` deletions fail."""
+
+    def __init__(self, failures):
+        self.failures = failures
+        self.deleted = False
+
+    async def destroy(self):
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError("host is busy")
+        self.deleted = True
+
+
+def test_a_sandbox_that_was_not_deleted_can_be_deleted_again(monkeypatch):
+    sb = Undeletable(failures=2)
+    registry = {"sb": sb}
+    monkeypatch.setattr(sandbox_tools, "_all_sandboxes", {"sb": sb})
+    tools = {t.name: t.handler for t in sandbox_tools.make_sandbox_tools(sandbox_registry=registry)}
+
+    out = _text(_run(tools["delete_sandbox"]({"name": "sb"})))
+    assert "host is busy" in out
+    assert registry == {"sb": sb}
+    _run(sandbox_tools.cleanup_all_sandboxes())
+    assert not sb.deleted
+    _run(sandbox_tools.cleanup_all_sandboxes())
+    assert sb.deleted
+    assert sandbox_tools._all_sandboxes == {}
 
 
 def test_unknown_sandbox():

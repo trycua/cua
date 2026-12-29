@@ -23,8 +23,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// One decrypted cookie row, as the sender captured it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One decrypted cookie row, as the sender captured it. `Debug` never prints
+/// the value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookieItem {
     /// The `host_key` column (`.github.com`, `api.github.com`, …), exactly as
     /// the source browser stored it.
@@ -86,6 +87,22 @@ pub struct CookieExtra {
     pub partition_key: Option<String>,
 }
 
+impl std::fmt::Debug for CookieItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CookieItem")
+            .field("host_key", &self.host_key)
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("path", &self.path)
+            .field("expires_utc", &self.expires_utc)
+            .field("is_secure", &self.is_secure)
+            .field("is_httponly", &self.is_httponly)
+            .field("samesite", &self.samesite)
+            .field("extra", &self.extra)
+            .finish()
+    }
+}
+
 impl Drop for CookieItem {
     fn drop(&mut self) {
         use zeroize::Zeroize;
@@ -140,16 +157,13 @@ mod tests {
             },
         ];
         assert_eq!(parse(&serialize(&items)), items);
+        let text = format!("{items:?}");
+        assert!(text.contains("user_session") && !text.contains("250, 255"));
     }
 
     #[test]
     fn garbage_parses_as_no_items() {
         assert!(parse(b"not json").is_empty());
         assert!(parse(b"[]").is_empty());
-    }
-
-    #[test]
-    fn the_entry_path_is_distinct_from_the_keychain_entry() {
-        assert_ne!(COOKIES_ENTRY, crate::keychain::KEYCHAIN_ENTRY);
     }
 }

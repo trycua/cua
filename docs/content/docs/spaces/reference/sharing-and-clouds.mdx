@@ -299,7 +299,8 @@ Create Spaces in your own AWS, Google Cloud, Hetzner or Modal account: connect i
 | [`cloud_hosts`](#cloud_hosts) | List the hosts the elastic pool added in your clouds. |
 | [`cloud_add_host`](#cloud_add_host) | Add hosts to your pool in a linked cloud. |
 | [`cloud_remove_host`](#cloud_remove_host) | Remove hosts this home added to your pool. |
-| [`cloud_budget`](#cloud_budget) | Read or set the elastic pool's budget and autoscale switch. |
+| [`cloud_budget`](#cloud_budget) | Read the elastic pool's budget, its autoscale switch and what it spent. |
+| [`cloud_budget_set`](#cloud_budget_set) | Set the elastic pool's budget and switches. For a person only. |
 | [`cloud_reconcile`](#cloud_reconcile) | Run the elastic pool's scale-in pass now. |
 | [`prewarm`](#prewarm) | Keep Spaces of one shape ready where the elastic pool puts them, so the next creates start in a fraction of a second. |
 | [`prewarm_list`](#prewarm_list) | List the prewarms and how many Spaces each keeps ready. |
@@ -516,7 +517,7 @@ JSON: `dry_run` and `resources`, each `provider`, `id`, `type`, `space`, `expire
 
 Show (or apply) the elastic pool's plan for some Spaces: where they go, which machines it adds, and the cost.
 
-The elastic pool places Spaces with on="auto" (or on a linked cloud) by one solve: the user's devices first (free), then cloud hosts already running, then new cloud hosts (provider x type x region) at the least cost that fits the image's needs (kind, KVM, arch, size learned from earlier Spaces), the start-time goal, the relay's machine limit and the budget (cloud_budget). Idle cloud hosts go at the end of their paid time. cloud_plan shows the decision without doing it; pins (provider, region, instance_type, hosts, no_scale, devices_only, max_usd_per_hour) are constraints of the same solve, so an agent can inspect, adjust and apply.
+The elastic pool places Spaces with on="auto" (or on a linked cloud) by one solve: the user's devices first (free), then cloud hosts already running, then new cloud hosts (provider x type x region) at the least cost that fits the image's needs (kind, KVM, arch, size learned from earlier Spaces), the start-time goal, the relay's machine limit and the budget (cloud_budget). Idle cloud hosts go at the end of their paid time. cloud_plan shows the decision without doing it; pins (provider, region, instance_type, hosts, no_scale, devices_only, max_usd_per_hour, which only lowers the budget's cap) are constraints of the same solve, so an agent can inspect, adjust and apply.
 
 | | |
 | --- | --- |
@@ -541,7 +542,7 @@ The elastic pool places Spaces with on="auto" (or on a linked cloud) by one solv
 | `image` | `string` | none | Image (`linux`, `windows`, an OCI reference). Default: linux. |
 | `instance_type` | `string` | none | Only this machine type. |
 | `kind` | `string` | none | `container`, `vm` or `microvm`. Default: from the image. |
-| `max_usd_per_hour` | `number` | none | A $/hour cap for this plan (default: the budget's). |
+| `max_usd_per_hour` | `number` | none | A lower $/hour cap for this plan (default: the budget's, which it never raises). |
 | `memory_mb` | `integer` | none | Memory each, MiB. At least 0. |
 | `no_scale` | `boolean` | none | Add no machines (place on what runs). |
 | `provider` | `string` | none | Only this cloud. |
@@ -647,16 +648,43 @@ JSON: `removed` (names) and `failed` (each `name`, `error`).
 
 ### cloud_budget
 
-Read or set the elastic pool's budget and autoscale switch.
+Read the elastic pool's budget, its autoscale switch and what it spent.
 
-The caps the elastic pool keeps to: it never adds a machine that would take the clouds' cost over max_usd_per_hour or this month's spend over monthly_usd, and with autoscale false it adds none. Fields given are set; the rest stay.
+The caps the elastic pool keeps to: it never adds a machine that would take the clouds' cost over max_usd_per_hour or this month's spend over monthly_usd, and with autoscale false it adds none. It only reads: the caps are the user's to change, with `cua cloud budget`.
 
 | | |
 | --- | --- |
 | Providers | all (cloud, local, direct, relay) |
 | Platforms | all (macos, windows, linux) |
 | Metering | free |
-| Approval | permission `spaces:cloud_budget`; mutating, idempotent |
+| Approval | permission `spaces:cloud_budget`, in `spaces:readonly`; read-only, idempotent |
+| Swift SDK | `spaces.cloud.budget()` |
+| Rust | `Spaces::elastic_policy` |
+
+#### Parameters
+
+No parameters.
+
+#### Result
+
+JSON: `policy` (`autoscale`, `max_usd_per_hour`, `monthly_usd`, `max_new_hosts`, `warm`, `interactive_slo_secs`, `routed`, `allow_metal`), `month_usd` (spent this month on elastic hosts), `running_usd_per_hour` and `hosts` (how many run).
+
+#### Errors
+
+[`invalid_argument`](/spaces/reference#invalid_argument)
+
+### cloud_budget_set
+
+Set the elastic pool's budget and switches. For a person only.
+
+Only for a person, never for an agent: no MCP server lists or runs it, and the daemon refuses it for an agent, a connected agent or another account. The caps limit what agents can spend in the user's clouds, so an agent that needs more asks the user to run `cua cloud budget`. Fields given are set; the rest stay.
+
+| | |
+| --- | --- |
+| Providers | all (cloud, local, direct, relay) |
+| Platforms | all (macos, windows, linux) |
+| Metering | free |
+| Approval | none: for a person only, never served over MCP; mutating, idempotent |
 | Swift SDK | `spaces.cloud.budget(_:)` |
 | Rust | `Spaces::set_elastic_policy` |
 
@@ -673,11 +701,11 @@ The caps the elastic pool keeps to: it never adds a machine that would take the 
 
 #### Result
 
-JSON: `policy` (`autoscale`, `max_usd_per_hour`, `monthly_usd`, `max_new_hosts`, `warm`, `interactive_slo_secs`, `routed`, `allow_metal`), `month_usd` (spent this month on elastic hosts), `running_usd_per_hour` and `hosts` (how many run).
+JSON: what `cloud_budget` returns, with the new `policy`.
 
 #### Errors
 
-[`invalid_argument`](/spaces/reference#invalid_argument)
+[`invalid_argument`](/spaces/reference#invalid_argument), [`permission_denied`](/spaces/reference#permission_denied)
 
 ### cloud_reconcile
 

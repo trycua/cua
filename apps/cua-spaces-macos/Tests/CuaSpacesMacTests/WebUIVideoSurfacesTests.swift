@@ -102,13 +102,6 @@ struct WebUIVideoSurfacesTests {
         #expect(!make(update(rect: r, clip: r)).hidden)
     }
 
-    @Test func tilesAskForALowRateAndSizeAndTheViewerForFull() {
-        #expect(VideoTier.tile.maxFPS == 10)
-        #expect(VideoTier.tile.maxDimension == 960)
-        #expect(VideoTier.full.maxFPS == 0)
-        #expect(VideoTier.full.maxDimension == 0)
-    }
-
     @Test func theExperimentFlagReadsTheEnvironmentAndDefaults() throws {
         let suite = "webui-video-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -162,8 +155,40 @@ struct WebUIVideoSurfacesTests {
          "radius": 11, "occluded": occluded, "visible": true]
     }
 
+    /// Steps grace timers by hand so grace-window tests never wait on wall-clock sleeps.
+    @MainActor
+    private final class ManualClock {
+        private(set) var now: Duration = .zero
+        private var timers: [(id: Int, at: Duration, work: @MainActor () -> Void)] = []
+        private var nextId = 0
+
+        func after(_ delay: Duration, _ work: @escaping @MainActor () -> Void) {
+            nextId += 1
+            timers.append((nextId, now + max(.zero, delay), work))
+        }
+
+        func advance(by delta: Duration) {
+            let target = now + max(.zero, delta)
+            while let next = timers.filter({ $0.at <= target }).min(by: { ($0.at, $0.id) < ($1.at, $1.id) }) {
+                timers.removeAll { $0.id == next.id }
+                now = next.at
+                next.work()
+            }
+            now = target
+        }
+    }
+
     private func settle(tries: Int = 150, _ until: () -> Bool) async {
         for _ in 0..<tries where !until() { try? await Task.sleep(for: .milliseconds(20)) }
+    }
+
+    /// Waits for work already queued on the main queue (such as Combine's
+    /// `receive(on: DispatchQueue.main)` delivery of a bound session's current
+    /// frame) without a wall-clock deadline.
+    private func flushMainQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
     }
 
     @Test func aStreamThatCannotOpenFallsBackAndShowsNothing() async {
@@ -555,13 +580,17 @@ struct WebUIVideoSurfacesTests {
     @Test func pictureInPictureHandsTheSameLiveSessionBackWithNoReopen() async throws {
         let host = Host()
         let units = AccessUnit.split(Self.tinyH264)
-        let s = surfaces(host) { _, _ in SyntheticStreamProvider(units: units, size: CGSize(width: 64, height: 48), fps: 30) }
+        let provider = SyntheticStreamProvider(units: units, size: CGSize(width: 64, height: 48), fps: 30)
+        let s = surfaces(host) { _, _ in provider }
+        let clock = ManualClock()
+        s.after = { clock.after($0, $1) }
         // Only the panel's hold keeps the session here (no slot grace).
         s.slotGrace = .zero
         s.handle(message([entry("v1", space: "a")]))
         await settle { host.phases("v1").contains("live") }
         let first = try #require(s.surfaces["v1"])
         let inline = try #require(s.sessionFor(first))
+        let media = try #require(provider.lastMedia)
 
         // Popped out: the panel holds the same session, and the page's slot goes.
         let held = try await s.holdViewer(spaceId: "a")
@@ -578,13 +607,16 @@ struct WebUIVideoSurfacesTests {
         // Closed: the slot that comes back is live at once, on the same session.
         s.releaseViewer(spaceId: "a", after: .milliseconds(200))
         s.handle(message([entry("v2", space: "a")]))
-        // Its first word is live, on the next main-queue turn (the session's current frame).
-        await settle(tries: 5) { !host.phases("v2").isEmpty }
-        #expect(host.phases("v2") == ["live"])
         let back = try #require(s.surfaces["v2"])
+        #expect(back.bound)
         #expect(s.sessionFor(back) === inline)
-        try? await Task.sleep(for: .milliseconds(400))
+        // Its first word is live, on the next main-queue turn (the session's current frame).
+        await flushMainQueue()
+        #expect(host.phases("v2") == ["live"])
+        clock.advance(by: .milliseconds(200))
         #expect(host.opened.count == 1)
+        #expect(provider.openedSources == [.desktop])
+        #expect(provider.lastMedia === media)
         #expect(!host.events.contains { $0.0 == "video.surface" && $0.1["state"] as? String == "failed" })
         #expect(s.stats().first?["users"] as? Int == 1)
         s.removeAll()
@@ -622,30 +654,37 @@ struct WebUIVideoSurfacesTests {
     @Test func aViewerMovedToANewSlotKeepsItsLiveSession() async throws {
         let host = Host()
         let units = AccessUnit.split(Self.tinyH264)
-        let s = surfaces(host) { _, _ in SyntheticStreamProvider(units: units, size: CGSize(width: 64, height: 48), fps: 30) }
-        // Shorter than the default, so the move back below does not wait it out.
+        let provider = SyntheticStreamProvider(units: units, size: CGSize(width: 64, height: 48), fps: 30)
+        let s = surfaces(host) { _, _ in provider }
+        let clock = ManualClock()
+        s.after = { clock.after($0, $1) }
         s.slotGrace = .milliseconds(300)
         s.handle(message([entry("call", space: "a")]))
         await settle { host.phases("call").contains("live") }
         let callSlot = try #require(s.surfaces["call"])
         let session = try #require(s.sessionFor(callSlot))
+        let media = try #require(provider.lastMedia)
 
         // One message: the stage's slot goes, the mini-player's comes.
         var mini = entry("mini", space: "a", interactive: false)
         mini["rect"] = ["x": 500, "y": 400, "width": 320, "height": 200]
         s.handle(message([mini], remove: ["call"]))
-        await settle(tries: 5) { !host.phases("mini").isEmpty }
-        #expect(host.phases("mini") == ["live"])
         let miniSlot = try #require(s.surfaces["mini"])
+        #expect(miniSlot.bound)
         #expect(s.sessionFor(miniSlot) === session)
+        await flushMainQueue()
+        #expect(host.phases("mini") == ["live"])
         // And back again, after the grace has passed for the first move.
-        try? await Task.sleep(for: s.slotGrace + .milliseconds(200))
+        clock.advance(by: s.slotGrace + .milliseconds(200))
         s.handle(message([entry("call2", space: "a")], remove: ["mini"]))
-        await settle(tries: 5) { !host.phases("call2").isEmpty }
-        #expect(host.phases("call2") == ["live"])
         let back = try #require(s.surfaces["call2"])
+        #expect(back.bound)
         #expect(s.sessionFor(back) === session)
+        await flushMainQueue()
+        #expect(host.phases("call2") == ["live"])
         #expect(host.opened.count == 1)
+        #expect(provider.openedSources == [.desktop])
+        #expect(provider.lastMedia === media)
         #expect(session.status == .streaming)
         s.removeAll()
     }
@@ -686,29 +725,45 @@ struct WebUIVideoSurfacesTests {
     @Test func comingBackToASpaceWithinTheGraceIsLiveAtOnceOnTheSameSession() async throws {
         let host = Host()
         let units = AccessUnit.split(Self.tinyH264)
-        let s = surfaces(host) { _, _ in SyntheticStreamProvider(units: units, size: CGSize(width: 64, height: 48), fps: 30) }
+        let provider = SyntheticStreamProvider(units: units, size: CGSize(width: 64, height: 48), fps: 30)
+        let s = surfaces(host) { _, _ in provider }
+        let clock = ManualClock()
+        s.after = { clock.after($0, $1) }
         // The default is a minute or so, not the old 1.5 s.
         #expect(s.slotGrace >= .seconds(30) && s.slotGrace <= .seconds(120))
-        s.slotGrace = .seconds(30)
+        let grace = s.slotGrace
         s.handle(message([entry("v1", space: "a")]))
         await settle { host.phases("v1").contains("live") }
         let first = try #require(s.surfaces["v1"])
         let session = try #require(s.sessionFor(first))
+        let media = try #require(provider.lastMedia)
 
-        // The page goes to another route: its slot is removed. Well past the old grace.
+        // The page goes to another route: its slot is removed. Advance past the
+        // old 1.5 s grace while staying inside the current grace.
         s.handle(message([], remove: ["v1"]))
-        try? await Task.sleep(for: .milliseconds(1800))
+        clock.advance(by: grace - .seconds(1))
         #expect(s.stats().count == 1)
         #expect(session.status == .streaming)
+        #expect(session.frame != nil)
 
-        let returned = Date()
+        // Returning binds synchronously to the warm session with no reopen or renegotiation.
         s.handle(message([entry("v2", space: "a")]))
-        await settle(tries: 5) { !host.phases("v2").isEmpty }
-        #expect(host.phases("v2") == ["live"])
-        // The timing guard: generous, it only catches a renegotiation creeping back in.
-        #expect(Date().timeIntervalSince(returned) < 1.0)
         let slot2 = try #require(s.surfaces["v2"])
+        #expect(slot2.bound)
         #expect(s.sessionFor(slot2) === session)
+        #expect(host.opened.count == 1)
+        #expect(provider.openedSources == [.desktop])
+        #expect(provider.lastMedia === media)
+        // Its first word is live, on the next main-queue turn (the session's current frame).
+        await flushMainQueue()
+        #expect(host.phases("v2") == ["live"])
+        #expect(!slot2.view.isHidden)
+        #expect(!slot2.view.posterOnly)
+
+        // The prior slot's grace timer expiring after return leaves the active slot alone.
+        clock.advance(by: .seconds(2))
+        #expect(s.stats().count == 1)
+        #expect(session.status == .streaming)
         #expect(host.opened.count == 1)
         s.removeAll()
     }
@@ -895,13 +950,6 @@ struct WebUIVideoSurfacesTests {
         s.removeAll()
     }
 
-    @Test func theHarnessAddsRunningFixtureSpaces() {
-        #expect(FixtureSpacesBackend.rows(environment: [:]).count == FixtureSpacesBackend.sample.count)
-        let rows = FixtureSpacesBackend.rows(environment: ["CUA_SPACES_FIXTURE_SPACES": "3"])
-        #expect(rows.prefix(3).map(\.id) == ["local:bench-1", "local:bench-2", "local:bench-3"])
-        #expect(rows.count == FixtureSpacesBackend.sample.count + 3)
-    }
-
     // MARK: - Intent (prewarm) and posters
 
     @Test func readsThePrewarmMessage() {
@@ -915,23 +963,30 @@ struct WebUIVideoSurfacesTests {
     @Test func aPrewarmedStreamIsLiveAtOnceWhenItsSlotComes() async throws {
         let host = Host()
         let units = AccessUnit.split(Self.tinyH264)
-        let s = surfaces(host) { _, _ in SyntheticStreamProvider(units: units, size: CGSize(width: 64, height: 48), fps: 30) }
+        let provider = SyntheticStreamProvider(units: units, size: CGSize(width: 64, height: 48), fps: 30)
+        let s = surfaces(host) { _, _ in provider }
+        let clock = ManualClock()
+        s.after = { clock.after($0, $1) }
         s.handle(["type": "prewarm", "spaceId": "a"])
         await settle { host.opened.count == 1 && s.streamsSnapshot().first?.1.session != nil }
         // Told again (the pointer moves within the tile): the same stream.
         s.handle(["type": "prewarm", "spaceId": "a"])
-        await settle(tries: 10) { false }
+        await flushMainQueue()
         #expect(host.opened.count == 1)
         let session = try #require(s.streamsSnapshot().first?.1.session)
         await settle { session.decodedFrameCount > 0 }
+        let media = try #require(provider.lastMedia)
 
-        let came = Date()
+        // The slot binds synchronously to the prewarmed session with no reopen or renegotiation.
         s.handle(message([entry("v", space: "a")]))
-        await settle(tries: 5) { !host.phases("v").isEmpty }
-        #expect(host.phases("v") == ["live"])
-        #expect(Date().timeIntervalSince(came) < 1.0)
+        let slot = try #require(s.surfaces["v"])
+        #expect(slot.bound)
+        #expect(s.sessionFor(slot) === session)
         #expect(host.opened.count == 1)
-        #expect(s.sessionFor(try #require(s.surfaces["v"])) === session)
+        #expect(provider.openedSources == [.desktop])
+        #expect(provider.lastMedia === media)
+        await flushMainQueue()
+        #expect(host.phases("v") == ["live"])
         s.removeAll()
     }
 
@@ -956,15 +1011,22 @@ struct WebUIVideoSurfacesTests {
 
     @Test func aPrewarmIsKeptToTheWarmLimitAndNothingOpensForAHiddenWindow() async {
         let host = Host()
-        let s = surfaces(host) { _, _ in OfflineStreamSourceProvider() }
+        // Use a real streaming provider: OfflineStreamSourceProvider fails its session,
+        // and unattended warm streams are dropped as soon as they fail.
+        let units = AccessUnit.split(Self.tinyH264)
+        let s = surfaces(host) { _, _ in SyntheticStreamProvider(units: units, size: CGSize(width: 64, height: 48), fps: 30) }
+        let clock = ManualClock()
+        s.after = { clock.after($0, $1) }
         s.maxWarm = 2
         for id in ["a", "b", "c"] { s.handle(["type": "prewarm", "spaceId": id]) }
+        #expect(Set(s.stats().compactMap { $0["spaceId"] as? String }) == ["b", "c"])
         await settle { host.opened.count == 3 }
         #expect(Set(s.stats().compactMap { $0["spaceId"] as? String }) == ["b", "c"])
         s.setPaused(true)
         s.handle(["type": "prewarm", "spaceId": "d"])
-        await settle(tries: 10) { false }
+        await flushMainQueue()
         #expect(host.opened.count == 3)
+        #expect(s.stats().isEmpty)
         s.removeAll()
     }
 

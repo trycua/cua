@@ -9,7 +9,7 @@
 //! Because this test compiles+runs against whichever platform crate is active,
 //! the SAME file guards macOS, Linux, and Windows in their respective CI lanes:
 //! the moment one platform's hand-written schema drifts from the shared canon
-//! (a stale `capture_mode` enum, a `session` param with the wrong shape, a
+//! (a stale `button` enum, a `session` param with the wrong shape, a
 //! `required` set that diverges), or registers an unclassified tool, this fails.
 //!
 //! This is the codified form of the manual macOS↔Windows diff that surfaced the
@@ -20,8 +20,8 @@ use cua_driver_contract::{
     compatibility::schema_subset_violations, is_action_result_tool, manifest, ActionResult,
     Platform, SchemaMode, ToolOutput,
 };
-use cua_driver_core::tool::advertised_capabilities_for;
 use cua_driver_core::tool_schema::shared_schema_violations;
+use cua_driver_core::wire::advertised_capabilities_for;
 use cua_driver_testkit::RawDriver;
 use serde_json::{json, Value};
 
@@ -101,6 +101,20 @@ fn registered_tool_contracts_match_on_active_backend() {
                 "{name}: delivery_mode schema={schema_accepts_delivery_mode} but \
                  input.delivery_mode capability={advertises_delivery_mode}"
             ));
+        }
+
+        // A tool that drives native input must publish `ActionResult`, so an
+        // unproven effect reads `unverifiable` instead of a plain success.
+        let native_input = tool["capabilities"].as_array().is_some_and(|capabilities| {
+            capabilities.iter().filter_map(Value::as_str).any(|name| {
+                ["input.pointer.", "input.keyboard.", "menu."]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                    || name == "window.frame.set"
+            })
+        });
+        if native_input && !is_action_result_tool(name) {
+            violations.push(format!("{name}: native input without an ActionResult"));
         }
 
         if is_action_result_tool(name) {

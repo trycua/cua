@@ -11,6 +11,7 @@ import { sanitizeSignals } from "../ops/telemetry";
 import { TelemetryForwarder, telemetryAllowed } from "../telemetry";
 import { toMachineRows } from "../adapters/webkit";
 import { machineIdOf, machinesView, rowsToSpaces, toMachines } from "../derive";
+import { machineName } from "../../lib/spaces";
 import { agentRunLines, desktopCover, PIP_CHANGED_EVENT, SpaceDetailStore, spaceDetail, WINDOWS_REFRESH_MS } from "../space-detail";
 import type { CoreClient } from "../core";
 import { parseDropped, sendFiles, splitDrop } from "../space-files";
@@ -328,6 +329,171 @@ describe("this machine on the relay (CUA-1527)", () => {
       "linux",
     );
     expect(rows.map((r) => r.name)).toEqual(["This computer", "lg-x11"]);
+  });
+
+  it("handles direct-host ordering, collisions, presence isolation, and blank names in toMachineRows", () => {
+    const directHost = {
+      space: {
+        id: "direct:10.0.0.5:3211",
+        name: "lab-box",
+        provider: "direct",
+        os: "linux",
+        status: "running",
+        detail: "10.0.0.5",
+        sdk: { features: ["host_spaces"], reachable: true },
+      },
+    };
+    const directChildById = {
+      space: {
+        id: "direct:10.0.0.5:41000",
+        name: "kid-1",
+        provider: "direct",
+        os: "linux",
+        status: "running",
+        host: "direct:10.0.0.5:3211",
+        hostName: "lab-box",
+      },
+    };
+    // Child before host merges into a single computer row.
+    for (const order of [
+      [directChildById, directHost],
+      [directHost, directChildById],
+    ]) {
+      const rows = toMachineRows({ spaces: order } as never, null);
+      const labs = rows.filter((r) => !r.current);
+      expect(labs).toHaveLength(1);
+      expect(labs[0]).toMatchObject({ id: "lab-box", name: "lab-box", via: "direct", os: "linux", online: true });
+    }
+
+    // Collisions with "this-mac" and a relay machine keep unique IDs and never mutate `via`;
+    // relay presence does not flip an offline direct host online; blank names fall back to `own`.
+    const directThisMac = {
+      space: {
+        id: "direct:10.0.0.8:3211",
+        name: "this-mac",
+        provider: "direct",
+        os: "linux",
+        status: "running",
+        sdk: { features: ["host_spaces"], reachable: true },
+      },
+    };
+    const relayM1 = wkSpace("relay:m1", "Relay m1");
+    const directM1 = {
+      space: {
+        id: "direct:10.0.0.6:3211",
+        name: "m1",
+        provider: "direct",
+        os: "linux",
+        status: "suspended",
+        sdk: { features: ["host_spaces"], reachable: false },
+      },
+    };
+    const blankDirect = {
+      space: {
+        id: "direct:10.0.0.9:3211",
+        name: "   ",
+        provider: "direct",
+        os: "linux",
+        status: "suspended",
+        sdk: { features: ["host_spaces"], reachable: false },
+      },
+    };
+    for (const order of [
+      [relayM1, directM1, directThisMac, blankDirect],
+      [directM1, directThisMac, blankDirect, relayM1],
+    ]) {
+      const rows = toMachineRows({ spaces: order } as never, {
+        devices: null,
+        signedIn: true,
+        presence: { m1: true, "10.0.0.9:3211": true, "direct:10.0.0.6:3211": true },
+      });
+      const ids = rows.map((r) => r.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(rows.find((r) => r.current)).toMatchObject({ id: "this-mac", via: "local" });
+      expect(rows.find((r) => r.id === "direct:10.0.0.8:3211")).toMatchObject({ name: "this-mac", via: "direct", online: true });
+      expect(rows.find((r) => r.id === "m1")).toMatchObject({ via: "relay", presence: true });
+      expect(rows.find((r) => r.id === "direct:10.0.0.6:3211")).toMatchObject({ name: "m1", via: "direct", online: false });
+      expect(rows.find((r) => r.id === "direct:10.0.0.6:3211")?.presence).toBeUndefined();
+      expect(rows.find((r) => r.id === "10.0.0.9:3211")).toMatchObject({ name: "10.0.0.9:3211", via: "direct", online: false });
+      expect(rows.find((r) => r.id === "10.0.0.9:3211")?.presence).toBeUndefined();
+    }
+  });
+
+  it("populates Machine.spaceIds and machineName for direct hosts and their children", () => {
+    const spaces = [
+      {
+        id: "direct:10.0.0.5:3211",
+        name: "lab-box",
+        os: "linux" as const,
+        status: "running" as const,
+        detail: "",
+        lastUsedAt: 0,
+        scene: "linux-terminal" as const,
+        provider: "direct" as const,
+        sdk: { features: ["host_spaces"], spacesdVersion: "0.17.2", reachable: true },
+      },
+      {
+        id: "direct:10.0.0.5:41000",
+        name: "kid-by-id",
+        os: "linux" as const,
+        status: "running" as const,
+        detail: "",
+        lastUsedAt: 0,
+        scene: "linux-terminal" as const,
+        provider: "direct" as const,
+        host: "direct:10.0.0.5:3211",
+      },
+      {
+        id: "pending:kid-2",
+        name: "kid-by-name",
+        os: "linux" as const,
+        status: "provisioning" as const,
+        detail: "",
+        lastUsedAt: 0,
+        scene: "linux-terminal" as const,
+        provider: "direct" as const,
+        host: "lab-box",
+      },
+      {
+        id: "direct:10.0.0.7:3211",
+        name: "lab-box",
+        os: "linux" as const,
+        status: "running" as const,
+        detail: "",
+        lastUsedAt: 0,
+        scene: "linux-terminal" as const,
+        provider: "direct" as const,
+        sdk: { features: ["desktop_stream"], spacesdVersion: "0.17.2", reachable: true },
+      },
+    ];
+    const rows = [
+      { id: "this-mac", name: "This Mac", via: "local", online: true, os: "macos", current: true, limits: [] },
+      { id: "lab-box", name: "lab-box", via: "direct", online: true, os: "linux", limits: [] },
+    ];
+    const machines = toMachines(rows, spaces);
+    const lab = machines.find((m) => m.id === "lab-box")!;
+    expect(lab.spaceIds).toEqual(["direct:10.0.0.5:3211", "direct:10.0.0.5:41000", "pending:kid-2"]);
+    expect(machineName(machines, spaces[1]!)).toBe("lab-box");
+    expect(machineName(machines, spaces[2]!)).toBe("lab-box");
+    // Standalone direct Space without `host_spaces` is not mapped onto the host even with the same name.
+    expect(machineIdOf(spaces[3]!, rows, spaces)).toBeUndefined();
+
+    // pageRowOf reuses isMachineDesktop so a direct Space without a `direct:` prefix is not matched as own desktop.
+    let emitted: { id: string; spaceId: string | null }[] = [];
+    const fakeCore = {
+      tryCall: (op: string, args: { input: { rows: typeof emitted } }) => {
+        if (op !== "machines.view") return null;
+        emitted = args.input.rows;
+        return {};
+      },
+    } as unknown as CoreClient;
+    machinesView(fakeCore, {
+      hostView: null,
+      machines,
+      spaces: [{ ...spaces[0]!, id: "not-direct-prefix" }],
+      host: null,
+    });
+    expect(emitted.find((r) => r.id === "lab-box")?.spaceId).toBeNull();
   });
 });
 

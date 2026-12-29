@@ -900,7 +900,7 @@ mod space_side {
             Ok(TeleportRunReport {
                 app_id: r.app_id,
                 installed: r.installed,
-                sent: r.sent,
+                sent: r.sent.into_iter().map(|s| s.dest).collect(),
                 imported: r.imported,
                 skipped: r.skipped,
                 launched: r.launched,

@@ -1,8 +1,8 @@
 name: "CD: Cua Spaces build (shadow)"
 
-# Phase 1 of CUA-1991 (design: docs/design/desktop-release-build-once-promote.md,
-# trycua/cua#5704). A signed, notarized and attested build of Cua Spaces for
-# every change to the release inputs on main, kept as an Actions artifact.
+# Phase 1 of CUA-1991 (trycua/cua#5704). Build, sign, notarize and attest
+# Cua Spaces for every change to the release inputs on main. Keep the build
+# as an Actions artifact.
 # NOTHING CONSUMES IT YET: cd-cua-spaces.yml still builds and publishes the
 # release from the tag, unchanged. This workflow only measures what building
 # once per commit costs (see the cost summary at the end of each run).
@@ -15,13 +15,13 @@ name: "CD: Cua Spaces build (shadow)"
 #  - The Electron updater feeds as built (relative URLs; the tag run makes
 #    them absolute when it publishes) and the signing notes.
 # Not built here: Sparkle appcast (needs the published release), Sigstore
-# bundles and release-artifacts.json (made at the tag), Electron macOS (beta
-# only). The macOS dSYMs go to Sentry, not into the build set.
+# bundles and release-artifacts.json (made at the tag), Electron macOS (built
+# on demand). The macOS dSYMs go to Sentry, outside the build set.
 #
 # Trigger: push to main when a release input changes (paths below). A push
-# runs only the producer stages (the SwiftUI Rust slice and the Electron macOS
-# natives, which the tag run restores); the signed shadow build below them runs
-# for workflow_dispatch and the nightly call only (CUA-3571). The inputs
+# warms only the SwiftUI Rust slices. Electron macOS builds its own natives
+# on demand in cd-cua-spaces.yml. The signed shadow build runs only for
+# workflow_dispatch and the nightly call (CUA-3571). The inputs
 # are keyed by their git tree hash: a run whose tree hash already has a live,
 # complete build (an Actions cache marker pointing at a run whose artifact has
 # not expired) does nothing. workflow_dispatch can force a rebuild.
@@ -71,7 +71,6 @@ on:
       - ".github/scripts/spaces_build_*.py"
       - ".github/workflows/cd-cua-spaces-build.yml"
       - ".github/workflows/ci-cua-spaces-rust-slice.yml"
-      - ".github/workflows/cd-cua-spaces-natives-main.yml"
   workflow_dispatch:
     inputs:
       force:
@@ -134,10 +133,9 @@ jobs:
       actions: read
     outputs:
       skip: ${{ steps.plan.outputs.skip }}
-      # False for a push to main: the producer stages (`slice`, `natives-mac`)
-      # still fill the caches the tag run restores, but the signed installers
-      # (the shadow build, about 145k weighted runner min/wk) are built only
-      # for a manual run, the nightly call and `force`.
+      # A push to main only warms the SwiftUI slices for the next tag.
+      # The signed installers (about 145k weighted runner min/wk) are
+      # built on a manual run or the nightly call.
       shadow: ${{ github.event_name != 'push' }}
       reuse_run: ${{ steps.plan.outputs.reuse_run }}
       version: ${{ steps.plan.outputs.version }}
@@ -149,7 +147,7 @@ jobs:
       marker_key: ${{ steps.tree.outputs.key }}
       artifact: spaces-build-${{ github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
       - name: Hash the release inputs
@@ -163,28 +161,92 @@ jobs:
       - name: Look for a live build of this tree
         id: marker
         if: inputs.channel != 'nightly' && (github.event_name != 'workflow_dispatch' || !inputs.force)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: marker
           key: ${{ steps.tree.outputs.key }}
-      - name: Plan
-        id: plan
+      - name: Check whether the marker artifact is live
+        id: marker_live
+        if: steps.marker.outputs.cache-hit == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TREE: ${{ steps.tree.outputs.tree }}
-          HIT: ${{ steps.marker.outputs.cache-hit }}
-          NIGHTLY_VERSION: ${{ inputs.channel == 'nightly' && inputs.version || '' }}
         run: |
           set -euo pipefail
-          version="${NIGHTLY_VERSION:-$(tr -d '[:space:]' < apps/cua-spaces-macos/VERSION)}"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || { echo "::error::bad version: $version"; exit 1; }
           skip=false; reuse_run=""
-          if [ "$HIT" = true ] && [ -f marker/build ]; then
+          if [ -f marker/build ]; then
             read -r old_sha old_run < marker/build
             # The marker is only as good as the artifact it points at.
             live="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$old_run/artifacts" \
               --jq ".artifacts[] | select(.name == \"spaces-build-$old_sha\" and .expired == false) | .id" || true)"
             if [ -n "$live" ]; then skip=true; reuse_run="$old_run"; fi
+          fi
+          {
+            echo "skip=$skip"
+            echo "reuse_run=$reuse_run"
+          } >> "$GITHUB_OUTPUT"
+      # On push, only the SwiftUI Rust slices are built (shadow is false).
+      # Pre-check both slice cache keys on ubuntu-latest so non-slice edits
+      # (for example Electron, SwiftUI, docs, or language packages) do not
+      # queue two macOS runners only to hit the cache. Key format and path
+      # order must match .github/actions/spaces-rust-slice/action.yml because
+      # actions/cache hashes path order into its cache version.
+      - name: Compute SwiftUI Rust slice cache keys
+        id: slice_keys
+        if: github.event_name == 'push' && steps.marker_live.outputs.skip != 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          inputs_hash="$(python3 .github/scripts/spaces_rust_slice_inputs.py key)"
+          [[ "$inputs_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "unexpected slice inputs hash: $inputs_hash" >&2; exit 1; }
+          repo="${CUA_RELEASE_REPOSITORY//\//-}"
+          {
+            echo "arm64=swiftui-rust-v3-aarch64-apple-darwin-rust1.97.1-${repo}-${inputs_hash}"
+            echo "x86_64=swiftui-rust-v3-x86_64-apple-darwin-rust1.97.1-${repo}-${inputs_hash}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check cached SwiftUI Rust slice (arm64)
+        id: slice_arm64
+        if: github.event_name == 'push' && steps.marker_live.outputs.skip != 'true' && steps.slice_keys.outputs.arm64 != ''
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            libs/cua/target/aarch64-apple-darwin/release/libcua_spaces_ffi.dylib
+            libs/cua/target/aarch64-apple-darwin/release/cua-spaces-cli
+          key: ${{ steps.slice_keys.outputs.arm64 }}
+          lookup-only: true
+      - name: Check cached SwiftUI Rust slice (x86_64)
+        id: slice_x86_64
+        if: github.event_name == 'push' && steps.marker_live.outputs.skip != 'true' && steps.slice_keys.outputs.x86_64 != ''
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            libs/cua/target/x86_64-apple-darwin/release/libcua_spaces_ffi.dylib
+            libs/cua/target/x86_64-apple-darwin/release/cua-spaces-cli
+          key: ${{ steps.slice_keys.outputs.x86_64 }}
+          lookup-only: true
+      - name: Plan
+        id: plan
+        env:
+          TREE: ${{ steps.tree.outputs.tree }}
+          MARKER_SKIP: ${{ steps.marker_live.outputs.skip }}
+          MARKER_REUSE_RUN: ${{ steps.marker_live.outputs.reuse_run }}
+          SLICE_ARM64_HIT: ${{ steps.slice_arm64.outputs.cache-hit }}
+          SLICE_X86_64_HIT: ${{ steps.slice_x86_64.outputs.cache-hit }}
+          NIGHTLY_VERSION: ${{ inputs.channel == 'nightly' && inputs.version || '' }}
+        run: |
+          set -euo pipefail
+          version="${NIGHTLY_VERSION:-$(tr -d '[:space:]' < apps/cua-spaces-macos/VERSION)}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || { echo "::error::bad version: $version"; exit 1; }
+          skip=false; reuse_run=""; skip_reason=""
+          if [ "${MARKER_SKIP:-}" = true ]; then
+            skip=true
+            reuse_run="${MARKER_REUSE_RUN:-}"
+            skip_reason="a live build of this tree exists (run $reuse_run); nothing to do."
+          elif [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${SLICE_ARM64_HIT:-}" = true ] && [ "${SLICE_X86_64_HIT:-}" = true ]; then
+            skip=true
+            skip_reason="Both SwiftUI Rust slices already cached for this input tree"
+            echo "$skip_reason"
           fi
           # 30 days when this commit bumps a VERSION file, else 7.
           retention=7
@@ -202,7 +264,7 @@ jobs:
             echo "- Version $version, build number $GITHUB_RUN_NUMBER, source $GITHUB_SHA"
             echo "- Input tree hash \`$TREE\`"
             if [ "$skip" = true ]; then
-              echo "- **Skipped:** a live build of this tree exists (run $reuse_run); nothing to do."
+              echo "- **Skipped:** $skip_reason"
             else
               echo "- Building. Retention $retention days."
             fi
@@ -220,7 +282,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check the baked cua-spacesd release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -228,28 +290,13 @@ jobs:
           SPACESD_WAIT_MINUTES: "30"
         run: .github/scripts/check_spacesd_published.sh "$CUA_RELEASE_REPOSITORY"
 
-  # The producers: the one place a libs/cua tree is compiled on main. Each
-  # builds on a cache miss and saves, under the keys the tag run
-  # (cd-cua-spaces.yml) restores, so a release of a commit that main built
-  # compiles nothing. They run once per tree (`plan` skips a tree with a live
-  # build) and one build at a time, never beside another producer.
-  #
-  # SwiftUI app Rust slices (arm64, x86_64), with the cache-key check.
+  # Build both SwiftUI Rust slices once per tree and verify the cache
+  # keys that cd-cua-spaces.yml restores on a release tag.
   slice:
     name: Producer, SwiftUI Rust
     needs: [plan, spacesd-published]
     if: needs.plan.outputs.skip != 'true'
     uses: ./.github/workflows/ci-cua-spaces-rust-slice.yml
-    permissions:
-      contents: read
-
-  # Electron macOS native layers (beta releases restore them). Not needed by
-  # the stable build set below, so a failure here does not block it.
-  natives-mac:
-    name: Producer, Electron macOS natives
-    needs: [plan, spacesd-published]
-    if: needs.plan.outputs.skip != 'true' && inputs.channel != 'nightly'
-    uses: ./.github/workflows/cd-cua-spaces-natives-main.yml
     permissions:
       contents: read
 
@@ -270,13 +317,13 @@ jobs:
           - { arch: arm64, triple: aarch64-apple-darwin }
           - { arch: x86_64, triple: x86_64-apple-darwin }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The producer stage hands the slice over as an artifact of this run
       # (an Actions cache entry can be evicted before this job starts).
       - name: Download the slice the producer built
         id: artifact
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: swiftui-rust-slice-${{ matrix.arch }}
           path: libs/cua/target/${{ matrix.triple }}/release
@@ -316,7 +363,7 @@ jobs:
           init=target/aarch64-unknown-linux-musl/release/cua-microvm-init
           file "$init" | grep -q "statically linked" || { echo "::error::cua-microvm-init is not static"; exit 1; }
           cp "$init" "target/${{ matrix.triple }}/release/"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-rust-${{ matrix.arch }}
           path: |
@@ -336,36 +383,26 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: wasm32-unknown-unknown
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - name: Restore wasm-bindgen
-        id: wasm-bindgen
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/wasm-bindgen
-            ~/.cargo/bin/wasm-bindgen-test-runner
-            ~/.cargo/bin/wasm2es6js
-          key: wasm-bindgen-cli-0.2.126-${{ runner.os }}-${{ runner.arch }}
-      - name: Install wasm-bindgen (the web UI's app core)
-        if: steps.wasm-bindgen.outputs.cache-hit != 'true'
-        run: cargo install wasm-bindgen-cli --version 0.2.126 --locked
+      - uses: ./.github/actions/wasm-bindgen
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Build the web UI
         working-directory: apps/cua-spaces-web
         run: |
-          pnpm install --ignore-workspace --frozen-lockfile
+          pnpm install --frozen-lockfile
           pnpm build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: spaces-web-dist
           path: apps/cua-spaces-web/dist/
@@ -392,7 +429,7 @@ jobs:
     outputs:
       signed: ${{ steps.signing.outputs.apple }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Signing configuration
         id: signing
@@ -429,7 +466,7 @@ jobs:
           fi
 
       - name: Download the Rust slices
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: macos-rust-*
           path: ${{ runner.temp }}/macos-rust
@@ -474,7 +511,7 @@ jobs:
           test "$(security find-identity -v -p codesigning "$kc" | grep -c 'Developer ID Application')" -ge 1
 
       - name: Download the web UI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: spaces-web-dist
           path: apps/cua-spaces-web/dist
@@ -611,7 +648,7 @@ jobs:
           fi
           shasum -a 256 installer-assets/*
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: part-darwin-universal
           path: installer-assets/
@@ -649,12 +686,12 @@ jobs:
         working-directory: apps/cua-spaces-desktop
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/spaces-native
         with:
           label: ${{ matrix.label }}
           target: ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: electron-native-${{ matrix.label }}
           path: apps/cua-spaces-desktop/native/${{ matrix.label }}/
@@ -687,7 +724,7 @@ jobs:
       # Pack this architecture only (packaging/archs.cjs).
       CUA_SPACES_ARCHS: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Signing configuration
         id: signing
         env:
@@ -705,16 +742,16 @@ jobs:
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Download the web UI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: spaces-web-dist
           path: apps/cua-spaces-web/dist
       - name: Native library
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-native-win32-${{ matrix.arch }}
           path: apps/cua-spaces-desktop/native/win32-${{ matrix.arch }}
@@ -779,10 +816,13 @@ jobs:
           SIGNED: ${{ steps.signing.outputs.azure }}
           ARCH: ${{ matrix.arch }}
         run: |
+          $unpacked = if ($env:ARCH -eq 'arm64') { 'dist/win-arm64-unpacked' } else { 'dist/win-unpacked' }
+          $netgw = Join-Path $unpacked 'resources/native/cua-netgw.exe'
+          if (-not (Test-Path $netgw)) { throw "no $netgw in dist" }
           $files = @(Get-ChildItem dist -Filter *.exe) + @(Get-ChildItem dist/win-unpacked, dist/win-arm64-unpacked -Filter "Cua Spaces.exe" -ErrorAction SilentlyContinue)
           if ($files.Count -lt 2) { throw "no Windows installer for $env:ARCH in dist" }
           if (-not (Test-Path "dist/Cua-Spaces-Setup-$env:VERSION-$env:ARCH.exe")) { throw "no Cua-Spaces-Setup-$env:VERSION-$env:ARCH.exe in dist" }
-          foreach ($file in $files) {
+          foreach ($file in $files + @(Get-Item $netgw)) {
             $signature = Get-AuthenticodeSignature -FilePath $file.FullName
             Write-Host "$($file.Name): $($signature.Status)"
             if ($env:SIGNED -eq 'true' -and $signature.Status -ne 'Valid') { throw "$($file.Name) is not Authenticode-signed" }
@@ -798,13 +838,13 @@ jobs:
             }
           }
           Get-FileHash electron-assets/* | Format-Table -AutoSize
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: part-windows-${{ matrix.arch }}
           path: apps/cua-spaces-desktop/electron-assets/
           if-no-files-found: error
           retention-days: 2
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: part-winfeed-${{ matrix.arch }}
           path: apps/cua-spaces-desktop/electron-feed/
@@ -830,20 +870,20 @@ jobs:
     env:
       CUA_SPACES_ARCHS: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Download the web UI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: spaces-web-dist
           path: apps/cua-spaces-web/dist
       - name: Native library
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-native-linux-${{ matrix.arch }}
           path: apps/cua-spaces-desktop/native/linux-${{ matrix.arch }}
@@ -874,7 +914,7 @@ jobs:
       - name: Check the deb ships the static cua-spacesd next to cua
         working-directory: .
         run: .github/scripts/check_static_spacesd_packaged.sh apps/cua-spaces-desktop/electron-assets
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: part-linux-${{ matrix.arch }}
           path: apps/cua-spaces-desktop/electron-assets/
@@ -895,11 +935,11 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: part-*
           path: parts
@@ -941,7 +981,7 @@ jobs:
             ( cd set && shasum -a 256 -- * )
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ needs.plan.outputs.artifact }}
           path: set/
@@ -965,8 +1005,8 @@ jobs:
       SWIFT_SIGNED: ${{ needs.build-macos.outputs.signed }}
       WINDOWS_SIGNED: ${{ needs.electron-windows-pkg.outputs.signed }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ needs.plan.outputs.artifact }}
           path: release
@@ -1026,11 +1066,11 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ needs.plan.outputs.artifact }}
           path: release
-      - uses: actions/attest-build-provenance@v3
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: release/*
 
@@ -1046,7 +1086,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Cost summary
         if: needs.plan.outputs.skip != 'true'
         env:
@@ -1062,7 +1102,7 @@ jobs:
           echo "$GITHUB_SHA $GITHUB_RUN_ID" > marker/build
       - name: Save the marker
         if: needs.plan.outputs.skip != 'true' && needs.attest.result == 'success'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: marker
           key: ${{ needs.plan.outputs.marker_key }}

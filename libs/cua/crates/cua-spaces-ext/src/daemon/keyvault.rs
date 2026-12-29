@@ -10,8 +10,10 @@
 //!   reads host apps through the `cua-teleport` providers and delivers over
 //!   the daemon's already authenticated spacesd channel
 //!   (`TeleportService.ImportSession` with a TTL, and `WipeImport` on
-//!   release). It resolves a target Space name to its immutable id so a grant
-//!   binds to the id, not the name (red-team F1).
+//!   release). It resolves a target Space name to its instance id
+//!   ([`cua_spaces::instance`]) so a grant binds to that one Space, not to
+//!   its name or address (red-team F1).
+//! - [`KeyvaultRetirement`] closes what is bound to a Space that ends.
 //! - [`Keyvault`] holds the [`Broker`] and serves `$CUA_HOME/keyvault.sock`
 //!   for external first-party clients (the SDK and the CLI).
 //! - [`McpSessionBroker`] adapts the in-process broker to the
@@ -23,20 +25,23 @@
 //! Nothing here mints its own approval or ever returns raw secret values.
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use crate::daemon::site_login::{SpaceDriver, fill_with_driver};
 use crate::teleport::{AppSessions, TeleportScope};
 use base64::Engine as _;
 use cua_keyvault::broker::{
     AccessRequest, Backend, Broker, BrokerConfig, Captured, CookieFilter, DeliveryOutcome,
     DomainInventory, ImportSpec, Inventory, LoginFill, LoginFilled, PasswordImportSpec, Readiness,
-    Selector, TeleportRequest, TeleportStage, UserPresence,
+    Selector, Target, TargetEnd, TeleportRequest, TeleportStage, UserPresence,
 };
 use cua_keyvault::caller::{CallerIdentity, Signing};
 use cua_keyvault::model::{ItemKind, LoginRecord, PayloadEntry};
 use cua_keyvault::record::{self, CookieRecord, ExportOptions};
 use cua_keyvault::{Error as KvError, Result as KvResult};
-use cua_spaces::Spaces;
+use cua_machine_seal::PinStore;
+use cua_spaces::instance::{SpaceEnd, SpaceRetirement};
+use cua_spaces::{SpaceId, Spaces};
 use cua_spacesd_client::pb;
 use cua_teleport::bundle::{BundleReader, BundleWriter};
 use cua_teleport::{BundleSource, SendOptions, TransferScope};
@@ -87,6 +92,22 @@ pub struct DaemonBackend {
     /// Builds the providers for a capture of a named browser profile
     /// (`--profile "Profile 1"`); tests swap in hermetic ones.
     profiled: ProfiledSessions,
+    /// The sealed-delivery key of each Space a sign-in went to, by
+    /// [`pin_name`]. Opened on first use and kept, so two sign-ins never
+    /// overwrite each other's pin.
+    seal_pins: Mutex<Option<Arc<PinStore>>>,
+}
+
+/// What a Space's sealing key is pinned under. A Space in this computer's own
+/// records goes by its instance id: its name is free again once it is deleted,
+/// whichever program does that. Any other goes by its id, never by its
+/// instance id: that one ends when the relay stops listing the Space, so a
+/// relay could list it again with a key of its own and have that trusted.
+fn pin_name(space: &SpaceId, instance: Option<&str>) -> Option<String> {
+    match space {
+        SpaceId::Local { .. } => instance.map(|i| format!("local-instance:{i}")),
+        _ => Some(space.to_string()),
+    }
 }
 
 /// Providers acting on a host with one browser profile selected.
@@ -109,7 +130,21 @@ impl DaemonBackend {
                     ),
                 )
             }),
+            seal_pins: Mutex::new(None),
         }
+    }
+
+    /// The pinned keys. Without them a changed key would go unnoticed, so a
+    /// store that cannot be read refuses the sign-in.
+    fn seal_pins(&self) -> KvResult<Arc<PinStore>> {
+        let mut slot = self.seal_pins.lock().expect("seal pins");
+        if let Some(pins) = slot.as_ref() {
+            return Ok(pins.clone());
+        }
+        let path = self.spaces.home_dir().join("site-login-seal-pins");
+        let pins =
+            PinStore::open(path).map_err(|e| backend_err("read the pinned Space keys", e))?;
+        Ok(slot.insert(Arc::new(pins)).clone())
     }
 
     /// Uses `build` for the providers of a named browser profile instead of
@@ -156,21 +191,22 @@ impl DaemonBackend {
             .with_profile(profile)
     }
 
-    /// The immutable id a target name resolves to right now (sync: the
-    /// registry read needs no network). Returns the canonical Space id, which
-    /// a rename cannot forge.
-    fn immutable_id(&self, name: &str) -> KvResult<String> {
+    /// The Space a target name is right now (sync: the registry read needs
+    /// no network). Its id is still only a name or an address: what a grant
+    /// is bound to is [`Self::instance_id`].
+    fn space_id(&self, name: &str) -> KvResult<SpaceId> {
+        let parse = |id: &str| SpaceId::parse(id).map_err(|e| backend_err("read Space id", e));
         let list = self
             .spaces
             .list()
             .map_err(|e| backend_err("list Spaces", e))?;
-        // An exact canonical-id match wins (already the immutable id).
+        // An exact canonical-id match wins.
         if let Some(s) = list.iter().find(|s| s.id == name) {
-            return Ok(s.id.clone());
+            return parse(&s.id);
         }
         let mut by_name = list.iter().filter(|s| s.name == name);
         match (by_name.next(), by_name.next()) {
-            (Some(one), None) => Ok(one.id.clone()),
+            (Some(one), None) => parse(&one.id),
             (None, _) => Err(KvError::NotFound(format!("Space {name:?}"))),
             (Some(_), Some(_)) => Err(KvError::Invalid(format!(
                 "the Space name {name:?} is ambiguous; use its id"
@@ -178,22 +214,41 @@ impl DaemonBackend {
         }
     }
 
-    /// Connects to a target Space, verifying its immutable id still matches
-    /// the pin (defense in depth for F1: the broker already checks the id it
-    /// resolved at approval, and delivery re-verifies here).
-    async fn open_target(&self, name: &str) -> KvResult<cua_spaces::Space> {
-        let pinned = self.immutable_id(name)?;
-        let space = self
-            .spaces
-            .space(name)
-            .await
-            .map_err(|e| backend_err("open Space", e))?;
-        if space.id().to_string() != pinned {
-            return Err(KvError::Forbidden(format!(
-                "target {name:?} now resolves to a different Space; refusing (rebinding)"
-            )));
-        }
+    /// The Space's instance id: random, and never another Space's. There is
+    /// no fallback to its name or address.
+    fn instance_id(&self, id: &SpaceId) -> KvResult<String> {
+        self.spaces.instance_id(id).map_err(|e| match e {
+            cua_spaces::Error::NotFound(s) => KvError::NotFound(format!("Space {s:?}")),
+            e => backend_err("identify the Space", e),
+        })
+    }
+
+    /// Connects to the Space `target` was authorized for. Its name is
+    /// resolved again, before and after connecting: a Space deleted and made
+    /// again (or added again at its address) meanwhile is refused.
+    async fn open_target(&self, target: &Target) -> KvResult<cua_spaces::Space> {
+        let id = self.space_id(&target.name)?;
+        self.expect_instance(&id, target)?;
+        let space = self.connect(&id).await?;
+        self.expect_instance(&id, target)?;
         Ok(space)
+    }
+
+    fn expect_instance(&self, id: &SpaceId, target: &Target) -> KvResult<()> {
+        if self.instance_id(id)? == target.id {
+            return Ok(());
+        }
+        Err(KvError::Forbidden(format!(
+            "target {:?} now is a different Space; refusing (rebinding)",
+            target.name
+        )))
+    }
+
+    async fn connect(&self, id: &SpaceId) -> KvResult<cua_spaces::Space> {
+        self.spaces
+            .space(&id.to_string())
+            .await
+            .map_err(|e| backend_err("open Space", e))
     }
 
     /// Exports `app`'s selection into vault payload entries: `override_paths`
@@ -478,7 +533,13 @@ fn in_sites(domain: &str, sites: &[String]) -> bool {
 #[async_trait::async_trait]
 impl Backend for DaemonBackend {
     fn resolve_target(&self, name: &str) -> KvResult<String> {
-        self.immutable_id(name)
+        self.instance_id(&self.space_id(name)?)
+    }
+
+    fn provider_id(&self, app: &str) -> String {
+        self.sessions
+            .provider_id(app)
+            .unwrap_or_else(|| app.to_string())
     }
 
     fn favicons(
@@ -811,14 +872,35 @@ impl Backend for DaemonBackend {
         Ok(out)
     }
 
-    async fn fill_login(&self, target: &str, fill: &LoginFill) -> KvResult<LoginFilled> {
+    async fn fill_login(&self, target: &Target, fill: &LoginFill) -> KvResult<LoginFilled> {
         let space = self.open_target(target).await?;
-        crate::daemon::site_login::fill_with_driver(&space, fill).await
+        let driver = SpaceDriver {
+            space: &space,
+            pin: pin_name(space.id(), Some(&target.id))
+                .ok_or_else(|| KvError::Backend("the Space has no id to pin".into()))?,
+            pins: self.seal_pins()?,
+        };
+        fill_with_driver(&driver, fill).await
+    }
+
+    fn space_removed(&self, space: &str, instance: Option<&str>) {
+        let Some(name) = SpaceId::parse(space)
+            .ok()
+            .and_then(|id| pin_name(&id, instance))
+        else {
+            return;
+        };
+        let done = self
+            .seal_pins()
+            .and_then(|pins| pins.unpin(&name).map_err(|e| backend_err("unpin", e)));
+        if let Err(e) = done {
+            tracing::warn!(space, error = %e, "keyvault: a removed Space's sealing key is still pinned");
+        }
     }
 
     async fn deliver(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         scope: &str,
         entries: Vec<PayloadEntry>,
@@ -838,7 +920,7 @@ impl Backend for DaemonBackend {
     /// Packs, uploads (with bytes) and imports, telling `stage` each step.
     async fn deliver_with_progress(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         scope: &str,
         entries: Vec<PayloadEntry>,
@@ -862,7 +944,7 @@ impl Backend for DaemonBackend {
     #[allow(clippy::too_many_arguments)]
     async fn deliver_launching(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         scope: &str,
         entries: Vec<PayloadEntry>,
@@ -931,11 +1013,30 @@ impl Backend for DaemonBackend {
         })
     }
 
-    async fn wipe(&self, target: &str, import_id: &str) -> KvResult<Vec<String>> {
+    async fn wipe(
+        &self,
+        target: &str,
+        target_id: Option<&str>,
+        import_id: &str,
+    ) -> KvResult<Vec<String>> {
         // A Space that no longer exists, or one that no longer knows the
         // import, holds nothing to wipe: report that as NotFound so the
         // broker can finish deleting the item (see `wipe_where`).
-        let space = self.open_target(target).await?;
+        let id = match target_id {
+            Some(instance) => self
+                .spaces
+                .space_of_instance(instance)
+                .ok_or_else(|| KvError::NotFound(format!("Space {target:?}")))?,
+            None => self.space_id(target)?,
+        };
+        let space = self.connect(&id).await?;
+        // Checked again, as `open_target` does: another Space may have taken
+        // the name or address meanwhile, and this copy is not in it.
+        if let Some(instance) = target_id
+            && self.instance_id(&id)? != instance
+        {
+            return Err(KvError::NotFound(format!("Space {target:?}")));
+        }
         let resp = space
             .spacesd()
             .map_err(|e| backend_err("spacesd channel", e))?
@@ -965,6 +1066,30 @@ impl Backend for DaemonBackend {
             caller = %pending.caller_display,
             "keyvault: a consent request is waiting for the user"
         );
+    }
+}
+
+/// Closes the Keyvault state of a Space that ends: its grants and unattended
+/// rules stop and its deliveries are closed.
+pub struct KeyvaultRetirement(pub Arc<Broker>);
+
+#[async_trait::async_trait]
+impl SpaceRetirement for KeyvaultRetirement {
+    async fn retire(&self, space: &str, instance: &str, end: SpaceEnd) {
+        let target = Target {
+            name: space.to_string(),
+            id: instance.to_string(),
+        };
+        let end = match end {
+            SpaceEnd::Deleted => TargetEnd::Deleted,
+            SpaceEnd::Forgotten => TargetEnd::Forgotten,
+            SpaceEnd::Unreachable => TargetEnd::Unreachable,
+        };
+        self.0.retire_target(target, end).await;
+    }
+
+    fn removed(&self, space: &str, instance: Option<&str>) {
+        self.0.space_removed(space, instance);
     }
 }
 
@@ -1053,6 +1178,12 @@ impl Keyvault {
         })
     }
 
+    /// What closes the Keyvault state of a Space that ends
+    /// ([`Spaces::set_space_retirement`]).
+    pub fn retirement(&self) -> Arc<dyn SpaceRetirement> {
+        Arc::new(KeyvaultRetirement(self.broker.clone()))
+    }
+
     /// The MCP `request_site_login` adapter (the same unverified caller, so
     /// every sign-in needs the user's approval or a rule they wrote).
     pub fn site_login_broker(&self) -> Arc<dyn cua_spaces::site_login::SiteLoginBroker> {
@@ -1118,48 +1249,21 @@ pub async fn serve_socket(broker: Arc<Broker>, path: std::path::PathBuf) {
     // while it exits (a stale file is replaced at once): retry, bounded.
     #[cfg(unix)]
     {
-        let mut tries = 0;
-        let listener = loop {
-            match cua_keyvault::ipc::bind(&path).await {
-                Ok(l) => break Some(l),
-                Err(e) if tries < 40 => {
-                    tries += 1;
-                    tracing::debug!(error = %e, "keyvault: socket busy, retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-                // Still held after 10 s: by a daemon this one replaced that
-                // never exited (it outlived an app update, #4950). This
-                // daemon is the one its cua home runs, so that one is ended.
-                Err(e) if tries == 40 => {
-                    tries += 1;
-                    let p = path.clone();
-                    let ended = tokio::task::spawn_blocking(move || {
-                        cua_daemon::socket_listener_pid(&p).filter(|&pid| {
-                            pid != std::process::id()
-                                && cua_daemon::terminate_daemon(
-                                    pid,
-                                    std::time::Duration::from_secs(3),
-                                )
-                        })
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    match ended {
-                        Some(pid) => tracing::warn!(
-                            pid,
-                            "keyvault: ended an old cua daemon that still held the socket"
-                        ),
-                        None => tracing::debug!(error = %e, "keyvault: socket busy"),
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, path = %path.display(), "keyvault: socket not served");
-                    break None;
-                }
-            }
-        };
-        if let Some(listener) = listener {
+        let listener = bind_socket_with_reclaim(
+            &path,
+            40,
+            std::time::Duration::from_millis(250),
+            |p| async move {
+                let me = std::process::id();
+                tokio::task::spawn_blocking(move || {
+                    reclaim_socket_owner(&p, me, std::time::Duration::from_secs(3))
+                })
+                .await
+                .unwrap_or(SocketReclaim::NoListener)
+            },
+        )
+        .await;
+        if let Ok(listener) = listener {
             cua_keyvault::ipc::serve(listener, broker, policy).await;
         }
     }
@@ -1178,6 +1282,172 @@ pub async fn serve_socket(broker: Arc<Broker>, path: std::path::PathBuf) {
     {
         let _ = (broker, policy);
         tracing::info!(path = %path.display(), "keyvault: no external socket on this OS");
+    }
+}
+
+#[cfg(unix)]
+fn is_retryable_bind_error(err: &KvError) -> bool {
+    if cua_keyvault::ipc::is_busy_error(err) {
+        return true;
+    }
+    matches!(
+        err,
+        KvError::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::AddrInUse
+                    | std::io::ErrorKind::AlreadyExists
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+                    // Transient `ENOENT` can occur when a concurrent starter
+                    // unlinks or replaces the socket or parent directory
+                    // between `bind`, `fchmodat`, and `renameat`.
+                    | std::io::ErrorKind::NotFound
+            )
+    )
+}
+
+#[cfg(unix)]
+async fn bind_socket_with_reclaim<F, Fut>(
+    path: &std::path::Path,
+    max_busy_tries: u32,
+    retry_delay: std::time::Duration,
+    mut reclaim: F,
+) -> KvResult<tokio::net::UnixListener>
+where
+    F: FnMut(std::path::PathBuf) -> Fut,
+    Fut: std::future::Future<Output = SocketReclaim>,
+{
+    let mut tries = 0u32;
+    let mut reclaimed = false;
+    loop {
+        match cua_keyvault::ipc::bind(path).await {
+            Ok(l) => return Ok(l),
+            Err(e) if !is_retryable_bind_error(&e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "keyvault: socket bind failed with non-retryable error; socket not served"
+                );
+                return Err(e);
+            }
+            Err(e) if !reclaimed && tries < max_busy_tries => {
+                tries += 1;
+                tracing::debug!(error = %e, "keyvault: socket busy, retrying");
+                tokio::time::sleep(retry_delay).await;
+            }
+            // Still held after retrying: by a daemon this one replaced that
+            // never exited (it outlived an app update, #4950). Only end it
+            // after confirming this process actually owns this home's
+            // `daemon.json` (and no other pid holds `daemon.lock`), so a
+            // superseded orphan can never kill the active daemon.
+            Err(e) if !reclaimed => {
+                reclaimed = true;
+                tries = 0;
+                match reclaim(path.to_path_buf()).await {
+                    SocketReclaim::Ended(pid) => tracing::warn!(
+                        pid,
+                        "keyvault: ended an old cua daemon that still held the socket"
+                    ),
+                    SocketReclaim::NotOwner { owner } => {
+                        tracing::warn!(
+                            ?owner,
+                            error = %e,
+                            path = %path.display(),
+                            "keyvault: refusing to reclaim socket; this daemon is not the active owner"
+                        );
+                        return Err(e);
+                    }
+                    SocketReclaim::NotEnded(pid) => {
+                        tracing::warn!(
+                            pid,
+                            error = %e,
+                            path = %path.display(),
+                            "keyvault: could not end the process holding the socket; socket not served"
+                        );
+                        return Err(e);
+                    }
+                    SocketReclaim::NoListener => {
+                        // The previous daemon may have exited between `bind`
+                        // and `reclaim_socket_owner` (or still be finishing
+                        // kernel socket teardown): wait `retry_delay` and
+                        // retry once cleanly, returning the retry error.
+                        tracing::debug!(
+                            error = %e,
+                            path = %path.display(),
+                            delay_ms = retry_delay.as_millis() as u64,
+                            "keyvault: previous listener gone before reclaim; retrying bind once"
+                        );
+                        if !retry_delay.is_zero() {
+                            tokio::time::sleep(retry_delay).await;
+                        }
+                        match cua_keyvault::ipc::bind(path).await {
+                            Ok(l) => return Ok(l),
+                            Err(retry_err) => {
+                                tracing::warn!(
+                                    initial_error = %e,
+                                    error = %retry_err,
+                                    path = %path.display(),
+                                    "keyvault: socket not served after no-listener reclaim retry"
+                                );
+                                return Err(retry_err);
+                            }
+                        }
+                    }
+                }
+            }
+            // After confirming the old daemon exited, allow a brief window
+            // for the kernel to release its Unix socket before giving up.
+            Err(e) if tries < 8 => {
+                tries += 1;
+                tracing::debug!(error = %e, "keyvault: waiting for released socket");
+                tokio::time::sleep(retry_delay).await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "keyvault: socket not served");
+                return Err(e);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketReclaim {
+    Ended(u32),
+    NotOwner { owner: Option<u32> },
+    NotEnded(u32),
+    NoListener,
+}
+
+#[cfg(unix)]
+fn reclaim_socket_owner(
+    path: &std::path::Path,
+    me: u32,
+    grace: std::time::Duration,
+) -> SocketReclaim {
+    let Some(dir) = path.parent() else {
+        return SocketReclaim::NotOwner { owner: None };
+    };
+    let owner = cua_daemon::Discovery::read(&dir.join("daemon.json")).map(|d| d.pid);
+    if owner != Some(me) {
+        return SocketReclaim::NotOwner { owner };
+    }
+    if let Some(held) = cua_daemon::InstanceLock::holder(&dir.join("daemon.lock"))
+        && held.pid != Some(me)
+    {
+        return SocketReclaim::NotOwner { owner: held.pid };
+    }
+    let Some(pid) = cua_daemon::socket_listener_pid(path) else {
+        return SocketReclaim::NoListener;
+    };
+    if pid == me {
+        return SocketReclaim::NotEnded(pid);
+    }
+    if cua_daemon::terminate_daemon(pid, grace) && !cua_daemon::pid_alive(pid) {
+        SocketReclaim::Ended(pid)
+    } else {
+        SocketReclaim::NotEnded(pid)
     }
 }
 
@@ -1255,7 +1525,7 @@ impl SessionBroker for McpSessionBroker {
                         &caller,
                         TeleportRequest {
                             token: Some(token),
-                            items: items.clone(),
+                            items,
                             target: target.into(),
                             include_passwords: false,
                             launch: false,
@@ -1276,7 +1546,7 @@ impl SessionBroker for McpSessionBroker {
                 Ok(SessionDelivery::Delivered {
                     app: app.into(),
                     target: target.into(),
-                    items,
+                    items: outcome.items,
                     imported,
                     import_ids,
                     expires_ms: outcome.expires_ms,
@@ -1374,11 +1644,6 @@ impl SiteLoginBroker for McpSiteLoginBroker {
                                 target_id: ask.browser.target_id.clone(),
                                 tab_id: ask.browser.tab_id.clone(),
                             },
-                            // Threaded through for S1's relay plaintext
-                            // gate (cua-spaces-ext/src/daemon/site_login.rs);
-                            // not otherwise touching this file (wt/chrome-kv
-                            // owns it).
-                            relay_plaintext_ack: ask.relay_plaintext_ack,
                         },
                     )
                     .await
@@ -1417,5 +1682,283 @@ mod tests {
         assert_eq!(dbg.macos_requirement, "identifier \"com.example.test\"");
         assert!(!trust_policy_for(true, Some("  ".into())).is_test_policy);
         assert!(!trust_policy_for(true, None).is_test_policy);
+    }
+
+    #[cfg(unix)]
+    fn write_discovery(dir: &std::path::Path, pid: u32) {
+        cua_daemon::Discovery {
+            pid,
+            socket_path: Some(dir.join("cua.sock").display().to_string()),
+            loopback_url: None,
+            token: Some("t".into()),
+            version: "0".into(),
+        }
+        .write(&dir.join("daemon.json"))
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    struct StubListener {
+        pid: u32,
+        stop: std::path::PathBuf,
+        exited: std::sync::mpsc::Receiver<()>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for StubListener {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.stop, b"1");
+            let _ = self.exited.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_socket_daemon(
+        dir: &std::path::Path,
+        sock: &std::path::Path,
+        name: &str,
+    ) -> StubListener {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(name);
+        let stop = dir.join(format!("{name}.stop"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env python3\nimport os, signal, socket, time\n\
+                 signal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+                 s.bind({:?})\n\
+                 s.listen(4)\n\
+                 while not os.path.exists({:?}):\n    time.sleep(0.05)\n",
+                sock.display().to_string(),
+                stop.display().to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = std::process::Command::new(&script)
+            .args(["daemon", "start", "--foreground"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (tx, exited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            let _ = tx.send(());
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cua_daemon::socket_listening(sock) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(cua_daemon::socket_listening(sock), "stub listener started");
+        StubListener { pid, stop, exited }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_owner_never_reclaims_keyvault_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("keyvault.sock");
+        let stub = spawn_socket_daemon(dir.path(), &sock, "cua");
+        let grace = std::time::Duration::from_millis(200);
+        // Missing discovery file: refused, listener untouched.
+        assert_eq!(
+            reclaim_socket_owner(&sock, std::process::id(), grace),
+            SocketReclaim::NotOwner { owner: None }
+        );
+        assert!(cua_daemon::pid_alive(stub.pid));
+        // Discovery names the listener, not us: refused, listener untouched.
+        write_discovery(dir.path(), stub.pid);
+        assert_eq!(
+            reclaim_socket_owner(&sock, std::process::id(), grace),
+            SocketReclaim::NotOwner {
+                owner: Some(stub.pid)
+            }
+        );
+        assert!(cua_daemon::pid_alive(stub.pid));
+        // Discovery names us, but daemon.lock is held by another pid: refused.
+        write_discovery(dir.path(), std::process::id());
+        let lock_path = dir.path().join("daemon.lock");
+        let _lock =
+            cua_daemon::InstanceLock::acquire(&lock_path, std::time::Duration::ZERO).unwrap();
+        std::fs::write(&lock_path, stub.pid.to_string()).unwrap();
+        assert_eq!(
+            reclaim_socket_owner(&sock, std::process::id(), grace),
+            SocketReclaim::NotOwner {
+                owner: Some(stub.pid)
+            }
+        );
+        assert!(cua_daemon::pid_alive(stub.pid));
+        // Discovery names us, and daemon.lock is held by a concurrent starter
+        // that has not written its pid yet (`held.pid == None`): refused.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(
+            cua_daemon::InstanceLock::holder(&lock_path).and_then(|h| h.pid),
+            None
+        );
+        assert_eq!(
+            reclaim_socket_owner(&sock, std::process::id(), grace),
+            SocketReclaim::NotOwner { owner: None }
+        );
+        assert!(cua_daemon::pid_alive(stub.pid));
+        drop(stub);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_retries_once_when_reclaim_reports_no_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("keyvault.sock");
+        // Old listener disappears right as reclaim runs (leaving a stale path):
+        // bind retries once and succeeds.
+        let mut old = Some(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        let mut reclaim_calls = 0u32;
+        let bound =
+            bind_socket_with_reclaim(&sock, 0, std::time::Duration::from_millis(10), |_| {
+                reclaim_calls += 1;
+                drop(old.take());
+                async { SocketReclaim::NoListener }
+            })
+            .await;
+        assert_eq!(reclaim_calls, 1);
+        let bound = bound.expect("single retry should bind after old exit");
+        drop(bound);
+        let _ = std::fs::remove_file(&sock);
+
+        // If another listener still holds the path, wait `retry_delay`, retry
+        // once, and return the underlying error instead of swallowing it.
+        let _still_bound = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let mut calls2 = 0u32;
+        let delay = std::time::Duration::from_millis(30);
+        let started = std::time::Instant::now();
+        let bound2 = bind_socket_with_reclaim(&sock, 0, delay, |_| {
+            calls2 += 1;
+            async { SocketReclaim::NoListener }
+        })
+        .await;
+        assert_eq!(calls2, 1);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(20),
+            "no-listener retry should wait retry_delay before retrying"
+        );
+        let err2 = bound2.expect_err("live listener should still prevent bind");
+        assert!(
+            cua_keyvault::ipc::is_busy_error(&err2),
+            "expected busy error when listener stays bound, got: {err2:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_retries_with_long_parent_and_fails_fast_on_oversized_path() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::Builder::new()
+            .prefix("kv")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base_len = base.path().as_os_str().as_bytes().len();
+
+        let max_path = cua_keyvault::ipc::MAX_UNIX_SOCKET_PATH;
+        // Exercise both max-length `keyvault.sock` (direct 13-byte staging) and
+        // a short filename `"s"` at the exact `sun_path` limit (fallback path)
+        // on both macOS and Linux regardless of host TMPDIR length.
+        let cases: &[(usize, &str)] = &[
+            (max_path - "/keyvault.sock".len(), "keyvault.sock"),
+            (max_path - "/s".len(), "s"),
+        ];
+        for (idx, &(parent_len, name)) in cases.iter().enumerate() {
+            let pad = parent_len - base_len - 1;
+            let prefix = format!("p{idx}");
+            let parent = base
+                .path()
+                .join(format!("{prefix}{}", "a".repeat(pad - prefix.len())));
+            assert_eq!(parent.as_os_str().as_bytes().len(), parent_len);
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let sock = parent.join(name);
+            assert_eq!(sock.as_os_str().as_bytes().len(), max_path);
+
+            let mut old = Some(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+            let mut reclaim_calls = 0u32;
+            let bound =
+                bind_socket_with_reclaim(&sock, 0, std::time::Duration::from_millis(10), |_| {
+                    reclaim_calls += 1;
+                    drop(old.take());
+                    async { SocketReclaim::NoListener }
+                })
+                .await;
+            assert_eq!(reclaim_calls, 1);
+            let listener = bound.unwrap_or_else(|e| {
+                panic!("retry should bind for parent_len={parent_len}, name={name}: {e:?}")
+            });
+            drop(listener);
+            let _ = std::fs::remove_file(&sock);
+            let _ = std::fs::remove_dir(&parent);
+        }
+
+        // A path beyond SUN_LEN is non-retryable: fail immediately without
+        // invoking reclaim or sleeping through max_busy_tries.
+        let over_parent_len = max_path + 1 - "/keyvault.sock".len();
+        let over_parent = base.path().join("z".repeat(over_parent_len - base_len - 1));
+        let over_sock = over_parent.join("keyvault.sock");
+        assert_eq!(over_sock.as_os_str().as_bytes().len(), max_path + 1);
+        let mut reclaim_calls = 0u32;
+        let err =
+            bind_socket_with_reclaim(&over_sock, 10, std::time::Duration::from_secs(1), |_| {
+                reclaim_calls += 1;
+                async { SocketReclaim::NoListener }
+            })
+            .await
+            .expect_err("oversized socket path must fail");
+        assert_eq!(reclaim_calls, 0);
+        assert!(
+            matches!(err, KvError::Invalid(_)),
+            "expected Invalid error for oversized path, got: {err:?}"
+        );
+        assert!(!cua_keyvault::ipc::is_busy_error(&err));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_reclaims_keyvault_socket_only_from_a_cua_daemon_and_confirms_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("keyvault.sock");
+        write_discovery(dir.path(), std::process::id());
+
+        // Non-daemon listener is never terminated.
+        let other = spawn_socket_daemon(dir.path(), &sock, "other");
+        assert_eq!(
+            reclaim_socket_owner(
+                &sock,
+                std::process::id(),
+                std::time::Duration::from_millis(200),
+            ),
+            SocketReclaim::NotEnded(other.pid)
+        );
+        assert!(cua_daemon::pid_alive(other.pid));
+        drop(other);
+        let _ = std::fs::remove_file(&sock);
+
+        // Stubborn cua daemon (ignores SIGTERM) is ended and confirmed exited.
+        let daemon = spawn_socket_daemon(dir.path(), &sock, "cua");
+        assert_eq!(
+            reclaim_socket_owner(
+                &sock,
+                std::process::id(),
+                std::time::Duration::from_millis(500),
+            ),
+            SocketReclaim::Ended(daemon.pid)
+        );
+        assert!(!cua_daemon::pid_alive(daemon.pid));
+        drop(daemon);
     }
 }

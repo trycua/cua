@@ -352,7 +352,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
       - name: Check the baked cua-spacesd release
@@ -386,7 +386,7 @@ jobs:
           - { arch: arm64, triple: aarch64-apple-darwin }
           - { arch: x86_64, triple: x86_64-apple-darwin }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
       # One definition with the main-branch producer
@@ -409,7 +409,7 @@ jobs:
           init=target/aarch64-unknown-linux-musl/release/cua-microvm-init
           file "$init" | grep -q "statically linked" || { echo "::error::cua-microvm-init is not static"; exit 1; }
           cp "$init" "target/${{ matrix.triple }}/release/"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-rust-${{ matrix.arch }}
           path: |
@@ -442,7 +442,7 @@ jobs:
       signed: ${{ steps.signing.outputs.apple }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
 
@@ -536,7 +536,7 @@ jobs:
 
       # The Rust slices come from macos-rust (build-release.sh --skip-cargo).
       - name: Download the Rust slices
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: macos-rust-*
           path: ${{ runner.temp }}/macos-rust
@@ -584,7 +584,7 @@ jobs:
       # Contents/Resources/WebUI; without it the window is a placeholder. The
       # electron-web job builds it once for every job.
       - name: Download the web UI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: spaces-web-dist
           path: apps/cua-spaces-web/dist
@@ -623,7 +623,7 @@ jobs:
       # The symbols build-app.sh strips out of the shipped binaries, for
       # symbolicating crash reports. Not a release asset.
       - name: Keep the macOS dSYMs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cua-spaces-darwin-universal-dSYMs
           path: ${{ runner.temp }}/spaces-app/cua-spaces-*-dSYMs.zip
@@ -776,7 +776,7 @@ jobs:
 
       - name: Keep the Sparkle appcast (published by the last job)
         if: steps.appcast.outputs.made == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sparkle-appcast
           path: appcast/cua-spaces-appcast.xml
@@ -785,13 +785,13 @@ jobs:
 
       # For verify-release, and a manual run from a branch publishes nothing.
       - name: Keep the macOS build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cua-spaces-darwin-universal
           path: installer-assets/
           retention-days: 7
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: signing-darwin-universal
           path: signing-darwin-universal.txt
@@ -830,23 +830,23 @@ jobs:
       CARGO_BUILD_JOBS: 4
       TAGGED: ${{ (startsWith(github.ref, 'refs/tags/cua-spaces-v') || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
           cache: pnpm
           cache-dependency-path: apps/cua-spaces/pnpm-lock.yaml
-      - name: Install Rust (toolchain from rust-toolchain.toml), wasm32 and wasm-bindgen
+      - name: Install Rust (toolchain from rust-toolchain.toml) and wasm32
         working-directory: apps/cua-spaces
         shell: bash
         run: |
           rustup show active-toolchain || rustup toolchain install
           # `pnpm build` (Tauri's beforeBuildCommand) builds the app core to wasm.
           rustup target add wasm32-unknown-unknown
-          cargo install wasm-bindgen-cli --version 0.2.126 --locked
+      - uses: ./.github/actions/wasm-bindgen
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - name: Install Linux build dependencies
@@ -1032,7 +1032,7 @@ jobs:
               ;;
           esac
           gh release upload "cua-spaces-v${VERSION}" installer-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: signing-${{ matrix.name }}
           path: apps/cua-spaces/signing-${{ matrix.name }}.txt
@@ -1065,7 +1065,7 @@ jobs:
       platforms: ${{ steps.plan.outputs.platforms }}
       native_matrix: ${{ steps.plan.outputs.native_matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
           # The path diff against the previous release tag.
@@ -1206,30 +1206,20 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: wasm32-unknown-unknown
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - name: Restore wasm-bindgen
-        id: wasm-bindgen
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/wasm-bindgen
-            ~/.cargo/bin/wasm-bindgen-test-runner
-            ~/.cargo/bin/wasm2es6js
-          key: wasm-bindgen-cli-0.2.126-${{ runner.os }}-${{ runner.arch }}
-      - name: Install wasm-bindgen (the web UI's app core)
-        if: steps.wasm-bindgen.outputs.cache-hit != 'true'
-        run: cargo install wasm-bindgen-cli --version 0.2.126 --locked
+      - uses: ./.github/actions/wasm-bindgen
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Build the web UI
@@ -1239,7 +1229,7 @@ jobs:
           # deleted before the artifact, so they never ship in the app.
           CUA_SOURCEMAPS: "1"
         run: |
-          pnpm install --ignore-workspace --frozen-lockfile
+          pnpm install --frozen-lockfile
           pnpm build
       - name: Resolve version
         id: version
@@ -1255,7 +1245,7 @@ jobs:
           path: apps/cua-spaces-web/dist
           url-prefix: "~/"
           delete-maps: "true"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: spaces-web-dist
           path: apps/cua-spaces-web/dist/
@@ -1284,14 +1274,14 @@ jobs:
         working-directory: apps/cua-spaces-desktop
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
       - uses: ./.github/actions/spaces-native
         with:
           label: ${{ matrix.label }}
           target: ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: electron-native-${{ matrix.label }}
           path: apps/cua-spaces-desktop/native/${{ matrix.label }}/
@@ -1317,7 +1307,7 @@ jobs:
         working-directory: apps/cua-spaces-desktop
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
       - uses: ./.github/actions/spaces-native
@@ -1326,14 +1316,14 @@ jobs:
           target: ${{ matrix.target }}
           # The bindings check (electron-mac) reads the arm64 library here.
           extra-paths: ${{ matrix.label == 'darwin-arm64' && 'libs/cua/target/aarch64-apple-darwin/release/libcua_spaces_ffi.dylib' || '' }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: electron-native-${{ matrix.label }}
           path: apps/cua-spaces-desktop/native/${{ matrix.label }}/
           if-no-files-found: error
           retention-days: 3
       - if: matrix.label == 'darwin-arm64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: electron-native-darwin-arm64-lib
           path: libs/cua/target/aarch64-apple-darwin/release/libcua_spaces_ffi.dylib
@@ -1356,7 +1346,7 @@ jobs:
       CARGO_BUILD_JOBS: 4
       VERSION: ${{ needs.electron-plan.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
       - name: Signing configuration
@@ -1392,12 +1382,12 @@ jobs:
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       # The web UI is built once, by electron-web.
       - name: Download the web UI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: spaces-web-dist
           path: apps/cua-spaces-web/dist
@@ -1405,7 +1395,7 @@ jobs:
       # dependencies are installed here; only dist/ comes from electron-web.
       - name: Install the web UI dependencies
         working-directory: apps/cua-spaces-web
-        run: pnpm install --ignore-workspace --frozen-lockfile
+        run: pnpm install --frozen-lockfile
       # Both architectures are built in parallel by electron-native-mac (or
       # restored from the cache); the notch helper is quick.
       - name: Install dependencies and build the notch helper
@@ -1413,16 +1403,16 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm notch
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-native-darwin-arm64
           path: apps/cua-spaces-desktop/native/darwin-arm64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-native-darwin-x64
           path: apps/cua-spaces-desktop/native/darwin-x64
       # The bindings check reads the arm64 library where cargo left it.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-native-darwin-arm64-lib
           path: libs/cua/target/aarch64-apple-darwin/release
@@ -1557,7 +1547,7 @@ jobs:
             echo "electron-darwin: UNSIGNED (Electron app, ad-hoc signed, not notarized)" > electron-assets/signing-electron-darwin.txt
           fi
           shasum -a 256 electron-assets/*
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: electron-darwin
           path: apps/cua-spaces-desktop/electron-assets/
@@ -1596,7 +1586,7 @@ jobs:
           echo "made=true" >> "$GITHUB_OUTPUT"
       - name: Keep the Sparkle appcast (published by the last job)
         if: steps.appcast.outputs.made == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sparkle-appcast
           path: appcast/cua-spaces-appcast.xml
@@ -1637,7 +1627,7 @@ jobs:
       # Pack this architecture only (packaging/archs.cjs).
       CUA_SPACES_ARCHS: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
       - name: Signing configuration
@@ -1657,16 +1647,16 @@ jobs:
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Download the web UI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: spaces-web-dist
           path: apps/cua-spaces-web/dist
       - name: Native library
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-native-win32-${{ matrix.arch }}
           path: apps/cua-spaces-desktop/native/win32-${{ matrix.arch }}
@@ -1734,10 +1724,13 @@ jobs:
           SIGNED: ${{ steps.signing.outputs.azure }}
           ARCH: ${{ matrix.arch }}
         run: |
+          $unpacked = if ($env:ARCH -eq 'arm64') { 'dist/win-arm64-unpacked' } else { 'dist/win-unpacked' }
+          $netgw = Join-Path $unpacked 'resources/native/cua-netgw.exe'
+          if (-not (Test-Path $netgw)) { throw "no $netgw in dist" }
           $files = @(Get-ChildItem dist -Filter *.exe) + @(Get-ChildItem dist/win-unpacked, dist/win-arm64-unpacked -Filter "Cua Spaces.exe" -ErrorAction SilentlyContinue)
           if ($files.Count -lt 2) { throw "no Windows installer for $env:ARCH in dist" }
           if (-not (Test-Path "dist/Cua-Spaces-Setup-$env:VERSION-$env:ARCH.exe")) { throw "no Cua-Spaces-Setup-$env:VERSION-$env:ARCH.exe in dist" }
-          foreach ($file in $files) {
+          foreach ($file in $files + @(Get-Item $netgw)) {
             $signature = Get-AuthenticodeSignature -FilePath $file.FullName
             Write-Host "$($file.Name): $($signature.Status)"
             if ($env:SIGNED -eq 'true' -and $signature.Status -ne 'Valid') { throw "$($file.Name) is not Authenticode-signed" }
@@ -1753,14 +1746,14 @@ jobs:
             }
           }
           Get-FileHash electron-assets/* | Format-Table -AutoSize
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: electron-windows-${{ matrix.arch }}
           path: apps/cua-spaces-desktop/electron-assets/
           if-no-files-found: error
           retention-days: 7
       # Each arch's own feed; electron-windows joins them.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: winfeed-${{ matrix.arch }}
           path: apps/cua-spaces-desktop/electron-feed/
@@ -1784,13 +1777,13 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: winfeed-*
           path: winfeed
@@ -1799,7 +1792,7 @@ jobs:
       # and uploaded as one artifact here, not merged from a pattern that also
       # names an artifact this job has just uploaded: the listing can lag, and
       # the merge then dropped the joined feed (0.39.11, 0.41.2: "no latest.yml").
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: electron-windows-*
           path: electron-windows
@@ -1820,7 +1813,7 @@ jobs:
             || { echo "::error::no Windows feed"; exit 1; }
       # Installers, blockmaps, the signing note and the joined feed of both
       # architectures, as electron-windows.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: electron-windows
           path: electron-windows/
@@ -1846,22 +1839,22 @@ jobs:
       # Pack this architecture only (packaging/archs.cjs).
       CUA_SPACES_ARCHS: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: Download the web UI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: spaces-web-dist
           path: apps/cua-spaces-web/dist
       - name: Native library
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-native-linux-${{ matrix.arch }}
           path: apps/cua-spaces-desktop/native/linux-${{ matrix.arch }}
@@ -1904,7 +1897,7 @@ jobs:
       - name: Check the deb ships the static cua-spacesd next to cua
         working-directory: .
         run: .github/scripts/check_static_spacesd_packaged.sh apps/cua-spaces-desktop/electron-assets
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: electron-linux-${{ matrix.arch }}
           path: apps/cua-spaces-desktop/electron-assets/
@@ -1920,7 +1913,7 @@ jobs:
     steps:
       # Both architectures' installers, feeds and the signing note as
       # electron-linux (merged without downloading).
-      - uses: actions/upload-artifact/merge@v4
+      - uses: actions/upload-artifact/merge@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: electron-linux
           pattern: electron-linux-*
@@ -1946,24 +1939,24 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - if: needs.electron-mac.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-darwin
           path: electron
       - if: needs.electron-plan.outputs.windows == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-windows
           path: electron
       - if: needs.electron-plan.outputs.linux == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-linux
           path: electron
@@ -2022,14 +2015,14 @@ jobs:
           fi
           ls -la electron feed
           gh release upload "$tag" electron/* --clobber --repo "$GITHUB_REPOSITORY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: electron-feed
           path: feed/
           if-no-files-found: error
           retention-days: 7
       # The release notes' signing lines (installer-manifest reads signing-*).
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: signing-electron
           path: signing/
@@ -2061,11 +2054,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Mint a token to dispatch on trycua/cloud
         id: app-token
         continue-on-error: true
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -2102,7 +2095,7 @@ jobs:
       promotable: ${{ steps.verify.outputs.promotable }}
       manifest_digest: ${{ steps.verify.outputs.manifest_digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Find and verify the main-built set for this commit
         id: verify
         env:
@@ -2153,7 +2146,7 @@ jobs:
       contents: read
       statuses: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Require a green staging smoke for this commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2191,32 +2184,32 @@ jobs:
       ELECTRON_WINDOWS_SIGNED: ${{ needs.electron-windows.outputs.signed }}
       APPCAST: ${{ needs.build-macos.outputs.appcast == 'true' || needs.electron-mac.outputs.appcast == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.rebuild_sha || github.sha }}
       - if: needs.electron-plan.outputs.macos == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: cua-spaces-darwin-universal
           path: release
       - if: needs.electron-plan.outputs.build == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-darwin
           path: release
       - if: needs.electron-plan.outputs.windows == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-windows
           path: release
       # The published feed (absolute URLs) replaces the build's.
       - if: needs.electron-publish.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-feed
           path: release
       - if: env.APPCAST == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: sparkle-appcast
           path: release
@@ -2320,6 +2313,13 @@ jobs:
       && (needs.build-linux-windows.result == 'success' || needs.build-linux-windows.result == 'skipped')
       && (needs.electron-plan.outputs.publish_electron != 'true' || needs.electron-publish.result == 'success')
     runs-on: ubuntu-latest
+    # Serialize publishing and rolling-feed updates across concurrent tag runs
+    # without cancelling in-flight builds, so read-modify-write
+    # updates to cua-spaces-latest, cua-install-latest, and the Latest badge do
+    # not race each other.
+    concurrency:
+      group: cd-cua-spaces-rolling-feeds
+      cancel-in-progress: false
     permissions:
       contents: write
       # Keyless Sigstore signing of the installer assets.
@@ -2328,7 +2328,7 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
       - name: Resolve version
         id: version
@@ -2337,7 +2337,7 @@ jobs:
         run: |
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=cua-spaces-v$VERSION" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: signing-*
           path: signing
@@ -2512,7 +2512,7 @@ jobs:
       # cutover). A trycua/cua prerelease never moves the stable feed.
       - name: Fetch the Electron feed
         if: needs.electron-publish.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: electron-feed
           path: electron-feed
@@ -2545,7 +2545,7 @@ jobs:
       # Stable never see them).
       - name: Publish the Sparkle appcast (macOS updates)
         if: needs.build-macos.outputs.appcast == 'true' || needs.electron-mac.outputs.appcast == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: sparkle-appcast
           path: sparkle
@@ -2558,6 +2558,7 @@ jobs:
         if: needs.build-macos.outputs.appcast == 'true' || needs.electron-mac.outputs.appcast == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           if ! gh release view cua-spaces-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -2568,7 +2569,18 @@ jobs:
               exit 1
             }
           fi
-          gh release upload cua-spaces-latest sparkle/cua-spaces-appcast.xml --clobber --repo "$GITHUB_REPOSITORY"
+          # Merge into the live appcast at publish time (make-appcast.sh ran during
+          # the macOS build and may be stale relative to a newer concurrent release),
+          # keeping items sorted newest-first and never regressing the top version.
+          rm -f sparkle-publish/cua-spaces-appcast.xml
+          python3 .github/scripts/feed_monotonic.py merge-appcast \
+            sparkle/cua-spaces-appcast.xml sparkle-publish/cua-spaces-appcast.xml \
+            --version "$VERSION" --paused-asset cua-spaces-appcast-paused.xml \
+            --repo "$GITHUB_REPOSITORY" --tag cua-spaces-latest
+          if [ -f sparkle-publish/cua-spaces-appcast.xml ]; then
+            python3 .github/scripts/sparkle_feed.py check sparkle-publish/cua-spaces-appcast.xml
+            gh release upload cua-spaces-latest sparkle-publish/cua-spaces-appcast.xml --clobber --repo "$GITHUB_REPOSITORY"
+          fi
       # Only a published release feeds installs and updates. A prerelease on
       # trycua/cua stays off the rolling feeds; on any other repository the
       # feeds are that repository's own, so they follow every release.
@@ -2608,9 +2620,18 @@ jobs:
               exit 1
             }
           fi
-          gh release upload cua-install-latest assets/release-artifacts.json \
-            stamped/install.sh stamped/install.ps1 stamped/uninstall.sh stamped/uninstall.ps1 \
-            --clobber --repo "$GITHUB_REPOSITORY"
+          # Never let an older out-of-order run regress release-artifacts.json
+          # (or overwrite newer stamped installer scripts) on cua-install-latest;
+          # preserve any newer sibling component published concurrently.
+          rm -f install-feed-publish/release-artifacts.json
+          python3 .github/scripts/feed_monotonic.py select-manifest \
+            assets/release-artifacts.json install-feed-publish/release-artifacts.json \
+            --component app --repo "$GITHUB_REPOSITORY" --tag cua-install-latest
+          if [ -f install-feed-publish/release-artifacts.json ]; then
+            gh release upload cua-install-latest install-feed-publish/release-artifacts.json \
+              stamped/install.sh stamped/install.ps1 stamped/uninstall.sh stamped/uninstall.ps1 \
+              --clobber --repo "$GITHUB_REPOSITORY"
+          fi
 
   # CUA-3128: a stable release must never ship without cua.ai following it.
   # The download page's HTML carries the version from trycua/cloud's release
@@ -2637,11 +2658,11 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Mint a token to dispatch on trycua/cloud
         id: app-token
         continue-on-error: true
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -2673,9 +2694,12 @@ jobs:
           python3 .github/scripts/check_spaces_site_follows_release.py \
             --version "$VERSION" --timeout 2400 --feeds "$(IFS=,; echo "${feeds[*]}")"
 
-  # Mirror to the downloads CDN (CUA-3941). GitHub stays the source of truth:
-  # this job never blocks or fails the release (continue-on-error) but shows a
-  # red job and a loud step summary when the CDN copy is incomplete.
+  # Mirror to the downloads CDN (CUA-3941). For stable releases this also writes
+  # a validated cua-spaces-latest/release-snapshot.json up front so download
+  # lookups have an immediate fallback before the multi-GB asset copy finishes.
+  # GitHub stays the source of truth: this job never blocks or fails the release
+  # (continue-on-error) but shows a red job and a loud step summary when the CDN
+  # copy is incomplete.
   cdn-publish:
     name: Copy to the downloads CDN
     needs: [installer-manifest, electron-plan]
@@ -2690,15 +2714,40 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: |
             .github/scripts
             .github/actions
           persist-credentials: false
+      - name: Assume the downloads publish role for release snapshot
+        if: needs.electron-plan.outputs.prerelease != 'true'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: arn:aws:iam::296062593712:role/github-actions-cua-downloads-publish
+          aws-region: us-west-2
+          role-session-name: cua-downloads-snapshot-${{ github.run_id }}
+      - name: Publish release-snapshot.json to the downloads CDN
+        id: release-snapshot
+        if: needs.electron-plan.outputs.prerelease != 'true'
+        continue-on-error: true
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_VERSION: ${{ needs.electron-plan.outputs.version }}
+        run: |
+          python3 .github/scripts/publish_spaces_release_snapshot.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --expected-version "$EXPECTED_VERSION"
       - uses: ./.github/actions/publish-downloads-cdn
         with:
           tags: |
             cua-spaces-v${{ needs.electron-plan.outputs.version }}
             cua-spaces-latest
             cua-install-latest
+      - name: Fail if release-snapshot.json publish failed
+        if: steps.release-snapshot.outcome == 'failure'
+        working-directory: .
+        run: |
+          echo "::error title=Release snapshot publish failed::cua-spaces-latest/release-snapshot.json was not updated on the downloads CDN (GitHub is unaffected)"
+          exit 1

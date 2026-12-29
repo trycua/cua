@@ -1,4 +1,4 @@
-"""tag-safety-test installs crane and oras with `go install`. oras requires a
+"""tag-safety-test installs oras with `go install`. oras requires a
 newer Go than the runner ships, so without setup-go the go command downloads a
 toolchain through proxy.golang.org, which 404s right after a patch release and
 fails the job for reasons unrelated to the PR. The job must set Go up first.

@@ -1,6 +1,6 @@
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, SerializeAsAny, validator
 
 
 class BoundingBox(BaseModel):
@@ -83,7 +83,8 @@ class ParserMetadata(BaseModel):
 class ParseResult(BaseModel):
     """Result of parsing a UI screenshot."""
 
-    elements: List[UIElement] = Field(..., description="Detected UI elements")
+    # SerializeAsAny keeps the fields of the subclasses, such as the text of a TextElement.
+    elements: List[SerializeAsAny[UIElement]] = Field(..., description="Detected UI elements")
     annotated_image_base64: str = Field(..., description="Base64 encoded annotated image")
     metadata: ParserMetadata = Field(..., description="Processing metadata")
     screen_info: Optional[List[str]] = Field(

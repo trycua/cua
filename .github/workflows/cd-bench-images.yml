@@ -151,7 +151,9 @@ jobs:
       CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
       - name: Set up pasta (secure network)
         uses: ./.github/actions/setup-pasta
@@ -220,7 +222,9 @@ jobs:
       STAMP: ${{ needs.meta.outputs.stamp }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: bench-${{ inputs.bench }}-*-build
@@ -288,7 +292,9 @@ jobs:
       CUA_REQUIRE_KVM: ${{ matrix.arch == 'amd64' && '1' || '' }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: inputs.promote_stamp == ''
@@ -356,7 +362,9 @@ jobs:
       STAMP: ${{ needs.meta.outputs.stamp }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: bench-${{ inputs.bench }}-*-verify
@@ -403,13 +411,17 @@ jobs:
           name: bench-${{ inputs.bench }}-promoted-lock
           path: libs/images/bench/${{ inputs.bench }}/lock.json
       # The release's catalog step: move the catalog digests of the promoted
-      # <ver> and <ver>-disk tags and record their sizes, then open a PR with
+      # <ver> and <ver>-disk tags and record their sizes, then open or update a
+      # single rolling PR (images/bench-<bench>-catalog) from fresh main with
       # libs/images/sandbox-images.json, the promoted lock.json and the
-      # regenerated cua_bench/images.py. The PR is opened with the release
-      # GitHub App (RELEASE_APP_ID / RELEASE_APP_PRIVATE_KEY, as
-      # release-please.yml and cd-images-spacesd-release.yml): this repo does
-      # not let GITHUB_TOKEN create pull requests, and a PR pushed and opened
-      # with GITHUB_TOKEN would not run its required checks anyway.
+      # regenerated cua_bench/images.py. Checking out fresh main right before
+      # pushing avoids basing the branch on the hours-old workflow head SHA
+      # (whose drift from main can include unrelated .github/workflows/ commits
+      # and time out GitHub's workflow-scope push check). The PR is pushed and
+      # opened with the release GitHub App (RELEASE_APP_ID /
+      # RELEASE_APP_PRIVATE_KEY, matching cd-images-spacesd-release.yml): this
+      # repo does not let GITHUB_TOKEN create pull requests, and a PR pushed and
+      # opened with GITHUB_TOKEN would not run its required checks anyway.
       - name: Release app token
         id: app-token
         uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
@@ -418,30 +430,110 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
+      - name: Check out fresh main for catalog PR
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: main
+          token: ${{ steps.app-token.outputs.token }}
+          path: catalog-pr
+      - name: Commit as the App's bot user (contributor-attribution resolves it)
+        working-directory: catalog-pr
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          id="$(gh api "/users/${SLUG}%5Bbot%5D" --jq .id)"
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${id}+${SLUG}[bot]@users.noreply.github.com"
       - name: Catalog PR (sandbox-images.json and lock.json at the promoted digests)
+        working-directory: catalog-pr
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           lock="libs/images/bench/$BENCH/lock.json"
-          python3 scripts/images/record-image-sizes.py --refresh-digest \
-            --ref "$(jq -r .index.floating "$lock")" --ref "$(jq -r .disk_index.floating "$lock")"
-          python3 scripts/images/record-image-sizes.py --check
-          # cua-bench's BENCH_<NAME> pins are generated from the lock files.
-          python3 scripts/images/gen-image-constants.py
+          promoted_lock="$GITHUB_WORKSPACE/$lock"
+          floating_ref="$(jq -r .index.floating "$promoted_lock")"
+          floating_disk_ref="$(jq -r .disk_index.floating "$promoted_lock")"
+          branch="images/bench-$BENCH-catalog"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          title="chore(images): catalog bench-$BENCH $STAMP"
+          body="The catalog step of ${run_url}: \`libs/images/sandbox-images.json\` moves bench-$BENCH's promoted tags to their new digests with fresh sizes (\`record-image-sizes.py --refresh-digest\`), and \`$lock\` records the promoted stamp (with cua-bench's generated \`cua_bench/images.py\` pin)."
           files=(libs/images/sandbox-images.json "$lock" libs/cua-bench/cua_bench/images.py)
-          if git diff --quiet -- "${files[@]}"; then
-            echo "catalog already at the promoted digests"; exit 0
+          measured_catalog="$RUNNER_TEMP/bench-catalog-sandbox-images.json"
+          measured_base_blob=""
+          committed_base=""
+
+          find_open_pr() {
+            gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&head=${GITHUB_REPOSITORY%/*}:${branch}&per_page=100" \
+              --jq '.[0].number // empty'
+          }
+
+          sync_and_commit() {
+            local target_base="$1"
+            local target_blob
+            local existing_pr
+            git checkout -B "$branch" "$target_base"
+            target_blob="$(git rev-parse HEAD:libs/images/sandbox-images.json)"
+            if [ -n "$measured_base_blob" ] && [ "$target_blob" = "$measured_base_blob" ]; then
+              cp "$measured_catalog" libs/images/sandbox-images.json
+            else
+              python3 scripts/images/record-image-sizes.py --refresh-digest \
+                --ref "$floating_ref" --ref "$floating_disk_ref"
+              python3 scripts/images/record-image-sizes.py --check
+              cp libs/images/sandbox-images.json "$measured_catalog"
+              measured_base_blob="$target_blob"
+            fi
+            cp "$promoted_lock" "$lock"
+            # cua-bench's BENCH_<NAME> pins are generated from the lock files.
+            python3 scripts/images/gen-image-constants.py
+            if git diff --quiet -- "${files[@]}"; then
+              echo "catalog already at the promoted digests"
+              existing_pr="$(find_open_pr)"
+              if [ -n "$existing_pr" ]; then
+                gh pr close "$existing_pr" --repo "$GITHUB_REPOSITORY" --delete-branch \
+                  --comment "Catalog on main already matches bench-$BENCH $STAMP (${run_url}); closing."
+              fi
+              exit 0
+            fi
+            git add -- "${files[@]}"
+            git commit -m "$title" -m "Generated by ${run_url}."
+            committed_base="$target_base"
+          }
+
+          sync_and_commit "$(git rev-parse HEAD)"
+
+          pushed=0
+          for attempt in 1 2 3 4; do
+            if git fetch --depth=1 origin main; then
+              latest_main="$(git rev-parse FETCH_HEAD)"
+              if [ "$latest_main" != "$committed_base" ]; then
+                sync_and_commit "$latest_main"
+              fi
+            else
+              echo "git fetch origin main failed (attempt $attempt/4); retrying with current base" >&2
+            fi
+            if git push --force origin "HEAD:refs/heads/$branch"; then
+              pushed=1
+              break
+            fi
+            if [ "$attempt" -lt 4 ]; then
+              echo "catalog push failed (attempt $attempt/4); retrying" >&2
+              sleep $((attempt * 5))
+            fi
+          done
+          if [ "$pushed" -ne 1 ]; then
+            echo "::error::failed to push $branch after 4 attempts"
+            exit 1
           fi
-          branch="chore/bench-$BENCH-catalog-$STAMP"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$branch"
-          git add -- "${files[@]}"
-          git commit -m "chore(images): catalog bench-$BENCH $STAMP"
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch" --force
-          url="$(gh pr create --base main --head "$branch" \
-            --title "chore(images): catalog bench-$BENCH $STAMP" \
-            --body "The catalog step of ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}: \`libs/images/sandbox-images.json\` moves bench-$BENCH's promoted tags to their new digests with fresh sizes (\`record-image-sizes.py --refresh-digest\`), and \`$lock\` records the promoted stamp (with cua-bench's generated \`cua_bench/images.py\` pin)." \
-            || gh pr view "$branch" --json url -q .url)"
+
+          open_pr="$(find_open_pr)"
+          if [ -n "$open_pr" ]; then
+            gh pr edit "$open_pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            url="$(gh pr view "$open_pr" --repo "$GITHUB_REPOSITORY" --json url -q .url)"
+          else
+            url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body "$body")"
+          fi
+          echo "catalog PR: $url"
           echo "- catalog PR: $url" >>"$GITHUB_STEP_SUMMARY"

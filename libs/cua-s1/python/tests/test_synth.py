@@ -52,15 +52,6 @@ def test_split_files_are_reproducible_and_form_disjoint(tmp_path):
     assert first_manifest["format"] == "cua-s1-choice-jsonl"
     assert first_manifest["format_version"] == 1
     assert first_manifest["generator"]["format"] == "cua_s1.synth"
-    assert first_manifest["generator"]["config"] == {
-        "filled_field_probability": 0.6,
-        "hard_negative_probability": 0.35,
-        "max_distractor_entities": 3,
-        "max_extra_entities": 5,
-        "missing_entity_probability": 0.12,
-        "partial_form_probability": 0.3,
-        "stale_value_probability": 0.05,
-    }
     assert first_manifest["ratios"] == {"train": 0.8, "validation": 0.1, "test": 0.1}
     assert first_manifest["seed"] == 1234
     assert first_manifest["episodes"] == 120

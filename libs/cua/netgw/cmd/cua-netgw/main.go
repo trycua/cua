@@ -21,6 +21,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	stdlog "log"
 	"net"
 	"net/url"
 	"os"
@@ -32,6 +33,7 @@ import (
 	"github.com/containers/gvisor-tap-vsock/pkg/transport"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
+	netlog "gvisor.dev/gvisor/pkg/log"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/config"
 	"github.com/trycua/cua/libs/cua/netgw/internal/events"
@@ -67,6 +69,12 @@ func run() error {
 		fmt.Println("ok")
 		return nil
 	}
+	// cua keeps this output in a file: a guest must not be able to fill the
+	// disk with it. (Some dependencies use the standard logger.)
+	limited := events.NewLogWriter(os.Stderr)
+	log.SetOutput(limited)
+	stdlog.SetOutput(limited)
+	netlog.SetTarget(netlog.GoogleEmitter{Writer: &netlog.Writer{Next: limited}})
 	if *relayPath != "" {
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
@@ -82,6 +90,7 @@ func run() error {
 	switch cfg.LogLevel {
 	case "debug":
 		log.SetLevel(log.DebugLevel)
+		log.SetOutput(os.Stderr) // all of it, for whoever asked
 	case "info":
 		log.SetLevel(log.InfoLevel)
 	case "error":
@@ -143,13 +152,19 @@ func run() error {
 			return nil
 		})
 		g.Go(func() error {
+			// As for QEMU below: a VM that never comes has no network.
+			_ = conn.SetReadDeadline(time.Now().Add(connectTimeout))
 			vf, err := transport.AcceptVfkit(conn)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil
 				}
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					return fmt.Errorf("the VM did not connect within %s", connectTimeout)
+				}
 				return fmt.Errorf("vfkit: %w", err)
 			}
+			_ = conn.SetReadDeadline(time.Time{})
 			if err := gw.AcceptVfkit(ctx, vf); err != nil && ctx.Err() == nil {
 				log.Warnf("vfkit connection ended: %v", err)
 			}
@@ -173,7 +188,7 @@ func run() error {
 		g.Go(func() error {
 			// One VM, one connection: QEMU connects once it starts; when it
 			// exits (or never comes), so does its network.
-			first := time.AfterFunc(qemuConnectTimeout, func() { ln.Close() })
+			first := time.AfterFunc(connectTimeout, func() { ln.Close() })
 			c, err := ln.Accept()
 			first.Stop()
 			if err != nil {
@@ -181,7 +196,7 @@ func run() error {
 					return nil
 				}
 				if errors.Is(err, net.ErrClosed) {
-					return fmt.Errorf("qemu did not connect within %s", qemuConnectTimeout)
+					return fmt.Errorf("qemu did not connect within %s", connectTimeout)
 				}
 				return fmt.Errorf("qemu: %w", err)
 			}
@@ -224,5 +239,5 @@ func run() error {
 
 var errVMGone = errors.New("the VM disconnected")
 
-// qemuConnectTimeout bounds the wait for QEMU's first connection.
-const qemuConnectTimeout = 2 * time.Minute
+// connectTimeout bounds the wait for the VM's first connection.
+var connectTimeout = 2 * time.Minute

@@ -76,7 +76,7 @@ impl IssuerClient for FakeIssuer {
     async fn account(&self) -> Result<IssuerAccount, IssuerError> {
         Ok(IssuerAccount {
             account: "a1b2c3d4e5f6".into(),
-            issuer: "https://oidc.cua.ai/a/a1b2c3d4e5f6".into(),
+            issuer: "https://oidc.example/a/a1b2c3d4e5f6".into(),
             subject: "account:a1b2c3d4e5f6".into(),
         })
     }
@@ -216,7 +216,7 @@ async fn handle(State(s): State<S>, headers: HeaderMap, body: Bytes) -> axum::re
         "AssumeRoleWithWebIdentity" if st.untrusted => (
             StatusCode::FORBIDDEN,
             [("content-type", "text/xml")],
-            "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>No OpenIDConnect provider found in your account for https://oidc.cua.ai/a/a1b2c3d4e5f6</Message></Error><RequestId>r</RequestId></ErrorResponse>",
+            "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>No OpenIDConnect provider found in your account for https://oidc.example/a/a1b2c3d4e5f6</Message></Error><RequestId>r</RequestId></ErrorResponse>",
         )
             .into_response(),
         _ if p.get("DryRun").map(String::as_str) == Some("true") => (
@@ -457,7 +457,13 @@ async fn the_http_issuer_sends_the_sign_in_and_a_device_proof() {
                     )
                         .into_response();
                 }
-                axum::Json(serde_json::json!({"token": "a.b.c", "expires_in": 900})).into_response()
+                let lasts = if body["connection"] == "conn_forever" {
+                    u64::MAX
+                } else {
+                    900
+                };
+                axum::Json(serde_json::json!({"token": "a.b.c", "expires_in": lasts}))
+                    .into_response()
             }
         }),
     );
@@ -481,6 +487,13 @@ async fn the_http_issuer_sends_the_sign_in_and_a_device_proof() {
     assert_eq!(t.token, "a.b.c");
     let now = cua_byoc::model::now();
     assert!(t.expires_at > now + 800 && t.expires_at <= now + 900);
+    // A lifetime past the end of time is long, not a panic or in the past.
+    let forever = TokenRequest {
+        connection: "conn_forever".into(),
+        ..req.clone()
+    };
+    assert_eq!(issuer.token(&forever).await.unwrap().expires_at, u64::MAX);
+    issuer.token(&req).await.unwrap();
     {
         let s = seen.lock().unwrap();
         assert_eq!(s.bearer, "Bearer kc-access");
@@ -589,6 +602,32 @@ fn ask(f: impl FnOnce(&mut ConnectRequest)) -> ConnectRequest {
     };
     f(&mut r);
     r
+}
+
+#[tokio::test]
+async fn what_a_link_gives_never_becomes_a_command_or_a_host() {
+    let w = linked().await;
+    // A region is part of the console link's host.
+    for region in ["evil.example/x", "us-west-2; id", "$(id)"] {
+        let req = ask(|r| {
+            r.target.region = Some(region.into());
+            r.budget_usd_month = Some(200.0);
+        });
+        assert!(w.clouds.connect_with(&req).await.is_err(), "{region}");
+    }
+    // A role is repeated in the next command, as one word.
+    let c = w
+        .clouds
+        .connect_with(&ask(|r| {
+            r.role_arn = Some("arn:aws:iam::123456789012:role/x;id".into());
+        }))
+        .await
+        .unwrap();
+    let run = c.next.unwrap().run.unwrap();
+    assert!(
+        run.contains("--role-arn 'arn:aws:iam::123456789012:role/x;id'"),
+        "{run}"
+    );
 }
 
 #[tokio::test]
@@ -810,10 +849,10 @@ async fn other_clouds_and_sealed_tokens_say_what_works_today() {
         .await
         .unwrap();
     assert_eq!(c.provider.status, "failed");
-    // Without a budget and pool keys a token stays on this device (`--no-sealed`).
+    // Without a budget and pool keys a token stays on this device.
     assert_eq!(
         c.next.unwrap().run.as_deref(),
-        Some("cua cloud connect hetzner --no-sealed --token-stdin")
+        Some("cua cloud connect hetzner --token-stdin")
     );
     let c = w
         .clouds
